@@ -46,7 +46,7 @@ deliverables, step profiles, and the workflow-first composition layer.
 - [`../27-workflow-composer.md`](../27-workflow-composer.md)
 - [`../28-agent-sharing.md`](../28-agent-sharing.md) (sharing pattern,
   `check_*_access` resolver, no-admin-bypass rule)
-- Stages 28, 29, 30, 31, 32 complete
+- Stages 29, 30, 31, 32 complete
 
 ## Scope
 

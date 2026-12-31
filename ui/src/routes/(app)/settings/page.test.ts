@@ -2,12 +2,15 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '$lib/api/client';
+import { HARNESS_TEXT } from '$lib/harness-providers';
+import { wsClient } from '$lib/ws/client';
 import { confirmAction } from '$lib/stores/confirm';
 import { addToast } from '$lib/stores/toasts';
 import Settings from './+page.svelte';
 import { DEFAULT_USER_PREFERENCES } from '$lib/user-preferences';
 import { saveUserPreferences, userPreferences } from '$lib/stores/userPreferences';
-import type { UserPreferences } from '$lib/types/api';
+import { defaultModelEntry, type ModelEntry } from '$lib/types/api';
+import type { ExecutorConfig, HarnessHostReport, LLMProvider, UserPreferences } from '$lib/types/api';
 
 vi.mock('$lib/stores/userPreferences', async () => {
   const { writable, get } = await import('svelte/store');
@@ -134,6 +137,89 @@ describe('Settings loading and unsaved changes', () => {
     vi.mocked(window.confirm).mockClear();
     await fireEvent.input(name, { target: { value: '' } });
     expect(leavePage()).toEqual({ prompted: false, cancelled: false });
+  });
+
+  it('keeps a new provider credential with the owner of the provider and offers only readable ones', async () => {
+    const secret = (name: string, scope: string) => ({ name, scope, agent_id: null, description: null, revoked: false });
+    vi.mocked(api.secrets.list).mockResolvedValue([
+      secret('own-key', 'user'), secret('instance-key', 'system'), secret('hidden-key', 'system'), secret('legacy-key', 'global'),
+      { ...secret('hidden-key', 'user'), revoked: true }
+    ]);
+    const upsert = vi.spyOn(api.secrets, 'upsert').mockResolvedValue({ ok: true });
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await fireEvent.change(screen.getByRole('combobox', { name: /^Auth mode/ }), { target: { value: 'secret' } });
+    const offered = () => screen.getAllByRole('option').map((option) => (option as HTMLOptionElement).value)
+      .filter((value) => value.endsWith('-key'));
+    const saveNew = async (name: string) => {
+      await fireEvent.click(screen.getByRole('button', { name: 'New' }));
+      await fireEvent.input(screen.getByPlaceholderText('openai_api_key'), { target: { value: name } });
+      await fireEvent.input(screen.getByPlaceholderText('sk-...'), { target: { value: 'synthetic-value' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Save credential' }));
+      await waitFor(() => expect(screen.queryByPlaceholderText('sk-...')).not.toBeInTheDocument());
+    };
+
+    expect(offered()).toEqual(['own-key', 'instance-key', 'legacy-key']); // not hidden-key: the revoked personal one wins
+    await saveNew('own-key');
+    expect(upsert).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'own-key', scope: 'user' }));
+
+    await fireEvent.change(screen.getByRole('combobox', { name: /^Ownership/ }), { target: { value: 'system' } });
+    expect(offered()).toEqual(['instance-key', 'hidden-key']);
+    expect(screen.queryByText('Using credential: own-key')).not.toBeInTheDocument();
+    await saveNew('instance-key');
+    expect(upsert).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'instance-key', scope: 'system' }));
+  });
+
+  it('keeps the result of a provider test when the refreshed list does not know it', async () => {
+    const provider = {
+      provider_id: 'openai', display_name: 'Synthetic OpenAI', location: 'controller', backend: 'litellm', status: 'active',
+      owner_email: 'owner@cognis.local', is_default: false, models: [], config: { preset: 'openai', models: [] }, last_test: null
+    };
+    vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [provider], has_more: false, cursor: null } as never);
+    vi.spyOn(api.llmProviders, 'test').mockResolvedValue({
+      ok: false, provider_id: 'openai', model_resolved: null, latency_ms: 5, error_detail: 'The key was rejected.'
+    } as never);
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Synthetic OpenAI/ }))[0]);
+    await fireEvent.click(await screen.findByRole('button', { name: /^Test/ }));
+    await waitFor(() => expect(addToast).toHaveBeenCalledWith('Provider test failed.', 'warning'));
+    expect(screen.getByText('The key was rejected.')).toBeInTheDocument();
+  });
+
+  it('reports a failed list reload after a provider test as what it is', async () => {
+    const provider = {
+      provider_id: 'openai', display_name: 'Synthetic OpenAI', location: 'controller', backend: 'litellm', status: 'active',
+      owner_email: 'owner@cognis.local', is_default: false, models: [], config: { preset: 'openai', models: [] }, last_test: null
+    };
+    const list = vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [provider], has_more: false, cursor: null } as never);
+    vi.spyOn(api.llmProviders, 'test').mockResolvedValue({
+      ok: true, provider_id: 'openai', model_resolved: 'gpt-synthetic', latency_ms: 5
+    } as never);
+    vi.mocked(addToast).mockClear();
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Synthetic OpenAI/ }))[0]);
+    list.mockRejectedValue(new Error('offline'));
+    await fireEvent.click(await screen.findByRole('button', { name: /^Test/ }));
+    await waitFor(() => expect(addToast).toHaveBeenCalledWith('Provider test succeeded.', 'success'));
+    expect(vi.mocked(addToast).mock.calls.map((call) => call[3]).filter(Boolean)).toEqual(['Unable to reload the providers']);
+    expect(screen.getByText('Resolved model: gpt-synthetic')).toBeInTheDocument();
+  });
+
+  it('does not show the result of a provider test under another provider', async () => {
+    const provider = (id: string) => ({
+      provider_id: id, display_name: `Synthetic ${id}`, location: 'controller', backend: 'litellm', status: 'active',
+      owner_email: 'owner@cognis.local', is_default: false, models: [], config: { preset: 'openai', models: [] }, last_test: null
+    });
+    vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [provider('one'), provider('two')], has_more: false, cursor: null } as never);
+    let finish!: (result: never) => void;
+    vi.spyOn(api.llmProviders, 'test').mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Synthetic one/ }))[0]);
+    await fireEvent.click(await screen.findByRole('button', { name: /^Test/ }));
+    await fireEvent.click(screen.getAllByRole('button', { name: /Synthetic two/ })[0]);
+    finish({ ok: false, provider_id: 'one', model_resolved: null, latency_ms: 5, error_detail: 'The key was rejected.' } as never);
+    await waitFor(() => expect(addToast).toHaveBeenCalledWith('Provider test failed.', 'warning'));
+    expect(screen.queryByText('The key was rejected.')).not.toBeInTheDocument();
   });
 
   it('loads account deep links without provider or executor registries and initializes a clean baseline', async () => {
@@ -471,5 +557,277 @@ describe('Settings loading and unsaved changes', () => {
     await waitFor(() => expect(api.tools.executorTools).toHaveBeenCalled());
     await waitFor(() => expect(api.tools.listMcpServerConfigs).toHaveBeenCalled());
     await waitFor(() => expect(screen.queryByText('Loading settings')).not.toBeInTheDocument());
+  });
+});
+
+describe('Claude Code and Codex providers', () => {
+  function report(overrides: Partial<HarnessHostReport> = {}): HarnessHostReport {
+    return {
+      harness: 'claude_code', supported: true, state: 'ready', version: '2.1.0', code: null,
+      message: 'Claude Code (2.1.0) is ready.', can_retry: false, shared_provider_message: null, ...overrides
+    };
+  }
+  function executor(id: string, harnesses: HarnessHostReport[], overrides: Partial<ExecutorConfig> = {}): ExecutorConfig {
+    return {
+      executor_id: id, name: `Machine ${id}`, executor_type: 'websocket', available: true, unavailable_reason: null,
+      labels: { zone: 'lab' }, enabled_tools: [], enabled_tool_groups: [], config: {}, local_inference_enabled: true,
+      ollama_management_enabled: false, ollama_port: 11434, ollama_endpoint: '', local_inference_config_status: 'confirmed',
+      status: 'active', runtime_state: 'active', desired_config_version: 1, applied_config_version: 1,
+      runtime_metadata: {}, resource_snapshot: null, harnesses, last_observed_at: null, is_default: false,
+      shared: true, owner_email: null, created_at: null, updated_at: null, ...overrides
+    } as ExecutorConfig;
+  }
+  const saved = {
+    provider_id: 'claude', display_name: 'Claude', location: 'executor', backend: 'litellm', status: 'active',
+    owner_email: 'owner@cognis.local', is_default: false, models: [],
+    config: {
+      preset: 'claude_code', credential_kind: 'subscription_token', executor_id: 'one', models: [], default_model: '',
+      auth_config: { mode: 'secret', secret_name: 'claude-token' }
+    }
+  } as unknown as LLMProvider;
+  const select = (name: RegExp, value: string) =>
+    fireEvent.change(screen.getByRole('combobox', { name }), { target: { value } });
+  const values = (name: RegExp) => [...screen.getByRole('combobox', { name }).querySelectorAll('option')].map((option) => option.value);
+
+  beforeEach(() => {
+    vi.mocked(api.secrets.list).mockResolvedValue([
+      { name: 'claude-token', scope: 'system', agent_id: null, description: null, revoked: false }
+    ]);
+    vi.spyOn(api.llmProviders, 'discoverModelsPreview').mockImplementation(async ({ preset }) => ({
+      models: (preset === 'codex_cli' ? ['codex-model'] : ['model-a', 'model-b']).map(defaultModelEntry),
+      default_model: preset === 'codex_cli' ? 'codex-model' : 'model-b'
+    }));
+    vi.spyOn(api.llmProviders, 'anthropicOAuthStatus').mockResolvedValue({
+      provider_id: 'claude', status: 'not_started', verification_url: null, authorization_url: null,
+      redirect_uri: null, user_code: null, interval: null, expires_at: null, token_expires_at: null
+    });
+  });
+
+  it('shows the sign-in of a saved provider and keeps its pasted token at hand', async () => {
+    vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [saved], has_more: false, cursor: null });
+    vi.mocked(api.secrets.list).mockResolvedValue(['claude-token', 'other-token'].map((name) => (
+      { name, scope: 'user', agent_id: null, description: null, revoked: false }
+    )) as never);
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    vi.mocked(api.llmProviders.anthropicOAuthStatus).mockResolvedValue({
+      provider_id: 'claude', status: 'authorized', verification_url: null, authorization_url: null,
+      redirect_uri: null, user_code: null, interval: null, expires_at: null,
+      token_expires_at: Date.UTC(2027, 2, 1, 12) / 1000
+    });
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Claude/ }))[0]);
+    expect(await screen.findByText(/Signed in with Claude\. The token works until .*2027/)).toBeInTheDocument();
+    expect(api.llmProviders.anthropicOAuthStatus).toHaveBeenCalledWith('claude');
+    // The provider reads a token that was pasted by hand, so its picker stays open.
+    expect(screen.getByText(/Use a token from/).closest('details')).toHaveAttribute('open');
+
+    // Another credential is chosen but not saved yet: signing in now would write the saved one.
+    const credential = screen.getByText(/Use a token from/).closest('details')!.querySelector('select')!;
+    await fireEvent.change(credential, { target: { value: 'other-token' } });
+    expect(await screen.findByText('Save the provider, then sign in with Claude.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Sign in again|Sign out/ })).not.toBeInTheDocument();
+  });
+
+  it('creates a Claude Code provider on an executor without offering the controller', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    const create = vi.spyOn(api.llmProviders, 'create').mockResolvedValue({ provider_id: 'team-claude' } as never);
+    render(Settings);
+    await fireEvent.input(await screen.findByPlaceholderText('My OpenAI'), { target: { value: 'Team Claude' } });
+    await select(/^Provider type/, 'claude_code');
+
+    expect(screen.queryByRole('combobox', { name: /^Execution location/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('Auth mode')).not.toBeInTheDocument();
+    expect(values(/^Credential type/)).toEqual(['subscription_token', 'api_key']);
+    expect(screen.getByText('Save the provider, then sign in with Claude.')).toBeInTheDocument();
+    expect(screen.getByText(/Use a token from/).closest('details')).not.toHaveAttribute('open');
+    expect(screen.getByTestId('harness-api-note')).toHaveTextContent("Anthropic's terms don't clearly cover using this subscription for other programs through the Cognis API.");
+    expect(screen.getByText("Cognis downloads Claude Code from Anthropic's package. Anthropic's terms apply.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('combobox', { name: /^Default model/ })).toHaveValue('model-b'));
+    expect(screen.queryByText(/No comparison is available/)).not.toBeInTheDocument();
+    const list = screen.getByTestId('provider-model-list');
+    expect(list).not.toHaveAttribute('open');
+    await fireEvent.click(within(list).getByText('2 models'));
+    expect(list).toHaveAttribute('open');
+    await fireEvent.click(within(list).getAllByRole('button', { name: 'Remove' })[0]);
+    expect(within(list).getByText('1 model')).toBeInTheDocument();
+    expect(list).toHaveAttribute('open');
+    expect(screen.queryByTestId('harness-shared-note')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create provider' })).toBeDisabled();
+
+    await select(/^Executor$/, 'one');
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('Ready · 2.1.0');
+    await fireEvent.change(screen.getByRole('option', { name: 'claude-token' }).closest('select')!, { target: { value: 'claude-token' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create provider' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const payload = create.mock.calls[0][0] as { location: string; config: Record<string, unknown> };
+    expect(payload.location).toBe('executor');
+    expect(payload.config).toMatchObject({
+      preset: 'claude_code', credential_kind: 'subscription_token', executor_id: 'one',
+      auth_config: { mode: 'secret', secret_name: 'claude-token' }, default_model: 'model-b'
+    });
+    expect((payload.config.models as { model_id: string }[]).map((model) => model.model_id)).toEqual(['model-b']);
+    expect(payload.config).not.toHaveProperty('use_responses_api');
+  });
+
+  it('opens the model list by itself for a model whose details failed to load', async () => {
+    const failed = {
+      model_id: 'model-x', provider_metadata: { field_sources: {}, catalog_status: 'enrichment_failed' }
+    };
+    vi.mocked(api.llmProviders.list).mockResolvedValue({
+      items: [{ ...saved, config: { ...saved.config, models: [failed], default_model: 'model-x' } } as LLMProvider],
+      has_more: false, cursor: null
+    });
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Claude/ }))[0]);
+    const list = await screen.findByTestId('provider-model-list');
+    await waitFor(() => expect(list).toHaveAttribute('open'));
+    expect(within(list).getByText(/could not be loaded/)).toBeInTheDocument();
+    await fireEvent.click(within(list).getByText('1 model'));
+    expect(list).not.toHaveAttribute('open');
+  });
+
+  it('opens the model list when discovery does not return a configured model', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'claude_code');
+    await screen.findByText('2 models');
+    vi.mocked(api.llmProviders.discoverModelsPreview).mockResolvedValue({ models: [defaultModelEntry('model-b')] });
+    await fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+    const list = screen.getByTestId('provider-model-list');
+    await waitFor(() => expect(list).toHaveAttribute('open'));
+    expect(within(list).getByText(/Not returned by this discovery/)).toBeInTheDocument();
+  });
+
+  it('warns about a shared subscription and a shared key in the agreed words', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'claude_code');
+    await select(/^Ownership/, 'system');
+    expect(screen.getByTestId('harness-shared-note')).toHaveTextContent("Everyone on this instance will use this Claude subscription. Anthropic's terms don't cover sharing a subscription, and Anthropic may act on it without notice. We recommend that everyone adds their own provider.");
+    await select(/^Credential type/, 'api_key');
+    expect(screen.getByTestId('harness-shared-note')).toHaveTextContent("Usage by everyone on this instance is billed to this key. People outside your organization need their own key under Anthropic's terms.");
+    expect(screen.queryByTestId('harness-api-note')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('claude-code-sign-in')).not.toBeInTheDocument();
+
+    await select(/^Provider type/, 'openai');
+    expect(screen.getByRole('combobox', { name: /^Execution location/ })).toHaveValue('controller');
+    expect(screen.queryByRole('combobox', { name: /^Default model/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('provider-model-list')).not.toBeInTheDocument();
+    expect(screen.getByText(/No comparison is available/)).toBeInTheDocument();
+  });
+
+  it('says that a shared provider cannot use a private executor', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([
+      executor('one', [report({ shared_provider_message: 'This executor is private.' })], { shared: false })
+    ]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'claude_code');
+    await select(/^Executor$/, 'one');
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('Ready · 2.1.0');
+
+    await select(/^Ownership/, 'system');
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent("Can't be used");
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('This executor is private.');
+  });
+
+  it('says for each executor behind the labels why it cannot be used', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([
+      executor('one', [report({ state: 'unusable', version: null, code: 'executor_offline', message: 'The executor is not connected.' })]),
+      executor('two', [report({ state: 'installing', version: null, message: 'The executor is installing Claude Code.' })], { local_inference_enabled: false, runtime_metadata: { capabilities: { harness_without_local_inference: true } } }),
+      executor('elsewhere', [report()], { labels: { zone: 'office' } }),
+      executor('old', [report()], { labels: { zone: 'office' }, local_inference_enabled: false })
+    ]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'claude_code');
+    // Its labels are offered although its local inference is off, but not those of one that needs it.
+    expect(screen.getByRole('button', { name: 'Machine two' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Machine old' })).not.toBeInTheDocument();
+    await fireEvent.input(screen.getByPlaceholderText('location=local, tier=gpu'), { target: { value: 'zone=lab' } });
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent("Can't be used");
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('The executor is not connected.');
+    expect(screen.getByTestId('harness-executor-two')).toHaveTextContent('Installing');
+    expect(screen.queryByTestId('harness-executor-elsewhere')).not.toBeInTheDocument();
+    await fireEvent.input(screen.getByPlaceholderText('location=local, tier=gpu'), { target: { value: 'zone=none' } });
+    expect(screen.getByText('No executor has these labels.')).toBeInTheDocument();
+  });
+
+  it('retries a failed installation and follows it without a reload', async () => {
+    const listeners: ((event: never) => void)[] = [];
+    vi.spyOn(wsClient, 'subscribe').mockImplementation((listener) => { listeners.push(listener as never); return () => {}; });
+    vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [saved], has_more: false, cursor: null });
+    const list = vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report({
+      state: 'install_failed', version: null, code: 'download_failed', message: 'The download failed.', can_retry: true
+    })])]);
+    const prepare = vi.spyOn(api.llmProviders, 'prepareHarness').mockResolvedValue({} as never);
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Claude/ }))[0]);
+    expect(await screen.findByTestId('harness-executor-one')).toHaveTextContent('The download failed.');
+    const executorChoice = screen.getByRole('combobox', { name: /^Executor$/ });
+    await fireEvent.change(executorChoice, { target: { value: '' } });
+    await fireEvent.input(screen.getByPlaceholderText('location=local, tier=gpu'), { target: { value: 'zone=lab' } });
+    expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('The download failed.');
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+    await fireEvent.input(screen.getByPlaceholderText('location=local, tier=gpu'), { target: { value: '' } });
+    await fireEvent.change(executorChoice, { target: { value: 'one' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(prepare).toHaveBeenCalledWith('claude');
+
+    list.mockResolvedValue([executor('one', [report()])]);
+    for (const listener of listeners) {
+      listener({ type: 'executor_monitor_update', executor_id: 'one', applied_config_version: 1, details_revision: 'next' } as never);
+    }
+    await waitFor(() => expect(screen.getByTestId('harness-executor-one')).toHaveTextContent('Ready · 2.1.0'));
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+  });
+
+  it('says that the connection test did not call the model', async () => {
+    vi.mocked(api.llmProviders.list).mockResolvedValue({ items: [saved], has_more: false, cursor: null });
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    vi.spyOn(api.llmProviders, 'test').mockResolvedValue({
+      ok: true, provider_id: 'claude', model_resolved: 'claude-sonnet-5', latency_ms: 40, executor_routed: true,
+      executor_id: 'one', executor_backend: 'harness', message: 'Claude Code started. The model was not called.'
+    } as never);
+    render(Settings);
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Claude/ }))[0]);
+    await fireEvent.click(await screen.findByRole('button', { name: /^Test/ }));
+    expect(await screen.findByText('Claude Code started. The model was not called.')).toBeInTheDocument();
+  });
+
+  it('ignores the models of a type that was left while they were loading', async () => {
+    vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    let finish!: (result: { models: ModelEntry[]; default_model: string }) => void;
+    vi.mocked(api.llmProviders.discoverModelsPreview).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'claude_code');
+    await select(/^Provider type/, 'openai');
+    finish({ models: [defaultModelEntry('model-a')], default_model: 'model-a' });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(screen.queryByRole('combobox', { name: /^Default model/ })).not.toBeInTheDocument();
+  });
+
+  it('offers Codex once an executor supports it and signs in with ChatGPT', async () => {
+    const list = vi.mocked(api.executor.list).mockResolvedValue([executor('one', [report()])]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    expect(values(/^Provider type/)).not.toContain('codex_cli');
+    cleanup();
+
+    list.mockResolvedValue([executor('one', [report(), report({ harness: 'codex_cli', message: 'Codex is ready.' })])]);
+    render(Settings);
+    await screen.findByPlaceholderText('My OpenAI');
+    await select(/^Provider type/, 'codex_cli');
+    expect(screen.getByText('Create the provider first, then start OAuth.')).toBeInTheDocument();
+    expect(screen.getByText("Cognis downloads Codex from OpenAI's release. OpenAI's terms apply.")).toBeInTheDocument();
+    await waitFor(() => expect(values(/^Default model/)).toContain('codex-model'));
+    expect(screen.getByTestId('harness-api-note')).toHaveTextContent(HARNESS_TEXT.codex_cli.apiUse);
+    await select(/^Credential type/, 'api_key');
+    expect(screen.getByRole('button', { name: 'New' })).toBeInTheDocument();
   });
 });

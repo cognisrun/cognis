@@ -1590,3 +1590,45 @@ async def test_all_relay_metrics_fail_open_without_changing_core_behavior(
     await stopping_relay.stop()
     assert stopping_relay._publisher_task is None  # noqa: SLF001
     assert stopping_relay._receiver_task is None  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_what_a_remote_agent_still_writes_is_told_and_not_kept() -> None:
+    def item(name: str, **more: Any) -> MessageTimelineItem:
+        return MessageTimelineItem(
+            id=name,
+            sort_key=f"runtime:{name}",
+            stable=False,
+            role="assistant",
+            content=f"text of {name}",
+            message_id=name,
+            turn_id="turn-1",
+            **more,
+        )
+
+    mark = {"instance": "a.example.org"}
+    local = item("local", status="running")
+    finished = item("finished", status="complete", remote_answer=mark)
+    draft = item("draft", status="running", remote_answer=mark)
+    for items, kept in (([local, finished, draft], ["local", "finished"]), ([local], None)):
+        redis = _FakeRedis()
+        relay = _relay(redis)
+        await relay.start()
+        relay.enqueue(
+            _envelope().model_copy(
+                update={"volatile_items": items, "volatile_items_complete": True}
+            )
+        )
+        await relay._drain()
+        await relay.stop()
+        [(_, _, args)] = redis.eval_calls
+        told = ChatV2RuntimeRelayEnvelope.decode(args[0])
+        assert [entry.id for entry in told.volatile_items] == [entry.id for entry in items]
+        assert told.volatile_items_complete
+        if kept is None:
+            assert len(args) == 3
+            continue
+        retained = ChatV2RuntimeRelayEnvelope.decode(args[3])
+        assert [entry.id for entry in retained.volatile_items] == kept
+        # Its absence there means nothing, so no reader takes it for removed.
+        assert not retained.volatile_items_complete and b"text of draft" not in args[3]

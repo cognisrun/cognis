@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.follow_up_progress import follow_up_state_for_task
 from cognis.core.gate_drafts import GateDraftView, gate_draft_view
+from cognis.core.parked_turns import ParkedTurn, load_parked_turns
 from cognis.core.project_access import can_read_task, resolve_project_role_by_id, role_satisfies
 from cognis.core.questions import AGENT_QUESTION
 from cognis.core.tool_step_text import without_tool_line
@@ -535,6 +536,7 @@ def conversation_work_item(
     controllable: bool,
     origin_label: str | None = None,
     todos: Sequence[dict[str, Any]] = (),
+    parked: ParkedTurn | None = None,
 ) -> WorkItem:
     """Project one managed conversation link (state mapping in docs/specs/work-items.md)."""
 
@@ -559,6 +561,9 @@ def conversation_work_item(
     elif turn in {"running", MANAGED_BACKGROUND_TURN_STATE}:
         # A worker waiting on its own background commands is still at work.
         state = "running"
+        if waiting is None and controllable and parked is not None and parked.is_long:
+            # It resumes by itself: shown like a watch, nobody has to act.
+            waiting = WorkItemWaiting(kind="watch", prompt=parked.summary, deadline=parked.until)
     elif turn == "waiting_controller":
         state = "paused"
     elif turn == "interrupted" and metadata.get("cancelled_by_user"):
@@ -1184,6 +1189,7 @@ async def _project_rows(db: AsyncSession, user_email: str, rows: Sequence[Any]) 
     links = [row[0] for row in rows if isinstance(row, tuple)]
     task_pending = await _pending_for_tasks(db, user_email, (row.task_id for row in tasks))
     link_pending = await _pending_for_links(db, user_email, links)
+    parked_turns = await load_parked_turns(db, (link.target_conversation_id for link in links))
     link_todos = await list_conversation_todos_by_conversation(
         db, [link.target_conversation_id for link in links if link.user_email == user_email]
     )
@@ -1259,6 +1265,7 @@ async def _project_rows(db: AsyncSession, user_email: str, rows: Sequence[Any]) 
                         controllable=link.user_email == user_email,
                         origin_label=labels.get(_link_origin_key(link)),
                         todos=link_todos.get(link.target_conversation_id, ()),
+                        parked=parked_turns.get(link.target_conversation_id),
                     ),
                 )
             )

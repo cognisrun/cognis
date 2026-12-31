@@ -82,19 +82,21 @@
   const arrivals = getContext<ChatArrivalRegistry | undefined>(chatArrivalContext);
   // Link chips and inline images that wait for their targets keep the row at its settled height meanwhile.
   const linkChipWaiter = asyncBlockWaiter();
+  // An agent of another instance wrote it: nothing in it acts here, and it cannot be continued here.
+  const foreign = $derived(item.remoteAnswer?.instance ?? '');
   const feedbackSurface = getFeedbackSurface(), feedbackOrigin = getFeedbackContext(), chatFeedback = getChatMessageFeedback();
   let feedbackError = $state('');
   const sideThreads = getSideThreads();
   const explainThreads = $derived(sideThreads?.store?.explainFor(item.id) ?? []);
   const explainOptions = $derived({ store: sideThreads?.store, key: item.html, text: item.content, threads: explainThreads,
-    enabled: item.role === 'assistant' && !item.streaming });
+    enabled: item.role === 'assistant' && !item.streaming && !foreign });
   // Showing the chat's comments is comment mode: assistant messages get the element picker.
   const commentWorkspace = getCommentWorkspace();
   const commentMode = commentWorkspace ? derived(commentWorkspace.state, state => state.enabled) : undefined;
   const feedbackOptions = $derived({
     surface: feedbackSurface, binding: feedbackSurface?.binding,
     key: JSON.stringify([chatFeedback?.sourceKey, feedbackOrigin.context, item.id, item.content]),
-    enabled: Boolean(chatFeedback?.eligible && item.role === 'assistant' && !item.streaming),
+    enabled: Boolean(chatFeedback?.eligible && item.role === 'assistant' && !item.streaming && !foreign),
     text: item.content,
     error: (message: string) => { feedbackError = message; },
   });
@@ -105,6 +107,8 @@
       ?? item.runtime?.agent_id
       ?? null
   );
+  // An agent of another instance has no voice here, so the person's own settings apply.
+  const speechAgentId = $derived(agent?.remote_agent ? null : agent?.agent_id ?? null);
   const agentName = $derived(
     agent ? (agent.display_name ?? agent.name) : runtimeAgentName ?? 'Assistant'
   );
@@ -163,6 +167,7 @@
   let forking = $state(false);
   const canFork = $derived(
     !compact
+    && !foreign
     && !item.streaming
     && Boolean(item.sessionId)
     && item.seq !== null
@@ -329,13 +334,13 @@
       await audioPlayer.unlock(controller.signal);
       if (controller.signal.aborted) return;
       if (SpeechPlayback.supported()) {
-        const capabilities = await api.tts.capabilities(agent?.agent_id);
+        const capabilities = await api.tts.capabilities(speechAgentId ?? undefined);
         if (controller.signal.aborted) return;
         if (capabilities.streaming_tts) {
           ttsBusy = false;
           const result = await audioPlayer.playSpeech(ttsKey, (signal) => api.tts.stream({
             text: item.content, message_id: ttsCacheMessageId,
-            agent_id: agent?.agent_id ?? null, use_user_preferences: true,
+            agent_id: speechAgentId, use_user_preferences: true,
           }, { signal, timeoutMs: 600_000 }), controller.signal);
           for (const warning of result.warnings ?? []) addToast(warning, 'warning', 8_000, 'Speech voice');
           return;
@@ -344,7 +349,7 @@
       const result = await api.tts.synthesize({
         text: item.content,
         message_id: ttsCacheMessageId,
-        agent_id: agent?.agent_id ?? null,
+        agent_id: speechAgentId,
         use_user_preferences: true
       }, { signal: controller.signal, timeoutMs: 600_000 });
       if (controller.signal.aborted || !audioPlayer.isCurrent(ttsKey)) return;
@@ -638,9 +643,9 @@
         {/if}
       </div>
     {/if}
-    <article data-message-role={item.role} class={`chat-message-bubble rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
+    <article data-message-role={item.role} data-foreign-instance={foreign || undefined} class={`chat-message-bubble rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
       {#if item.html !== undefined && item.html !== null}
-        <div use:markdownBody={{ html: item.html, blocks: item.streaming ? item.htmlBlocks : undefined }} class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; }, wait: linkChipWaiter.until }} use:cognisLinkChips={{ html: item.html, enabled: !item.streaming, wait: linkChipWaiter.until }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose flow-root max-w-none break-words ${proseClass()}`}></div>
+        <div use:markdownBody={{ html: item.html, blocks: item.streaming ? item.htmlBlocks : undefined }} class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; }, wait: linkChipWaiter.until }} use:cognisLinkChips={{ html: item.html, enabled: !item.streaming && !foreign, wait: linkChipWaiter.until }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose flow-root max-w-none break-words ${proseClass()}`}></div>
       {:else}
         <p use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
       {/if}
@@ -662,6 +667,12 @@
       {/if}
       {#if listedAttachments.length > 0}
         <MessageAttachments attachments={listedAttachments} />
+      {/if}
+      {#if item.remoteAnswer?.files.length}
+        {@const answer = item.remoteAnswer}
+        <DeferredView load={() => import('$lib/components/federation/RemoteAnswerFiles.svelte')} label="">
+          {#snippet children(loaded)}<loaded.default files={answer.files} instance={answer.instance} />{/snippet}
+        </DeferredView>
       {/if}
 
       <div class="chat-message-meta chat-meta-quiet mt-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] sm:mt-3" data-copy-exclude>

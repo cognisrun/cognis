@@ -157,7 +157,10 @@ class _Site:
         refuse_recaptcha: bool = False,
         recaptcha_frame: bool = False,
         answer_delay_seconds: float = 0.0,
+        sandbox_login: bool = False,
     ) -> None:
+        # Serve the login page as content that must not act for the site.
+        self.sandbox_login = sandbox_login
         # Answer every login like Reddit does when it refuses the page's reCAPTCHA token.
         self.refuse_recaptcha = refuse_recaptcha
         # Show a visible reCAPTCHA frame next to the login form.
@@ -201,7 +204,8 @@ class _Site:
                         page += _AUTOFOCUS_SCRIPT.replace(b"__FIELD__", site.autofocus.encode())
                     if site.recaptcha_frame:
                         page += b'<iframe src="/recaptcha/api2/anchor" width="300" height="80"></iframe>'
-                    self._send(200, "text/html", page)
+                    sandbox = {"Content-Security-Policy": "sandbox allow-scripts allow-forms"}
+                    self._send(200, "text/html", page, sandbox if site.sandbox_login else None)
                 elif path == "/api/me.json":
                     body = {"data": {"name": "alice_example"}} if self._logged_in() else {}
                     self._json(200, body)
@@ -465,6 +469,21 @@ async def test_nothing_is_typed_into_a_page_outside_the_binding(browser: Any, se
     assert site.login_bodies == []
     username = page.locator('input[name="username"]').first
     assert await username.input_value() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_sandboxed_page_at_the_address_of_the_site_gets_no_password(
+    browser: Any, serve: Any
+) -> None:
+    site = serve(sandbox_login=True)
+    page = await (await browser.new_context()).new_page()
+
+    outcome = await _login(_adapter(site), page, site)
+
+    assert outcome.code is LoginOutcomeCode.UNEXPECTED_PAGE
+    assert page.url == f"{site.base}/login/"
+    assert await page.locator('input[name="password"]').first.input_value() == ""
+    assert site.login_bodies == []
 
 
 @pytest.mark.asyncio

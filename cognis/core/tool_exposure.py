@@ -1370,7 +1370,7 @@ def _sanitize_visible_name(name: str) -> str:
     return f"{trimmed}_{suffix}"
 
 
-def _tool_sort_key(tool: ToolDefinition) -> tuple[int, int, int, int, str]:
+def _tool_sort_key(tool: ToolDefinition) -> tuple[int, int, int, int, int, str]:
     profile_group_priority = {
         "system": 0,
         "memory": 1,
@@ -1409,6 +1409,8 @@ def _tool_sort_key(tool: ToolDefinition) -> tuple[int, int, int, int, str]:
     }
     return (
         0 if _is_critical_generic_tool(tool) else 1,
+        # Setting up the instance is rare. Below a tool limit it must not displace daily tools.
+        1 if tool.category == "system_management" else 0,
         profile_group_priority.get(tool_profile_group(tool), 50),
         category_priority.get(tool.category, 50),
         source_priority.get(tool.source.type, 50),

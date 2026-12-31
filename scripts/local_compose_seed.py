@@ -53,7 +53,7 @@ AGENT_ID = "local-implement-test-agent"
 CONVERSATION_ID = "conv_local_compose_welcome"
 SESSION_ID = "sess_local_compose_welcome"
 
-TEXT_ROUTE_TYPES = ("default", "classifier", "compaction", "evaluator")
+TEXT_ROUTE_TYPES = ("default", "classifier", "evaluator")
 
 
 @dataclass(frozen=True)

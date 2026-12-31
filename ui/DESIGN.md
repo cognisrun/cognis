@@ -257,7 +257,8 @@ Contents and Details open collapsed at every width; only a deliberate toggle is 
 (`components/document/panel-preferences.ts`, never the default). On a phone the Details sidebar is a full-screen sheet above the toolbar and capsule (own header and close,
 focus moves in and returns, nothing scrolls behind it). A full-screen reader owns its colours under the system
 bars: the status bar takes the header wash's colour, the area under the browser toolbar its surface, both
-released on close, and its content is padded by the safe-area insets.
+released on close, and its content is padded by the safe-area insets. It does not rubber-band, because that would
+bare its surface between the status bar and a coloured header.
 
 Presentation follows the content kind and is decided once, by `readerPresentation` in `$lib/library`: Rich
 deliverables (dashboards, reports, pulses, apps) open edge to edge at every width (no inset, frame or backdrop;

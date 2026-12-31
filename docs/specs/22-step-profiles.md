@@ -75,6 +75,8 @@ The capability columns are:
 - `system:research`
 - `system:coding`
 - `system:review`
+- `system:document-chat`
+- `system:federation`
 
 These presets are intentionally agent-oriented rather than classical automation-oriented. They describe the default tool surface for an agent working inside a workflow step.
 
@@ -105,6 +107,19 @@ Coding presets extend research-style access with `filesystem`, `shell`, `lsp`, a
 ### `system:review`
 
 Review presets are read-heavy like research, but include code-inspection categories such as `filesystem` and `lsp` without default write-heavy implementation access.
+
+### `system:federation`
+
+The default bound of an agent's turns for people on other Cognis instances
+([Federation](08-federation.md), section 11). It is hard and names each tool: the clock
+and date tools, `web_search` and `web_fetch`. When the person has the agent through a
+project, `federation_profile` adds `knowledgebase_search`,
+`knowledgebase_read_source_context` and `skill_load`, which then reach only what the project
+has (section 12.3 there). It adds nothing to another profile. In such a turn the agent's federation
+profile is a boundary of level `federation`. It also shapes exposure, and the agent's
+and the conversation's own hard profiles stay in force. It must be hard: a missing or
+softened one raises `StepProfileUnavailableError`, and an agent that uses it counts as
+a reference (`agent_federation`) that protects it from deletion.
 
 ## Skill Activation
 

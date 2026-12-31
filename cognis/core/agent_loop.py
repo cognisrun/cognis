@@ -36,6 +36,30 @@ from pydantic import ValidationError
 
 from cognis import json_codec as json
 from cognis.api.error_sanitizer import sanitize_client_error_detail
+from cognis.core.a2a.answers import OUTPUT_LIMIT_REACHED
+from cognis.core.a2a.live_answers import AnswerDraft, LiveAnswers
+from cognis.core.a2a.messages import check_questions
+from cognis.core.a2a.outcomes import outcome_is_unknown, uncertain_result
+from cognis.core.a2a.turns import made_for_task, open_task, task_turns
+from cognis.core.a2a_policy import (
+    FEDERATION_STEP_PROFILE_ID,
+    AgentExposure,
+    a2a_arguments_allowed,
+    a2a_principal_id,
+    a2a_tool_allowed,
+    federation_profile,
+    is_a2a_conversation,
+    is_a2a_project_conversation,
+    read_exposure,
+)
+from cognis.core.a2a_remote import (
+    ALIAS_PREFIX,
+    REMOTE_AGENT_ID,
+    REMOTE_CHAT_LIMITED,
+    RemoteTurnError,
+    remote_agent_context,
+    remote_agent_of,
+)
 from cognis.core.agent_profiles import (
     ResolvedAgentProfile,
     agent_switch_eligible_profiles,
@@ -91,6 +115,7 @@ from cognis.core.context_projection import (
     project_tool_history,
     projection_decisions_from_diff,
     tool_call_signature,
+    tool_result_ceiling_chars,
 )
 from cognis.core.conversation_drivers import (
     ConversationDriverService,
@@ -123,8 +148,11 @@ from cognis.core.credential_request import (
     check_new_credential,
     plan_secret_request,
     secret_argument_errors,
+    vault_store,
 )
 from cognis.core.credential_search import credential_matches_site
+from cognis.core.credential_sites import challenge_argument_errors, challenge_message
+from cognis.core.credential_vault_request import plan_vault_request, vault_argument_errors
 from cognis.core.daily_brief_contract import (
     CURRENT_DAILY_BRIEF_CONTRACT_VERSION,
     persisted_daily_brief_is_valid,
@@ -162,6 +190,7 @@ from cognis.core.executor_pool import (
     unknown_executor_eligibility,
 )
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
+from cognis.core.executor_rules import without_executor_names, work_audience
 from cognis.core.external_managed_policy import (
     external_managed_policy,
     external_tool_allowed,
@@ -169,6 +198,7 @@ from cognis.core.external_managed_policy import (
     filter_external_tool_definitions,
     resolve_conversation_memory_policy,
 )
+from cognis.core.federation.shared_projects import is_shared_project
 from cognis.core.feedback.agents import FeedbackAgents
 from cognis.core.feedback.child_admission import (
     ChildAdmission,
@@ -200,6 +230,19 @@ from cognis.core.forked_children import (
     fork_origin,
     inference_affinity_kwargs,
     source_prefix_end,
+)
+from cognis.core.harness_context import (
+    HARNESS_CHUNK_KEY,
+    HARNESS_RESPONSE_ID_EVENT_FIELD,
+    HarnessExchange,
+    NativeCompaction,
+    harness_owns_context,
+    harness_request_kwargs,
+    harness_request_messages,
+    harness_response_ids,
+    rebind_harness_session,
+    request_harness_summary,
+    summary_anchor_data,
 )
 from cognis.core.harness_guards import (
     LoopGuardState,
@@ -236,6 +279,7 @@ from cognis.core.managed_conversations import (
     project_managed_conversation_state,
 )
 from cognis.core.markdown_attachments import markdown_image_artifact_refs
+from cognis.core.memory_subject import memory_subject_for, memory_subject_payload
 from cognis.core.message_envelope import (
     fit_attachment_context,
     message_metadata,
@@ -247,6 +291,7 @@ from cognis.core.message_markers import (
     AUDIT_METADATA,
     AUDIT_ROLE,
     AUDIT_SOURCE,
+    HARNESS_RESPONSE_ID,
     PROTECTED_TOOL_OUTPUT,
     TOOL_BACKGROUND_NOTICE,
     TURN_BOUNDARY,
@@ -265,6 +310,7 @@ from cognis.core.orchestration_targets import (
     managed_depth_limit,
 )
 from cognis.core.output_anchor_registry import build_anchor_manifest
+from cognis.core.parked_turns import ParkedTurn, load_parked_turns
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.project_access import (
     ManagedProjectError,
@@ -316,10 +362,14 @@ from cognis.core.result_content import (
 )
 from cognis.core.rich_composition import composition_hints
 from cognis.core.runtime import (
+    EXECUTOR_CONFIGURATION_INVALID,
     ExecutorEnvironmentSnapshot,
+    ExecutorNotAssignedError,
+    ExecutorRulesInvalid,
     ResolvedStepRuntime,
     TransientExecutorUnavailable,
     environment_from_metadata,
+    hide_executor_names,
 )
 from cognis.core.runtime_metadata import assistant_message_runtime_metadata
 from cognis.core.session_cache import (
@@ -376,6 +426,7 @@ from cognis.core.tool_exposure import (
 )
 from cognis.core.tool_output_presentation import (
     artifact_anchor_names,
+    bound_tool_result_output,
     build_recovery_hint,
     build_transport_tool_output_preview,
     public_anchor_projections,
@@ -465,6 +516,7 @@ from cognis.models.session import (
 from cognis.models.skill import ResolvedSkillSet, SkillToolRecipe
 from cognis.models.task import WorkExternal, WorkOrigin, work_external_of, work_origin_of
 from cognis.models.tool import (
+    DEFAULT_TOOL_RESULT_MAX_CHARS,
     NativeToolDefinition,
     Permission,
     ToolCall,
@@ -509,6 +561,7 @@ from cognis.providers.llm.anthropic.integration import (
     NATIVE_CONTINUATION_REQUIRED_KWARG,
     NATIVE_REQUEST_CONTEXT_KWARG,
     NATIVE_TOOL_BUNDLE_KWARG,
+    native_chain_identity_changes,
 )
 from cognis.providers.llm.anthropic.transport import (
     UNBOUND_ANTHROPIC_TOOL_ARGUMENT,
@@ -523,8 +576,10 @@ from cognis.providers.llm.errors import (
     OpenAIToolSearchFallbackRequired,
     ToolArgumentParseFailure,
     classify_llm_exception,
+    native_compaction_failed,
 )
 from cognis.providers.llm.execution import PreparedInference
+from cognis.providers.llm.message_projection import responses_items_from_provider
 from cognis.providers.llm.per_message_effort import (
     REASONING_EFFORT_SETTING,
     REASONING_EFFORT_SETTING_EVENT_FIELD,
@@ -577,6 +632,7 @@ from cognis.tools.builtin.credential_management import (
     MANAGE_CREDENTIALS,
     credential_error_result,
 )
+from cognis.tools.builtin.foreign_projects import ForeignProjects
 from cognis.tools.builtin.orchestration import (
     TASK_STATUS_READ_TOOL_NAMES,
     WORK_CONTROL_TOOL_NAMES,
@@ -622,6 +678,7 @@ if TYPE_CHECKING:
     from cognis.core.step_profiles import StepProfileRegistry
     from cognis.core.tool_router import ToolScope
     from cognis.models.task import TaskModel
+    from cognis.store.models import ArtifactRecordRow, DeliverableRow
 
 logger = get_logger(__name__)
 
@@ -1846,19 +1903,22 @@ _MAX_RETRY_AFTER_SLEEP_SECONDS = 120.0
 _MAX_TOOL_DATA_BYTES = 10_240  # 10 KB truncation limit for WS events
 
 
-def _tool_result_ingestion_cap(ctx: StepContext) -> int:
+def _tool_result_ingestion_cap(
+    ctx: StepContext, tool_limit: int = DEFAULT_TOOL_RESULT_MAX_CHARS
+) -> int:
     """Return the agent-visible size limit of one new tool result, in characters.
 
     The limit scales with the prompt budget of the latest request so a small
-    window is not filled by one result; the full output stays recoverable.
+    window is not filled by one result, and never exceeds *tool_limit*, the
+    tool's own ``max_result_size``; the full output stays recoverable.
     """
 
     snapshot = ctx.last_projection_snapshot
     if snapshot is None or snapshot.available_prompt_tokens <= 0:
-        return TOOL_RESULT_INGESTION_MAX_CHARS
+        return tool_result_ceiling_chars(tool_limit)
     return ContextProjectionPolicy.from_budget(
         snapshot.available_prompt_tokens
-    ).tool_result_cap_chars
+    ).tool_result_cap_chars(tool_limit)
 
 
 _MAX_FILE_DIFF_BYTES = 120_000
@@ -2320,8 +2380,9 @@ async def _iterate_llm_stream_with_idle_timeout(
             is_context_overflow_error(exc)
         ):
             raise
+        payload = classify_llm_exception(exc)
         raise LLMStreamProviderError(
-            f"{type(exc).__name__}: {exc}", payload=classify_llm_exception(exc)
+            f"{type(exc).__name__}: {payload.get('message')}", payload=payload
         ) from exc
 
 
@@ -3625,6 +3686,9 @@ def _tool_call_replay_metadata(tc: ToolCall, safe_arguments: dict[str, Any]) -> 
     served_by = runtime.get(TOOL_CALL_SERVED_BY)
     if isinstance(served_by, Mapping) and served_by:
         data[TOOL_CALL_SERVED_BY] = dict(served_by)
+    harness_response_id = runtime.get(HARNESS_RESPONSE_ID_EVENT_FIELD)
+    if harness_response_id:
+        data[HARNESS_RESPONSE_ID_EVENT_FIELD] = harness_response_id
     calibration = runtime.get(PROMPT_TOKEN_CALIBRATION_EVENT_FIELD)
     if isinstance(calibration, Mapping):
         data[PROMPT_TOKEN_CALIBRATION_EVENT_FIELD] = dict(calibration)
@@ -4046,19 +4110,47 @@ def _reattach_anthropic_thinking_blocks(
     return restored
 
 
-_NATIVE_HISTORY_KEYS = (
-    "responses_output_items",
-    "_responses_output_items",
+_ANTHROPIC_HISTORY_KEYS = (
     "anthropic_thinking_blocks",
     "_anthropic_thinking_blocks",
     "anthropic_native_envelope",
     "_anthropic_native_envelope",
 )
+_NATIVE_HISTORY_KEYS = (
+    "responses_output_items",
+    "_responses_output_items",
+    *_ANTHROPIC_HISTORY_KEYS,
+)
 
 
-def _carries_native_history(messages: Sequence[Mapping[str, Any]]) -> bool:
+def _carries_native_history(
+    messages: Sequence[Mapping[str, Any]], keys: tuple[str, ...] = _NATIVE_HISTORY_KEYS
+) -> bool:
     """Return whether *messages* hold provider-native items another provider cannot read."""
-    return any(message.get(key) for message in messages for key in _NATIVE_HISTORY_KEYS)
+    return any(message.get(key) for message in messages for key in keys)
+
+
+def _uses_responses_api(contract: Any) -> bool:
+    return str(contract.llm_api).strip().lower() == "responses"
+
+
+def _restore_native_history(
+    projected_messages: list[dict[str, Any]],
+    source_messages: list[dict[str, Any]],
+    *,
+    contract: Any,
+    model_info: Any,
+) -> list[dict[str, Any]]:
+    """Give a request back the provider-native items its transport replays.
+
+    A harness keeps its own thinking and reads only the neutral transcript.
+    """
+    if harness_owns_context(model_info):
+        return projected_messages
+    if _uses_responses_api(contract):
+        return _reattach_responses_output_items(projected_messages, source_messages)
+    restored = _reattach_anthropic_thinking_blocks(projected_messages, source_messages)
+    return _reattach_anthropic_native_envelopes(restored, source_messages)
 
 
 def _reattach_anthropic_native_envelopes(
@@ -4173,6 +4265,24 @@ def _source_prefix_cache_breakpoints(
     ):
         kept.append({"index": source_end - 1, "ttl": str(breakpoints[-1]["ttl"])})
     return kept
+
+
+def _forked_child_cache_breakpoints(
+    breakpoints: list[dict[str, Any]], *, source_end: int, message_count: int
+) -> list[dict[str, Any]]:
+    """Read the source's cached prefix and cache the child's own part briefly.
+
+    A child normally makes several requests in one turn, and each one repeats
+    everything the child added so far. That part is cached for five minutes: the
+    next request reads it within seconds, and nothing reads it after the turn.
+    """
+    source = _source_prefix_cache_breakpoints(breakpoints, source_end=source_end)
+    own_end = message_count - 1
+    if own_end < source_end:
+        return source
+    # Anthropic allows four breakpoints and the tool schemas use one, so only the
+    # immutable prefix and the end of the source's history stay marked before it.
+    return [*source[:1], *source[1:][-1:], {"index": own_end, "ttl": "5m"}]
 
 
 def _projected_messages_token_estimate(messages: list[dict[str, Any]]) -> int:
@@ -4932,6 +5042,7 @@ class StreamAccumulator:
         self.usage: dict[str, int] | None = None
         self.performance: dict[str, Any] | None = None
         self.finish_reason: str = "stop"
+        self.harness_exchange: HarnessExchange | None = None
         # Thinking-block state
         self._current_thinking_block: ThinkingBlockState | None = None
         self._completed_thinking_blocks: list[ThinkingBlockState] = []
@@ -5658,6 +5769,8 @@ def direct_chat_inference_contract(
             name="direct",
             type="run",
             prompt=user_message,
+            # In an A2A conversation they go to the remote person, if they can answer
+            # (``a2a_tool_allowed``).
             allow_questions=True,
             step_profile_id=continuation_profile_id or "system:direct-default",
         ),
@@ -6110,6 +6223,12 @@ class StepContext:
     # Turn-owned: resolved once per turn so exposure, discovery, skill
     # activation and dispatch of one turn always read the same stored profile.
     tool_profile: ResolvedStepProfile | None = None
+    # In an A2A conversation: what the owner lets remote people use, as of ``tool_profile``.
+    agent_exposure: AgentExposure | None = None
+    # In an A2A conversation: whether whoever sent the task can answer questions.
+    takes_questions: bool = False
+    # In an A2A conversation: what the remote person may see of the answer while it is written.
+    answer_draft: AnswerDraft | None = None
     # Task-level profile (tasks.step_profile_id), below the step in precedence.
     task_step_profile_id: str | None = None
     step_inputs: dict[str, StepOutput] = field(default_factory=dict)
@@ -6158,6 +6277,8 @@ class StepContext:
     # - active_executor_id is the conversation's current active routing slot
     executor_pool: Any = None  # Optional[ExecutorPool]
     refresh_executor_pool: ExecutorPoolRefresher | None = None
+    # Refuses an executor that an executor rule keeps out of this turn now.
+    admit_executor: Callable[[str], Awaitable[None]] | None = None
     active_executor_id: str | None = None
     runtime_info: dict[str, Any] = field(default_factory=dict)
     orchestration_target_snapshot: OrchestrationTargetSnapshot | None = None
@@ -6300,6 +6421,8 @@ class StepContext:
     # Turn-owned: created by run_step, disarmed before every model call and
     # when run_step exits, so no refresh outlives the turn.
     prompt_cache_keepalive: PromptCacheKeepalive | None = None
+    # Turn-owned: the last compaction a harness reported, until the turn-end rotation.
+    native_compaction: NativeCompaction | None = None
     # Turn-local notices for tool calls the user moved to the background. Filled
     # by execute_controller_tool, persisted once right after the tool batch
     # (so every exit path keeps the durable record) and injected once before
@@ -6677,6 +6800,7 @@ class AgentLoop:
         self._rich_work_configured = asyncio.Event()
         self._turn_scheduler: Any = None
         self._conversation_drivers: ConversationDriverService | None = None
+        self._live_answers: LiveAnswers | None = None
         self._controller_directory: Any = None
         self._controller_runtime: Any = None
         self._step_runtime_factory = step_runtime_factory
@@ -6780,6 +6904,11 @@ class AgentLoop:
         """Wire the loop driver service that owns loop_next/loop_stop transitions."""
 
         self._conversation_drivers = conversation_drivers
+
+    def set_live_answers(self, live_answers: LiveAnswers) -> None:
+        """Wire what shows remote people an answer while it is written."""
+
+        self._live_answers = live_answers
 
     def set_controller_recovery(self, controller_directory: Any, controller_runtime: Any) -> None:
         """Wire replacement-controller discovery for managed turn admission."""
@@ -7271,6 +7400,15 @@ class AgentLoop:
                 if parent_step is not None:
                     usage_task_id, usage_step_run_id = parent_step
             await self._resolve_loop_scope(ctx)
+            if self._live_answers is not None and is_a2a_conversation(ctx.conversation):
+                async with self.session_manager.session_factory() as db_session:
+                    answers = await open_task(db_session, ctx.conversation.conversation_id)
+                fence = ctx.execution_fence
+                if answers is not None and isinstance(fence, DirectTurnExecutionFence):
+                    # Its lease belongs to the conversation, so the token only grows.
+                    ctx.answer_draft = self._live_answers.draft(
+                        answers.task_id, fence.lease.fencing_token
+                    )
             usage_token = current_usage_execution.set(
                 UsageExecutionBinding(
                     actor=ctx.session.user_email,
@@ -7285,6 +7423,8 @@ class AgentLoop:
                     if ctx.session.delegation_mode == SIDE_THREAD_DELEGATION_MODE
                     else "loop"
                     if ctx.loop_scope is not None
+                    else "federation"
+                    if is_a2a_conversation(ctx.conversation)
                     else None,
                 )
             )
@@ -7501,7 +7641,8 @@ class AgentLoop:
                 raise
             # Record a system_notice so the failure is visible in the
             # step session logs (UI chat timeline).
-            error_msg = f"{type(exc).__name__}: {exc}"
+            rules_invalid = isinstance(exc, ExecutorRulesInvalid)
+            error_msg = str(exc) if rules_invalid else f"{type(exc).__name__}: {exc}"
             pending_events = ctx.pending_events
             if pending_events is None:
                 pending_events = []
@@ -7523,8 +7664,9 @@ class AgentLoop:
             # Return a StepOutput with the error so it can be stored and
             # displayed in the UI instead of silently returning None.
             return StepOutput(
-                summary=f"Step failed: {type(exc).__name__}",
+                summary=error_msg if rules_invalid else f"Step failed: {type(exc).__name__}",
                 error=error_msg[:2000],
+                metadata={"error_code": EXECUTOR_CONFIGURATION_INVALID} if rules_invalid else {},
                 session_id=ctx.session.session_id,
                 intaris_session_id=ctx.session.intaris_session_id or ctx.session.session_id,
                 completed_at=datetime.now(UTC),
@@ -7731,9 +7873,8 @@ class AgentLoop:
         if session_factory is None:
             ctx.orchestration_target_snapshot = OrchestrationTargetSnapshot()
             return
-        from cognis.core.agent_registry import AgentRegistry
 
-        service = OrchestrationTargetService(AgentRegistry(session_factory))
+        service = self._orchestration_targets(session_factory)
         context = getattr(ctx.conversation, "context", None)
         platform_data = getattr(context, "platform_data", None) or {}
         managed_depth = int(platform_data.get("managed_depth") or 0)
@@ -7755,6 +7896,13 @@ class AgentLoop:
             )
             ctx.orchestration_target_snapshot = OrchestrationTargetSnapshot()
 
+    def _orchestration_targets(self, session_factory: Any) -> OrchestrationTargetService:
+        from cognis.core.agent_registry import AgentRegistry
+
+        return OrchestrationTargetService(
+            AgentRegistry(session_factory), getattr(self.providers, "accepted_agents", None)
+        )
+
     async def _require_orchestration_target(
         self,
         mode: OrchestrationTargetMode,
@@ -7764,13 +7912,11 @@ class AgentLoop:
     ) -> AgentDefinition:
         """Revalidate target eligibility from current registry state."""
 
-        from cognis.core.agent_registry import AgentRegistry
-
         context = getattr(ctx.conversation, "context", None)
         platform_data = getattr(context, "platform_data", None) or {}
         managed_depth = int(platform_data.get("managed_depth") or 0)
         inherited_limit = platform_data.get("managed_depth_limit")
-        service = OrchestrationTargetService(AgentRegistry(self.session_manager.session_factory))
+        service = self._orchestration_targets(self.session_manager.session_factory)
         return await service.require(
             mode,
             target_agent_id=target_agent_id,
@@ -7791,10 +7937,8 @@ class AgentLoop:
     ) -> AgentDefinition:
         """Resolve an active accessible primary, non-system managed target."""
 
-        from cognis.core.agent_registry import AgentRegistry
-
-        target_agent = await OrchestrationTargetService(
-            AgentRegistry(self.session_manager.session_factory)
+        target_agent = await self._orchestration_targets(
+            self.session_manager.session_factory
         ).require(
             OrchestrationTargetMode.MANAGED,
             target_agent_id=target_agent_id,
@@ -8378,6 +8522,7 @@ class AgentLoop:
                 executor_environment=child_runtime.executor_environment,
                 executor_pool=getattr(child_runtime, "executor_pool", None),
                 refresh_executor_pool=child_runtime.refresh_executor_pool,
+                admit_executor=getattr(child_runtime, "admit_executor", None),
                 active_executor_id=getattr(child_runtime, "active_executor_id", None),
                 runtime_info=child_runtime.runtime_info or {},
                 workspace_root=workspace_root,
@@ -8460,6 +8605,7 @@ class AgentLoop:
                 workspace_root=workspace_root,
                 effective_working_directory=working_directory,
                 access_context=child_access_context,
+                memory_subject=memory_subject_for(conversation),
             ):
                 recovery_state = (
                     await execution_fence.load_recovery_state()
@@ -9368,7 +9514,7 @@ class AgentLoop:
 
         events: list[dict[str, Any]] = []
         try:
-            for physical_session in child_sessions:
+            for chain_index, physical_session in enumerate(child_sessions):
                 intaris_session_id = (
                     physical_session.intaris_session_id or physical_session.session_id
                 )
@@ -9382,6 +9528,9 @@ class AgentLoop:
                     )
                     for event in event_result.events:
                         if not isinstance(event, dict):
+                            continue
+                        if chain_index and (event.get("data") or {}).get("compaction_tail") is True:
+                            # A rotation copied it; the session before has the original.
                             continue
                         if result_turn_ids is not None:
                             data = event.get("data")
@@ -9706,7 +9855,7 @@ class AgentLoop:
         )
 
     async def prepare_handoff_inference(
-        self, ctx: StepContext, snapshot: Any, instruction: str
+        self, ctx: StepContext, snapshot: Any, instruction: str, *, compact: bool = False
     ) -> Any:
         """Prepare a detached request without entering turn execution or running hooks.
 
@@ -9714,6 +9863,8 @@ class AgentLoop:
         session's own selection, it can move to another account of the same
         model when that target is unavailable, like a turn's request; other
         models are refused, because callers sized their work for this one.
+        ``compact`` marks a compaction summary: a harness then compacts its own
+        session instead of reading ``instruction``.
         """
         from cognis.core.runtime_selection import resolve_runtime_selection
 
@@ -9726,7 +9877,7 @@ class AgentLoop:
             cognis_session_id=ctx.session.session_id,
         )
         prepared, exposure, chain = await self._prepare_detached_request(
-            ctx, snapshot, instruction, selection, model, provider_id
+            ctx, snapshot, instruction, selection, model, provider_id, compact=compact
         )
 
         async def prepare_candidate(candidate: Any) -> PreparedInference:
@@ -9737,7 +9888,11 @@ class AgentLoop:
                 )
             if target.model != model:
                 raise IncompatibleCandidate("A detached request keeps its prepared model")
-            if chain is not None or _carries_native_history(prepared.messages):
+            # Responses history needs no switch: projection for the target account
+            # leaves out what only its own account can read.
+            if chain is not None or _carries_native_history(
+                prepared.messages, _ANTHROPIC_HISTORY_KEYS
+            ):
                 replay, replay_kwargs, _, _ = await self._prepare_native_account_switch(
                     ctx,
                     target=target,
@@ -9750,7 +9905,13 @@ class AgentLoop:
                 )
                 return PreparedInference(replay, replay_kwargs, None)
             other, _, _ = await self._prepare_detached_request(
-                copy.copy(ctx), snapshot, instruction, selection, target.model, target.provider_id
+                copy.copy(ctx),
+                snapshot,
+                instruction,
+                selection,
+                target.model,
+                target.provider_id,
+                compact=compact,
             )
             return PreparedInference(
                 other.messages, {**other.request_kwargs, "tools": other.tools}, None
@@ -9840,6 +10001,8 @@ class AgentLoop:
         selection: Any,
         model: str,
         provider_id: str | None,
+        *,
+        compact: bool,
     ) -> tuple[Any, Any, dict[str, Any] | None]:
         """Prepare the detached request for one target: request, exposure, native chain."""
         from cognis.core.inference_preparation import AuxiliaryInference
@@ -9851,6 +10014,10 @@ class AgentLoop:
         ctx.current_provider_id = provider_id
         ctx.current_model_info = model_info
         await self._resolve_turn_tool_profile(ctx)
+        # The orchestration tools carry the turn's target catalog, as in the source's
+        # own requests: other schemas would miss its cache, and a harness would get
+        # tools its transcript's thinking is not bound to.
+        await self._refresh_orchestration_target_snapshot(ctx)
         ctx.context_window_limit = resolve_conversation_agent_profile(
             ctx.agent, ctx.session, ctx.conversation
         ).context_window_limit
@@ -9891,12 +10058,9 @@ class AgentLoop:
             cache_breakpoint_index=result.cache_breakpoint_index,
             anthropic_cache_ttl=self._model_cache_ttl(ctx, model_info),
         )
-        messages = projected.messages
-        if str(contract.llm_api).strip().lower() == "responses":
-            messages = _reattach_responses_output_items(messages, result.messages)
-        else:
-            messages = _reattach_anthropic_thinking_blocks(messages, result.messages)
-            messages = _reattach_anthropic_native_envelopes(messages, result.messages)
+        messages = _restore_native_history(
+            projected.messages, result.messages, contract=contract, model_info=model_info
+        )
         if _effective_tool_discovery_mode(exposure) == ToolDiscoveryMode.CONTROLLER_SEARCH:
             messages = _project_hidden_history_calls_through_bridge(
                 messages,
@@ -9930,7 +10094,21 @@ class AgentLoop:
                     kwargs[key] = value
         prepare_chain = getattr(self.providers.llm, "prepare_anthropic_native_chain", None)
         chain: dict[str, Any] | None = None
-        if callable(prepare_chain):
+        if harness_owns_context(model_info):
+            # Without these options the harness answers from a one-shot session and
+            # leaves the conversation's live one alone.
+            if compact:
+                from cognis.store.queries import list_conversation_todos
+
+                async with self.session_manager.session_factory() as db:
+                    todos = await list_conversation_todos(db, ctx.session.conversation_id)
+                kwargs.update(
+                    harness_request_kwargs(
+                        result.messages, todos_reminder=_current_todos_reminder(todos), compact=True
+                    )
+                )
+                messages = [*messages[:instruction_index], *messages[instruction_index + 1 :]]
+        elif callable(prepare_chain):
             exposure.alias_map.update(controller.alias_map)
             registry = self._get_tool_registry(ctx)
             stable_ids = {}
@@ -10033,6 +10211,16 @@ class AgentLoop:
                 ),
                 [],
             )
+        if is_a2a_conversation(ctx.conversation):
+            # The same for a person on another instance.
+            return (
+                [
+                    schema
+                    for schema in schemas
+                    if self._boundary_allows(ctx, schema["function"]["name"])
+                ],
+                [],
+            )
         return schemas, filter_external_tool_definitions(
             controller.deferred_definitions,
             context=context,
@@ -10058,8 +10246,8 @@ class AgentLoop:
         default_visible_tool_ids: set[str] = set()
         resolved_profile = self._tool_profile(ctx)
         allow_tool_search = resolved_profile.config.allow_tool_search
-        if document_chat_binding(getattr(ctx.conversation, "context", None)) is not None:
-            # Provider-run discovery would escape the document chat dispatch gate.
+        if self._has_boundary(ctx):
+            # Provider-run discovery would escape the dispatch gate of the boundary.
             allow_tool_search = False
         exposure_contract = ToolExposureContract(
             llm_api=LLMApiMode.CHAT_COMPLETIONS,
@@ -10136,7 +10324,7 @@ class AgentLoop:
             searchable_inventory_tools = [
                 tool
                 for tool in searchable_inventory_tools
-                if self._document_chat_allows(ctx, tool.name, tool)
+                if self._boundary_allows(ctx, tool.name, tool)
             ]
             searchable_inventory_tools.extend(authorized_deferred_controller_tools)
             candidate_inventory_tools = list(searchable_inventory_tools)
@@ -10369,7 +10557,7 @@ class AgentLoop:
                     cognis_session_id=ctx.session.session_id,
                     conversation_id=ctx.conversation.conversation_id,
                     turn_id=ctx.turn_id,
-                    user_id=ctx.session.user_email,
+                    user_id=memory_subject_for(ctx.conversation) or ctx.session.user_email,
                     owner_id=ctx.agent.owner_email,
                     source=recorded_user_source,
                     role="user",
@@ -10407,7 +10595,7 @@ class AgentLoop:
                 role="user",
                 prompt_visibility="user_visible",
                 prompt_provenance={"kind": "user_authored"},
-                user_id=ctx.session.user_email,
+                user_id=memory_subject_for(ctx.conversation) or ctx.session.user_email,
                 owner_id=ctx.agent.owner_email,
                 intaris_session_id=(ctx.session.intaris_session_id or ctx.session.session_id),
                 cognis_session_id=ctx.session.session_id,
@@ -10605,7 +10793,7 @@ class AgentLoop:
 
         assembly_disabled_urls, assembly_disabled_ids = _disabled_artifact_refs(ctx)
         try:
-            await self._refresh_executor_eligibility(ctx)
+            await self._refresh_executor_eligibility(ctx, rules_end_turn=True)
             context_result = await self.context_assembler.assemble(
                 session=ctx.session,
                 conversation=ctx.conversation,
@@ -10644,7 +10832,12 @@ class AgentLoop:
                 # concern, not the sub-session's.
                 include_project_context=(
                     not ctx.policy.skip_memory
-                    and (ctx.workspace_root_explicit or ctx.working_directory_explicit)
+                    and (
+                        ctx.workspace_root_explicit
+                        or ctx.working_directory_explicit
+                        # Somebody elsewhere has no directory here, only the project.
+                        or is_a2a_project_conversation(ctx.conversation)
+                    )
                 ),
                 executor_pool=getattr(ctx, "executor_pool", None),
                 active_executor_id=(
@@ -10867,6 +11060,8 @@ class AgentLoop:
             pending_assistant_attachments.clear()
             ctx.profile_switch_pending_assistant_attachments = []
 
+        await self._queue_presentation_again(ctx, queue_assistant_attachment)
+
         retry_projected_model: ProjectedMessages | None = None
         continued_assistant_content = ""
         last_cycle_end_at: float | None = None
@@ -10880,6 +11075,9 @@ class AgentLoop:
         anthropic_native_chain: dict[str, Any] | None = None
         anthropic_native_chain_fingerprint: str | None = None
         anthropic_native_continuation_required = False
+        # The previous response ended with an accepted pause_turn, so the next
+        # request continues that provider-side turn.
+        anthropic_native_pause_pending = False
         # Anthropic documents pause_turn as a provider continuation boundary.
         # Keep automatic replay deliberately small and detect identical native
         # envelopes so a provider bug cannot turn a user request into a loop.
@@ -10900,7 +11098,7 @@ class AgentLoop:
         while True:
             self._raise_if_cancelled(ctx)
             if ctx.refresh_executor_pool is not None:
-                await self._refresh_executor_eligibility(ctx)
+                await self._refresh_executor_eligibility(ctx, rules_end_turn=True)
                 from cognis.core.context import ContextAssembler, _append_executor_pool_reminder
 
                 previous_count = len(messages)
@@ -11327,11 +11525,114 @@ class AgentLoop:
                 if callable(prepare_anthropic_chain)
                 else None
             )
-            if callable(prepare_anthropic_chain) and (
+            candidate_chain: dict[str, Any] | None = None
+            chain_target_changes: tuple[str, ...] = ()
+            harness_context = harness_owns_context(model_info)
+            if callable(prepare_anthropic_chain) and not harness_context:
+                stable_id_map: dict[str, str] = {}
+                for tool_schema in exposure.tools:
+                    function = (
+                        tool_schema.get("function") if isinstance(tool_schema, dict) else None
+                    )
+                    visible_name = function.get("name") if isinstance(function, dict) else None
+                    if not isinstance(visible_name, str) or not visible_name:
+                        continue
+                    canonical_name = exposure.alias_map.get(visible_name, visible_name)
+                    stable_id_map[visible_name] = (
+                        _tool_id_for_call(canonical_name, registry)
+                        or f"controller:{canonical_name}"
+                    )
+                candidate_chain = await prepare_anthropic_chain(
+                    model=current_model,
+                    model_info=model_info,
+                    provider_id=current_provider_id,
+                    acting_user_email=ctx.session.user_email,
+                    tools=exposure.tools,
+                    alias_map=dict(exposure.alias_map),
+                    stable_id_map=stable_id_map,
+                    argument_alias_map=dict(exposure.argument_alias_map),
+                    thinking=llm_kwargs.get("thinking"),
+                    request_kwargs=dict(llm_kwargs),
+                )
+                # The route is resolved again before every call, so an edit of
+                # its model, bound account or thinking settings reaches a
+                # running turn here. The frozen chain still names the old
+                # target, and the transport rightly rejects a request whose
+                # identity differs from its chain. Comparing the chain this
+                # cycle would freeze uses the provider's own derivation.
+                frozen_context = (
+                    anthropic_native_chain.get(NATIVE_REQUEST_CONTEXT_KWARG)
+                    if anthropic_native_chain is not None
+                    else None
+                )
+                if isinstance(frozen_context, Mapping):
+                    candidate_context = (
+                        candidate_chain.get(NATIVE_REQUEST_CONTEXT_KWARG)
+                        if candidate_chain is not None
+                        else None
+                    )
+                    chain_target_changes = native_chain_identity_changes(
+                        frozen_context,
+                        candidate_context if isinstance(candidate_context, Mapping) else {},
+                    )
+            if anthropic_native_pause_pending and (chain_target_changes or harness_context):
+                # A pause_turn is a provider-side turn the old model started;
+                # only that model and account can continue it. Handing the
+                # paused envelope to another target (a harness too) would be a
+                # guess, so the turn ends here. A retry starts a fresh turn from
+                # canonical history, which already holds the paused response.
+                logger.warning(
+                    "Rejected Anthropic native pause continuation",
+                    extra={
+                        "extra_data": {
+                            "session_id": ctx.session.session_id,
+                            "turn_id": ctx.turn_id,
+                            "provider_id": current_provider_id,
+                            "model": current_model,
+                            "continuation_count": anthropic_pause_turn_continuation_count,
+                            "reason": "pause_turn_target_changed",
+                            "changed_fields": list(chain_target_changes or ("context_owner",)),
+                        }
+                    },
+                )
+                step_output = StepOutput(
+                    summary="Anthropic native pause continuation rejected safely",
+                    content="",
+                    outcome={"status": "failed", "reason": "pause_turn_target_changed"},
+                    error="pause_turn_target_changed",
+                    session_id=ctx.session.session_id,
+                    intaris_session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+                    completed_at=datetime.now(UTC),
+                )
+                break
+            if harness_context:
+                # Also drops a chain that a fallback candidate left behind.
+                anthropic_native_chain = None
+                anthropic_native_chain_fingerprint = None
+                anthropic_native_continuation_required = False
+            elif callable(prepare_anthropic_chain) and (
                 anthropic_native_chain is None
                 or anthropic_native_chain_fingerprint != exposure_fingerprint
+                or chain_target_changes
             ):
-                if anthropic_native_chain is not None:
+                if chain_target_changes:
+                    # The previous response belongs to the old target, so it is
+                    # replayed as history like at the start of a turn, not as an
+                    # active continuation of the new chain.
+                    logger.info(
+                        "agent: refreezing Anthropic native chain after route target change",
+                        extra={
+                            "extra_data": {
+                                "session_id": ctx.session.session_id,
+                                "turn_id": ctx.turn_id,
+                                "provider_id": current_provider_id,
+                                "model": current_model,
+                                "changed_fields": list(chain_target_changes),
+                            }
+                        },
+                    )
+                    anthropic_native_continuation_required = False
+                elif anthropic_native_chain is not None:
                     # Tool discovery or skill activation changed the exposed
                     # tools mid-turn. The frozen bundle would keep sending the
                     # stale inventory, so the model could only reach promoted
@@ -11349,31 +11650,7 @@ class AgentLoop:
                         },
                     )
                     anthropic_native_continuation_required = False
-                stable_id_map: dict[str, str] = {}
-                for tool_schema in exposure.tools:
-                    function = (
-                        tool_schema.get("function") if isinstance(tool_schema, dict) else None
-                    )
-                    visible_name = function.get("name") if isinstance(function, dict) else None
-                    if not isinstance(visible_name, str) or not visible_name:
-                        continue
-                    canonical_name = exposure.alias_map.get(visible_name, visible_name)
-                    stable_id_map[visible_name] = (
-                        _tool_id_for_call(canonical_name, registry)
-                        or f"controller:{canonical_name}"
-                    )
-                anthropic_native_chain = await prepare_anthropic_chain(
-                    model=current_model,
-                    model_info=model_info,
-                    provider_id=current_provider_id,
-                    acting_user_email=ctx.session.user_email,
-                    tools=exposure.tools,
-                    alias_map=dict(exposure.alias_map),
-                    stable_id_map=stable_id_map,
-                    argument_alias_map=dict(exposure.argument_alias_map),
-                    thinking=llm_kwargs.get("thinking"),
-                    request_kwargs=dict(llm_kwargs),
-                )
+                anthropic_native_chain = candidate_chain
                 anthropic_native_chain_fingerprint = (
                     exposure_fingerprint if anthropic_native_chain is not None else None
                 )
@@ -11638,7 +11915,7 @@ class AgentLoop:
                         source="agent_hook",
                         content=hook_message["content"],
                     )
-            if retry_projected_model is None:
+            if retry_projected_model is None and not harness_owns_context(model_info):
                 # Last, so they follow the turn's new input; replay keeps them
                 # here and derives the base and the effort in force from them.
                 for effort_setting in next_reasoning_effort_settings(
@@ -11673,12 +11950,12 @@ class AgentLoop:
                     cache_breakpoint_index=cache_breakpoint,
                     anthropic_cache_ttl=self._model_cache_ttl(ctx, model_info),
                 )
-            model_messages = projected_model.messages
-            if str(exposure_contract.llm_api).strip().lower() == "responses":
-                model_messages = _reattach_responses_output_items(model_messages, messages)
-            else:
-                model_messages = _reattach_anthropic_thinking_blocks(model_messages, messages)
-                model_messages = _reattach_anthropic_native_envelopes(model_messages, messages)
+            model_messages = _restore_native_history(
+                projected_model.messages,
+                messages,
+                contract=exposure_contract,
+                model_info=model_info,
+            )
             if effective_discovery_mode == ToolDiscoveryMode.CONTROLLER_SEARCH:
                 model_messages = _project_hidden_history_calls_through_bridge(
                     model_messages,
@@ -11935,6 +12212,8 @@ class AgentLoop:
 
             # Stream LLM response
             accumulator = StreamAccumulator(block_id_prefix=llm_request_id)
+            if ctx.answer_draft is not None:
+                ctx.answer_draft.begin_response()
             mid_stream_error: str | None = None
             mid_stream_error_details: dict[str, Any] | MidStreamErrorPayload | None = None
             committed_output_seen = False
@@ -11967,7 +12246,9 @@ class AgentLoop:
                 from cognis.core.context_projection import apply_projection_decisions
 
                 messages[:] = apply_projection_decisions(messages, projected_model.decisions)
-            freeze_rendered_tools(messages, model_messages)
+            if not harness_owns_context(model_info):
+                # A harness request renders nothing the live transcript must keep.
+                freeze_rendered_tools(messages, model_messages)
             self._note_model_request(ctx, projected_model)
             stream_activity_seen = False
             stream_idle_stats = LLMStreamIdleStats()
@@ -12039,6 +12320,12 @@ class AgentLoop:
                     request_raw_prompt_tokens,
                     request_estimator_identity,
                 )
+                if harness_owns_context(model_info):
+                    llm_call_kwargs.update(
+                        harness_request_kwargs(
+                            messages, todos_reminder=_current_todos_reminder(ctx.todos or [])
+                        )
+                    )
                 initial_request_kwargs = dict(llm_call_kwargs)
 
                 async def prepare_candidate(
@@ -12059,6 +12346,7 @@ class AgentLoop:
                     registry: Any = registry,
                     force_summary_mode: bool = _force_summary_mode,
                     calibration_enabled: bool = callable(update_calibration),
+                    pause_pending: bool = anthropic_native_pause_pending,
                 ) -> PreparedInference:
                     target = candidate.target
                     if (target.model, target.provider_id) == (
@@ -12075,7 +12363,34 @@ class AgentLoop:
                             },
                             initial_decoder,
                         )
-                    if continuation_required or _carries_native_history(messages):
+                    if pause_pending:
+                        # Same rule as the preflight check: a paused provider
+                        # turn continues only on the model and account that
+                        # paused it, also when recovery picks another target.
+                        raise IncompatibleCandidate(
+                            "A paused Anthropic turn continues only on its own target"
+                        )
+                    info: Any = None
+                    needs_native_history = continuation_required or _carries_native_history(
+                        messages
+                    )
+                    if needs_native_history:
+                        info = await self.providers.llm.get_model_info(
+                            target.model,
+                            provider_id=target.provider_id,
+                            acting_user_email=ctx.session.user_email,
+                        )
+                    # A harness reads the neutral transcript, so native items do not bind it.
+                    # Another account of a Responses model gets an ordinary request, from which
+                    # its projection leaves out what only the first account can read.
+                    if (
+                        needs_native_history
+                        and not harness_owns_context(info)
+                        and (
+                            target.model != initial_decoder.model
+                            or not _uses_responses_api(initial_decoder.exposure_contract)
+                        )
+                    ):
                         if target.model != initial_decoder.model:
                             raise IncompatibleCandidate("History requires its native provider")
                         (
@@ -12120,11 +12435,12 @@ class AgentLoop:
                                 estimator_identity=replay_estimator_identity,
                             ),
                         )
-                    info = await self.providers.llm.get_model_info(
-                        target.model,
-                        provider_id=target.provider_id,
-                        acting_user_email=ctx.session.user_email,
-                    )
+                    if info is None:
+                        info = await self.providers.llm.get_model_info(
+                            target.model,
+                            provider_id=target.provider_id,
+                            acting_user_email=ctx.session.user_email,
+                        )
                     if callable(runtime_fallbacks):
                         info = runtime_fallbacks(
                             info, provider_id=target.provider_id, model_id=target.model
@@ -12172,8 +12488,10 @@ class AgentLoop:
                         cache_breakpoint_index=cache_breakpoint,
                         anthropic_cache_ttl=self._model_cache_ttl(ctx, info),
                     )
+                    candidate_is_harness = harness_owns_context(info)
                     if (
-                        projected.snapshot is not None
+                        not candidate_is_harness
+                        and projected.snapshot is not None
                         and projected.snapshot.prompt_tokens
                         > projected.snapshot.available_prompt_tokens
                     ):
@@ -12184,18 +12502,9 @@ class AgentLoop:
                         raise _CandidateProjectionExhausted(
                             projected, provider_id=target.provider_id, model=target.model
                         )
-                    candidate_messages = projected.messages
-                    if str(contract.llm_api).lower() == "responses":
-                        candidate_messages = _reattach_responses_output_items(
-                            candidate_messages, source
-                        )
-                    else:
-                        candidate_messages = _reattach_anthropic_thinking_blocks(
-                            candidate_messages, source
-                        )
-                        candidate_messages = _reattach_anthropic_native_envelopes(
-                            candidate_messages, source
-                        )
+                    candidate_messages = _restore_native_history(
+                        projected.messages, source, contract=contract, model_info=info
+                    )
                     discovery = _effective_tool_discovery_mode(candidate_exposure)
                     if discovery == ToolDiscoveryMode.CONTROLLER_SEARCH:
                         candidate_messages = _project_hidden_history_calls_through_bridge(
@@ -12211,7 +12520,13 @@ class AgentLoop:
                     )
                     chain = None
                     fingerprint = None
-                    if callable(prepare_anthropic_chain):
+                    if candidate_is_harness:
+                        request_kwargs.update(
+                            harness_request_kwargs(
+                                messages, todos_reminder=_current_todos_reminder(ctx.todos or [])
+                            )
+                        )
+                    elif callable(prepare_anthropic_chain):
                         stable_ids = {
                             schema["function"]["name"]: (
                                 _tool_id_for_call(
@@ -12306,8 +12621,10 @@ class AgentLoop:
                 if keepalive is not None:
                     keepalive.disarm()
                     await keepalive.settle()
-                    llm_call_kwargs[PROMPT_CACHE_KEEPALIVE_KWARG] = keepalive.enabled and bool(
-                        getattr(model_info, "supported_cache_ttls", None)
+                    llm_call_kwargs[PROMPT_CACHE_KEEPALIVE_KWARG] = (
+                        keepalive.enabled
+                        and bool(getattr(model_info, "supported_cache_ttls", None))
+                        and not harness_owns_context(model_info)
                     )
                 stream = self.providers.llm.stream_generate(
                     model_messages,
@@ -12420,7 +12737,13 @@ class AgentLoop:
                         break
                     if _llm_stream_chunk_has_visible_output(chunk):
                         visible_chunk_seen = True
+                    if HARNESS_CHUNK_KEY in chunk:
+                        accumulator.harness_exchange = HarnessExchange.from_chunk(
+                            chunk[HARNESS_CHUNK_KEY]
+                        )
                     text_delta = accumulator.feed(chunk)
+                    if text_delta and ctx.answer_draft is not None:
+                        ctx.answer_draft.write(text_delta)
                     if text_delta and on_token:
                         if needs_stream_separator:
                             await _emit_token(on_token, "\n\n", ctx.current_turn_cycle_index)
@@ -12449,6 +12772,8 @@ class AgentLoop:
                             )
                     for progress_evt in accumulator.pop_tool_progress_events():
                         prepared_tools[progress_evt.call_id] = progress_evt
+                        if ctx.answer_draft is not None:
+                            ctx.answer_draft.withdraw()
                         limit_reason = preparation_budget.observe(
                             progress_evt.call_id, progress_evt.input_chars, monotonic()
                         )
@@ -12557,6 +12882,7 @@ class AgentLoop:
                         model_id=current_model,
                         reason=_mid_stream_context_overflow_reason(mid_stream_error_details),
                         error_type=type(exc).__name__,
+                        native_compaction_failed=native_compaction_failed(mid_stream_error_details),
                         assistant_content_parts=assistant_content_parts,
                         collected_attachments=collected_attachments,
                         build_summary_request=build_summary_request,
@@ -12730,6 +13056,7 @@ class AgentLoop:
                         model_id=current_model,
                         reason=_mid_stream_context_overflow_reason(mid_stream_error_details),
                         error_type="LLMStreamProviderError",
+                        native_compaction_failed=native_compaction_failed(mid_stream_error_details),
                         assistant_content_parts=assistant_content_parts,
                         collected_attachments=collected_attachments,
                         build_summary_request=build_summary_request,
@@ -13107,6 +13434,14 @@ class AgentLoop:
                     provider_retry_after_seconds is not None
                     and provider_retry_after_seconds > _MAX_RETRY_AFTER_SLEEP_SECONDS
                 )
+                # A used-up quota with a known reset only needs time, however short.
+                waits_for_quota = (
+                    reason_class == MidStreamErrorCategory.QUOTA_EXHAUSTED.value
+                    and provider_retry_after_seconds is not None
+                )
+                recoverable = (
+                    waits_for_quota or reason_class not in _RECOVERY_NON_RETRYABLE_CATEGORIES
+                )
                 successor_eligible = (
                     _should_continue_after_exhausted_mid_stream_failure(mid_stream_error_details)
                     and not retry_after_exceeds_inline_cap
@@ -13218,6 +13553,7 @@ class AgentLoop:
                 provider_cause = _mid_stream_provider_message(
                     mid_stream_error_details, mid_stream_error
                 )
+                error_code = _mid_stream_detail_text(mid_stream_error_details, "code")
                 if successor_eligible:
                     # Keep the cause: without it the only trace of why the turn
                     # restarted is a log line, and a repeated failure looks
@@ -13246,15 +13582,14 @@ class AgentLoop:
                                 "attempts_per_cycle": attempts_per_cycle,
                                 "continuation_attempts": continuation_count,
                                 "tool_results_saved": True,
-                                "recoverable": reason_class
-                                not in _RECOVERY_NON_RETRYABLE_CATEGORIES,
+                                "recoverable": recoverable,
                             },
                         ),
                     )
                 )
                 recovery_strategy = (
                     "durable_delayed_retry"
-                    if retry_after_exceeds_inline_cap
+                    if retry_after_exceeds_inline_cap or waits_for_quota
                     else "automatic_continuation"
                     if successor_eligible
                     else "terminal"
@@ -13273,6 +13608,8 @@ class AgentLoop:
                         reason="mid_stream_failure",
                         on_token=on_token,
                     )
+                if not events_to_record:
+                    await self._mirror_native_compaction(ctx)
                 return StepOutput(
                     summary=error_notice,
                     content="\n\n".join(assistant_content_parts),
@@ -13299,16 +13636,17 @@ class AgentLoop:
                             # failure so durable history can name it instead of
                             # reporting a generic execution failure.
                             "message": provider_cause or None,
+                            **({"code": error_code} if error_code else {}),
                             "attempts": total_attempts,
                             "continuation_attempts": continuation_count,
                             "tool_results_saved": True,
-                            "recoverable": reason_class not in _RECOVERY_NON_RETRYABLE_CATEGORIES,
+                            "recoverable": recoverable,
                             # Durable retry is reserved for provider-directed
                             # delays that cannot be honored in-process. Other
                             # failures already consumed the bounded local
                             # retry and continuation budgets.
-                            "transient": retry_after_exceeds_inline_cap
-                            and reason_class not in _RECOVERY_NON_RETRYABLE_CATEGORIES,
+                            "transient": waits_for_quota
+                            or (retry_after_exceeds_inline_cap and recoverable),
                             "retry_after_seconds": provider_retry_after_seconds,
                             "recovery_strategy": recovery_strategy,
                         },
@@ -13330,8 +13668,27 @@ class AgentLoop:
                 or 0
             )
             response_calibration: dict[str, Any] | None = None
+            harness_response_id: str | None = None
+            if harness_owns_context(model_info):
+                exchange = accumulator.harness_exchange
+                if exchange is not None and llm_status == "success":
+                    harness_response_id = exchange.response_id
+                    if exchange.compaction_summaries:
+                        ctx.native_compaction = NativeCompaction(
+                            session_id=ctx.session.session_id,
+                            summary=exchange.compaction_summaries[-1],
+                            anchors=harness_response_ids(messages),
+                            response_id=harness_response_id,
+                        )
+                await self._store_context_usage_snapshot(
+                    ctx,
+                    snapshot=projected_model.snapshot,
+                    provider_id=current_provider_id,
+                    harness_prompt_tokens=actual_prompt_tokens,
+                )
             if (
                 callable(update_calibration)
+                and not harness_owns_context(model_info)
                 and llm_status == "success"
                 and request_raw_prompt_tokens > 0
                 and request_estimator_identity
@@ -13488,10 +13845,16 @@ class AgentLoop:
             is_output_continuation = bool(continued_assistant_content)
             content = continued_assistant_content + response_content
             raw_tool_calls = accumulator.get_tool_calls()
+            if raw_tool_calls and ctx.answer_draft is not None:
+                ctx.answer_draft.withdraw()
             responses_output_items = accumulator.get_responses_output_items()
+            live_responses_items = responses_items_from_provider(
+                responses_output_items, current_provider_id
+            )
             anthropic_thinking_blocks = accumulator.get_anthropic_thinking_blocks()
             anthropic_native_envelope = accumulator.get_anthropic_native_envelope()
             anthropic_native_continuation_required = False
+            anthropic_native_pause_pending = False
             anthropic_native_pause_turn: AnthropicNativeEnvelope | None = None
             # The model named a tool outside the frozen bundle. That turn cannot
             # be replayed as a native chain, so fall back to the compatibility
@@ -13629,6 +13992,14 @@ class AgentLoop:
             }
             for emitted_tool_call in all_emitted_tool_calls:
                 emitted_tool_call.runtime_metadata[TOOL_CALL_SERVED_BY] = served_by
+                if harness_response_id is not None:
+                    emitted_tool_call.runtime_metadata[HARNESS_RESPONSE_ID_EVENT_FIELD] = (
+                        harness_response_id
+                    )
+            if harness_response_id is not None and not content and not all_emitted_tool_calls:
+                # An empty response leaves no message; the harness session still ends
+                # with it, so what follows the input it read is new.
+                messages[-1][HARNESS_RESPONSE_ID] = harness_response_id
             protocol_inventory_tools = self._introspection_tools(
                 ctx,
                 searchable_inventory_tools,
@@ -13831,6 +14202,7 @@ class AgentLoop:
                         }
                     },
                 )
+                anthropic_native_pause_pending = True
                 continue
 
             current_assistant_message_index: int | None = None
@@ -13854,6 +14226,9 @@ class AgentLoop:
             # Explicitly attached artifacts are final-turn presentation. They
             # are persisted after terminal completion is known, not in this
             # per-cycle assistant event.
+            if ctx.answer_draft is not None:
+                # Without effect after a tool call.
+                ctx.answer_draft.end_response(cut_off=finish_reason == "length")
             if content:
                 _assistant_event_data_main: dict[str, Any] = {
                     "content": response_content,
@@ -13871,6 +14246,10 @@ class AgentLoop:
                     "chat_mode": ctx.chat_mode.mode if ctx.chat_mode else "default",
                     "chat_mode_source": ctx.chat_mode.source if ctx.chat_mode else "system_default",
                 }
+                if finish_reason == "length" and not tool_calls:
+                    # The answer goes on in the next assistant message, also when a restarted
+                    # turn or its successor writes it, which cannot mark it as a delta.
+                    _assistant_event_data_main[OUTPUT_LIMIT_REACHED] = True
                 _attach_responses_output_items(
                     _assistant_event_data_main,
                     responses_output_items,
@@ -13879,6 +14258,10 @@ class AgentLoop:
                 if response_calibration is not None:
                     _assistant_event_data_main[PROMPT_TOKEN_CALIBRATION_EVENT_FIELD] = (
                         response_calibration
+                    )
+                if harness_response_id is not None:
+                    _assistant_event_data_main[HARNESS_RESPONSE_ID_EVENT_FIELD] = (
+                        harness_response_id
                     )
                 if not all_emitted_tool_calls:
                     _attach_anthropic_native_envelope(
@@ -13903,8 +14286,10 @@ class AgentLoop:
                         assistant_message, anthropic_native_envelope, durable=False
                     )
                     _attach_responses_output_items(
-                        assistant_message, responses_output_items, durable=False
+                        assistant_message, live_responses_items, durable=False
                     )
+                    if harness_response_id is not None:
+                        assistant_message[HARNESS_RESPONSE_ID] = harness_response_id
                     messages.append(assistant_message)
                     if finish_reason != "length":
                         assistant_content_parts.append(content)
@@ -14272,12 +14657,14 @@ class AgentLoop:
                         for tc in all_emitted_tool_calls
                     ],
                 }
-                if responses_output_items:
-                    messages[target_index]["_responses_output_items"] = responses_output_items
+                if live_responses_items:
+                    messages[target_index]["_responses_output_items"] = live_responses_items
                 _attach_anthropic_thinking_blocks(messages[target_index], anthropic_thinking_blocks)
                 _attach_anthropic_native_envelope(
                     messages[target_index], anthropic_native_envelope, durable=False
                 )
+                if harness_response_id is not None:
+                    messages[target_index][HARNESS_RESPONSE_ID] = harness_response_id
             elif all_emitted_tool_calls:
                 assistant_tool_message = {
                     "role": "assistant",
@@ -14296,12 +14683,14 @@ class AgentLoop:
                         for tc in all_emitted_tool_calls
                     ],
                 }
-                if responses_output_items:
-                    assistant_tool_message["_responses_output_items"] = responses_output_items
+                if live_responses_items:
+                    assistant_tool_message["_responses_output_items"] = live_responses_items
                 _attach_anthropic_thinking_blocks(assistant_tool_message, anthropic_thinking_blocks)
                 _attach_anthropic_native_envelope(
                     assistant_tool_message, anthropic_native_envelope, durable=False
                 )
+                if harness_response_id is not None:
+                    assistant_tool_message[HARNESS_RESPONSE_ID] = harness_response_id
                 messages.append(assistant_tool_message)
 
             if all_emitted_tool_calls:
@@ -14683,11 +15072,11 @@ class AgentLoop:
             precompute_finalization_instruction = await self._finalization_instruction(ctx)
             child_denied_tools = self._child_denied_controller_tools(ctx)
             # A restricted child's controller calls all pass its per-call gate below,
-            # and so does every call of a document chat (its profile gate runs there).
+            # and so does every call of a chat with an outside reader (its gate runs there).
             if (
                 precompute_finalization_instruction is None
                 and not child_denied_tools
-                and document_chat_binding(getattr(ctx.conversation, "context", None)) is None
+                and not self._has_boundary(ctx)
             ):
                 eligible_parallel_results = await self._precompute_parallel_orchestration_batches(
                     ctx,
@@ -14778,9 +15167,13 @@ class AgentLoop:
                         ctx.current_turn_cycle_index,
                     )
 
-                # Document chats answer untrusted readers: every call, including
-                # controller and orchestration tools, must be inside the hard profile.
-                if not self._document_chat_allows(ctx, tc.name):
+                # Document chats and A2A conversations answer untrusted people: every call,
+                # including controller and orchestration tools, must be inside the hard
+                # profile.
+                if not self._boundary_allows(ctx, tc.name) or (
+                    is_a2a_conversation(ctx.conversation)
+                    and not a2a_arguments_allowed(tc.name, tc.arguments)
+                ):
                     _append_tool_call_event(
                         events_to_record,
                         tc,
@@ -14791,7 +15184,15 @@ class AgentLoop:
                         {
                             "status": "rejected",
                             "reason": "tool_not_in_profile",
-                            "message": f"{tc.name} is not available in this document chat.",
+                            "message": (
+                                f"{tc.name} is not available in this conversation. A document "
+                                "for this person has only content, format and title."
+                                if tc.name == WRITE_DELIVERABLE
+                                and is_a2a_conversation(ctx.conversation)
+                                else f"{tc.name} is not available in this conversation."
+                                if is_a2a_conversation(ctx.conversation)
+                                else f"{tc.name} is not available in this document chat."
+                            ),
                         },
                         separators=(",", ":"),
                     )
@@ -15416,7 +15817,18 @@ class AgentLoop:
                             # must not be rewritten as raw message attachments.
                             ctx.current_deliverable = deliverable
 
-                    result_content = json.dumps({"status": "attached", "content_ref": content_ref})
+                    result_content = json.dumps(
+                        {
+                            "status": "attached",
+                            "content_ref": content_ref,
+                            # A controller that takes the turn over presents the same revision.
+                            "revision_ref": attachment.artifact_id
+                            if attachment is not None
+                            else deliverable.deliverable_id
+                            if deliverable is not None
+                            else content_ref,
+                        }
+                    )
                     messages.append(_tool_result_message(tc, result_content))
                     presentation_notice = _turn_presentation_notice(ctx)
                     messages.append({"role": "system", "content": presentation_notice})
@@ -16425,6 +16837,8 @@ class AgentLoop:
                         promoted_tool_ids.intersection_update(inventory_ids)
                         activated_tool_ids.intersection_update(inventory_ids)
                         await self._refresh_executor_session_policy(ctx)
+                    if is_error and self._hides_executor_names(ctx):
+                        result_content = without_executor_names(result_content)
                     messages.append(_tool_result_message(tc, result_content, protected=True))
                     _append_tool_result_event(
                         events_to_record, tc, result_content, is_error, tool_id=tool_id
@@ -17541,8 +17955,11 @@ class AgentLoop:
                             )
                         continue
 
+                    pause_context = normalize_context(tc.arguments.get("context"))
                     try:
                         questions = normalize_questions(tc.arguments.get("questions"))
+                        if is_a2a_conversation(ctx.conversation):
+                            check_questions(questions, pause_context)
                     except ValueError as exc:
                         err_content = json.dumps({"error": str(exc)})
                         messages.append(
@@ -17564,7 +17981,6 @@ class AgentLoop:
 
                     # Pause and wait for input
                     pause_id = f"input_{uuid.uuid4().hex[:12]}"
-                    pause_context = normalize_context(tc.arguments.get("context"))
                     async with self.session_manager.session_factory() as db:
                         step_request_timeout_raw: int = await get_setting_value(  # type: ignore[assignment]
                             db,
@@ -17579,7 +17995,7 @@ class AgentLoop:
                     # Create the step question via the notification service
                     # so it is persisted, resolved to the source conversation,
                     # and survives restarts.
-                    from cognis.core.questions import QuestionOrigin
+                    from cognis.core.questions import QuestionOrigin, answered_elsewhere
 
                     question_notification = await self.notification_service.create_question(
                         origin=QuestionOrigin(
@@ -17640,6 +18056,10 @@ class AgentLoop:
                             )
                         reply = validate_reply_for_questions(resolution.data, questions)
                         resp_content = json.dumps(reply)
+                        if answered_elsewhere(resolution.data):
+                            resp_content = frame_tool_result(
+                                resp_content, tool_name=tc.name, call_id=tc.call_id
+                            ).text
                         messages.append(
                             {"role": "tool", "tool_call_id": tc.call_id, "content": resp_content}
                         )
@@ -17799,12 +18219,15 @@ class AgentLoop:
                     secret_request = (
                         tc.name == REQUEST_CREDENTIAL and tc.arguments.get("store") == SECRET_STORE
                     )
-                    if tc.name == REQUEST_CREDENTIAL:
-                        argument_errors = (
-                            secret_argument_errors(tc.arguments)
-                            if secret_request
-                            else request_argument_errors(tc.arguments)
-                        )
+                    if tc.name in {REQUEST_CREDENTIAL, REQUEST_AUTH_CHALLENGE}:
+                        if tc.name == REQUEST_AUTH_CHALLENGE:
+                            argument_errors = challenge_argument_errors(tc.arguments)
+                        elif secret_request:
+                            argument_errors = secret_argument_errors(tc.arguments)
+                        else:
+                            argument_errors = request_argument_errors(tc.arguments)
+                            if vault_store(tc.arguments) is not None:
+                                argument_errors += vault_argument_errors(tc.arguments)
                         if argument_errors:
                             await self._emit_tool_argument_error(
                                 ctx,
@@ -17850,6 +18273,8 @@ class AgentLoop:
                             )
                             continue
                     secret_payload: dict[str, Any] = {}
+                    # Set when the value goes to the user's vault instead of to Cognis.
+                    vault_payload: dict[str, Any] | None = None
                     if tc.name == REQUEST_CREDENTIAL:
                         # Checked before anybody is asked, so a duplicate costs the user nothing.
                         request_refusal: CredentialManagementError | None = None
@@ -17869,14 +18294,26 @@ class AgentLoop:
                                     tc.arguments,
                                 )
                             else:
-                                await check_new_credential(
-                                    self.providers.credentials,
-                                    user_email=ctx.session.user_email,
-                                    agent=ctx.agent,
-                                    whole_store=whole_store,
-                                    arguments=tc.arguments,
-                                    link=credential_link,
-                                )
+                                if credential_link is None:
+                                    vault_payload = await plan_vault_request(
+                                        self.providers.credentials,
+                                        user_email=ctx.session.user_email,
+                                        arguments=tc.arguments,
+                                        store=vault_store(tc.arguments),
+                                        vaults_allowed=self._tool_scope(ctx) is None,
+                                    )
+                                if (
+                                    vault_payload is None
+                                    or vault_payload["vault"]["action"] == "create"
+                                ):
+                                    await check_new_credential(
+                                        self.providers.credentials,
+                                        user_email=ctx.session.user_email,
+                                        agent=ctx.agent,
+                                        whole_store=whole_store,
+                                        arguments=tc.arguments,
+                                        link=credential_link,
+                                    )
                         except CredentialManagementError as exc:
                             request_refusal = exc
                         if request_refusal is not None:
@@ -17930,6 +18367,7 @@ class AgentLoop:
                             datetime.now(UTC) + timedelta(seconds=timeout_seconds)
                         ).isoformat(),
                         **secret_payload,
+                        **(vault_payload or {}),
                     }
                     if credential_link is not None:
                         # The grant goes to the requesting agent (``origin_agent_id`` above); the
@@ -18016,6 +18454,10 @@ class AgentLoop:
                     notification_type = (
                         "credential_request" if tc.name == REQUEST_CREDENTIAL else "auth_challenge"
                     )
+                    if tc.name == REQUEST_AUTH_CHALLENGE:
+                        auth_payload["message"] = challenge_message(
+                            str(auth_payload["message"]), auth_payload
+                        )
                     await self.notification_service.create(
                         notification_type=notification_type,
                         user_email=ctx.session.user_email,
@@ -18157,10 +18599,20 @@ class AgentLoop:
                                 "challenge_completed": resolution.data.get(
                                     "challenge_completed", False
                                 ),
+                                **(
+                                    {
+                                        "vault_item": resolution.data.get("vault_action"),
+                                        "credential_fields": resolution.data.get(
+                                            "credential_fields"
+                                        ),
+                                    }
+                                    if vault_payload is not None
+                                    else {}
+                                ),
                             }
                         )
-                        if credential_link is not None:
-                            # The label comes from the vault item: settle it like any
+                        if credential_link is not None or vault_payload is not None:
+                            # The label can come from the vault item: settle it like any
                             # untrusted tool result (framing and output budget).
                             await self._finalize_regular_tool_result(
                                 ctx,
@@ -18788,7 +19240,7 @@ class AgentLoop:
                         tc,
                         json.dumps(inspection_payload, ensure_ascii=False, separators=(",", ":")),
                         max_chars=max(
-                            _tool_result_ingestion_cap(ctx), DESCRIPTION_MAX_CHARS * 3 // 2
+                            self._tool_result_cap(ctx, tc.name), DESCRIPTION_MAX_CHARS * 3 // 2
                         ),
                     )
                     messages.append(
@@ -18995,6 +19447,11 @@ class AgentLoop:
                         controller_turn_id=ctx.turn_id,
                         **recovery,
                     )
+                    if orch_result.metadata and orch_result.metadata.get("uncertain"):
+                        # Work of an external agent that nobody knows the outcome of. Other
+                        # orchestration calls have identities of their own and stay out of this.
+                        events_to_record[-1].data["uncertain"] = True
+                        _record_tool_outcome_in_same_turn_ledger(ctx, tc, orch_result)
                     await self._flush_events_incremental(
                         ctx,
                         events_to_record,
@@ -19226,12 +19683,14 @@ class AgentLoop:
         # works even when events were already flushed incrementally.
         # Pressure left after the turn is compacted by the next turn's pre-model
         # gate, which writes the summary with the request it was about to send.
-        await self._finalize_step(
+        events_recorded = await self._finalize_step(
             ctx,
             events_to_record,
             assistant_content_parts=assistant_content_parts,
             assistant_memory_parts=assistant_memory_parts,
         )
+        if events_recorded:
+            await self._mirror_native_compaction(ctx)
 
         step_status = (
             step_output.outcome.status
@@ -21600,6 +22059,22 @@ class AgentLoop:
                 return "error"
             return "idle"
 
+        async def _parked_turn(conversation_id: str) -> ParkedTurn | None:
+            async with self.session_manager.session_factory() as db:
+                return (await load_parked_turns(db, [conversation_id])).get(conversation_id)
+
+        def _with_parked_turn(
+            conversation: dict[str, Any], parked: ParkedTurn | None
+        ) -> dict[str, Any]:
+            """Add why and until when the worker's turn waits, if it does."""
+            if parked is None:
+                return conversation
+            return {
+                **conversation,
+                "waiting": parked.payload(),
+                "recommended_action": parked.recommended_action,
+            }
+
         async def _with_channel_projection(
             row: Any,
             payload: dict[str, Any],
@@ -21608,8 +22083,10 @@ class AgentLoop:
                 return payload
             async with self.session_manager.session_factory() as db:
                 binding = await queries.get_managed_channel_binding_for_link(db, row.link_id)
+                from cognis.channels.constants import FEDERATED_CHANNEL
                 from cognis.channels.delivery_state import managed_delivery_outcome_uncertain
                 from cognis.channels.route_admission import route_exclusive_channel
+                from cognis.core.federation.channels import remote_access
 
                 outcome_uncertain = await managed_delivery_outcome_uncertain(db, binding)
                 observed = (
@@ -21678,6 +22155,11 @@ class AgentLoop:
                         binding.updated_at.isoformat() if binding.updated_at else None
                     ),
                     "expires_at": binding.expires_at.isoformat(),
+                    **(
+                        {"recipient": remote_access(binding)}
+                        if binding.channel_type == FEDERATED_CHANNEL
+                        else {}
+                    ),
                 }
                 if binding is not None
                 else None
@@ -22108,6 +22590,55 @@ class AgentLoop:
                 is_error=True,
             )
 
+        async def _require_linked_target_agent(link: Any) -> AgentDefinition | ToolResult:
+            """Check again that this agent may work with the agent of a conversation."""
+            if link.target_agent_id != REMOTE_AGENT_ID:
+                return await _require_managed_target_agent(link.target_agent_id)
+            # The conversation knows which one it is. Access can have ended since.
+            async with self.session_manager.session_factory() as db:
+                target = await queries.get_conversation(db, link.target_conversation_id)
+            return await _require_managed_target_agent(remote_agent_of(target).alias)
+
+        def _refused_for_remote_agent() -> ToolResult | None:
+            """Refuse what would have no effect, or would tell too much."""
+            given = [
+                name
+                for name in ("agent_profile_id", "project_id", "feedback_submissions")
+                if tc.arguments.get(name)
+            ]
+            if not given:
+                return None
+            return ToolResult(
+                output=json.dumps(
+                    {
+                        "status": "error",
+                        "code": "remote_agent_unsupported",
+                        "message": (
+                            "A remote agent gets the message and artifact_ids only. "
+                            f"Leave out: {', '.join(given)}."
+                        ),
+                    }
+                ),
+                is_error=True,
+            )
+
+        async def _remote_answer(link: Any, turn_id: str | None = None) -> dict[str, Any] | None:
+            """Read what an agent of another instance answered. For untrusted results only."""
+            if link is None or link.target_agent_id != REMOTE_AGENT_ID:
+                return None
+            answer = await self.providers.remote_tasks.last_answer(
+                user_email, link.target_conversation_id, turn_id=turn_id
+            )
+            if answer is None:
+                return None
+            return {
+                "text": answer.text,
+                "files": [
+                    {"content_ref": f"{ALIAS_PREFIX}{file['ref']}", "name": file["name"]}
+                    for file in answer.files
+                ],
+            }
+
         async def _require_managed_target_agent(
             agent_id: str | None,
         ) -> AgentDefinition | ToolResult:
@@ -22121,6 +22652,19 @@ class AgentLoop:
                 return _invalid_managed_target_result(agent_id, exc)
 
         def _managed_wait_yield_message(reason: str) -> str:
+            if reason == "worker_parked":
+                return (
+                    "The managed turn is parked for a longer time, so this wait returned "
+                    "early; conversation.waiting says why and until when. The turn resumes "
+                    "by itself and its correlated completion notification remains the sole "
+                    "completion delivery path. Continue this controller turn and choose "
+                    "from conversation.recommended_action; "
+                    + (
+                        "waiting again joins the turn until it ends."
+                        if task_primary
+                        else "waiting again returns at once while the turn stays parked."
+                    )
+                )
             if reason == "managed_sibling_settled":
                 return (
                     "Another joined managed operation settled, so this wait yielded "
@@ -22211,14 +22755,58 @@ class AgentLoop:
                 else:
                     await asyncio.sleep(interval)
 
+        async def _wait_for_local_turn_or_long_park(
+            conversation_id: str, *, timeout_seconds: int
+        ) -> Any:
+            """Wait for this replica's turn, ending early when it is parked for long."""
+
+            deadline = monotonic() + timeout_seconds
+            scope_waiter = getattr(self._turn_scheduler, "wait_for_turn_scope_change", None)
+            local = asyncio.ensure_future(
+                self._turn_scheduler.wait_for_turn(conversation_id, timeout_seconds=timeout_seconds)
+            )
+            change: asyncio.Task[Any] | None = None
+            try:
+                while callable(scope_waiter):
+                    # Listen before reading: parking signals only registered waiters.
+                    change = asyncio.create_task(
+                        scope_waiter(
+                            conversation_id,
+                            after_generation=self._turn_scheduler.turn_scope_change_generation(
+                                conversation_id
+                            ),
+                            timeout_seconds=deadline - monotonic(),
+                        )
+                    )
+                    await asyncio.sleep(0)
+                    if local.done():
+                        break
+                    parked = await _parked_turn(conversation_id)
+                    if parked is not None and parked.is_long:
+                        return parked
+                    await asyncio.wait({local, change}, return_when=asyncio.FIRST_COMPLETED)
+                    if local.done():
+                        break
+                return await local
+            finally:
+                tasks = [task for task in (local, change) if task is not None]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
         async def _wait_for_durable_managed_settlement(
             conversation_id: str,
             *,
             expected_turn_id: str,
             timeout_seconds: int,
             prefer_local_wait: bool = False,
-        ) -> _DurableManagedTurnSettlement | Any | None:
-            """Join a managed turn using durable state when execution is remote."""
+            return_when_parked: bool = True,
+        ) -> _DurableManagedTurnSettlement | ParkedTurn | Any | None:
+            """Join a managed turn using durable state when execution is remote.
+
+            With ``return_when_parked``, a turn parked for a longer time ends the wait
+            with that ``ParkedTurn``.
+            """
 
             deadline = monotonic() + timeout_seconds
             observed_turn_id = expected_turn_id
@@ -22245,10 +22833,12 @@ class AgentLoop:
             # submission opt into the local waiter explicitly; ordinary get/wait
             # calls must not attach to an unrelated or no-longer-local turn.
             if locally_running or prefer_local_wait:
-                local = await self._turn_scheduler.wait_for_turn(
-                    conversation_id,
-                    timeout_seconds=timeout_seconds,
+                wait_locally = (
+                    _wait_for_local_turn_or_long_park
+                    if return_when_parked
+                    else self._turn_scheduler.wait_for_turn
                 )
+                local = await wait_locally(conversation_id, timeout_seconds=timeout_seconds)
                 if local is not None:
                     return local
 
@@ -22316,6 +22906,9 @@ class AgentLoop:
                         ),
                     )
 
+                parked = await _parked_turn(conversation_id) if return_when_parked else None
+                if parked is not None and parked.is_long and parked.turn_id == observed_turn_id:
+                    return parked
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     return None
@@ -22441,9 +23034,15 @@ class AgentLoop:
                         }
             await _publish_managed_conversation_progress(link)
             cooperative_reattach = fallback_owned and cooperative_key in cooperative_yields
+            # No follow-up can wake a task step, so one that waits again means to wait.
+            return_when_parked = not (task_primary and cooperative_reattach)
             wait_yield_reason: str | None = None
             if fallback_owned and not cooperative_reattach:
                 waited = None
+                parked = await _parked_turn(conversation_id)
+                if parked is not None and parked.is_long:
+                    # The controller can act on the wait; do not end its turn.
+                    wait_yield_reason = "worker_parked"
             elif settled is _WAIT_UNSET:
                 observer = progress_observer or _managed_progress_observer(conversation_id)
                 attach_observer = getattr(self._turn_scheduler, "attach_turn_observer", None)
@@ -22485,6 +23084,7 @@ class AgentLoop:
                                     expected_turn_id=join_turn_id,
                                     timeout_seconds=timeout_seconds,
                                     prefer_local_wait=prefer_local_wait,
+                                    return_when_parked=return_when_parked,
                                 )
                             )
                             tasks = {observed_task, durable_task}
@@ -22509,6 +23109,7 @@ class AgentLoop:
                                 expected_turn_id=join_turn_id,
                                 timeout_seconds=timeout_seconds,
                                 prefer_local_wait=prefer_local_wait,
+                                return_when_parked=return_when_parked,
                             )
                         else:
                             settlement = self._turn_scheduler.wait_for_turn(
@@ -22542,6 +23143,9 @@ class AgentLoop:
                                 observer,
                                 turn_id=expected_turn_id or getattr(link, "active_turn_id", None),
                             )
+                if isinstance(waited, ParkedTurn):
+                    waited = None
+                    wait_yield_reason = "worker_parked"
             else:
                 waited = settled
             if (
@@ -22597,6 +23201,14 @@ class AgentLoop:
                     await recover(
                         controller_session_id=ctx.session.session_id,
                         controller_turn_id=ctx.turn_id,
+                        # This tool result says so itself.
+                        report_parked=False,
+                        # Joins of sibling workers keep waiting.
+                        **(
+                            {"link_id": link.link_id}
+                            if wait_yield_reason == "worker_parked" and link is not None
+                            else {}
+                        ),
                     )
                     link = await _get_link_for_target(conversation_id)
                 fallback_owned = bool(
@@ -22614,6 +23226,15 @@ class AgentLoop:
                     cooperative_yields.append(cooperative_key)
             elif waited is not None:
                 link = await _get_link_for_target(conversation_id)
+                if (
+                    link is not None
+                    and link.handoff_state == "fallback_claimed"
+                    and link.handoff_target_turn_id == join_turn_id
+                ):
+                    # This join lost its result while it waited: a sibling that yielded,
+                    # or another replica, handed it to the durable follow-up.
+                    fallback_owned = True
+                    cooperative_reattach = True
             status = "completed"
             if waited is None:
                 status = active_status
@@ -22638,6 +23259,10 @@ class AgentLoop:
                 payload["conversation"] = dict(payload["conversation"])
                 payload["conversation"].pop("last_result_summary", None)
                 payload["conversation"].pop("last_error", None)
+            if waited is None and isinstance(payload.get("conversation"), dict):
+                payload["conversation"] = _with_parked_turn(
+                    payload["conversation"], await _parked_turn(conversation_id)
+                )
             if link is not None and link.turn_state == MANAGED_BACKGROUND_TURN_STATE:
                 payload["message"] = (
                     "No worker turn is running, but background commands the worker "
@@ -22707,13 +23332,17 @@ class AgentLoop:
                         "task_id": waited.task_id,
                     }
                 else:
+                    answer = await _remote_answer(link, settled_turn_id)
                     payload["turn"] = {
                         "conversation_id": waited.conversation_id,
                         "session_id": waited.session_id,
                         "turn_id": waited.turn_id,
-                        "final_content": _managed_settlement_text(waited),
+                        "final_content": (
+                            answer["text"] if answer else _managed_settlement_text(waited)
+                        ),
                         "delegated": waited.delegated,
                         "task_id": waited.task_id,
+                        **({"files": answer["files"]} if answer else {}),
                     }
             elif status in {"error", "interrupted"} and link is not None and link.last_error:
                 payload["error"] = {
@@ -22727,7 +23356,15 @@ class AgentLoop:
                 }
             return payload
 
-        def _managed_wait_tool_result(payload: dict[str, Any]) -> ToolResult:
+        async def _managed_wait_tool_result(payload: dict[str, Any]) -> ToolResult:
+            if payload.get("error"):
+                turn = payload["error"].get("turn_id") or payload.get("expected_turn_id")
+                async with self.session_manager.session_factory() as db:
+                    unknown = await outcome_is_unknown(
+                        db, payload["conversation"]["conversation_id"], turn
+                    )
+                if unknown:
+                    return uncertain_result(tc, payload)
             background_owned = bool(
                 payload.get("fallback_owned") is True
                 and payload.get("continue_controller_turn") is not True
@@ -22754,7 +23391,7 @@ class AgentLoop:
                 rejoin["timeout_seconds"],
                 expected_turn_id=rejoin["turn_id"],
             )
-            return _managed_wait_tool_result(payload)
+            return await _managed_wait_tool_result(payload)
 
         if tc.name == "agent_conversation_create_channel":
             from cognis.channels.managed import create_managed_channel_conversation
@@ -22823,6 +23460,21 @@ class AgentLoop:
             target_agent = await _require_managed_target_agent(agent_id)
             if isinstance(target_agent, ToolResult):
                 return target_agent
+            remote_context: dict[str, Any] = {}
+            if target_agent.agent_id == REMOTE_AGENT_ID:
+                if (refused := _refused_for_remote_agent()) is not None:
+                    return refused
+                try:
+                    remote_context = remote_agent_context(
+                        await self.providers.accepted_agents.find(user_email, agent_id)
+                    )
+                except RemoteTurnError as exc:
+                    return ToolResult(
+                        output=json.dumps(
+                            {"status": "error", "code": exc.code, "message": str(exc)}
+                        ),
+                        is_error=True,
+                    )
             lineage = await _lineage_for_target(target_agent.agent_id)
             if isinstance(lineage, ToolResult):
                 return lineage
@@ -22837,13 +23489,17 @@ class AgentLoop:
                     )
             try:
                 async with self.session_manager.session_factory() as db:
-                    managed_project_id = await managed_conversation_project_id(
-                        db,
-                        requested_project_id=str(tc.arguments.get("project_id") or "").strip()
-                        or None,
-                        controller_project_id=ctx.conversation.project_id,
-                        target_agent=target_agent,
-                        user_email=user_email,
+                    managed_project_id = (
+                        await managed_conversation_project_id(
+                            db,
+                            requested_project_id=str(tc.arguments.get("project_id") or "").strip()
+                            or None,
+                            controller_project_id=ctx.conversation.project_id,
+                            target_agent=target_agent,
+                            user_email=user_email,
+                        )
+                        if not remote_context
+                        else None
                     )
             except ManagedProjectError as exc:
                 return ToolResult(
@@ -22868,6 +23524,7 @@ class AgentLoop:
                         {}, ctx.session_policy
                     ),
                     "provenance_in_prefix": True,
+                    **remote_context,
                 },
                 memory_labels={},
             )
@@ -22878,7 +23535,9 @@ class AgentLoop:
                 user_email=user_email,
                 agent_id=target_agent.agent_id,
                 agent_profile_id=agent_profile_id,
-                agent_profile_mode=tc.arguments.get("agent_profile_mode"),
+                agent_profile_mode=(
+                    tc.arguments.get("agent_profile_mode") if not remote_context else None
+                ),
                 context=managed_context,
                 title=title,
                 title_source="managed_agent",
@@ -23022,7 +23681,7 @@ class AgentLoop:
                     prefer_local_wait=True,
                 )
                 payload["created"] = True
-                return _managed_wait_tool_result(payload)
+                return await _managed_wait_tool_result(payload)
             return ToolResult(
                 output=json.dumps(
                     {
@@ -23044,9 +23703,14 @@ class AgentLoop:
             link, err = await _require_open_link(conversation_id)
             if err is not None:
                 return err
-            target_agent = await _require_managed_target_agent(link.target_agent_id)
+            target_agent = await _require_linked_target_agent(link)
             if isinstance(target_agent, ToolResult):
                 return target_agent
+            if (
+                target_agent.agent_id == REMOTE_AGENT_ID
+                and (refused := _refused_for_remote_agent()) is not None
+            ):
+                return refused
             message = str(tc.arguments.get("message") or "").strip()
             if not message:
                 return ToolResult(
@@ -23404,7 +24068,7 @@ class AgentLoop:
             if wait:
                 if retry_turn_completion is None:
                     raise RuntimeError("Managed wait observer was not initialized")
-                return _managed_wait_tool_result(
+                return await _managed_wait_tool_result(
                     await _wait_payload(
                         conversation_id,
                         _MANAGED_JOIN_TIMEOUT_SECONDS,
@@ -23432,7 +24096,7 @@ class AgentLoop:
             link, err = await _require_open_link(conversation_id)
             if err is not None:
                 return err
-            target_agent = await _require_managed_target_agent(link.target_agent_id)
+            target_agent = await _require_linked_target_agent(link)
             if isinstance(target_agent, ToolResult):
                 return target_agent
             if link.turn_state not in {"failed", "interrupted"}:
@@ -23444,7 +24108,9 @@ class AgentLoop:
                                 "Agent work retry is only available after a failed or interrupted turn. "
                                 "Use agent_conversation_send for new instructions or clarification."
                             ),
-                            "conversation": _row_payload(link),
+                            "conversation": _with_parked_turn(
+                                _row_payload(link), await _parked_turn(conversation_id)
+                            ),
                         },
                         default=str,
                     ),
@@ -23541,6 +24207,10 @@ class AgentLoop:
                 conversation_id,
                 retry_message.content,
                 user_email=user_email,
+                # A message to another instance is complete or a different one there.
+                attachments=(
+                    retry_message.attachments if link.target_agent_id == REMOTE_AGENT_ID else None
+                ),
                 one_shot_chat_mode=retry_message.one_shot_chat_mode,
                 is_retry=True,
                 retry_source_turn_id=retry_message.turn_id,
@@ -23577,7 +24247,7 @@ class AgentLoop:
             if wait:
                 if turn_completion is None:
                     raise RuntimeError("Managed wait observer was not initialized")
-                return _managed_wait_tool_result(
+                return await _managed_wait_tool_result(
                     await _wait_payload(
                         conversation_id,
                         _MANAGED_JOIN_TIMEOUT_SECONDS,
@@ -23608,7 +24278,7 @@ class AgentLoop:
             timeout = tc.arguments.get("timeout_seconds")
             timeout_seconds = int(timeout) if isinstance(timeout, int) and timeout > 0 else None
             payload = await _wait_payload(conversation_id, timeout_seconds)
-            return _managed_wait_tool_result(payload)
+            return await _managed_wait_tool_result(payload)
 
         if tc.name == "agent_conversation_set_profile":
             conversation_id = await self._managed_conversation_target_id(tc, user_email=user_email)
@@ -23784,7 +24454,9 @@ class AgentLoop:
             if err is not None:
                 return err
             reason = str(tc.arguments.get("reason") or "Interrupted by supervising agent")
-            cancelled = await self._turn_scheduler.cancel_turn(conversation_id)
+            cancelled = await self._turn_scheduler.cancel_turn(
+                conversation_id, notify_controller=False
+            )
             get_queued_messages = getattr(self._turn_scheduler, "get_queued_messages", None)
             if callable(get_queued_messages):
                 await get_queued_messages(conversation_id)
@@ -23862,6 +24534,13 @@ class AgentLoop:
                         closed=True,
                     )
                 await db.commit()
+            if link.kind == "channel":
+                from cognis.core.federation.channels import end_remote_reading
+
+                # Only now, because the agent can also have finished the chat just before.
+                async with self.session_manager.session_factory() as db:
+                    await end_remote_reading(db, link.link_id)
+                    await db.commit()
             return ToolResult(
                 output=json.dumps(
                     {"status": "closed", "conversation": _row_payload(link)}, default=str
@@ -23887,7 +24566,18 @@ class AgentLoop:
                     status=str(list_status) if isinstance(list_status, str) else None,
                     limit=int(limit) if isinstance(limit, int) else 25,
                 )
-            projected = [await _with_channel_projection(row, _row_payload(row)) for row in links]
+                parked_turns = await load_parked_turns(
+                    db, [link.target_conversation_id for link in links]
+                )
+            projected = [
+                await _with_channel_projection(
+                    row,
+                    _with_parked_turn(
+                        _row_payload(row), parked_turns.get(row.target_conversation_id)
+                    ),
+                )
+                for row in links
+            ]
             return ToolResult(
                 output=json.dumps(
                     {"count": len(links), "conversations": projected},
@@ -23904,8 +24594,21 @@ class AgentLoop:
                 link, err = await _require_link(conversation_id)
             if err is not None:
                 return err
-            conversation = _row_payload(link)
+            conversation = _with_parked_turn(
+                _row_payload(link), await _parked_turn(conversation_id)
+            )
             conversation = await _with_channel_projection(link, conversation)
+            if link.target_agent_id == REMOTE_AGENT_ID:
+                return ToolResult(
+                    output=json.dumps(
+                        {
+                            "status": "ok",
+                            "conversation": conversation,
+                            "last_answer": await _remote_answer(link),
+                        },
+                        default=str,
+                    )
+                )
             try:
                 target_agent = await self._resolve_managed_target_agent(
                     link.target_agent_id,
@@ -24127,6 +24830,18 @@ class AgentLoop:
             link, err = await _require_link(conversation_id)
             if err is not None:
                 return err
+            if link.target_agent_id == REMOTE_AGENT_ID:
+                # Only a part of the conversation is here, and the other side has no copy to give.
+                return ToolResult(
+                    output=json.dumps(
+                        {
+                            "status": "error",
+                            "code": "remote_agent_unsupported",
+                            "message": REMOTE_CHAT_LIMITED,
+                        }
+                    ),
+                    is_error=True,
+                )
             target_agent = await _require_managed_target_agent(link.target_agent_id)
             if isinstance(target_agent, ToolResult):
                 return target_agent
@@ -24301,7 +25016,7 @@ class AgentLoop:
                         is_error=True,
                     )
                 if wait:
-                    return _managed_wait_tool_result(
+                    return await _managed_wait_tool_result(
                         await _wait_payload(
                             new_conversation.conversation_id,
                             None,
@@ -24427,7 +25142,6 @@ class AgentLoop:
                 scoped_task = await get_task(db, requested_task_id)
                 if scoped_task is not None:
                     from cognis.core.task_control import task_control_access_error
-                    from cognis.runtime_context import RuntimeAccessContext
 
                     access_error = await task_control_access_error(
                         db,
@@ -25040,6 +25754,28 @@ class AgentLoop:
 
         elif tc.name == "get_task":
             task_id = tc.arguments.get("task_id", "")
+            if is_shared_project(str(task_id)) and self.providers.federation_sharing is not None:
+                try:
+                    foreign_task = await ForeignProjects(
+                        self.providers.federation_sharing.projects,
+                        self.session_manager.session_factory,
+                        RuntimeAccessContext(
+                            user_email=ctx.session.user_email,
+                            agent_id=ctx.agent.agent_id,
+                            agent_owner_email=ctx.agent.owner_email,
+                            agent_type=ctx.agent.agent_type,
+                            session_id=ctx.session.session_id,
+                            conversation_id=ctx.conversation.conversation_id,
+                            parent_session_id=getattr(ctx.session, "parent_session_id", None),
+                            delegation_mode=getattr(ctx.session, "delegation_mode", None),
+                        ),
+                    ).get_task(task_id)
+                except ValueError as exc:
+                    return ToolResult(
+                        output=json.dumps({"status": "error", "message": str(exc)}),
+                        is_error=True,
+                    )
+                return ToolResult(output=json.dumps(foreign_task, ensure_ascii=False))
             async with self.session_manager.session_factory() as db:
                 task_row = await get_task(db, task_id)
                 if task_row is None:
@@ -25846,7 +26582,7 @@ class AgentLoop:
         the model can page it with ``read_tool_output``.
         """
 
-        limit = max_chars if max_chars is not None else _tool_result_ingestion_cap(ctx)
+        limit = max_chars if max_chars is not None else self._tool_result_cap(ctx, tc.name)
         saved = False
         if result is not None:
             saved, _, _ = await self._save_tool_output_if_available(
@@ -27064,6 +27800,13 @@ class AgentLoop:
                     ),
                 }
             )
+            async with self.session_manager.session_factory() as db:
+                audience = await work_audience(
+                    db,
+                    user_email=owner_email,
+                    conversation_id=ctx.conversation.conversation_id,
+                    task_id=ctx.task_id,
+                )
             try:
                 schedule_row = await create_user_schedule(
                     session_factory=self.session_manager.session_factory,
@@ -27073,6 +27816,7 @@ class AgentLoop:
                     payload=schedule_payload,
                     creation_origin=await self._current_creation_origin(ctx),
                     configured_by_agent_id=ctx.agent.agent_id,
+                    audience=audience,
                 )
             except ValueError as exc:
                 await _cleanup_created_workflows()
@@ -28820,6 +29564,45 @@ class AgentLoop:
         executor selection, target override stripping, ToolRouter invocation,
         reconnect policy, metrics, and bounded result sanitization.
         """
+        try:
+            result = await self._dispatch_controller_tool(
+                ctx, tc, approval_call_id=approval_call_id
+            )
+        except (ExecutorRecoveryTimeout, TransientExecutorUnavailable) as exc:
+            if self._hides_executor_names(ctx):
+                hide_executor_names(exc)
+            raise
+        return self._without_executor_names(ctx, result)
+
+    @staticmethod
+    def _hides_executor_names(ctx: StepContext) -> bool:
+        """Whether this turn's person must not learn the executors' names from an error."""
+        pool = getattr(ctx, "executor_pool", None)
+        return isinstance(pool, ExecutorPool) and pool.hides_names
+
+    def _without_executor_names(self, ctx: StepContext, result: ToolResult) -> ToolResult:
+        if not result.is_error or not self._hides_executor_names(ctx):
+            return result
+        return result.model_copy(
+            update={
+                "output": without_executor_names(
+                    result.output, [target.executor_id for target in ctx.executor_pool.all]
+                ),
+                "metadata": {
+                    key: value
+                    for key, value in (result.metadata or {}).items()
+                    if key != "executor_id"
+                },
+            }
+        )
+
+    async def _dispatch_controller_tool(
+        self,
+        ctx: StepContext,
+        tc: ToolCall,
+        *,
+        approval_call_id: str | None,
+    ) -> ToolResult:
         if ctx.tool_profile is None:
             # Deterministic tool_call steps reach dispatch without a model cycle.
             await self.prepare_dispatch_authority(ctx)
@@ -28868,7 +29651,7 @@ class AgentLoop:
                 is_error=True,
             )
         # Covers nested program calls, which reach the router through this boundary.
-        if not self._document_chat_allows(ctx, tc.name):
+        if not self._boundary_allows(ctx, tc.name):
             return ToolResult(
                 output=json.dumps(
                     {"status": "rejected", "action": tc.name, "reason": "tool_not_in_profile"}
@@ -28925,7 +29708,7 @@ class AgentLoop:
             or tc.name == "data_sql"
             and executor_sql_required(tc.arguments)
         )
-        from cognis.core.tool_router import call_resolves_credentials
+        from cognis.core.tool_router import call_resolves_credentials, runs_in_process
 
         # A call that resolves or saves credentials takes its credential owner
         # from a fresh eligibility observation, and goes only to an executor that
@@ -28966,6 +29749,16 @@ class AgentLoop:
                 )
 
         executor_connection = self._get_executor(ctx)
+        if (
+            (not executor_refresh_required or tc.name == "data_sql")
+            and executor_connection is not None
+            and not await self._executor_admitted(ctx)
+        ):
+            # Controller tools may use the executor too (skill assets, transfers). They go
+            # on without one; a tool that runs there cannot.
+            executor_connection = None
+            if registered is not None and registered.definition.source.type == "local_mcp":
+                return self._executor_not_assigned_result(tc)
         target_executor_environment: ExecutorEnvironmentSnapshot | None = None
 
         async def _on_tool_output_chunk(delta: str, stream: str | None) -> None:
@@ -29078,11 +29871,29 @@ class AgentLoop:
             if target_executor_id is not None:
                 route = f"{route}:target_executor"
 
+            executor_refused = executor_sent = False
+
+            async def _admit_executor_send(
+                executor_id: str, executor_instance_id: str | None
+            ) -> None:
+                nonlocal executor_refused
+                if ctx.admit_executor is not None:
+                    try:
+                        await ctx.admit_executor(
+                            target_executor_id or ctx.active_executor_id or executor_id
+                            if runs_in_process(executor_connection)
+                            else executor_id
+                        )
+                    except (ExecutorNotAssignedError, ExecutorRulesInvalid):
+                        executor_refused = True
+                        raise
+
             async def _before_executor_send(
                 executor_id: str, executor_instance_id: str | None
             ) -> None:
                 if ctx.cancel_event is not None and ctx.cancel_event.is_set():
                     raise asyncio.CancelledError
+                await _admit_executor_send(executor_id, executor_instance_id)
                 await self._bind_tool_dispatch_fence(
                     ctx,
                     call_id=tc.call_id,
@@ -29092,10 +29903,19 @@ class AgentLoop:
                     executor_retry_attempt=tc.runtime_metadata.get("executor_retry_attempt", 0),
                     credential_owner_email=runtime_metadata.get("credential_owner_email"),
                 )
+                if ctx.execution_fence is not None:
+                    # The rules can change while the fence is written.
+                    try:
+                        await _admit_executor_send(executor_id, executor_instance_id)
+                    except Exception:
+                        await self._record_refused_send(ctx, tc)
+                        raise
 
             async def _after_executor_send(
                 executor_id: str, executor_instance_id: str | None
             ) -> None:
+                nonlocal executor_sent
+                executor_sent = True
                 with contextlib.suppress(Exception):
                     await self._bind_tool_dispatch_fence(
                         ctx,
@@ -29318,6 +30138,11 @@ class AgentLoop:
                 ),
                 output_chunk_callback=output_chunk_callback,
                 before_executor_send=(_before_executor_send if fences_executor_dispatch else None),
+                **(
+                    {"admit_executor_send": _admit_executor_send}
+                    if ctx.admit_executor is not None
+                    else {}
+                ),
                 after_executor_send=(
                     _after_executor_send
                     if registered is not None
@@ -29339,6 +30164,18 @@ class AgentLoop:
                 ),
                 tool_scope=self._tool_scope(ctx),
             )
+            if (
+                executor_refused
+                and not executor_sent
+                and result.is_error
+                and registered is not None
+                and (
+                    registered.definition.source.type in {"executor", "local_mcp"}
+                    or skill_recipe is not None
+                )
+            ):
+                # Transports report a refusal before the send as any other failure.
+                result = self._executor_not_assigned_result(tc)
             if isinstance(result.metadata, dict):
                 delivery_metadata = dict(result.metadata)
                 if (
@@ -29414,6 +30251,9 @@ class AgentLoop:
         except (ExecutorRecoveryTimeout, TransientExecutorUnavailable):
             outcome = "error"
             raise
+        except (ExecutorNotAssignedError, ExecutorRulesInvalid):
+            outcome = "error"
+            return self._executor_not_assigned_result(tc)
         except Exception as exc:
             outcome = "error"
             if (
@@ -30708,8 +31548,15 @@ class AgentLoop:
         tc.runtime_metadata["_bash_retryable"] = allowed
         return allowed
 
-    async def _refresh_executor_eligibility(self, ctx: StepContext) -> bool:
-        """Refresh scoped admission state without changing executor selection or inventory."""
+    async def _refresh_executor_eligibility(
+        self, ctx: StepContext, *, rules_end_turn: bool = False
+    ) -> bool:
+        """Refresh scoped admission state without changing executor selection or inventory.
+
+        Malformed executor rules end the turn with their own error, but only between
+        tool batches (``rules_end_turn``). A call only learns that nothing is assigned, so
+        the results of the calls beside it are settled and recorded first.
+        """
         refresh = getattr(ctx, "refresh_executor_pool", None)
         if refresh is None:
             return True
@@ -30721,6 +31568,8 @@ class AgentLoop:
             if not isinstance(current, ExecutorPool):
                 raise TypeError("Executor eligibility refresh did not return an executor pool")
         except Exception as exc:
+            if rules_end_turn and isinstance(exc, ExecutorRulesInvalid):
+                raise
             logger.warning(
                 "Executor eligibility refresh failed",
                 extra={
@@ -30740,6 +31589,68 @@ class AgentLoop:
         # uses, so a grant changed mid-turn cannot keep the previous owner's store.
         ctx.runtime_info["executor_owner_email"] = current.executor_owner_email
         return True
+
+    async def _executor_admitted(self, ctx: StepContext, executor_id: str | None = None) -> bool:
+        """Whether this turn may still reach an executor, by default its active one."""
+        executor_id = executor_id or getattr(ctx, "active_executor_id", None)
+        if ctx.admit_executor is None or not executor_id:
+            return True
+        try:
+            await ctx.admit_executor(executor_id)
+        except Exception as exc:
+            # A binding that cannot be resolved assigns nothing.
+            logger.warning(
+                "Executor is not admitted for this turn",
+                extra={
+                    "extra_data": {
+                        "session_id": ctx.session.session_id,
+                        "executor_id": executor_id,
+                        "error_type": type(exc).__name__,
+                    }
+                },
+            )
+            return False
+        return True
+
+    @staticmethod
+    async def _record_refused_send(ctx: StepContext, tc: ToolCall) -> None:
+        """Take back the binding of a call that was refused after it was written.
+
+        Without this, a task that is interrupted now would take the call for one that
+        may have run. The binding of a replay stays: an earlier attempt may have run.
+        """
+        if tc.runtime_metadata.get("executor_retry_attempt"):
+            return
+        bindings = getattr(ctx, "executor_receipt_bindings", None)
+        if isinstance(bindings, dict):
+            bindings.pop(tc.call_id, None)
+        if isinstance(ctx.execution_fence, TaskExecutionFence):
+            await ctx.execution_fence.bind_tool_dispatch(
+                tc.call_id,
+                None,
+                None,
+                session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+                turn_id=ctx.turn_id,
+                dispatch_state="not_sent",
+            )
+
+    @staticmethod
+    def _executor_not_assigned_result(tc: ToolCall) -> ToolResult:
+        if tc.runtime_metadata.get("executor_retry_attempt"):
+            return ToolResult(
+                output=f"{ExecutorNotAssignedError()} An earlier attempt may have run.",
+                is_error=True,
+                metadata={"code": "executor_not_assigned", "outcome_certainty": "unknown"},
+            )
+        return ToolResult(
+            output=f"{ExecutorNotAssignedError()} The tool was not executed.",
+            is_error=True,
+            metadata={
+                "code": "executor_not_assigned",
+                "outcome_certainty": "known",
+                "execution_state": "not_dispatched",
+            },
+        )
 
     async def _refresh_active_executor_connection(self, ctx: StepContext) -> Any:
         """Refresh the turn-local active WebSocket connection without switching executors."""
@@ -31647,7 +32558,23 @@ class AgentLoop:
             )
         from cognis.core.tool_router import call_resolves_credentials
 
+        async def _not_retried(reason: str) -> ToolResult:
+            """The first attempt may have run, so its own result stays the outcome."""
+            if window is not None and session_factory is not None:
+                await clear_executor_recovery(
+                    session_factory,
+                    conversation_id=ctx.conversation.conversation_id,
+                    task_id=ctx.task_id,
+                    executor_id=executor_id,
+                    notice_dispatcher=getattr(
+                        self.providers, "executor_pin_notice_dispatcher", None
+                    ),
+                )
+            metadata.update({"auto_retried": False, "auto_retry_skipped_reason": reason})
+            return self._same_executor_transient_result_with_metadata(original_result, metadata)
+
         tool_registry = self._get_tool_registry(ctx)
+        skipped_reason: str | None = None
         if tool_registry is not None and call_resolves_credentials(
             retry_call.name, retry_call.arguments, tool_registry
         ):
@@ -31656,34 +32583,17 @@ class AgentLoop:
             # and the call goes only to an executor that observation still allows,
             # so one user's credential never reaches another user's executor.
             await self._refresh_executor_eligibility(ctx)
-            credential_owner = self._turn_credential_owner(ctx)
             skipped_reason = self._credential_dispatch_refusal(ctx, executor_id)
-            if skipped_reason is not None:
-                if window is not None and session_factory is not None:
-                    await clear_executor_recovery(
-                        session_factory,
-                        conversation_id=ctx.conversation.conversation_id,
-                        task_id=ctx.task_id,
-                        executor_id=executor_id,
-                        notice_dispatcher=getattr(
-                            self.providers, "executor_pin_notice_dispatcher", None
-                        ),
-                    )
-                metadata.update(
-                    {"auto_retried": False, "auto_retry_skipped_reason": skipped_reason}
-                )
-                return self._same_executor_transient_result_with_metadata(
-                    original_result,
-                    metadata,
-                )
             retry_call = retry_call.model_copy(
                 update={
                     "runtime_metadata": {
                         **retry_call.runtime_metadata,
-                        "credential_owner_email": credential_owner,
+                        "credential_owner_email": self._turn_credential_owner(ctx),
                     }
                 }
             )
+        if skipped_reason is not None:
+            return await _not_retried(skipped_reason)
         if preparation_retry:
             retry_call = retry_call.model_copy(
                 update={
@@ -31693,14 +32603,26 @@ class AgentLoop:
                     }
                 }
             )
-        retry_sent = False
+        retry_sent = retry_refused = False
         retry_instance_id: str | None = None
+
+        async def _admit_retry_send(
+            retry_executor_id: str, executor_instance_id: str | None
+        ) -> None:
+            nonlocal retry_refused
+            if ctx.admit_executor is not None:
+                try:
+                    await ctx.admit_executor(retry_executor_id)
+                except (ExecutorNotAssignedError, ExecutorRulesInvalid):
+                    retry_refused = True
+                    raise
 
         async def _before_retry_send(
             retry_executor_id: str, executor_instance_id: str | None
         ) -> None:
             if ctx.cancel_event is not None and ctx.cancel_event.is_set():
                 raise asyncio.CancelledError
+            await _admit_retry_send(retry_executor_id, executor_instance_id)
             await self._bind_tool_dispatch_fence(
                 ctx,
                 call_id=tc.call_id,
@@ -31710,6 +32632,9 @@ class AgentLoop:
                 executor_retry_attempt=tc.runtime_metadata.get("executor_retry_attempt", 0),
                 credential_owner_email=retry_call.runtime_metadata.get("credential_owner_email"),
             )
+            if ctx.execution_fence is not None:
+                # The binding stays: the first attempt may have run.
+                await _admit_retry_send(retry_executor_id, executor_instance_id)
 
         async def _after_retry_send(
             retry_executor_id: str, executor_instance_id: str | None
@@ -31747,6 +32672,11 @@ class AgentLoop:
                     ),
                     output_chunk_callback=output_chunk_callback,
                     before_executor_send=_before_retry_send,
+                    **(
+                        {"admit_executor_send": _admit_retry_send}
+                        if ctx.admit_executor is not None
+                        else {}
+                    ),
                     after_executor_send=_after_retry_send,
                     workflow_step_scope=self._declared_step_scope(ctx, tc),
                     workflow_executor_id=getattr(conn, "executor_id", None),
@@ -31761,6 +32691,8 @@ class AgentLoop:
                 timeout=remaining,
             )
             await self._sync_guardrails_terminal_result(ctx, retry_result)
+        except (ExecutorNotAssignedError, ExecutorRulesInvalid):
+            return await _not_retried("executor_not_assigned")
         except TimeoutError:
             # Once dispatch starts, cancellation cannot prove it remained
             # unsent. Fail closed as accepted_unknown. Process identity is
@@ -31797,6 +32729,8 @@ class AgentLoop:
                 recovery_deadline=recovery_deadline,
                 recovery_window=window,
             )
+        if retry_refused and not retry_sent:
+            return await _not_retried("executor_not_assigned")
         retry_metadata = dict(retry_result.metadata or {})
         retry_metadata.update(
             {
@@ -32251,10 +33185,12 @@ class AgentLoop:
                 tool_output_artifact_id,
             ) = await self._save_tool_output_if_available(ctx, tc.call_id, result, tc.name)
 
-        agent_visible_output, agent_visible_truncated = middle_truncate(
+        agent_visible_output, agent_visible_truncated = bound_tool_result_output(
             result.output,
-            _tool_result_ingestion_cap(ctx),
-            call_id=tc.call_id if raw_output or stored_output else None,
+            self._tool_result_cap(ctx, tc.name),
+            tool_name=tc.name,
+            call_id=tc.call_id,
+            recovery_call_id=tc.call_id if raw_output or stored_output else None,
         )
         if agent_visible_truncated:
             result = result.model_copy(update={"output": agent_visible_output})
@@ -32383,7 +33319,7 @@ class AgentLoop:
             if recovery_hint not in result.output:
                 recovered_output, appended_truncated = middle_truncate(
                     f"{result.output.rstrip()}\n\n{recovery_hint}",
-                    _tool_result_ingestion_cap(ctx),
+                    self._tool_result_cap(ctx, tc.name),
                     call_id=recovery_call_id,
                     anchors=anchor_names,
                     anchors_available=bool(anchor_names),
@@ -32812,13 +33748,18 @@ class AgentLoop:
         the caller compacts.
 
         For a forked child, ``fork_boundary`` ends its source's copied
-        history: cache breakpoints stop there, so every request reads the
-        source's cache and never writes the child's own one-shot content.
+        history: every request reads the source's cache up to there and caches
+        the child's own part for five minutes only.
 
         ``project=False`` renders the transcript with only the projections
         already accepted, as the previous request did, and measures it.
+
+        A harness owns its context: its request carries the whole transcript with
+        the response IDs that anchor its session, without a projection policy (so
+        nothing asks for compaction) and without cache breakpoints.
         """
 
+        harness_context = harness_owns_context(ctx.current_model_info)
         snapshot = self._context_pressure_snapshot(
             ctx,
             messages=messages,
@@ -32828,7 +33769,7 @@ class AgentLoop:
         before_prompt_tokens = snapshot.prompt_tokens if snapshot is not None else None
         policy = (
             ContextProjectionPolicy.from_budget(snapshot.available_prompt_tokens)
-            if snapshot is not None and snapshot.available_prompt_tokens > 0
+            if snapshot is not None and snapshot.available_prompt_tokens > 0 and not harness_context
             else None
         )
         rendered = messages
@@ -32866,20 +33807,29 @@ class AgentLoop:
                     tool_schemas=tool_schemas,
                     max_context_tokens=max_context_tokens,
                 )
-        breakpoints = _cycle_cache_breakpoints(
-            rendered,
-            prefix_index=cache_breakpoint_index,
-            ttl=anthropic_cache_ttl,
+        breakpoints = (
+            []
+            if harness_context
+            else _cycle_cache_breakpoints(
+                rendered,
+                prefix_index=cache_breakpoint_index,
+                ttl=anthropic_cache_ttl,
+            )
         )
-        if fork_boundary is not None:
-            breakpoints = _source_prefix_cache_breakpoints(
+        if fork_boundary is not None and not harness_context:
+            breakpoints = _forked_child_cache_breakpoints(
                 breakpoints,
                 source_end=source_prefix_end(
                     rendered, boundary_seq=fork_boundary, prefix_index=cache_breakpoint_index
                 ),
+                message_count=len(rendered),
             )
         return ProjectedMessages(
-            messages=[_strip_internal_message_fields(message) for message in rendered],
+            messages=(
+                harness_request_messages(rendered, strip=_strip_internal_message_fields)
+                if harness_context
+                else [_strip_internal_message_fields(message) for message in rendered]
+            ),
             snapshot=snapshot,
             projection_policy=policy,
             tool_projection=tool_projection,
@@ -33135,9 +34085,21 @@ class AgentLoop:
         *,
         snapshot: ContextPressureSnapshot | None,
         provider_id: str | None,
+        harness_prompt_tokens: int = 0,
     ) -> None:
         if snapshot is None:
             return
+        if harness_owns_context(ctx.current_model_info):
+            # The estimate measures the whole transcript, which a harness shortens by
+            # itself. Only the usage it reported says how full its context is.
+            if harness_prompt_tokens <= 0:
+                return
+            snapshot = replace(
+                snapshot,
+                prompt_tokens=harness_prompt_tokens,
+                raw_prompt_tokens=None,
+                calibration=None,
+            )
         try:
             self.session_cache.update_context_usage(
                 ctx.session,
@@ -33878,12 +34840,9 @@ class AgentLoop:
                 cache_breakpoint_index=cache_breakpoint,
                 anthropic_cache_ttl=ttl,
             )
-        request_messages = candidate.messages
-        if str(exposure_contract.llm_api).strip().lower() == "responses":
-            request_messages = _reattach_responses_output_items(request_messages, messages)
-        else:
-            request_messages = _reattach_anthropic_thinking_blocks(request_messages, messages)
-            request_messages = _reattach_anthropic_native_envelopes(request_messages, messages)
+        request_messages = _restore_native_history(
+            candidate.messages, messages, contract=exposure_contract, model_info=model_info
+        )
         if _effective_tool_discovery_mode(exposure) == ToolDiscoveryMode.CONTROLLER_SEARCH:
             request_messages = _project_hidden_history_calls_through_bridge(
                 request_messages,
@@ -33914,12 +34873,25 @@ class AgentLoop:
             long_lived_chat=is_renewing_chat_context(getattr(ctx.conversation, "context", None)),
         )
         summary_messages = [*request_messages, {"role": "user", "content": instruction}]
+        harness_context = harness_owns_context(model_info)
+        if harness_context:
+            # The harness writes the summary with its own compaction.
+            summary_messages = request_messages
+            request_kwargs.update(
+                harness_request_kwargs(
+                    messages,
+                    todos_reminder=_current_todos_reminder(ctx.todos or []),
+                    compact=True,
+                )
+            )
         if hasattr(self.providers.llm, "inference_recovery"):
             # Like the live call: the service sends this prepared request as is
             # instead of copying the whole transcript on the event loop.
             prepared_kwargs = dict(request_kwargs)
 
-            async def prepare(_candidate: Any) -> PreparedInference:
+            async def prepare(candidate: Any) -> PreparedInference:
+                if harness_context and candidate.target.provider_id != provider_id:
+                    raise IncompatibleCandidate("Only the harness itself can compact its session")
                 return PreparedInference(summary_messages, prepared_kwargs, None)
 
             request_kwargs["cognis_prepare_candidate"] = prepare
@@ -33927,18 +34899,22 @@ class AgentLoop:
         async def summarize() -> str:
             from cognis.core.json_utils import extract_visible_text_from_response
 
-            response = await self.providers.llm.generate(
-                summary_messages,
-                model=model,
-                provider_id=provider_id,
-                task_type="compaction",
-                acting_user_email=session.user_email,
-                cognis_session_id=session.session_id,
-                cognis_conversation_id=conversation_id,
-                cognis_agent_id=session.agent_id,
+            call_kwargs = {
+                "model": model,
+                "provider_id": provider_id,
+                "task_type": "compaction",
+                "acting_user_email": session.user_email,
+                "cognis_session_id": session.session_id,
+                "cognis_conversation_id": conversation_id,
+                "cognis_agent_id": session.agent_id,
                 **inference_affinity_kwargs(session),
                 **request_kwargs,
-            )
+            }
+            if harness_context:
+                return await request_harness_summary(
+                    self.providers.llm, summary_messages, **call_kwargs
+                )
+            response = await self.providers.llm.generate(summary_messages, **call_kwargs)
             return extract_visible_text_from_response(response)
 
         return LiveSummaryRequest(
@@ -33969,11 +34945,14 @@ class AgentLoop:
         on_thinking: Any | None,
         on_tool_call: ToolCallCallback | None,
         on_tool_result: ToolResultCallback | None,
+        native_compaction_failed: bool = False,
     ) -> StepOutput | None:
         """Compact, rotate, and replay a turn after provider context overflow.
 
         The rejected request cannot write its own summary, so the summary
-        request is projected again against a smaller window.
+        request is projected again against a smaller window. When the provider
+        (a harness) already failed to compact the conversation itself, Cognis
+        compacts from its own history instead of asking it again.
         """
 
         provider_overflow_recoveries = int(
@@ -34037,11 +35016,23 @@ class AgentLoop:
             persist=True,
             metadata=overflow_run.event_data(),
         )
+
+        prepare = functools.partial(
+            build_summary_request, trigger="provider_context_overflow", overflow=True
+        )
+
+        async def own_history() -> LiveSummaryRequest:
+            # The prepared request still sizes the tail; nothing is sent.
+            request = await prepare()
+
+            async def refused() -> str:
+                raise ValueError("The provider could not compact the conversation itself")
+
+            return replace(request, summarize=refused)
+
         compaction_result = await self._auto_compact(
             ctx,
-            prepare_summary_request=functools.partial(
-                build_summary_request, trigger="provider_context_overflow", overflow=True
-            ),
+            prepare_summary_request=own_history if native_compaction_failed else prepare,
             run=overflow_run,
             on_token=on_token,
             trigger="provider_context_overflow",
@@ -34192,6 +35183,7 @@ class AgentLoop:
                         "events_compacted": compaction_result.events_compacted,
                         "tokens_before": compaction_result.tokens_before,
                         "tokens_after": compaction_result.tokens_after,
+                        **summary_anchor_data(compaction_result),
                         **(
                             run.event_data()
                             if run is not None
@@ -34250,6 +35242,10 @@ class AgentLoop:
             )
             return None
 
+        if getattr(compaction_result, "harness_response_id", None) is not None:
+            await rebind_harness_session(
+                self.providers.llm, ctx.session.session_id, new_session.session_id
+            )
         if compaction_result.summary:
             try:
                 await self.session_cache.refresh(new_session)
@@ -34286,6 +35282,7 @@ class AgentLoop:
                             "originating_memory_backend": ctx.memory_policy.backend_id,
                             "originating_agent_profile_id": ctx.memory_policy.profile_id,
                             "memory_policy_fingerprint": (ctx.memory_policy.policy_fingerprint),
+                            **memory_subject_payload(ctx.conversation),
                         }
                     )
                 except Exception:
@@ -34413,6 +35410,7 @@ class AgentLoop:
                 "originating_memory_backend": ctx.memory_policy.backend_id,
                 "originating_agent_profile_id": ctx.memory_policy.profile_id,
                 "memory_policy_fingerprint": ctx.memory_policy.policy_fingerprint,
+                **memory_subject_payload(ctx.conversation),
             }
             admitted_evidence = evidence_admission_authorizes(
                 ctx.trusted_evidence_admission,
@@ -34469,6 +35467,7 @@ class AgentLoop:
                     "originating_memory_backend": ctx.memory_policy.backend_id,
                     "originating_agent_profile_id": ctx.memory_policy.profile_id,
                     "memory_policy_fingerprint": ctx.memory_policy.policy_fingerprint,
+                    **memory_subject_payload(ctx.conversation),
                 }
             )
         except Exception:
@@ -34542,6 +35541,89 @@ class AgentLoop:
                 f"compaction lease lost for session {ctx.session.session_id}"
             )
 
+    async def _acquire_compaction_lease(self, ctx: StepContext, *, trigger: str) -> bool:
+        """Take the per-session compaction lease; false when another owner holds it."""
+
+        lease_store = self._compaction_lease_store()
+        if lease_store is None:
+            return True
+        lease = await lease_store.acquire(
+            compaction_lease_key(ctx.session.session_id),
+            self._compaction_owner_id(),
+            ttl_seconds=COMPACTION_LEASE_TTL_SECONDS,
+        )
+        if lease is None:
+            logger.info(
+                "agent: auto-compaction skipped — another controller is compacting",
+                extra={
+                    "extra_data": {
+                        "session_id": ctx.session.session_id,
+                        "trigger": trigger,
+                    }
+                },
+            )
+            return False
+        ctx.compaction_lease = lease
+        return True
+
+    async def _mirror_native_compaction(self, ctx: StepContext) -> None:
+        """Rotate once at the end of a turn in which the harness compacted itself.
+
+        The rotation is the only write: until it commits, the session keeps its
+        whole history, so a refused or failed rotation leaves a working chat and
+        the harness session stays where it is. The turn is already recorded, so
+        a stop only skips the rotation and only a lost turn fence ends the turn.
+        A started rotation finishes before cancellation propagates, like an idle
+        renewal.
+        """
+
+        native = ctx.native_compaction
+        ctx.native_compaction = None
+        if (
+            native is None
+            or native.session_id != ctx.session.session_id
+            or not ctx.policy.enable_auto_compaction
+        ):
+            return
+        trigger = "harness_compaction"
+        log_data = {"session_id": ctx.session.session_id, "turn_id": ctx.turn_id}
+        try:
+            self._raise_if_cancelled(ctx)
+            result = await self.compaction_strategy.native_compaction_result(
+                ctx.session, native, model=ctx.current_model
+            )
+            if not result.compacted:
+                logger.warning(
+                    "agent: harness compaction not mirrored, no history before it",
+                    extra={"extra_data": log_data},
+                )
+                return
+            if not await self._acquire_compaction_lease(ctx, trigger=trigger):
+                return
+            run = CompactionRunContext(trigger=trigger, reason="harness_compacted")
+            run.turn_id = ctx.turn_id
+            if ctx.get_current_assistant_phase is not None:
+                run.assistant_phase = ctx.get_current_assistant_phase()
+            run.provider_id = ctx.current_provider_id
+            run.model_id = ctx.current_model
+            new_session = await join_owned_task(
+                asyncio.create_task(
+                    self._rotate_after_compaction(ctx, result, trigger=trigger, run=run)
+                )
+            )
+            if new_session is not None:
+                # An automatic continuation of this turn runs in the live session.
+                ctx.session = new_session
+        except StaleDirectTurnOwner:
+            raise
+        except StepInterrupted:
+            return
+        except Exception as exc:
+            logger.warning(
+                "agent: harness compaction not mirrored, the session keeps its history",
+                extra={"extra_data": {**log_data, "error_type": type(exc).__name__}},
+            )
+
     async def _auto_compact(
         self,
         ctx: StepContext,
@@ -34600,25 +35682,8 @@ class AgentLoop:
                     },
                 )
                 return None
-        lease_store = self._compaction_lease_store()
-        if lease_store is not None:
-            lease = await lease_store.acquire(
-                compaction_lease_key(ctx.session.session_id),
-                self._compaction_owner_id(),
-                ttl_seconds=COMPACTION_LEASE_TTL_SECONDS,
-            )
-            if lease is None:
-                logger.info(
-                    "agent: auto-compaction skipped — another controller is compacting",
-                    extra={
-                        "extra_data": {
-                            "session_id": ctx.session.session_id,
-                            "trigger": trigger,
-                        }
-                    },
-                )
-                return None
-            ctx.compaction_lease = lease
+        if not await self._acquire_compaction_lease(ctx, trigger=trigger):
+            return None
         compaction_lease = getattr(ctx, "compaction_lease", None)
         guard = CompactionPublicationGuard(
             token=(
@@ -35024,6 +36089,7 @@ class AgentLoop:
                     instruction=live_compaction_instruction(
                         trigger="idle_checkpoint", long_lived_chat=True
                     ),
+                    compact=True,
                 )
 
             # A renewal that would only compact to a no-op must not start: it
@@ -35350,10 +36416,15 @@ class AgentLoop:
         self,
         ctx: StepContext,
         content_ref: str,
+        *,
+        exact: bool = False,
     ) -> tuple[AttachmentRef | None, Deliverable | None]:
-        """Resolve one authorized persisted content reference for final presentation."""
+        """Resolve one authorized persisted content reference for final presentation.
 
-        if content_ref.startswith(("art_", "att_", "doc_", "img_", "dlv_")):
+        The ID of a document means its current revision, unless ``exact`` asks for that one.
+        """
+
+        if not exact and content_ref.startswith(("art_", "att_", "doc_", "img_", "dlv_")):
             from cognis.core.content_refs import current_revision_ref
 
             async with self.session_manager.session_factory() as db_session:
@@ -35371,7 +36442,7 @@ class AgentLoop:
                     agent_id=ctx.session.agent_id,
                     session_id=ctx.session.session_id,
                 )
-            if row is None or not allowed:
+            if row is None or not allowed or not await self._may_return(ctx, row):
                 raise ValueError("Content reference was not found or is unavailable.")
             return (
                 AttachmentRef(
@@ -35401,7 +36472,11 @@ class AgentLoop:
                     if deliverable_row is not None
                     else None
                 )
-            if deliverable_row is None or access is None:
+            if (
+                deliverable_row is None
+                or access is None
+                or not await self._may_return(ctx, deliverable_row)
+            ):
                 raise ValueError("Content reference was not found or is unavailable.")
             if self.artifact_store is not None:
                 try:
@@ -35442,6 +36517,60 @@ class AgentLoop:
             "`img_…`, or `dlv_…`). First publish a local file with artifact_publish, then attach the "
             "returned `art_…`."
         )
+
+    async def _queue_presentation_again(
+        self, ctx: StepContext, queue_attachment: Callable[[AttachmentRef], None]
+    ) -> None:
+        """Queue what this turn attached or wrote before another controller took it over.
+
+        The queue is only in memory until the turn ends. The results of the tools are durable and
+        told the agent that the content will be presented, so it does not attach it again.
+        """
+        if ctx.turn_id is None or ctx.task_id is not None:
+            return
+        done: set[str] = set()
+        queued: list[tuple[str, str, str]] = []
+        for event in self.session_cache.get_events_since_compaction(ctx.session.session_id):
+            data = event.data
+            if data.get("turn_id") != ctx.turn_id:
+                continue
+            if event.type == "tool_result" and not data.get("is_error"):
+                tool_name = str(data.get("name"))
+                # A result of an earlier release names no revision, and then nobody knows which
+                # one it was.
+                names = {
+                    ATTACH_ARTIFACT: ("content_ref", "revision_ref"),
+                    WRITE_DELIVERABLE: ("deliverable_id", "deliverable_id"),
+                }.get(tool_name)
+                if names is not None:
+                    with contextlib.suppress(ValueError, TypeError, KeyError):
+                        result = json.loads(data["result"])
+                        queued.append((tool_name, result[names[0]], result[names[1]]))
+            elif event.type == "assistant_message":
+                done |= {item.get("artifact_id") for item in data.get("attachments") or ()}
+            elif data.get("event") == "assistant_deliverable":
+                done.add(data.get("deliverable_id"))
+        for tool_name, content_ref, revision_ref in queued:
+            if revision_ref in done or content_ref in ctx.pending_presentation_refs:
+                continue
+            try:
+                attachment, deliverable = await self._resolve_attachable_content_ref(
+                    ctx, revision_ref, exact=True
+                )
+            except ValueError:
+                # It was removed meanwhile.
+                continue
+            if attachment is not None:
+                _queue_turn_presentation_ref(ctx, content_ref)
+                queue_attachment(attachment)
+            elif deliverable is None:
+                continue
+            elif tool_name == WRITE_DELIVERABLE:
+                _queue_assistant_deliverable_event(ctx, deliverable)
+            else:
+                _queue_turn_presentation_ref(ctx, content_ref)
+                ctx.pending_attached_deliverables.append(deliverable)
+                ctx.turn_result_deliverable = deliverable
 
     async def _write_step_deliverable(
         self,
@@ -35792,6 +36921,9 @@ class AgentLoop:
                     )
                 if resolved is None:
                     return None
+                if is_a2a_conversation(ctx.conversation):
+                    # What the agent knows it may say, and these never leave this instance.
+                    resolved = replace(resolved, sources=[], workflow_ids=[])
                 project_id = str(resolved.project.project_id)
                 entry = project_metadata_entry_from_resolution(
                     resolved,
@@ -35915,7 +37047,7 @@ class AgentLoop:
         path_kind: str,
     ) -> dict[str, Any] | None:
         executor = self._get_executor(ctx)
-        if executor is None:
+        if executor is None or not await self._executor_admitted(ctx):
             return None
         call_id = f"project_probe_{uuid.uuid4().hex[:12]}"
         tool_call = ToolCall(
@@ -35934,8 +37066,18 @@ class AgentLoop:
                 "tool_name": INTERNAL_PROJECT_CONTEXT_PROBE_TOOL,
             },
         )
+
+        async def admit_probe(executor_id: str, _executor_instance_id: str | None) -> None:
+            # The probe carries the person's message, and the connection can be busy.
+            if ctx.admit_executor is not None:
+                await ctx.admit_executor(ctx.active_executor_id or executor_id)
+
         try:
-            result = await executor.tool_execute(tool_call, timeout_seconds=10)
+            result = await executor.tool_execute(
+                tool_call,
+                timeout_seconds=10,
+                **({"before_send": admit_probe} if ctx.admit_executor is not None else {}),
+            )
         except Exception:
             logger.debug(
                 "agent: project context probe failed",
@@ -36295,6 +37437,7 @@ class AgentLoop:
                 if (ctx.conversation.context.platform_data or {}).get("kind") == "task_control"
                 else None
             ),
+            "project_only": is_a2a_project_conversation(ctx.conversation),
         }
         credential_owner = self._turn_credential_owner(ctx)
         if credential_owner is not None:
@@ -36624,6 +37767,9 @@ class AgentLoop:
             if updated_at:
                 lines.append(f"  updated_at: {updated_at}")
             lines.append(f"  age: {self._format_duration(status.get('age_seconds'))}")
+            waiting = self._safe_status_text(status.get("waiting"))
+            if waiting:
+                lines.append(f"  waiting: {waiting}")
             warnings = status.get("warnings")
             if isinstance(warnings, list) and warnings:
                 lines.append(
@@ -36729,6 +37875,9 @@ class AgentLoop:
                     controller_conversation_id=conversation_id,
                     limit=100,
                 )
+                parked_turns = await load_parked_turns(
+                    db_session, [row.target_conversation_id for row in managed_links]
+                )
         except Exception:
             logger.warning(
                 "agent: failed to collect background work statuses",
@@ -36748,7 +37897,9 @@ class AgentLoop:
         now = datetime.now(UTC)
         items: list[dict[str, Any]] = []
         for row in managed_links:
-            item = self._background_work_item_from_managed_link(row, now=now)
+            item = self._background_work_item_from_managed_link(
+                row, now=now, parked=parked_turns.get(row.target_conversation_id)
+            )
             if item is not None:
                 items.append(item)
         for child_row in child_sessions:
@@ -36778,9 +37929,12 @@ class AgentLoop:
         return not is_managed_agent_conversation_context(getattr(ctx.conversation, "context", None))
 
     def _background_work_item_from_managed_link(
-        self, row: Any, *, now: datetime
+        self, row: Any, *, now: datetime, parked: ParkedTurn | None = None
     ) -> dict[str, Any] | None:
         scheduler_checked, scheduler_active_turn_id = self._managed_scheduler_active_turn_id(row)
+        if parked is not None and scheduler_active_turn_id is None:
+            # No replica runs a parked turn, but it still is the link's active turn.
+            scheduler_active_turn_id = parked.turn_id
         projection = project_managed_conversation_state(
             row,
             scheduler_active_turn_id=scheduler_active_turn_id,
@@ -36815,7 +37969,11 @@ class AgentLoop:
             return None
 
         is_running = turn_state in MANAGED_BUSY_TURN_STATES or bool(active_turn_id)
-        needs_attention = turn_state in {"failed", "interrupted"} or bool(last_error)
+        needs_attention = (
+            turn_state in {"failed", "interrupted"}
+            or bool(last_error)
+            or (parked is not None and parked.is_long)
+        )
         is_open = conversation_state == "open"
         if not (warnings or needs_attention or is_running or is_open):
             return None
@@ -36846,7 +38004,10 @@ class AgentLoop:
             "updated_at": self._format_status_datetime(updated_at),
             "age_seconds": self._age_seconds(updated_at, now),
             "warnings": warnings,
-            "action": self._managed_conversation_recommended_action(
+            "waiting": parked.summary if parked is not None else None,
+            "action": parked.recommended_action
+            if parked is not None
+            else self._managed_conversation_recommended_action(
                 turn_state=turn_state,
                 is_running=is_running,
                 scheduler_checked=scheduler_checked,
@@ -37102,7 +38263,7 @@ class AgentLoop:
                     target_executor_id=executor_id,
                     target_executor_type=executor_type,
                 )
-            if connection is None:
+            if connection is None or not await self._executor_admitted(ctx, executor_id):
                 continue
             try:
                 payload = await connection.background_shell_status(include_completed=False)
@@ -37949,6 +39110,7 @@ class AgentLoop:
                 guardrails=getattr(self.providers, "guardrails", None),
                 assignable_tools=assignable_tools,
                 caller_agent_id=ctx.agent.agent_id,
+                caller_conversation_id=getattr(conversation, "conversation_id", None),
             ),
             session_factory=self._session_factory,
             artifact_store=getattr(self, "artifact_store", None),
@@ -38399,11 +39561,46 @@ class AgentLoop:
             return isinstance(value, dict)
         return False
 
-    def _document_chat_allows(
+    async def _may_return(
+        self, ctx: StepContext, content: ArtifactRecordRow | DeliverableRow
+    ) -> bool:
+        """Whether what the agent may read is also a result for whom it talks to.
+
+        Settling the task decides again; this tells the agent while it can still act.
+        """
+        if not is_a2a_conversation(ctx.conversation):
+            return True
+        async with self.session_manager.session_factory() as db_session:
+            task = await open_task(db_session, ctx.conversation.conversation_id)
+            return task is not None and made_for_task(
+                content, task, await task_turns(db_session, task)
+            )
+
+    @staticmethod
+    def _has_boundary(ctx: StepContext) -> bool:
+        """Whether the turn answers an outside person: a document's reader, or one on
+        another instance."""
+        return is_a2a_conversation(ctx.conversation) or (
+            document_chat_binding(getattr(ctx.conversation, "context", None)) is not None
+        )
+
+    def _boundary_allows(
         self, ctx: StepContext, tool_name: str, tool: ToolDefinition | None = None
     ) -> bool:
-        """Apply the document chat boundary to one exposed or dispatched tool."""
+        """Apply the boundary of an outside person to one exposed or dispatched tool."""
         context = getattr(ctx.conversation, "context", None)
+        if is_a2a_conversation(ctx.conversation):
+            if tool is None:
+                tool = ctx.classified_tool_definitions.get(
+                    _tool_id_for_call(tool_name, ctx.tool_registry)
+                )
+            profile = self._tool_profile(ctx)
+            return a2a_tool_allowed(
+                tool_name,
+                tool,
+                profile,
+                takes_questions=ctx.takes_questions,
+            )
         if document_chat_binding(context) is None:
             return True
         if tool is None and tool_name not in DOCUMENT_CHAT_TOOL_NAMES:
@@ -38666,6 +39863,18 @@ class AgentLoop:
             return ctx.tool_registry
         return getattr(self.providers, "_tool_registry", None)
 
+    def _tool_result_cap(self, ctx: StepContext, tool_name: str) -> int:
+        """Return the ingestion cap of one new result of *tool_name*, honouring its limit."""
+
+        registry = self._get_tool_registry(ctx)
+        registered = registry.get(tool_name) if registry is not None else None
+        tool_limit = (
+            registered.definition.max_result_size
+            if registered is not None
+            else DEFAULT_TOOL_RESULT_MAX_CHARS
+        )
+        return _tool_result_ingestion_cap(ctx, tool_limit)
+
     def _get_classified_tool_registry(self, ctx: StepContext, registry: Any | None) -> Any | None:
         """Return a runtime registry overlaid with step-resolved tool classifications."""
 
@@ -38774,6 +39983,16 @@ class AgentLoop:
             if channel_policy is not None:
                 # The channel's immutable creation allowlist bounds every turn.
                 resolved = with_boundary(resolved, channel_allowlist_boundary(channel_policy))
+            if is_a2a_conversation(ctx.conversation):
+                if ctx.agent_exposure is None:
+                    # Never without the owner's current decision.
+                    raise StepProfileUnavailableError(FEDERATION_STEP_PROFILE_ID, "federation")
+                resolved = federation_profile(
+                    registry,
+                    ctx.agent_exposure,
+                    resolved,
+                    in_project=is_a2a_project_conversation(ctx.conversation),
+                )
             ctx.tool_profile = resolved
         return ctx.tool_profile
 
@@ -38823,6 +40042,13 @@ class AgentLoop:
 
         if self._step_profile_registry is not None:
             await self._step_profile_registry.ensure_current()
+        if is_a2a_conversation(ctx.conversation):
+            async with self.session_manager.session_factory() as session:
+                ctx.agent_exposure = await read_exposure(
+                    session, ctx.session.agent_id, a2a_principal_id(ctx.conversation)
+                )
+                task = await open_task(session, ctx.conversation.conversation_id)
+            ctx.takes_questions = task is not None and task.takes_questions
         ctx.tool_profile = None
         return self._tool_profile(ctx)
 

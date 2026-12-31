@@ -26,7 +26,7 @@ from cognis.models.usage import (
     UsageRequestStats,
     UsageServerSpan,
 )
-from cognis.store.models import ProjectRow, User
+from cognis.store.models import ProjectRow, RetiredUsernameRow, User
 from cognis.store.queries import create_user
 from cognis.store.usage.models import UsageArchivedTotalRow, UsageDailyTotalRow, UsageRequestLogRow
 from tests.usage_storage_harness import usage_storage as usage_storage
@@ -114,8 +114,8 @@ async def seed(harness, *, retry_delay=None, legacy=False, sequence=1, media=Fal
     await harness.pump()
     actor = first.context.attribution.identity.usage_subject_id
     async with harness.engine.begin() as connection:
-        await connection.run_sync(lambda c: User.__table__.create(c, checkfirst=True))
-        await connection.run_sync(lambda c: ProjectRow.__table__.create(c, checkfirst=True))
+        for model in (User, RetiredUsernameRow, ProjectRow):
+            await connection.run_sync(model.__table__.create, checkfirst=True)
     async with harness.sessions.begin() as session:
         if await session.get(User, actor) is None:
             await create_user(session, actor, "Usage", "", role="admin")

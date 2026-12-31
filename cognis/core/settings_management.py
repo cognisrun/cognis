@@ -18,7 +18,7 @@ from cognis.api.web_reconfigure import (
 )
 from cognis.core.management_access import updated_at_matches
 from cognis.logging import get_logger
-from cognis.settings_schema import get_setting_spec, validate_setting_value
+from cognis.settings_schema import get_setting_spec, normalize_setting_value
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import Setting
 from cognis.store.queries import get_setting, upsert_setting
@@ -81,7 +81,7 @@ class SettingsManagement:
     ) -> Any:
         """Persist and hot-apply a validated value, restoring failed local application."""
         spec = get_setting_spec(key, require_exposed=True)
-        validate_setting_value(key, value)
+        value = normalize_setting_value(key, value)
         async with self.update_lock if acquire_lock else nullcontext():
             async with self.session_factory() as session:
                 await lock_local_model_dispatch_guard(session)

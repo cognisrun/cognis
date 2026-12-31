@@ -74,6 +74,9 @@ let localRevocation = false;
 let coordinationUnavailable = false;
 let recoveryGeneration = 0;
 let coordinationRecovery: Promise<void> | null = null;
+const COORDINATION_RETRY_MIN_MS = 1_000;
+const COORDINATION_RETRY_MAX_MS = 30_000;
+let coordinationRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let automaticAuthenticationBlocked = false;
 function coordination() {
   const owner = documentCoordination();
@@ -110,8 +113,14 @@ function markCoordinationUnavailable(recover = true): void {
   if (recover) recoverCoordination();
 }
 
-function recoverCoordination(): void {
+/**
+ * Verify the account again after storage was lost. Every account request waits for this, and storage can return
+ * without any browser event, so a failed attempt is repeated until one settles the account.
+ */
+function recoverCoordination(retryMs = COORDINATION_RETRY_MIN_MS): void {
   if (!browser || automaticAuthenticationBlocked || !coordinationUnavailable || coordinationRecovery) return;
+  if (coordinationRetryTimer !== null) clearTimeout(coordinationRetryTimer);
+  coordinationRetryTimer = null;
   const generation = recoveryGeneration;
   coordinationRecovery = (async () => {
     // Let aborted requests release their bootstrap and session-lock ownership.
@@ -128,7 +137,13 @@ function recoverCoordination(): void {
     }
   })().catch((error: unknown) => {
     if (!(error instanceof StaleDocumentError)) reportError('Local account coordination recovery failed', error);
-  }).finally(() => { coordinationRecovery = null; });
+  }).finally(() => {
+    coordinationRecovery = null;
+    // With the server unreachable, the offline revalidation interval asks again instead.
+    if (!coordinationUnavailable || offlineRevalidateTimer !== null || !coordination().supported) return;
+    coordinationRetryTimer = setTimeout(
+      () => recoverCoordination(Math.min(retryMs * 2, COORDINATION_RETRY_MAX_MS)), retryMs);
+  });
 }
 
 interface LastVerifiedUser {
@@ -458,6 +473,53 @@ async function refreshBrowserSession(lease: DocumentLease, quiet = false): Promi
   return true;
 }
 
+/** Sign in through an endpoint that answers with a session, or with a question for the second factor. */
+async function signIn(path: string, body: object): Promise<MfaChallengeResponse | null> {
+  const owner = coordination();
+  automaticAuthenticationBlocked = true;
+  recoveryGeneration++;
+  localRevocation = true;
+  try { await owner.beginLogin(); }
+  finally { localRevocation = false; }
+  automaticAuthenticationBlocked = false;
+  const lease = owner.capture(false);
+  mfaIntent = null;
+  store.update((state) => ({ ...state, status: 'loading', error: null }));
+
+  try {
+    return await owner.run('session', lease, async () => {
+    const response = await fetchWithTimeout(apiUrl(path), {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body),
+      signal: lease.signal
+    }, { timeoutMs: AUTH_REQUEST_TIMEOUT_MS });
+
+    if (!response.ok) {
+      throw new Error(await readApiMessage(response, 'Unable to log in.'));
+    }
+
+    const payload = (await response.json()) as AuthLoginResponse;
+    await lease.validate();
+    if (payload.status !== 'authenticated') {
+      mfaIntent = { token: payload.challenge_token, lease };
+      await setAnonymous(null, 'expired', false);
+      return payload;
+    }
+    await setAuthenticated(payload.user, Date.parse(payload.expires_at), lease);
+    return null;
+    });
+  } catch (error) {
+    if (error instanceof StaleDocumentError || lease.signal.aborted) throw error;
+    const message = toErrorMessage(error, 'Unable to log in.');
+    await setAnonymous(message, 'expired', true, lease);
+    throw new Error(message);
+  }
+}
+
 export const auth = {
   subscribe: store.subscribe,
 
@@ -544,50 +606,21 @@ export const auth = {
     }
   },
 
-  async login(email: string, password: string): Promise<MfaChallengeResponse | null> {
-    const owner = coordination();
-    automaticAuthenticationBlocked = true;
-    recoveryGeneration++;
-    localRevocation = true;
-    try { await owner.beginLogin(); }
-    finally { localRevocation = false; }
-    automaticAuthenticationBlocked = false;
-    const lease = owner.capture(false);
-    mfaIntent = null;
-    store.update((state) => ({ ...state, status: 'loading', error: null }));
+  login(email: string, password: string): Promise<MfaChallengeResponse | null> {
+    return signIn('/api/auth/login', { email, password });
+  },
 
-    try {
-      return await owner.run('session', lease, async () => {
-      const response = await fetchWithTimeout(apiUrl('/api/auth/login'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ email, password }),
-        signal: lease.signal
-      }, { timeoutMs: AUTH_REQUEST_TIMEOUT_MS });
+  /** Sign in after the browser came back from the home instance (`$lib/home-login`). */
+  finishHomeLogin(): Promise<MfaChallengeResponse | null> {
+    return signIn('/api/auth/home-login/finish', {});
+  },
 
-      if (!response.ok) {
-        throw new Error(await readApiMessage(response, 'Unable to log in.'));
-      }
-
-      const payload = (await response.json()) as AuthLoginResponse;
-      await lease.validate();
-      if (payload.status !== 'authenticated') {
-        mfaIntent = { token: payload.challenge_token, lease };
-        await setAnonymous(null, 'expired', false);
-        return payload;
-      }
-      await setAuthenticated(payload.user, Date.parse(payload.expires_at), lease);
-      return null;
-      });
-    } catch (error) {
-      if (error instanceof StaleDocumentError || lease.signal.aborted) throw error;
-      const message = toErrorMessage(error, 'Unable to log in.');
-      await setAnonymous(message, 'expired', true, lease);
-      throw new Error(message);
-    }
+  /**
+   * Sign in after an identity provider (`$lib/auth/sso`): the browser's cookie carries the attempt, or the
+   * Mac app hands over its result with the secret that started it.
+   */
+  finishSso(native?: { result: string; secret: string }): Promise<MfaChallengeResponse | null> {
+    return signIn('/api/auth/sso/finish', native ?? {});
   },
 
   async startMfaSetup(challengeToken: string): Promise<MfaSetupResponse> {

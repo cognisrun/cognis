@@ -121,6 +121,17 @@ class RequestRateLimiter:
         if write_requests_per_minute is not None:
             self.write_requests_per_minute = write_requests_per_minute
 
+    async def is_exhausted(self, *, user_key: str, method: str) -> bool:
+        """Whether ``allow`` would refuse this key for its own requests. Counts nothing."""
+        is_read = method.upper() in {"GET", "HEAD", "OPTIONS"}
+        limit = self.read_requests_per_minute if is_read else self.write_requests_per_minute
+        async with self._lock:
+            bucket = self._state.get(f"{user_key}:{'read' if is_read else 'write'}")
+            if bucket is None:
+                return False
+            oldest = self._clock() - self.window
+            return sum(at > oldest for at in bucket.requests) >= limit
+
     async def allow(self, *, user_key: str, path: str, method: str) -> bool:
         del path
         async with self._lock:

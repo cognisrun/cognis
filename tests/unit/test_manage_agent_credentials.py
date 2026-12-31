@@ -456,7 +456,7 @@ async def _bobs_credential_owner(deps: Any, *, grant: str, executor_scope: str) 
         execution=row.execution,
     )
     async with deps.session_factory() as session:
-        _, executor_owner, _ = await _resolve_executor_scope(
+        _, executor_owner, *_ = await _resolve_executor_scope(
             session, agent, BOB, conversation_id="conv_bob", task_id=None
         )
     return grants.turn_credential_owner_email(

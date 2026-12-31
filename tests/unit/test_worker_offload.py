@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from docx import Document
 from fastapi import FastAPI
 
 import cognis.api.routes.internal_offload as internal_offload
@@ -25,6 +27,10 @@ from cognis.core.events import EventBus
 from cognis.core.lineage_events import LineageEvents
 from cognis.core.rich_data import RichDataService
 from cognis.core.worker_offload import OFFLOAD_PATH, TARGET_HEADER, WorkerOffload, encode_frames
+from cognis.knowledgebase.extraction import (
+    KnowledgebaseExtractionUnavailable,
+    extract_artifact_bytes_bounded,
+)
 from cognis.providers.auth.jwt import JWTAuthProvider
 from cognis.rendering.deliverables import DeliverableRenderError, render_pdf_bytes
 from cognis.rendering.render_worker import set_render_offload
@@ -227,6 +233,39 @@ async def test_unreachable_worker_is_passed_over_for_a_ready_one(cluster) -> Non
         assert response == {f"t{factor}"}
     # Each job was tried on the dead worker at most once, then the worker was skipped.
     assert cluster.peers.dead_attempts == 1
+
+
+async def test_api_process_extracts_document_text_on_a_worker_or_asks_to_retry(cluster) -> None:
+    offload = cluster.api._offload  # noqa: SLF001
+
+    class _FromApi:
+        async def render_job(self, *args: Any, **kwargs: Any) -> Any:
+            # The in-process worker shares the module: it must run its job locally.
+            set_render_offload(None)
+            try:
+                return await offload.render_job(*args, **kwargs)
+            finally:
+                set_render_offload(self)
+
+    source = Document()
+    source.add_paragraph("quarterly figures")
+    content = io.BytesIO()
+    source.save(content)
+
+    async def extract() -> list[str]:
+        document = await extract_artifact_bytes_bounded(
+            content.getvalue(), filename="notes.docx", mime_type="application/octet-stream"
+        )
+        return [span.text for span in document.spans]
+
+    set_render_offload(_FromApi())
+    try:
+        with pytest.raises(KnowledgebaseExtractionUnavailable):
+            await extract()
+        await cluster.worker.mark_ready()
+        assert await extract() == ["quarterly figures"]
+    finally:
+        set_render_offload(None)
 
 
 async def test_worker_backpressure_reaches_the_api_caller(cluster) -> None:

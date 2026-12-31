@@ -24,6 +24,7 @@ from cognis.providers.llm.anthropic_subscription import (
     AnthropicSubscriptionAuth,
     oauth_request_headers,
 )
+from cognis.providers.llm.harness_contracts import HarnessRateLimitEvent
 
 ANTHROPIC_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 ANTHROPIC_USAGE_DASHBOARD_URL = "https://claude.ai/settings/usage"
@@ -187,6 +188,72 @@ def rate_limit_usage_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[s
         "additional_rate_limits": additional,
         "rate_limit_headers": headers or None,
         "unavailable_reason": None if headers else "no_requests_observed",
+    }
+
+
+def rate_limit_snapshot_from_harness(
+    previous: Mapping[str, Any] | None, event: HarnessRateLimitEvent
+) -> dict[str, Any]:
+    """Add the window one Claude Code event reports to the latest ones of the account."""
+
+    windows = dict((previous or {}).get("windows") or {})
+    rejected = event.status == "rejected"
+    if event.window is not None and (rejected or event.utilization is not None):
+        used = 100.0 if rejected else (event.utilization or 0.0) * 100
+        windows[event.window] = {
+            "used_percent": max(0.0, min(100.0, used)),
+            "window_duration_mins": _FIVE_HOURS_MINS
+            if event.window == "five_hour"
+            else _SEVEN_DAYS_MINS
+            if event.window.startswith("seven_day")
+            else None,
+            "resets_at": datetime.fromtimestamp(event.resets_at, UTC).isoformat()
+            if event.resets_at is not None
+            else None,
+        }
+    return {
+        "observed_at": datetime.now(UTC).isoformat(),
+        "windows": windows,
+        "limit_reached": event.window or "rate_limit" if rejected else None,
+    }
+
+
+def harness_rate_limit_usage(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Render what Claude Code last reported as provider usage windows."""
+
+    snapshot = snapshot or {}
+    windows = {
+        name: {**window, "reset_after_seconds": _seconds_until(window["resets_at"])}
+        for name, window in (snapshot.get("windows") or {}).items()
+    }
+    reached = snapshot.get("limit_reached")
+    observed_at = snapshot.get("observed_at")
+    return {
+        "ok": bool(windows),
+        "source": RATE_LIMIT_HEADERS_SOURCE,
+        "usage_url": ANTHROPIC_USAGE_DASHBOARD_URL,
+        "fetched_at": observed_at,
+        "observed_at": observed_at,
+        "plan_type": None,
+        "primary": windows.pop("five_hour", None),
+        "secondary": windows.pop("seven_day", None),
+        "credits": None,
+        "rate_limit_reached_type": reached,
+        "allowed": reached is None,
+        "limit_reached": reached is not None,
+        "additional_rate_limits": [
+            {
+                "limit_id": name,
+                "limit_name": name.replace("_", " ").capitalize(),
+                "primary": window,
+                "secondary": None,
+                "allowed": window["used_percent"] < 100,
+                "limit_reached": window["used_percent"] >= 100,
+            }
+            for name, window in windows.items()
+        ],
+        "rate_limit_headers": None,
+        "unavailable_reason": None if observed_at else "no_requests_observed",
     }
 
 

@@ -394,6 +394,14 @@ describe('partitionConversationLanes', () => {
     expect(lanes.recent.map((row) => row.conversation_id)).toEqual(['topic']);
   });
 
+  it('lists the chat of a member on another instance, also while it works', () => {
+    const context = { type: 'a2a', ref: 'context-1', platform_data: {}, memory_labels: {} };
+    const idle = conversation({ conversation_id: 'conv_a2a_1', context });
+    expect(partitionConversationLanes([idle]).recent).toEqual([idle]);
+    const working = { ...idle, has_active_turn: true };
+    expect(partitionConversationLanes([working]).active).toEqual([working]);
+  });
+
   it('keeps active and recent disjoint even when active exceeds its display limit', () => {
     const conversations = [
       conversation({ conversation_id: 'a1', has_active_turn: true, last_message_at: '2026-01-05T00:00:00Z' }),

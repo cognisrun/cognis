@@ -54,8 +54,8 @@ composition) because:
 - [docs/specs/07-security-identity.md](../07-security-identity.md)
   (JWT claims, no-admin-bypass rule)
 - [docs/specs/01-architecture.md](../01-architecture.md) (DB schema)
-- Stages 20–28 complete (harness, provider, LLM-exposure audit,
-  browser takeover, and agent runtimes baseline).
+- Stages 20–27 complete (harness, provider, LLM-exposure audit,
+  and browser takeover).
 - Companion Mnemory work is ready behind a feature flag (see
   "Coordination with Mnemory" below). If Mnemory is not updated yet,
   this stage ships in two slices; see "Phased rollout".

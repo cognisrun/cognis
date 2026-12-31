@@ -17,6 +17,9 @@ export interface Person {
   row: Row;
 }
 export type Language = 'cs' | 'en';
+/** How well a fact is supported: the optional `evidence` column of a row. */
+export type Evidence = 'documented' | 'probable' | 'family' | 'other_tree' | 'unknown';
+const EVIDENCE: readonly Evidence[] = ['documented', 'probable', 'family', 'other_tree', 'unknown'];
 /** How a child belongs to a parent; rows without a relation are birth. */
 export type ParentRelation = 'birth' | 'adopted' | 'step' | 'foster' | 'unknown';
 /** Preference for a child's own line of ancestors, strongest first. */
@@ -38,6 +41,11 @@ export const COPY = {
     confidence: 'Spolehlivost', photoOf: (name: string) => `Fotka: ${name}`, showAll: (count: number) => `Zobrazit všechny (${count})`,
     relations: { birth: '', adopted: 'adoptivní', step: 'nevlastní', foster: 'pěstoun', unknown: 'neurčeno' },
     documents: 'Dokumenty', openDocument: 'Otevřít', download: 'Stáhnout', unavailable: 'Soubor není k dispozici',
+    view: 'Zobrazení', views: { tree: 'Strom', fan: 'Předci', descendants: 'Potomci' },
+    fanLabel: 'Vějíř předků', descendantFanLabel: 'Vějíř potomků',
+    unknownParent: { father: 'otec neuveden', mother: 'matka neuvedena' },
+    noAncestors: 'Rodiče nejsou zapsáni', noDescendants: 'Děti nejsou zapsány',
+    evidence: { documented: 'doloženo', probable: 'pravděpodobné', family: 'rodinné podání', other_tree: 'cizí strom', unknown: 'neznámé' },
   },
   en: {
     unknown: '(no name)', search: 'Search people', searchTree: 'Find in tree', noMatch: 'No one matches',
@@ -54,6 +62,11 @@ export const COPY = {
     confidence: 'Confidence', photoOf: (name: string) => `Photo: ${name}`, showAll: (count: number) => `Show all (${count})`,
     relations: { birth: '', adopted: 'adopted', step: 'step', foster: 'foster', unknown: 'unspecified' },
     documents: 'Documents', openDocument: 'Open', download: 'Download', unavailable: 'File not available',
+    view: 'View', views: { tree: 'Tree', fan: 'Ancestors', descendants: 'Descendants' },
+    fanLabel: 'Ancestor fan chart', descendantFanLabel: 'Descendant fan chart',
+    unknownParent: { father: 'father unknown', mother: 'mother unknown' },
+    noAncestors: 'No parents recorded', noDescendants: 'No children recorded',
+    evidence: { documented: 'documented', probable: 'probable', family: 'family account', other_tree: 'other tree', unknown: 'unknown' },
   },
 } as const;
 export type Copy = (typeof COPY)[Language];
@@ -64,6 +77,10 @@ export function genealogyCopy(language: Language | undefined): Copy {
 
 const text = (value: unknown): string =>
   typeof value === 'string' ? value : typeof value === 'number' ? String(value) : '';
+
+export function evidenceOf(value: unknown): Evidence | null {
+  return EVIDENCE.includes(value as Evidence) ? value as Evidence : null;
+}
 
 /** A person row in the shape every genealogy block reads; null without an id. */
 export function toPerson(row: Row, copy: Copy): Person | null {

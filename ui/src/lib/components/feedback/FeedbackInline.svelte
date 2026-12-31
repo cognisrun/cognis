@@ -16,6 +16,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Sparkles from 'lucide-svelte/icons/sparkles';
   import { getSideThreads } from '$lib/side-threads/context';
+  import { documentExplainer } from '$lib/feedback/document-explainer';
 
   // docked: a host sidebar shows the comment list, so this overlay keeps only selection, composer and previews.
   let { controller, port: supplied, comments, docked = false }: ({ controller: FeedbackController; port?: never } | { controller?: never; port: FeedbackPresentationPort }) & { comments?: Snippet; docked?: boolean } = $props();
@@ -49,10 +50,15 @@
   let left = $state(8), top = $state(80), width = $state(344), maxHeight = $state(700), narrow = $state(false);
   // A finger needs a 44px target on a phone.
   const selectionIcon = $derived($isMobile ? 44 : 28);
-  // Explain sits beside Add comment for text selections of a chat transcript message.
+  // Explain sits beside Add comment for text selections of a chat transcript message or of a document
+  // the reader's own chat produced.
   const sideThreads = getSideThreads();
-  const explainable = $derived(!!sideThreads?.enabled && $snapshot.source?.source.kind === 'transcript'
-    && $session.target?.candidate.locator.kind === 'text');
+  const explainDocument = documentExplainer();
+  const explainable = $derived.by(() => {
+    const source = $snapshot.source, locator = $session.target?.candidate.locator;
+    if (source?.source.kind === 'transcript') return !!sideThreads?.enabled && locator?.kind === 'text';
+    return !!explainDocument && source?.explainable === true && !!locator && 'range' in locator && !!locator.range;
+  });
   let slotted = $state(false);
   let textarea = $state<HTMLTextAreaElement>(), card = $state<HTMLElement>(), constraints = $state<HTMLElement>();
   let active = $state(false), accepting = $state(false), targetError = $state('');
@@ -199,14 +205,25 @@
   }
   async function explain() {
     const target = $session.target, source = $snapshot.source?.source;
-    if (!target || !source || !sideThreads || accepting || target.surface_id !== surfaceIdentity(port.binding())) return;
+    if (!target || !source || accepting || target.surface_id !== surfaceIdentity(port.binding())) return;
+    // These controls live outside a full-screen reader; the selection is inside it.
+    const layer = window.getSelection()?.anchorNode?.parentElement?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
     accepting = true; targetError = '';
     try {
       await target.validate?.();
-      const { explainRequest } = await import('$lib/side-threads/anchor');
-      const request = explainRequest(target.candidate, source);
-      if (!request) throw new Error('Select message text to explain.');
-      await sideThreads.createExplain(request);
+      if (source.kind === 'document') {
+        const shown = port;
+        await explainDocument?.(target.candidate, source, {
+          rects: () => shown.geometry(target.candidate)?.rects ?? [],
+          focus: () => null,
+          layer: () => layer?.isConnected ? layer : null,
+        });
+      } else {
+        const { explainRequest } = await import('$lib/side-threads/anchor');
+        const request = explainRequest(target.candidate, source);
+        if (!request) throw new Error('Select message text to explain.');
+        await sideThreads?.createExplain(request);
+      }
       port.session.close();
       port.binding()?.onInteractionChange(false);
       window.getSelection()?.removeAllRanges();

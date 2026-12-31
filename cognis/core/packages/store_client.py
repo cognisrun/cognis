@@ -61,8 +61,9 @@ INDEX_LIMIT = 5 * 1024**2
 SIGNATURE_LIMIT = 16 * 1024
 INDEX_TTL_SECONDS = 3600.0
 REQUEST_TIMEOUT_SECONDS = 10.0
-# Package publishers the store may never use: bundled packages and instance publishers.
-RESERVED_PUBLISHERS = re.compile(r"cognis|local(\..*)?")
+# Package publishers the store may never use: bundled packages, instance publishers and
+# packages of other instances (``federated_release``).
+RESERVED_PUBLISHERS = re.compile(r"cognis|(?:local|fed)(\..*)?")
 
 _SEMVER = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 _PACKAGE_ID = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"
@@ -172,6 +173,7 @@ class IndexStoreBlock(_IndexModel):
     screenshots: list[IndexScreenshot] = Field(default_factory=list, max_length=8)
     homepage: str | None = None
     support: str | None = None
+    source: str | None = None
 
     def media_kinds(self, name: str) -> tuple[MediaKind, ...]:
         """Every role a media name has in this listing; one file may have several."""
@@ -354,6 +356,16 @@ def check_media_name(name: str) -> None:
     """Refuse a media name that could not be listed in the index."""
     if not _media_name_ok(name):
         raise PackageError(404, "media_not_found", "Store media not found.")
+
+
+def requires_newer_cognis(needed: str | None) -> PackageError:
+    """The refusal of a version that this Cognis is too old for."""
+    return PackageError(
+        409,
+        "requires_newer_cognis",
+        f"This version needs Cognis {needed} or later.",
+        details={"requires_cognis": needed},
+    )
 
 
 # -- transport ---------------------------------------------------------------------------
@@ -715,12 +727,7 @@ class OfficialStoreClient:
         if package is None or entry is None or not package.store_package or entry.archive is None:
             raise PackageError(409, "not_offered", "Cognis Store doesn't offer this version.")
         if entry.install_blocked is not None:
-            raise PackageError(
-                409,
-                "requires_newer_cognis",
-                f"This version needs Cognis {entry.requires_cognis} or later.",
-                details={"requires_cognis": entry.requires_cognis},
-            )
+            raise requires_newer_cognis(entry.requires_cognis)
         return StoreOffer(package, entry, entry.archive)
 
     async def download(self, offer: StoreOffer) -> bytes:

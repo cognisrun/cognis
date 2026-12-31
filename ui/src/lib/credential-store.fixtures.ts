@@ -18,6 +18,8 @@ export function connection(overrides: Partial<CredentialStoreConnection> = {}): 
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     replica_state: 'idle',
+    read_only: true,
+    new_items_collection_id: null,
     operators: [],
     ...overrides
   };

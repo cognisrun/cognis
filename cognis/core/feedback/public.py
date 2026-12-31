@@ -88,7 +88,7 @@ class PublicFeedback:
         grant_payload = await self.payloads.put(actor.identity, request.model_dump(mode="json"))
         async with self.factory() as db:
             subject, _ = await self.sources.authorize(db, actor, subject_id)
-            if actor.share_id or actor.user_email != subject.owner_email:
+            if actor.is_external or actor.user_email != subject.owner_email:
                 raise FeedbackError(
                     403, "feedback_forbidden", "Only the source owner can grant feedback"
                 )
@@ -195,7 +195,7 @@ class PublicFeedback:
             if row is None:
                 raise FeedbackError(404, "not_found", "Share is unavailable")
             subject, _ = await self.sources.authorize(db, actor, row.subject_id)
-            if actor.share_id or actor.user_email != subject.owner_email:
+            if actor.is_external or actor.user_email != subject.owner_email:
                 raise FeedbackError(403, "feedback_forbidden", "Only the owner can copy this link")
             token = self._recover_share_token(row)
             if token is None:
@@ -212,7 +212,7 @@ class PublicFeedback:
             raise FeedbackError(422, "invalid_share", "Download links do not enable interaction")
         async with self.factory() as db:
             subject, _ = await self.sources.authorize(db, actor, subject_id)
-            if actor.share_id or actor.user_email != subject.owner_email:
+            if actor.is_external or actor.user_email != subject.owner_email:
                 raise FeedbackError(
                     403, "feedback_forbidden", "Only the owner can share this source"
                 )
@@ -264,7 +264,7 @@ class PublicFeedback:
     ) -> dto.ShareResponse:
         async with self.factory() as db:
             row = await db.get(rows.FeedbackShareRow, share_id)
-            if row is None or row.owner_email != actor.user_email or actor.share_id:
+            if row is None or row.owner_email != actor.user_email or actor.is_external:
                 raise FeedbackError(404, "not_found", "Share is unavailable")
             await self.sources.authorize(db, actor, row.subject_id)
             values = request.model_dump(exclude={"expected_version"}, exclude_none=True)
@@ -497,7 +497,7 @@ class PublicFeedback:
     async def grants(self, actor: Actor, subject_id: str) -> dto.GrantListResponse:
         async with self.factory() as db:
             subject, _ = await self.sources.authorize(db, actor, subject_id)
-            if actor.user_email != subject.owner_email or actor.share_id:
+            if actor.user_email != subject.owner_email or actor.is_external:
                 raise FeedbackError(403, "feedback_forbidden", "Only the owner can list grants")
             grants = (
                 await db.scalars(
@@ -523,7 +523,7 @@ class PublicFeedback:
     async def shares(self, actor: Actor, subject_id: str) -> dto.ShareListResponse:
         async with self.factory() as db:
             subject, _ = await self.sources.authorize(db, actor, subject_id)
-            if actor.user_email != subject.owner_email or actor.share_id:
+            if actor.user_email != subject.owner_email or actor.is_external:
                 raise FeedbackError(403, "feedback_forbidden", "Only the owner can list shares")
             # Links follow the newest revision, so list them for the whole document.
             lineage_subjects = select(rows.FeedbackSubjectRow.subject_id).where(
@@ -552,7 +552,7 @@ class PublicFeedback:
     ) -> dto.PublicOutcome:
         async with self.factory() as db:
             share = await db.get(rows.FeedbackShareRow, share_id)
-            if share is None or share.owner_email != actor.user_email or actor.share_id:
+            if share is None or share.owner_email != actor.user_email or actor.is_external:
                 raise FeedbackError(404, "not_found", "Comment share is unavailable")
             await self.sources.authorize(db, actor, share.subject_id, "moderate")
             version = await db.get(rows.FeedbackEntryVersionRow, request.entry_version_id)
@@ -666,7 +666,7 @@ class Captures:
                 )
             )
         evidence = await self.sources.load(
-            subject.owner_email if actor.share_id else actor.identity, evidence_source
+            subject.owner_email if actor.is_external else actor.identity, evidence_source
         )
         if evidence.format != "html":
             raise FeedbackError(422, "invalid_capture", "Observed capture is for HTML annotations")

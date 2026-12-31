@@ -374,6 +374,16 @@ class ResolvedFeedbackSource(FeedbackModel):
     canonical_text: CanonicalText | None = None
 
 
+class OwnResolvedFeedbackSource(ResolvedFeedbackSource):
+    """What a signed-in person gets on this instance.
+
+    Kept apart from the shared model: manifests and other instances reject unknown fields.
+    """
+
+    # The caller can have a selection explained beside their own producing conversation.
+    explainable: bool = False
+
+
 class SelectedVersion(FeedbackModel):
     entry_version_id: Id
     expected_entry_version: Positive
@@ -505,8 +515,12 @@ class EntryDelivery(FeedbackReference):
 
 
 class Attribution(FeedbackModel):
-    kind: Literal["verified_user", "guest_unverified", "agent"]
+    # ``federated_user``: a person on another instance, which vouches for their name.
+    kind: Literal["verified_user", "guest_unverified", "federated_user", "agent"]
     label: str
+    # ``@name@instance`` of a ``federated_user``, next to their name. Display-only and
+    # omitted when absent, like avatar_url.
+    handle: str | None = Field(default=None, exclude_if=lambda value: value is None)
     is_self: bool = False
     # Time-limited signed image URL. Omitted when absent so submission manifests,
     # which never carry it, keep their persisted bytes and hashes.

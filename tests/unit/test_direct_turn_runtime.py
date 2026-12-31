@@ -2401,8 +2401,9 @@ async def test_post_admission_wake_failure_is_retried_without_rejecting_acceptan
 
     try:
         await runtime.start()
-        await _admit(store, "message-1", "accepted")
+        # Before the turn is there: a worker that starts at once can claim it before the wake.
         monkeypatch.setattr(leases, "acquire", flaky_acquire)
+        await _admit(store, "message-1", "accepted")
         await runtime.wake()
         # The second wake must follow the failed iteration, not an assumed
         # scheduling delay. Pre-start wakes legitimately coalesce.

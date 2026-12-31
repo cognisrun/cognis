@@ -23,8 +23,6 @@ It depends on:
 - `06-tool-system.md`
 - `10-api-spec.md`
 - `14-workflow-engine.md`
-- `17-agent-runtimes.md`
-- `18-runtime-contract.md`
 
 ## Scope
 

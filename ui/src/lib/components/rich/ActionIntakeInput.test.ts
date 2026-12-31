@@ -3,6 +3,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import ActionIntakeInput from './ActionIntakeInput.svelte';
 import type { IntakeDraft } from './actions';
 
+/** The instance that the document around the field comes from, empty for a local one. */
+let origin = '';
+vi.mock('./viewer-context', async importOriginal => ({
+  ...await importOriginal<typeof import('./viewer-context')>(), getRichViewerContext: () => ({ foreignInstance: () => origin }),
+}));
+
 class Recorder {
   static isTypeSupported() { return true; }
   state = 'inactive';
@@ -52,6 +58,17 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it('offers recordings of this instance only to a document of this instance', async () => {
+  mount();
+  expect(await screen.findByRole('button', { name: 'Add a recording from Library' })).toBeTruthy();
+  cleanup();
+  origin = 'a.example.org';
+  mount();
+  expect(await screen.findByRole('textbox', { name: 'Request' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Add a recording from Library' })).toBeNull();
+  origin = '';
+});
 
 it('turns a pasted link into a chip and keeps the text around it', async () => {
   mount();

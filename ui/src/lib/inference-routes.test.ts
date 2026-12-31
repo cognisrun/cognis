@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { routeTargetAccess } from './inference-routes';
+import { routeTargetAccess, unknownRoutingModels } from './inference-routes';
+
+describe('unknownRoutingModels', () => {
+  it('accepts named routes and provider models, and reports the rest', () => {
+    expect(
+      unknownRoutingModels(
+        ['cognis/vision-fast', 'acme/model-a', 'acme/gone', ''],
+        ['acme/model-a'],
+        [{ reference: 'cognis/vision-fast' }]
+      )
+    ).toEqual(['acme/gone']);
+  });
+});
 
 describe('routeTargetAccess', () => {
   const providers = [

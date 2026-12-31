@@ -27,6 +27,7 @@ describe('recent documents and apps', () => {
   it('remembers documents and apps by one canonical link each and ignores other pages', () => {
     expect(recentHref(`/library/deliverable/${doc(1)}`)).toBe(`/d/${doc(1)}`);
     expect(recentHref('/apps/pcfg_journal')).toBe('/apps/pcfg_journal');
+    expect(recentHref('/library/shared/fit_1')).toBe('/library/shared/fit_1');
     expect(recentHref('/chat/conv_1')).toBeNull();
     expect(recentHref('https://elsewhere.example.org/apps/pcfg_journal')).toBeNull();
   });

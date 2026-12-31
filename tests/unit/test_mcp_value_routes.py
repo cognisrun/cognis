@@ -136,7 +136,9 @@ def test_vault_items_are_listed_by_name_for_their_owner_only(api: Api) -> None:
     elsewhere = api("GET", "/credential-stores/home/items", params={"collection_id": "none"})
 
     assert len(everything["items"]) == 2
-    assert everything["collections"] == [{"collection_id": COLLECTION_ID, "name": COLLECTION_NAME}]
+    assert everything["collections"] == [
+        {"collection_id": COLLECTION_ID, "name": COLLECTION_NAME, "writable": True}
+    ]
     assert found["items"] == [
         {
             "item_id": item_id,

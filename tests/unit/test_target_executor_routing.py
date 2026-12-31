@@ -136,6 +136,7 @@ def _ctx(pool: ExecutorPool, *, active_executor_id: str | None = None) -> Any:
     ctx = MagicMock()
     ctx.executor_pool = pool
     ctx.refresh_executor_pool = None
+    ctx.admit_executor = None
     ctx.executor_connection = MagicMock(name="active_connection")
     ctx.active_executor_id = active_executor_id or (
         pool.primary[0].executor_id if pool.primary else None
@@ -226,6 +227,47 @@ async def test_changed_eligibility_blocks_dispatch_despite_live_connection(
     assert result.is_error
     assert f"state: {state.value}" in result.output
     loop_with_pool.tool_router.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("attempt", "certain"), [(0, True), (1, False)])
+async def test_a_refused_replay_does_not_say_that_the_call_never_ran(
+    loop_with_pool, attempt: int, certain: bool
+) -> None:
+    from cognis.core.runtime import ExecutorNotAssignedError
+    from cognis.core.task_execution import TaskExecutionFence
+    from cognis.models.tool import ToolResult
+
+    ctx = _ctx(ExecutorPool(primary=[_target("exec-active")]))
+    # The rules change while the binding is written.
+    ctx.admit_executor = AsyncMock(side_effect=[None, ExecutorNotAssignedError()])
+    ctx.execution_fence = MagicMock(spec=TaskExecutionFence)
+    ctx.executor_receipt_bindings = {}
+
+    async def transport(*_arguments: Any, before_executor_send: Any, **_options: Any) -> Any:
+        try:
+            await before_executor_send("exec-active", "instance-1")
+        except ExecutorNotAssignedError as exc:
+            return ToolResult(output=f"Tool execution failed: {exc}", is_error=True)
+        raise AssertionError("The call was sent")
+
+    loop_with_pool.tool_router.execute = transport
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._tool_runtime_metadata = lambda c: {}
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    loop_with_pool._refresh_active_executor_connection = AsyncMock(
+        return_value=ctx.executor_connection
+    )
+    call = _toolcall("read", {"file_path": "/work/notes.txt"})
+    call.runtime_metadata["executor_retry_attempt"] = attempt
+    result = await loop_with_pool._execute_regular_tool(ctx, call)
+
+    assert result.metadata["code"] == "executor_not_assigned"
+    assert ("The tool was not executed." in result.output) == certain
+    assert (result.metadata["outcome_certainty"] == "known") == certain
+    last = ctx.execution_fence.bind_tool_dispatch.await_args.kwargs["dispatch_state"]
+    assert last == ("not_sent" if certain else "dispatching")
+    assert ("call-1" in ctx.executor_receipt_bindings) != certain
 
 
 @pytest.mark.asyncio

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from cognis import json_codec as json
+from cognis.core.message_markers import IMMUTABLE_PREFIX
 from cognis.models.tool import ToolResult
 
 _LOADED_SKILL = re.compile(r"<loaded_skill>\n.*?</loaded_skill>", re.DOTALL)
@@ -13,6 +15,28 @@ _INSTRUCTION_SECTIONS = re.compile(
     r"<instructions>.*?</instructions>|<prompt_templates>.*?</prompt_templates>",
     re.DOTALL,
 )
+
+
+def latest_loaded_skills(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Return the newest instruction block of each skill the transcript loaded.
+
+    Auto-loaded skills are left out: they are part of the system prompt.
+    """
+    latest: dict[str, str] = {}
+    for message in messages:
+        content = message.get("content")
+        if (
+            message.get("role") not in {"system", "developer"}
+            or message.get(IMMUTABLE_PREFIX)
+            or not isinstance(content, str)
+        ):
+            continue
+        for match in _LOADED_SKILL.finditer(content):
+            block = match.group()
+            identity = block.split("\n", 2)[1]
+            latest.pop(identity, None)
+            latest[identity] = block
+    return list(latest.values())
 
 
 def _deduplicate_skill_template(

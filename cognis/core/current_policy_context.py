@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from cognis.guardrails_redaction import redact_runtime_evidence
@@ -89,12 +90,9 @@ def is_current_policy_message(message: dict[str, Any]) -> bool:
     )
 
 
-async def refresh_current_policy(
-    messages: list[dict[str, Any]], guardrails: Any, session: SessionModel
-) -> dict[str, Any] | None:
-    """Append changed evidence without rewriting the frozen session preamble."""
-    message = await current_policy_message(guardrails, session)
-    previous = next(
+def latest_current_policy(messages: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the newest policy notice of a transcript, original or superseding."""
+    return next(
         (
             row
             for row in reversed(messages)
@@ -108,6 +106,14 @@ async def refresh_current_policy(
         ),
         None,
     )
+
+
+async def refresh_current_policy(
+    messages: list[dict[str, Any]], guardrails: Any, session: SessionModel
+) -> dict[str, Any] | None:
+    """Append changed evidence without rewriting the frozen session preamble."""
+    message = await current_policy_message(guardrails, session)
+    previous = latest_current_policy(messages)
     if previous is not None and message["content"] in previous["content"]:
         return None
     messages.append(message)

@@ -136,6 +136,12 @@ with `items` from a query: rows `image` (art_ ID or null), `title`, optional
 `caption`, `badge` and `tone`; `image_purpose` is required and grants images as
 for a column. `link` sets a text or single-select enum param (only rows whose
 value is a current option are tappable); without it a tap enlarges the picture.
+A row's optional `regions` outlines places on its picture, for example one
+entry on a register scan: a list of `[x1, y1, x2, y2]` rectangles in percent of
+the image (top left to bottom right, like `photo_crop`), `[]` or null for none.
+Tiles with regions show the whole picture, and the enlarged picture keeps the
+outlines while zooming. From fractions of the image:
+`CASE WHEN x1 IS NOT NULL THEN [[x1*100, y1*100, x2*100, y2*100]] END AS regions`.
 `fallback_image: {"ref": "art_…", "alt": "…"}` replaces the placeholder on rows
 without an image. Exports show `fallback`:
 `{"type":"gallery","title":"Cars","image_purpose":"car_picture","items":{"query":"SELECT id, photo AS image, name AS title, plate AS caption FROM garage.cars"},"link":{"param":"car","value":"id"},"empty":"No cars yet.","fallback":"Your cars."}`.

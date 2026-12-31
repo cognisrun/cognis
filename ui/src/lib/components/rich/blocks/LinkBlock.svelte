@@ -1,7 +1,9 @@
 <script lang="ts">
   import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdownNoLinks } from '$lib/markdown';
-  import { blockText, blockTitle, safeImageUrl, safeUrl, type RichBlock } from '$lib/rich-deliverable';
+  import { blockText, blockTitle, safeUrl, type RichBlock } from '$lib/rich-deliverable';
+  import { pictureAddress } from '../viewer-context';
+  const imageUrl = pictureAddress();
 
   export let block: RichBlock;
   export let type = 'link';
@@ -13,7 +15,7 @@
     ? block.media as Record<string, unknown>
     : {};
   $: rawThumbnail = block.thumbnail ?? block.image ?? block.image_url ?? media.thumbnail ?? media.src ?? media.url;
-  $: thumbnail = typeof rawThumbnail === 'string' ? safeImageUrl(rawThumbnail) : '';
+  $: thumbnail = typeof rawThumbnail === 'string' ? imageUrl(rawThumbnail) : '';
   $: thumbnailAlt = blockText(block, 'thumbnail_alt') || blockText(block, 'alt') || '';
 </script>
 

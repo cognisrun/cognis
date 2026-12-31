@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sys
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 import sqlalchemy as sa
 
@@ -21,6 +25,11 @@ from cognis.core.packages.service import seed_bundled_packages
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.core.workflow_rendering import WorkflowRenderer
 from cognis.store.models import PackageLedgerRow, Schedule
+from cognis.tools.executor.web.backends.formatting import (
+    build_fetch_tool_result,
+    render_backend_provenance,
+)
+from cognis.tools.executor.web.headers import format_response_result
 from tests.unit.journal_skill_support import ToolExecutionError, run_program, tool_value
 from tests.unit.package_env import ATLAS, OWNER, PackageEnv, package_env
 from tests.unit.test_journal_package import make_service, plan
@@ -64,6 +73,7 @@ class Setup:
         self.env = env
         self.configuration_id = ""
         self.fetched: list[str] = []
+        self.document: dict[str, Any] = {}
 
     async def sql(self, **args: Any) -> Any:
         response = await controller_sql(
@@ -106,6 +116,9 @@ class Setup:
         applied = await service.apply_plan(OWNER, review.plan_id, review.plan_hash)
         assert applied.status == "applied", applied
         self.configuration_id = applied.configuration_id
+        self.document = next(
+            op.payload["document"] for op in review.operations if op.kind == "rich_document"
+        )
 
     async def resources(self) -> dict[str, str]:
         async with self.env.factory() as db:
@@ -239,6 +252,161 @@ async def test_rates_to_the_koruna_keep_their_source(setup: Setup) -> None:
     ]
 
 
+@pytest.mark.parametrize("names_backend", [True, False], ids=["current", "older"])
+async def test_rates_and_weather_from_current_and_older_executors(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, names_backend: bool
+) -> None:
+    """The pages carry the text a real executor returns, with and without its [[backend]] part."""
+    cnb = PAGES["https://api.cnb.cz/cnbapi/exrates/daily?lang=EN"]
+    weather = {"current": {"temperature_2m": 8, "wind_speed_10m": 10, "precipitation": 1}}
+
+    async def fetch(url: str, **options: Any) -> Any:
+        body = json.dumps(weather) if "open-meteo.com" in url else cnb
+        result = format_response_result(
+            httpx.Response(
+                200,
+                text=body,
+                headers={"content-type": "application/json"},
+                request=httpx.Request("GET", url),
+            ),
+            options["format"],
+            options={"include_media": options["include_media"]},
+        )
+        result = build_fetch_tool_result(url=url, content=result.output, metadata=result.metadata)
+        if names_backend:
+            result.metadata = {
+                **(result.metadata or {}),
+                "backend": "direct",
+                "backends_attempted": ["direct"],
+            }
+            result = render_backend_provenance(result)
+        assert result.output.startswith("[[backend]]" if names_backend else "[[page:1]]")
+        return tool_value(text=result.output)
+
+    monkeypatch.setattr(setup, "fetch", fetch)
+    await setup.configure({"markets": "EUR/CZK", "location": "50,14"})
+    steps, context = await setup.context()
+
+    facts = (await setup.step("prepare", steps, context))["evidence"]["facts"]
+
+    assert facts["EUR/CZK"] == {"value": 24.5, "as_of": "2026-06-15"}
+    assert facts["weather"]["celsius"] == 8
+
+
+def picks(count: int) -> list[dict[str, str]]:
+    """The feed's story first, then search hits."""
+    first = {"url": STORY, "headline": "Harbour is open again", "consequence": "Ferries run."}
+    return [
+        first,
+        *(
+            {
+                "url": f"https://other.example.org/{i}",
+                "title": f"Regatta {i}",
+                "headline": f"Regatta {i}",
+                "outlet": "Other News",
+                "published_at": "2026-06-15T18:00:00+00:00",
+                "consequence": "Boats race.",
+            }
+            for i in range(1, count)
+        ),
+    ]
+
+
+async def test_without_a_verifiable_story_the_edition_says_news_is_missing(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.configure(
+        {
+            "news": True,
+            "rss": [RSS],
+            "limit": 6,
+            "interests": INTERESTS,
+            "markets": "EUR/CZK",
+        }
+    )
+    steps, context = await setup.context()
+    await setup.step("prepare", steps, context)
+    monkeypatch.delitem(PAGES, STORY)
+    context["steps"]["edit"] = {
+        "metadata": {"edition": {"decision": "Take the ferry", "deadline": "", "stories": picks(3)}}
+    }
+    await setup.step("stage", steps, context)
+
+    published = await setup.step("publish", steps, context)
+
+    assert published["status"] == "published"
+    assert "News is missing: no story could be verified." in published["message"]
+    edition = await setup.edition()
+    assert edition["decision"] == "Take the ferry"
+    assert json.loads(edition["facts"])["EUR/CZK"]["value"] == 24.5
+    assert edition["stories"] is None
+    # Both the overview and the News tab say it, where an edition without news has its notice.
+    ledger = (await setup.resources())["ledger"]
+    notices = {}
+    for page in setup.document["pages"]:
+        for block in page["blocks"]:
+            query = block.get("rows", {}).get("query", "")
+            if "News is missing" in query:
+                found = await setup.sql(
+                    sources={"ledger": ledger},
+                    sql=query,
+                    params={"day": [f"{DAY}T00:00:00+12:00", "2026-06-17T00:00:00+12:00"]},
+                )
+                notices[page["id"]] = [row["notice"] for row in found.data["rows"]]
+    missing = "News is missing from this edition: no story could be verified."
+    assert notices == {"overview": [missing], "news": [missing]}
+
+
+async def test_a_morning_of_only_unverified_news_is_not_published(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.configure({"news": True, "rss": [RSS], "limit": 6})
+    steps, context = await setup.context()
+    assert (await setup.step("prepare", steps, context))["status"] == "ready"
+    monkeypatch.delitem(PAGES, STORY)
+    context["steps"]["edit"] = {
+        "metadata": {"edition": {"decision": "Take the ferry", "deadline": "", "stories": picks(1)}}
+    }
+    await setup.step("stage", steps, context)
+
+    with pytest.raises(ValueError, match="No verified stories"):
+        await setup.step("publish", steps, context)
+
+
+async def test_a_slow_executor_keeps_stories_within_the_step_limit(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.configure({"news": True, "rss": [RSS], "limit": 6, "interests": INTERESTS})
+    steps, context = await setup.context()
+    await setup.step("prepare", steps, context)
+    context["steps"]["edit"] = {
+        "metadata": {"edition": {"decision": "Take the ferry", "deadline": "", "stories": picks(6)}}
+    }
+    await setup.step("stage", steps, context)
+    clock = [1000.0]
+    program_time = ModuleType("time")
+    program_time.__dict__.update(vars(time))
+    program_time.__dict__["monotonic"] = lambda: clock[0]
+    answered = setup.fetch
+
+    async def fetch(url: str, timeout: int, **options: Any) -> Any:
+        # The feed's story needs 16 seconds of plain fetch, 40 % of the timeout; others hang.
+        if url == STORY and timeout * 0.4 >= 16:
+            clock[0] += 16
+            return await answered(url, **options)
+        clock[0] += timeout
+        raise ToolExecutionError({"data": {}, "outcome_certainty": "known"})
+
+    monkeypatch.setattr(setup, "fetch", fetch)
+    monkeypatch.setitem(sys.modules, "time", program_time)
+
+    assert (await setup.step("publish", steps, context))["status"] == "published"
+
+    limit = steps["publish"].program.limits.wall_seconds
+    assert clock[0] - 1000 <= limit - 60
+    assert (await setup.edition())["stories"] == f"{STORY} Harbour News"
+
+
 @pytest.mark.parametrize("day", [DAY, "2026-06-15"], ids=["today", "yesterday"])
 async def test_a_feed_with_only_sections(setup: Setup, day: str) -> None:
     feed = await setup.sql(
@@ -275,7 +443,7 @@ def my_day_0_4_6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     manifest = root / "my-day/cognis-package.json"
     manifest.write_text(
         manifest.read_text()
-        .replace('"version": "0.4.8"', '"version": "0.4.6"')
+        .replace('"version": "0.4.9"', '"version": "0.4.6"')
         .replace(
             '"maxLength":300,"default":""},\n        "feeds"',
             '"maxLength":160,"default":""},\n        "feeds"',

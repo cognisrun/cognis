@@ -8,6 +8,7 @@
   import FileArchive from 'lucide-svelte/icons/file-archive';
   import FileImage from 'lucide-svelte/icons/file-image';
   import File from 'lucide-svelte/icons/file';
+  import Globe from 'lucide-svelte/icons/globe';
   import Settings from 'lucide-svelte/icons/settings';
   import Plus from 'lucide-svelte/icons/plus';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
@@ -26,7 +27,7 @@
     item.kind === 'page' ? navigationItems.find(page => page.href === item.href)?.icon ?? File :
     item.kind === 'conversation' || item.kind === 'agent' ? MessageSquare : item.kind === 'task' ? CheckCheck :
     item.kind === 'schedule' ? CalendarClock : item.kind === 'setting' ? Settings :
-    item.kind === 'action' ? Plus : image ? FileImage :
+    item.kind === 'action' ? Plus : item.kind === 'shared' ? Globe : image ? FileImage :
     ['xlsx', 'xls', 'csv', 'ods'].includes(extension) ? FileSpreadsheet :
     ['zip', 'tar', 'gz', '7z'].includes(extension) ? FileArchive :
     ['json', 'py', 'ts', 'js', 'yaml', 'html', 'css'].includes(extension) ? FileCode :

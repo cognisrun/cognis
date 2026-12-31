@@ -107,6 +107,8 @@
   export let markdownUrl = '';
   export let shareLinkCallback: ((options: ShareLinkOptions) => Promise<string>) | null = null;
   export let instanceId = '';
+  /** The host of the instance the document comes from, when it is not this one. */
+  export let foreignInstance = '';
   /** The reader's conversation the document is read in; it authorizes documents referenced there. */
   export let accessorConversationId = '';
   export let embeddedDocumentUrl = '';
@@ -129,6 +131,8 @@
   const hostedWindow = getHostedWindow();
   $: inWindow = !!hostedWindow && hosted && showHostedHeader;
   export let liveMode: 'follow' | 'pinned' = 'follow';
+  /** Hears which revision a live document moved on to. */
+  export let onFollow: ((revisionId: string) => void) | undefined = undefined;
   export let conversational = false;
   export let footer: Snippet | undefined = undefined;
   export let extraActions: Snippet<[boolean?]> | undefined = undefined;
@@ -169,6 +173,7 @@
     () => normalizedPayload?.language, (mediaKey, revisionId) => mediaUrlFor(mediaKey, revisionId),
     mediaKey => authorizedMediaUrlFor(mediaKey));
   viewerContext.documentId = () => instanceId;
+  viewerContext.foreignInstance = () => foreignInstance;
   viewerContext.shortcuts = () => normalizedPayload?.shortcuts ?? [];
   viewerContext.keys = createKeyResolver(() => get(keymapProfile), viewerContext.shortcuts);
   let shortcutSheet = false;
@@ -533,7 +538,7 @@
             ? (standaloneUrl || pdfUrl).replace(/\/(?:view|download\.pdf)(?:\?.*)?$/, '')
             : `/api/v1/deliverables/${encodeURIComponent(id)}`,
           embedded: surface === 'embedded',
-          definition: (value, revisionId) => { livePayload = value; liveRevisionId = revisionId; },
+          definition: (value, revisionId) => { livePayload = value; liveRevisionId = revisionId; onFollow?.(revisionId); },
           // A followed revision shows once the renderers it adds are loaded.
           prepareDefinition: (value) => pendingSpecializedBlocks(value),
           page: () => definitionOf(selectedPage),
@@ -935,7 +940,7 @@
   $: titleCarriesIcon = headerView && !!identityIconValue && !markdownOwnsIdentity;
   $: titleIconSlot.set(titleCarriesIcon && identityIconValue ? { icon: identityIconValue, src: identityIconSrc } : null);
   $: plainTitleLead = !payloadOwnsIdentity && titleCarriesIcon && identityIconValue ? { icon: identityIconValue, src: identityIconSrc } : null;
-  $: appEntry = appBand && !identityIconValue && instanceId.startsWith('dlv_') ? instanceId : '';
+  $: appEntry = appBand && !identityIconValue && !foreignInstance && instanceId.startsWith('dlv_') ? instanceId : '';
   // The name the capsule shows: the hero title of an unpaged payload that owns its identity, else the document title.
   $: capsuleTitle = payloadOwnsIdentity && !pages.length ? blockTitle(viewBlocks[0]) || effectiveTitle : effectiveTitle;
 
@@ -1110,7 +1115,7 @@
       }, (wrapper) => {
         const image = diagramLightboxImage(wrapper);
         if (image) void openLightbox([image], 0, { label: image.alt, returnFocus: wrapper }).catch(() => {});
-      });
+      }, !!foreignInstance);
     } catch {
       // Mermaid is optional at runtime; source fallback remains usable.
     }
@@ -2104,6 +2109,8 @@
     display: grid;
     place-items: start center;
     overflow: auto;
+    /* No rubber band: on iOS it bares this surface between the status bar and a coloured header. */
+    overscroll-behavior-y: none;
     padding: 0;
     background: var(--rich-surface);
   }

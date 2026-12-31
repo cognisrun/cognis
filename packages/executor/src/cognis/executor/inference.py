@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import replace
 from typing import Any
 
 import httpx
 import litellm
 
+from cognis.executor.backends.base import ExecutorInferenceBackend
 from cognis.executor.backends.registry import ExecutorBackendRegistry, resolve_backend_name
 from cognis.executor.backends.tts import run_synthesize_local
 from cognis.executor.inference_types import CognisInferenceRequest, image_generation_result_payload
@@ -25,9 +27,11 @@ from cognis.providers.llm.hosted import (
     is_openrouter_catalog,
 )
 from cognis.providers.llm.image_api import image_api_kwargs
+from cognis.providers.llm.litellm_environment import host_request_kwargs
 from cognis.providers.llm.stt_segments import openai_request_fields, parse_openai_segments
 from cognis.providers.llm.usage_binding import UsageBinding, observed_sdk
 from cognis.providers.llm.usage_http import observed_http
+from cognis.sent_credentials import redact_sent_credentials
 
 logger = get_logger(__name__)
 
@@ -48,6 +52,10 @@ class InferenceHandler:
         """Close any backend background resources."""
         await self._registry.close()
 
+    def register_backend(self, backend: ExecutorInferenceBackend) -> None:
+        """Add a transport backend that the caller owns."""
+        self._registry.register(backend.name, lambda: backend)
+
     async def stream_complete(
         self,
         *,
@@ -60,8 +68,8 @@ class InferenceHandler:
         owner_email: str | None = None,
         backend_metadata: dict[str, Any] | None = None,
         usage_observer: ExecutorUsageObserver | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        request_kwargs = dict(request_kwargs)
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        request_kwargs = host_request_kwargs(request_kwargs)
         observer = usage_observer
         try:
             request = CognisInferenceRequest(
@@ -80,10 +88,10 @@ class InferenceHandler:
                 self.usage_context_gaps += 1
             else:
                 request = replace(request, usage_binding=observer.binding)
-            async for chunk in selected.stream_complete(request):
-                if observer is not None:
-                    chunk = observer.attach(chunk)
-                yield chunk
+            # Leaving the stream early ends the backend's request before this returns.
+            async with contextlib.aclosing(selected.stream_complete(request)) as chunks:
+                async for chunk in chunks:
+                    yield observer.attach(chunk) if observer is not None else chunk
         except Exception as exc:
             error_chunk = build_mid_stream_error_chunk(exc)
             result = {
@@ -108,7 +116,7 @@ class InferenceHandler:
         backend_metadata: dict[str, Any] | None = None,
         usage_observer: ExecutorUsageObserver | None = None,
     ) -> dict[str, Any]:
-        request_kwargs = dict(request_kwargs)
+        request_kwargs = host_request_kwargs(request_kwargs)
         request = CognisInferenceRequest(
             request_id=request_id,
             model=model,
@@ -171,6 +179,7 @@ class InferenceHandler:
         usage_binding: UsageBinding | None = None,
     ) -> dict[str, Any]:
         """Generate an image through LiteLLM on the executor side."""
+        request_kwargs = host_request_kwargs(request_kwargs)
         gen_kwargs: dict[str, Any] = {
             "timeout": request_kwargs.get("timeout", 120),
             "num_retries": 0,
@@ -250,6 +259,7 @@ class InferenceHandler:
             prepare_audio_for_stt as _prepare_audio_for_stt,
         )
 
+        request_kwargs = host_request_kwargs(request_kwargs)
         audio_bytes, mime_type, filename = await _prepare_audio_for_stt(
             audio_bytes,
             mime_type=mime_type,
@@ -341,6 +351,7 @@ class InferenceHandler:
         usage_binding: UsageBinding | None = None,
     ) -> dict[str, Any]:
         """Run text-to-speech via LiteLLM on the executor side."""
+        request_kwargs = host_request_kwargs(request_kwargs)
         wire_model = _transcription_wire_model(model, provider_preset or "")
         if low_latency:
             configured_timeout = request_kwargs.get("timeout", 120)
@@ -381,7 +392,8 @@ def _transcription_wire_model(model: str, provider_preset: str) -> str:
 
 
 def _sanitize_http_error_detail(error: httpx.HTTPStatusError) -> str:
-    detail = str(error)
+    # The text names the URL, which can carry a credential.
+    detail = redact_sent_credentials(str(error))
     try:
         payload = error.response.json()
     except Exception:
@@ -391,5 +403,6 @@ def _sanitize_http_error_detail(error: httpx.HTTPStatusError) -> str:
         if isinstance(err, dict):
             message = err.get("message")
             if isinstance(message, str) and message:
-                return f"{detail}; provider_error={message[:250]}"
+                # Before shortening, which could cut a key apart.
+                return f"{detail}; provider_error={redact_sent_credentials(message)[:250]}"
     return detail

@@ -1,5 +1,6 @@
 import { getContext, setContext } from 'svelte';
 import { writable } from 'svelte/store';
+import type { ActionFix } from '$lib/agent-fix';
 import type { RichParameter } from '$lib/rich-deliverable';
 import type { WorkOriginType } from '$lib/types/api';
 import type { createActionsRuntime } from './actions-runtime';
@@ -251,6 +252,12 @@ export interface DocumentActionClient {
     inputs: Record<string, unknown>; params: Record<string, unknown>; idempotency_key: string;
     item_label?: string; undo_of?: string; retry_of?: string; confirm_repeat?: boolean;
   }): Promise<ActionRun>;
+  fix?: DocumentFixClient;
+}
+/** Asking for a fix of a failed run, where it does not go through this instance's own document routes. */
+export interface DocumentFixClient {
+  load(run: string): Promise<ActionFix>;
+  send(run: string, body: string): Promise<ActionFix>;
 }
 export const DOCUMENT_ACTION_CLIENT = Symbol('document-actions-client');
 export const ACTION_OVERLAY_TARGET = Symbol('rich-action-overlay-target');

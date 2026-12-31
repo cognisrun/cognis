@@ -30,8 +30,10 @@ the sun at your location.
    save the edition.
 4. You get a short message with a link, if you want one.
 
-A morning run with nothing to write about stops and publishes nothing. An
-edition that was published stays as it was written.
+A story whose article cannot be checked is left out. If that happens to all of
+them, the edition appears without news and says so. A morning run with nothing to
+write about stops and publishes nothing. An edition that was published stays as it
+was written.
 
 ## What you choose
 

@@ -63,6 +63,7 @@
     userPreferencesReady,
   } from '$lib/stores/userPreferences';
   import {
+    isDocumentKind,
     WorkspaceManager,
     workspaceDeviceClass,
     type WorkspaceWindowState,
@@ -85,6 +86,9 @@
     reconcileConversationProjection,
   } from '$lib/dashboard/conversation-reconciliation';
   import { LatestRequestGate } from '$lib/dashboard/request-gate';
+  import { onSharesChanged } from '$lib/components/federation/shares-changed';
+  import { federationAvailable } from '$lib/federation';
+  import { loadSharedProjects, type ListedProject } from '$lib/projects/shared';
   import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
   import type {
     Agent,
@@ -227,6 +231,8 @@
   let conversationAppendController: AbortController | null = null;
   let selectedProjectId = $state(home?.selectedProjectId ?? '');
   let projects = $state.raw<Project[]>(home?.projects ?? []);
+  // Projects of other instances. Only the dock has them: nothing here can be filtered by them or put into them.
+  let sharedProjects = $state.raw<ListedProject[]>([]);
   let apps = $state.raw<PackageConfigurationSummary[]>(home?.apps ?? []);
   let appLoadGeneration = 0;
   let projectLoadGeneration = 0;
@@ -367,7 +373,7 @@
   const dockLauncher = $derived<DockLauncher>({
     agents: dockAgents,
     apps: dockApps,
-    projects: dockProjectEntries(projects),
+    projects: dockProjectEntries([...projects, ...sharedProjects]),
     chats: dockChatEntries({
       pins: $userPreferences.display.dock_pins, summaries: $dockChatSummaries, agents, work: $chatWork,
       openConversationIds: openWorkspaceConversationIds,
@@ -973,6 +979,14 @@
     const items = await api.projects.list({ order_by_activity: true });
     if (generation === projectLoadGeneration) projects = items;
   }
+  // A request of its own, so nothing about other instances holds up the projects here.
+  $effect(() => {
+    if (!$federationAvailable) { sharedProjects = []; return; }
+    const refresh = () => void loadSharedProjects().then((items) => { sharedProjects = items; });
+    refresh();
+    // A share that was accepted, renamed or withdrawn also changes the inbox or the list of shares.
+    return onSharesChanged(refresh);
+  });
 
   async function loadApps(): Promise<void> {
     const generation = ++appLoadGeneration;
@@ -1087,11 +1101,12 @@
   function launchModal(input: DashboardLaunchInput): 'declined' | void {
     // A document, an app, a chat, a task or a schedule is a page on a phone, never a modal over the dashboard.
     if (effectiveWorkspaceDevice() === 'phone') {
-      const isDocument = input.kind === 'artifact' || input.kind === 'deliverable';
-      openPhonePage(isDocument && input.href ? input.href : phoneItemHref(input.kind, input.id));
+      openPhonePage(isDocumentKind(input.kind) && input.href ? input.href : phoneItemHref(input.kind, input.id));
       return;
     }
-    if (input.kind === 'artifact' || input.kind === 'deliverable') {
+    if (input.kind === 'shared') {
+      void goto(input.href);
+    } else if (input.kind === 'artifact' || input.kind === 'deliverable') {
       // A document being edited asks before another replaces it, like closing it does.
       if (selectedDocument && !documentModal?.confirmClose()) return 'declined';
       // A chat the document covers is not being read: its replies stay unread until the document closes.
@@ -1137,7 +1152,7 @@
       kind: input.kind,
       entityId: input.id,
       title: input.title,
-      status: input.kind === 'artifact' || input.kind === 'deliverable' ? null : input.status,
+      status: isDocumentKind(input.kind) ? null : input.status,
       agentId: input.agent_id,
       canonicalHref: input.href,
       wideContent: appEntry || undefined,
@@ -1146,8 +1161,8 @@
       if (result.status === 'opened' || result.status === 'focused') readTracker.open(input.id);
     }
     // A document in a window is opened without navigating, so the layout never sees it.
-    if ((input.kind === 'artifact' || input.kind === 'deliverable') && (result.status === 'opened' || result.status === 'focused')) {
-      recordRecentItem(`/d/${input.id}`);
+    if (isDocumentKind(input.kind) && (result.status === 'opened' || result.status === 'focused')) {
+      recordRecentItem(phoneItemHref(input.kind, input.id));
     }
     reportWorkspaceOpen(result);
   }

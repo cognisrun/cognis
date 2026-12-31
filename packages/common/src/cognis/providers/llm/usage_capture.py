@@ -241,10 +241,16 @@ class UsageRequest:
         semantic_profile: Literal["openai", "anthropic", "unknown"] = "unknown",
         emit_start: bool = True,
         attribution: UsageAttribution | None = None,
+        beside: bool = False,
     ) -> UsageAttempt:
-        """Allocate a new physical ID synchronously immediately before dispatch."""
+        """Allocate a new physical ID synchronously immediately before dispatch.
+
+        ``beside`` books work a provider did beside the answer, such as a harness's own
+        compaction: a record of the same request that is neither a retry nor a fallback,
+        and that a later retry does not follow.
+        """
         self.ordinal += 1
-        previous = self.previous
+        previous = None if beside else self.previous
         fallback = previous is not None and (
             previous.selection.provider_id != selection.provider_id
             or previous.selection.effective_model != selection.effective_model
@@ -274,7 +280,8 @@ class UsageRequest:
             input_media=self.input_media,
         )
         context = self._fit_context(context)
-        self.previous = context
+        if not beside:
+            self.previous = context
         return UsageAttempt(
             capture=self.capture,
             context=context,

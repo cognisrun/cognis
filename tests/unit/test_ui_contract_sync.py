@@ -23,9 +23,11 @@ from cognis.api.models import (
     DeliverableResponse,
     ExecutorConfigResponse,
     ExecutorTokenResponse,
+    HarnessPrepareResponse,
     LLMProviderOAuthStatusResponse,
     MCPServerConfigResponse,
     PendingPauseResponse,
+    ProviderTestResultResponse,
     ScheduleResponse,
     SessionResponse,
     SkillResponse,
@@ -34,6 +36,7 @@ from cognis.api.models import (
     TaskResponse,
     WorkflowResponse,
 )
+from cognis.core.harness_executors import HarnessHostReport
 from cognis.models.recordings import (
     RecordingSegmentView,
     RecordingSummary,
@@ -63,6 +66,9 @@ _MODELS_TO_CHECK = (
     ("Deliverable", DeliverableResponse),
     ("ExecutorConfig", ExecutorConfigResponse),
     ("ExecutorTokenResponse", ExecutorTokenResponse),
+    ("HarnessHostReport", HarnessHostReport),
+    ("HarnessPrepareResult", HarnessPrepareResponse),
+    ("ProviderTestResult", ProviderTestResultResponse),
     ("LLMProviderOAuthStatus", LLMProviderOAuthStatusResponse),
     ("MCPServerConfigResponse", MCPServerConfigResponse),
     ("StepRun", StepRunResponse),

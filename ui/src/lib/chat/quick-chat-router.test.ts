@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConversationAgentRoute } from '$lib/types/api';
-import { MIN_ROUTE_CHARS, QuickChatRouter } from './quick-chat-router';
+import { MIN_ROUTE_CHARS, QuickChatRouter, ROUTE_DEBOUNCE_MS } from './quick-chat-router';
 
 const route = (agent_id: string): ConversationAgentRoute => ({ agent_id, confidence: 0.9, reason: 'classified', alternatives: [] });
 const SENTENCE = 'please review the nightly backup report';
@@ -24,9 +24,10 @@ describe('QuickChatRouter', () => {
     router.update(SENTENCE.slice(0, 20), null);
     router.update(SENTENCE.slice(0, 30), null);
     router.update(SENTENCE, 'proj-1');
-    await vi.advanceTimersByTimeAsync(499);
+    // A pause between words is not the end of the sentence.
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(fetchRoute).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS - 1_000);
     expect(fetchRoute).toHaveBeenCalledTimes(1);
     expect(fetchRoute.mock.calls[0].slice(0, 2)).toEqual([SENTENCE, 'proj-1']);
     expect(onRoute).toHaveBeenCalledWith(route('agent-ops'));
@@ -35,7 +36,7 @@ describe('QuickChatRouter', () => {
   it('starts at most one request every 1.5 seconds', async () => {
     const { fetchRoute, router } = setup();
     router.update(SENTENCE, null);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS);
     expect(fetchRoute).toHaveBeenCalledTimes(1);
 
     router.update(`${SENTENCE} and the weekly one`, null);
@@ -54,7 +55,7 @@ describe('QuickChatRouter', () => {
     });
     const { onRoute, router } = setup(fetchRoute);
     router.update(SENTENCE, null);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS);
     expect(signals).toHaveLength(1);
 
     router.update(`${SENTENCE} for the finance team`, null);
@@ -67,7 +68,7 @@ describe('QuickChatRouter', () => {
   it('does not ask again for a draft it already routed', async () => {
     const { fetchRoute, router } = setup();
     router.update(SENTENCE, null);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS);
     router.update(`${SENTENCE}  `, null);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(fetchRoute).toHaveBeenCalledTimes(1);
@@ -83,7 +84,7 @@ describe('QuickChatRouter', () => {
       .mockResolvedValue(route('agent-ops'));
     const { onRoute, router } = setup(fetchRoute);
     router.update(SENTENCE, null);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS);
     expect(onRoute).not.toHaveBeenCalled();
 
     router.update(`${SENTENCE} again`, null);
@@ -109,7 +110,7 @@ describe('QuickChatRouter', () => {
     const fetchRoute = vi.fn(() => new Promise<ConversationAgentRoute>((resolve) => { release = resolve; }));
     const { onRoute, router } = setup(fetchRoute);
     router.update(SENTENCE, null);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(ROUTE_DEBOUNCE_MS);
     router.lock();
     release(route('agent-late'));
     await vi.advanceTimersByTimeAsync(0);

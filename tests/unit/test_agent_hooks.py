@@ -89,7 +89,7 @@ async def factory(request, tmp_path):
                 user_email="owner@hooks.test",
                 context_type="web",
                 active_session_id="session-hooks",
-                last_message_at=datetime.now(UTC) - timedelta(minutes=20),
+                last_message_at=datetime.now(UTC) - timedelta(minutes=30),
             )
         )
         db.add(
@@ -286,7 +286,9 @@ def session():
     )
 
 
-async def assign(factory, definition=None, hook_id=None, *, prospective=False):
+async def assign(
+    factory, definition=None, hook_id=None, *, prospective=False, run_separately=False
+):
     async with factory() as db:
         if hook_id is None:
             item = await manage_hooks(
@@ -307,7 +309,12 @@ async def assign(factory, definition=None, hook_id=None, *, prospective=False):
             owner="owner@hooks.test",
             action="hook_assignments_put",
             agent_id="agent-hooks",
-            assignment={"hook_id": hook_id, "enabled": True, "parameters": {}},
+            assignment={
+                "hook_id": hook_id,
+                "enabled": True,
+                "parameters": {},
+                "run_separately": run_separately,
+            },
         )
         if not prospective:
             # Existing execution tests model a hook enabled before their source turn.
@@ -435,6 +442,25 @@ async def test_cycle_condition_and_first_message_are_distinct(factory):
     assert await service.before_cycle(ctx, 1) == []
     ctx.system_initiated = True
     assert await service.before_cycle(ctx, 10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_id, runs", [("agent-hooks", True), ("system:remote", False)])
+async def test_hooks_stop_at_agents_elsewhere_and_not_at_what_a_client_wrote(
+    factory, agent_id, runs
+):
+    await assign(factory, {"name": "First", "trigger": "first_user_message", "prompt": "Welcome"})
+    chat = conversation().model_copy(update={"agent_id": agent_id})
+    chat.context = ConversationContext(type="web", platform_data={"a2a_remote": {"item_id": "x"}})
+    ctx = SimpleNamespace(
+        conversation=chat,
+        session=session(),
+        task_id=None,
+        system_initiated=False,
+        agent=SimpleNamespace(agent_id="agent-hooks", owner_email="owner@hooks.test"),
+        turn_id="turn-first",
+    )
+    assert bool(await runtime(factory).before_cycle(ctx, 1)) is runs
 
 
 @pytest.mark.asyncio
@@ -1443,7 +1469,7 @@ async def test_idle_timer_fires_once_without_polling(factory, live):
     await assign(factory, hook_id="system:memory-consolidation")
     async with factory() as db:
         row = await db.get(Conversation, "conv-hooks")
-        row.last_message_at = datetime.now(UTC) - timedelta(seconds=899.8)
+        row.last_message_at = datetime.now(UTC) - timedelta(seconds=1499.8)
         await db.commit()
     fired = asyncio.Event()
     submit = live.scheduler.submit_turn.side_effect
@@ -1660,9 +1686,9 @@ async def test_learning_gate_preserves_earlier_work_but_skips_empty_windows(fact
 
 
 @pytest.mark.asyncio
-async def test_learning_waits_twenty_five_minutes_but_memory_keeps_fifteen(factory):
+async def test_bundled_idle_hooks_wait_twenty_five_minutes(factory):
     assert BUNDLED_HOOKS["system:self-improvement"].idle_seconds == 1500
-    assert BUNDLED_HOOKS["system:memory-consolidation"].idle_seconds == 900
+    assert BUNDLED_HOOKS["system:memory-consolidation"].idle_seconds == 1500
     await assign(factory, hook_id="system:self-improvement")
     service = runtime(factory)
     service.providers.guardrails.streams["session-hooks"] = learning_events("read")
@@ -2110,7 +2136,7 @@ async def test_new_foreground_after_enable_arms_and_recovers_idle_timer(
         request = await db.scalar(
             select(DirectTurnRequestRow).where(DirectTurnRequestRow.turn_id == "post-enable-turn")
         )
-        request.terminal_at = datetime.now(UTC) - timedelta(minutes=16)
+        request.terminal_at = datetime.now(UTC) - timedelta(minutes=26)
         await db.commit()
     restarted = runtime(factory)
     await restarted.scan()

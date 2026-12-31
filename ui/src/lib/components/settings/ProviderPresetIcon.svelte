@@ -4,7 +4,9 @@
     openrouter: '/providers/openrouter.svg',
     openai: '/providers/openai.svg',
     anthropic: '/providers/anthropic.svg',
-    chatgpt: '/providers/codex.svg'
+    chatgpt: '/providers/codex.svg',
+    claude_code: '/providers/anthropic.svg',
+    codex_cli: '/providers/codex.svg'
   };
 </script>
 

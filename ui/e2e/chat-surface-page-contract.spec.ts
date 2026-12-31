@@ -6,17 +6,10 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
   CHAT_INVENTORY, CONVERSATION, NOW, ROTATED_SESSION, SCOPE, SESSION, chatInventory, expectCaretAtPlaceholder,
-  expectTranscriptUnderHeader, message, mockConversation,
+  expectTranscriptUnderHeader, message, mockConversation, mockShell,
 } from './chat-surface-contract-fixture';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
-
-const agent = {
-  agent_id: 'engineer', name: 'Engineer', display_name: 'Engineer', agent_type: 'primary', status: 'active',
-  default_agent_profile_id: 'developer', llm_config: { model: 'model-a', provider_id: 'provider-a' },
-  capabilities: { memory_backend: 'none', guardrails_backend: 'none' },
-  agent_profiles: { developer: { profile_id: 'developer' }, architect: { profile_id: 'architect', quick_switch: true, quick_switch_index: 1 } },
-};
 
 const DELEGATE_SESSION = 'session-delegate';
 const MANAGED_CONVERSATION = 'managed-conversation';
@@ -66,51 +59,6 @@ async function mockNested(page: Page): Promise<void> {
       reset_required: false, has_more: false,
     };
     else if (path.endsWith('/timeline')) body = { ...base, items: [], has_more_before: false, before_cursor: null };
-    if (body === undefined) await route.fallback();
-    else await route.fulfill({ json: body });
-  });
-}
-
-/** The app shell around the chat page. Registered after the conversation fixture, so these answers win. */
-async function mockShell(page: Page, workstreams: unknown[] = []): Promise<void> {
-  const conversation = { conversation_id: CONVERSATION, agent_id: 'engineer', title: 'Synthetic maintenance chat',
-    status: 'active', agent_profile_id: 'developer', context: { type: 'web', platform_data: {} }, created_at: NOW, updated_at: NOW };
-  await page.route(url => url.pathname.startsWith('/api/'), async route => {
-    const path = new URL(route.request().url()).pathname;
-    let body: unknown;
-    if (path === '/api/health') body = { status: 'ok', services: {}, llm_available: true };
-    else if (path === '/api/bootstrap-status') body = { has_users: true, needs_bootstrap: false };
-    else if (path === '/api/v1/dashboard/navigation-summary') body = {
-      chat_groups: [], dashboard: { total: 0, critical: 0, warning: 0, info: 0, truncated: false }, schedules: 0, tasks: 0,
-    };
-    else if (path === '/api/v1/inbox') body = { items: [], unread_count: 0, next_cursor: null };
-    else if (path === '/api/v1/agents') body = [agent];
-    else if (path === '/api/v1/projects') body = [];
-    else if (path.endsWith('/sidebar')) body = {
-      agents: [agent], agent_direct_chats: [], context_types: ['web'],
-      conversations: { items: [conversation], next_cursor: null, has_more: false },
-      background_work: { items: [], truncated: false },
-    };
-    else if (path === '/api/v1/conversations') body = { items: [conversation], next_cursor: null, has_more: false };
-    else if (path === `/api/v1/conversations/${CONVERSATION}`) body = {
-      ...conversation, active_session_id: SESSION, is_readonly_for_caller: false,
-    };
-    else if (path.endsWith('/snapshot/cache-only')) {
-      // No server-cached copy: the page loads the snapshot.
-      await route.fulfill({ status: 404, json: { detail: 'Not cached' } });
-      return;
-    }
-    else if (path.endsWith('/activity-overview')) body = {
-      schema_version: 2, detail: 'lightweight', projection_version: 'contract', scope: SCOPE, root_key: 'root',
-      summary: { mutations: 0, commands: 0, changed_files: 0, artifacts: 0, deliverables: 0, additions: 0, deletions: 0, omitted_files: 0 },
-      materialization: { state: 'live', completed_streams: 0, total_streams: 0, covered_events: 0, target_events: 0, failed_streams: 0, retry_after_ms: null },
-      workstreams, recent: {}, recent_work: { commands: [], mutations: [], files: [], artifacts: [], deliverables: [] },
-      graph_fingerprint: 'contract-empty', overview_revision: 'contract-empty', work_revision: 0, graph_revision: 0,
-      graph_truncated: false, server_time: NOW,
-    };
-    else if (path.endsWith('/queue')) body = { messages: [], queued_count: 0 };
-    else if (path.endsWith('/user-preferences') || path.includes('/ui-state')) body = {};
-    else if (path.includes('/llm/providers')) body = [{ provider_id: 'provider-a', enabled: true }];
     if (body === undefined) await route.fallback();
     else await route.fulfill({ json: body });
   });

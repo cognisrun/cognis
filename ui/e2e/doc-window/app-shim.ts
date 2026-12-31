@@ -6,6 +6,7 @@ export const version = 'browser-fixture';
 export const env = {};
 export const base = '';
 export const assets = '';
+export const page = { url: new URL(location.href), params: {} };
 export async function goto(): Promise<void> {}
 export function beforeNavigate(): void {}
 export function afterNavigate(): void {}

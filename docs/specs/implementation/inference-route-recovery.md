@@ -292,6 +292,12 @@ is supported; otherwise mark candidate ineligible and explain why. No silent
 discarding of signed reasoning or dropping requested capabilities. Proxy messages
 may not carry enough portable history; in that case return a compatibility error.
 
+One exception: OpenAI Responses history moves to another account of the same model.
+OpenAI binds encrypted content to the organization and rejects it elsewhere
+(`invalid_encrypted_content`), so provider projection leaves out the reasoning items of
+other accounts and keeps text, tool calls and results. The canonical history is not
+changed; the account that produced the reasoning gets it again.
+
 Route discovery exposes only guaranteed compatible operations/capabilities;
 per-request eligibility is more precise. Context limits must be conservative
 until a concrete target is selected. Do not claim one model's exact metadata for

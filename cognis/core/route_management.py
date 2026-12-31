@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from cognis.api.common import api_exception
 from cognis.core.management_access import ManagementActor
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.hosted import is_chat_model
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.route_store import InferenceRouteStore, NamedRoute
 from cognis.store.models import InferenceRoute, LLMProvider
@@ -87,7 +88,10 @@ async def validate_targets(llm: Any, config: NamedRouteConfig, owners: dict[str,
             provider_id=target.provider_id,
             acting_user_email=owner,
         )
-        modes.add((info.supports_embedding, getattr(info, "model_mode", None)))
+        mode = getattr(info, "model_mode", None)
+        # Chat, Responses and completion models all generate text.
+        text = is_chat_model({"model_mode": mode, "supports_embedding": info.supports_embedding})
+        modes.add((info.supports_embedding, "text" if text else mode))
     if len(modes) != 1:
         raise ValueError("All route targets must support the same operation")
     if any(embedding for embedding, _ in modes) and len(config.targets) != 1:

@@ -586,7 +586,9 @@ class InferenceRecovery:
         if isinstance(exc, LLMStreamFailure):
             exc.payload = payload
             return exc
-        return LLMStreamProviderError(str(exc), payload=payload)
+        return LLMStreamProviderError(
+            str(payload.get("message") or type(exc).__name__), payload=payload
+        )
 
     @staticmethod
     def _unavailable(
@@ -597,10 +599,11 @@ class InferenceRecovery:
             last_error, (InferenceUnavailable, IncompatibleCandidate)
         ):
             if delay is not None:
+                classified = classify_llm_exception(last_error)
                 return LLMStreamProviderError(
-                    str(last_error),
+                    str(classified.get("message") or type(last_error).__name__),
                     payload={
-                        **classify_llm_exception(last_error),
+                        **classified,
                         "retry_after_seconds": delay,
                         "recovery_exhausted": True,
                     },

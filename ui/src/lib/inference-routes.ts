@@ -34,6 +34,16 @@ export function routeTargetAccess(
   return !provider.owner_email || provider.owner_email === 'system@cognis.local' ? 'shared' : 'private';
 }
 
+/** Selected routing models that are neither a provider model nor a named route. */
+export function unknownRoutingModels(
+  selected: string[],
+  providerModels: string[],
+  routes: Pick<InferenceRoute, 'reference'>[]
+): string[] {
+  const known = new Set([...providerModels, ...routes.map((route) => route.reference)]);
+  return selected.filter((model) => model && !known.has(model));
+}
+
 export const routeTargetAccessLabel: Record<RouteTargetAccess, string> = {
   shared: 'Shared',
   private: 'Private',

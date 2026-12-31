@@ -13,7 +13,11 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis.knowledgebase.chunking import chunk_document
-from cognis.knowledgebase.extraction import extract_artifact_bytes_bounded, image_mime_type
+from cognis.knowledgebase.extraction import (
+    KnowledgebaseExtractionUnavailable,
+    extract_artifact_bytes_bounded,
+    image_mime_type,
+)
 from cognis.knowledgebase.image_extraction import extract_image
 from cognis.knowledgebase.vector import VectorPoint, sparse_vector_from_text
 from cognis.logging import get_logger
@@ -246,6 +250,14 @@ class KnowledgebaseIndexer:
             )
         except _KnowledgebaseGenerationStale:
             await self._cancel_stale_job(job.job_id, lease, lost)
+        except KnowledgebaseExtractionUnavailable as exc:
+            logger.warning(
+                "knowledgebase indexing job postponed",
+                extra={"extra_data": {"job_id": job.job_id, "error": str(exc)}},
+            )
+            await self._requeue_job(job.job_id, lease, lost, error=str(exc))
+            # Not progress: the loop waits a poll interval before the next claim.
+            return False
         except Exception as exc:
             logger.warning(
                 "knowledgebase indexing job failed",
@@ -370,6 +382,27 @@ class KnowledgebaseIndexer:
                         attachment.last_error = error
                         attachment.last_job_id = job.job_id
                         attachment.updated_at = datetime.now(UTC)
+            await session.commit()
+
+    async def _requeue_job(
+        self,
+        job_id: str,
+        lease: Lease,
+        lost: asyncio.Event,
+        *,
+        error: str,
+    ) -> None:
+        async with self._session_factory() as session:
+            await self._require_current(lease, session, lost)
+            job = await session.get(KnowledgebaseIndexJobRow, job_id)
+            if job is not None and job.status == "running":
+                job.status = "queued"
+                job.error = error
+                # Behind the other jobs of its priority, so they are not held up.
+                job.queued_at = job.updated_at = datetime.now(UTC)
+                attachment = await session.get(KnowledgebaseArtifactRow, job.kb_artifact_id)
+                if attachment is not None and attachment.status == "running":
+                    attachment.status = "queued"
             await session.commit()
 
     async def _cancel_stale_job(

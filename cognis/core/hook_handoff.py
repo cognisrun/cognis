@@ -330,8 +330,13 @@ class ForkHandoff:
         except Exception:
             return None
 
-    async def input(self, run: Any, source_session: Any) -> str:
-        """Pin the optional lookup once so crash retries cannot silently change input."""
+    async def input(self, run: Any, source_session: Any, max_chars: int | None = None) -> str:
+        """Pin the optional lookup once so crash retries cannot silently change input.
+
+        ``max_chars`` bounds the returned text as it appears inside the hook envelope
+        (HTML-escaped) in a JSON string (ASCII-escaped, as Intaris counts it); the pinned
+        context is shortened deterministically to fit.
+        """
         meta = run.handoff or {}
         cached = await self.read(meta.get("input"), run.run_id, "hook_handoff_input")
         if cached is None and meta.get("input"):
@@ -381,7 +386,56 @@ class ForkHandoff:
             cached = await self.read(ref, run.run_id, "hook_handoff_input")
             if cached is None:
                 raise RuntimeError("Pinned hook handoff input is unavailable")
-        return self.envelope(cached["context"])
+        return self.bounded_envelope(cached["context"], max_chars)
+
+    @classmethod
+    def bounded_envelope(cls, context: dict[str, Any], max_chars: int | None) -> str:
+        """The envelope, shortened until it fits ``max_chars``.
+
+        The longest earlier text is halved first; when the texts are gone, the anchor
+        and retained-result details go, and last only the references remain. The full
+        outcome stays in the referenced child conversation, so shortening is reported
+        like any other truncated result.
+        """
+
+        def size(text: str) -> int:
+            return len(json.dumps(html.escape(text, quote=False)))
+
+        text = cls.envelope(context)
+        if max_chars is None or size(text) <= max_chars:
+            return text
+        context = {**context, "result_truncated": True, "shortened_to_fit": True}
+        fields = ("outcome", "retained_handoff")
+        while size(text := cls.envelope(context)) > max_chars:
+            longest = max(fields, key=lambda field: len(context.get(field) or ""))
+            value = context.get(longest) or ""
+            if not value:
+                break
+            context[longest] = value[: len(value) // 2]
+        if size(text) > max_chars:
+            context = {**context, "result_anchors": [], "retained_result": None}
+            text = cls.envelope(context)
+        if size(text) > max_chars:
+            # References only; each is a short identifier or boundary.
+            keep = (
+                "previous_run_id",
+                "previous_status",
+                "previous_finished_at",
+                "successful_source_boundary",
+                "previous_source_boundary",
+                "response_reference",
+                "history_unavailable",
+                "result_original_length",
+            )
+            text = cls.envelope(
+                {
+                    **{key: context.get(key) for key in keep},
+                    "outcome": None,
+                    "result_truncated": True,
+                    "shortened_to_fit": True,
+                }
+            )
+        return text
 
     @staticmethod
     def previous_metadata(meta: dict[str, Any]) -> dict[str, Any]:

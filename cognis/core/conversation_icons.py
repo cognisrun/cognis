@@ -16,6 +16,8 @@ from typing import Any
 
 from sqlalchemy.orm.attributes import flag_modified
 
+from cognis.core.a2a_remote import is_remote_agent_conversation
+
 logger = logging.getLogger(__name__)
 
 ICON_PREFIX = "lucide:"
@@ -142,6 +144,7 @@ class ConversationIconBackfill:
                 and (row.icon_source or "unset") == "unset"
                 and row.status != "deleted"
                 and not is_agent_direct_context(row.context_type, row.context_data)
+                and not is_remote_agent_conversation(row)
             ],
         )
 

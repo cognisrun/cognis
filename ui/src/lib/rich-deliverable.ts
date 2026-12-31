@@ -136,7 +136,7 @@ export function privateDeliverableMediaUrl(
 
 /** Widths the deliverable media routes serve as downscaled copies (`?w=`). */
 export type RichMediaWidth = 160 | 320 | 640 | 960 | 1280 | 1920;
-const DELIVERABLE_MEDIA_PATH = /^\/api\/v1\/(?:deliverables\/(?:share\/[^/]+|[^/]+)|public\/feedback)\/media\/media_[0-9a-f]+$/;
+const DELIVERABLE_MEDIA_PATH = /^\/api\/v1\/(?:deliverables\/(?:share\/[^/]+|[^/]+)|public\/feedback|federation\/items\/[^/]+\/document)\/media\/media_[0-9a-f]+$/;
 
 /**
  * URL of a deliverable image sized for a slot `width` pixels wide (device

@@ -30,6 +30,8 @@ class CognisRefElement extends HTMLElement {
   connectedCallback(): void {
     const id = this.dataset.ref ?? '';
     if (!id || this.#source || this.dataset.state) return;
+    // An ID that another instance wrote names something there, not here.
+    if (this.closest('[data-foreign-instance]')) return;
     const known = linkPreviews.peek(id);
     if (known) this.#show(known);
     else if (nearScreen) nearScreen.observe(this);

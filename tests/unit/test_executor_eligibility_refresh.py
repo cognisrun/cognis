@@ -146,9 +146,9 @@ async def test_scope_refresh_revalidates_grant_and_preserves_effective_owner(mon
         name="Shared coding agent",
         execution={"executor_id": "owner-workstation"},
     )
-    session = Mock()
+    session = Mock(scalar=AsyncMock(return_value=agent.execution))
 
-    execution, owner, allow_default = await runtime_support._resolve_executor_scope(
+    execution, owner, allow_default, *_ = await runtime_support._resolve_executor_scope(
         session,
         agent,
         "grantee@cognis.test",

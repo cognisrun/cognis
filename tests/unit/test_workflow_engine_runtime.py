@@ -3236,6 +3236,45 @@ async def test_exhausted_provider_failure_preserves_cause_without_quality_retry(
 
 
 @pytest.mark.asyncio
+async def test_step_waits_when_no_executor_can_host_its_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _build_engine()
+    task = TaskModel(
+        task_id="task-no-host",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        status=TaskStatus.RUNNING,
+        workflow_state=WorkflowState(),
+    )
+    workflow = Workflow(
+        workflow_id="wf:test",
+        name="Test",
+        steps=[StepDefinition(name="run", type="run", prompt="Do work")],
+    )
+    failure = StepOutput(
+        summary="No connected executor can run Claude Code.",
+        error="No connected executor can run Claude Code.",
+        metadata={
+            "model_error": {
+                "code": "harness_unavailable",
+                "reason_class": "connection",
+                "transient": False,
+            }
+        },
+    )
+    monkeypatch.setattr(engine, "_execute_run_step", AsyncMock(return_value=(failure, "step-run")))
+    monkeypatch.setattr(workflow_engine_module, "defer_running_task", AsyncMock(return_value=True))
+
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == TaskStatus.READY
+    assert result.scheduled_for is not None
+    assert "attempts:run" not in result.workflow_state.loop_iterations
+
+
+@pytest.mark.asyncio
 async def test_exhausted_provider_cause_reaches_terminal_task_without_accepted_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

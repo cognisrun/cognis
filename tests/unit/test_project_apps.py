@@ -18,6 +18,7 @@ from cognis.api.routes.projects import router as projects_router
 from cognis.core.packages.catalog import StoreCatalogService
 from cognis.core.packages.planner import PackageError
 from cognis.core.packages.service import PackageService
+from cognis.core.project_management import ProjectManagementService
 from cognis.store.models import (
     ArtifactRecordRow,
     DeliverableRow,
@@ -606,6 +607,7 @@ async def test_the_project_detail_lists_its_apps(tmp_path: Path, backend: str) -
         app.include_router(projects_router)
         app.state.session_factory = env.factory
         app.state.package_service = service
+        app.state.project_management_service = ProjectManagementService(env.factory)
         email: dict[str, str] = {}
 
         @app.middleware("http")

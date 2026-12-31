@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy.orm import aliased
 
+from cognis.core.a2a_remote import REMOTE_AGENT_ID
 from cognis.core.content_projects import (
     ContentAccess,
     content_project_ids,
@@ -481,6 +482,8 @@ async def _content_read_predicate(
 ) -> Any:
     from cognis.core.packages.privacy import within_personal_scope
 
+    if agent_id == REMOTE_AGENT_ID:
+        return await _given_to_remote_agent(session, owner_email=owner_email, model=model)
     owned, outputs = await _owned_content_predicates(
         session,
         owner_email=owner_email,
@@ -560,6 +563,33 @@ async def _content_read_predicate(
         )
     allowed = sa.or_(owned, model.project_id.in_(project_ids)) if project_ids else owned
     return sa.and_(within_personal_scope(model, owner_email), allowed)
+
+
+async def _given_to_remote_agent(
+    session: AsyncSession, *, owner_email: str | None, model: Any
+) -> Any:
+    """What leaves this instance with a message to an agent of another one.
+
+    Nobody works as that agent here, so it has no work context whose results it could read.
+    It gets the files that the person attached or that one of their agents, which could read
+    them, passed on: both are recorded as given to it. Only the person's own files qualify.
+    """
+    from cognis.core.packages.privacy import within_personal_scope
+
+    ref_id = model.artifact_id if model is ArtifactRecordRow else model.deliverable_id
+    given = sa.exists().where(
+        ArtifactGrantRow.owner_email == owner_email,
+        ArtifactGrantRow.content_ref == ref_id,
+        ArtifactGrantRow.agent_id == REMOTE_AGENT_ID,
+        ArtifactGrantRow.source == "input",
+    )
+    projects = await person_content_project_ids(session, user_email=owner_email, access="read")
+    return sa.and_(
+        model.owner_email == owner_email,
+        sa.or_(model.owner_agent_id == REMOTE_AGENT_ID, given),
+        _within_person_projects(model, projects),
+        within_personal_scope(model, owner_email),
+    )
 
 
 def _owner_agent_rule(

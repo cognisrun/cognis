@@ -3,7 +3,7 @@
   "id": "cognis.my-day",
   "publisher": "cognis",
   "name": "My Day",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "default_language": "en",
   "license": "Apache-2.0",
   "summary": "Start with an agenda and a decision. Close the day with a short recap and a first step for tomorrow.",

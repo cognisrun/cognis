@@ -8,6 +8,7 @@ export const INSTANCE_MANAGEMENT_TOOLS = [
   { id: 'manage_routes', label: 'Manage routes', description: 'Configure custom inference routes and system model bindings.' },
   { id: 'manage_settings', label: 'Manage settings', description: 'Configure system settings and workflow step profiles.' },
   { id: 'manage_executors', label: 'Manage executors', description: 'Configure executor connections and availability.' },
+  { id: 'manage_federation', label: 'Manage federation', description: 'Choose which other Cognis instances may take part, and inspect delivery.' },
   { id: 'manage_credentials', label: 'Manage credentials', description: 'Edit, revoke, and delete every stored credential and secret. Values stay hidden.' }
 ];
 

@@ -64,13 +64,13 @@ from cognis.core.deliverable_reads import DeliverablePayloadUnavailable, load_re
 from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS, EvaluationError
 from cognis.core.feedback.primitives import Actor
 from cognis.core.image_variants import downscaled_image, pdf_first_page
+from cognis.core.item_notes import item_notes_shown
 from cognis.core.project_access import resolve_project_role_by_id
 from cognis.core.rich_data import (
     DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
     data_service,
     evaluated_payload,
     has_item_notes,
-    item_notes_for,
 )
 from cognis.models.document_chat import DocumentChatMessageRequest, DocumentChatState
 from cognis.models.rich_actions import (
@@ -510,7 +510,7 @@ async def _data_response(
     except EvaluationError as exc:
         status = 422 if str(exc) in {"invalid_parameters", "invalid_page"} else 503
         raise api_exception(status, str(exc), "Dashboard evaluation failed") from exc
-    result = item_notes_for(row.rich_payload, result, notes_reader)
+    result = await item_notes_shown(request.app.state.session_factory, row, result, notes_reader)
     timing["total"] = time.perf_counter() - started
     note_contents_access(
         "artifact",
@@ -839,7 +839,7 @@ async def public_deliverable_custom_asset(
 
 @router.get("/share/{token}/definition", response_model=RichDefinitionResponse)
 async def public_deliverable_definition(request: Request, token: str) -> RichDefinitionResponse:
-    from cognis.models.rich_quiz import reader_payload
+    from cognis.models.rich_quiz import outside_reader_payload
 
     row = await _shared_deliverable(request, token)
     if row.rich_payload is None:
@@ -847,7 +847,7 @@ async def public_deliverable_definition(request: Request, token: str) -> RichDef
     return RichDefinitionResponse(
         deliverable_id=row.deliverable_id,
         title=row.title or "",
-        rich_payload=reader_payload(row.rich_payload),
+        rich_payload=outside_reader_payload(row.rich_payload),
     )
 
 
@@ -1363,7 +1363,7 @@ async def public_deliverable_view(request: Request, token: str) -> Response:
                         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
                     )
         raise api_exception(404, "not_found", str(exc)) from exc
-    row = await _public_deliverable(request, deliverable_id)
+    row = _for_link_reader(await _public_deliverable(request, deliverable_id))
     html_bytes = (
         await _try_render_standalone_response(
             row,
@@ -1460,7 +1460,7 @@ async def public_deliverable_media(
 async def public_deliverable_html_download(request: Request, token: str) -> Response:
     """Download an offline publication using a valid share token."""
 
-    row = await _shared_deliverable(request, token)
+    row = _for_link_reader(await _shared_deliverable(request, token))
     return await _single_html_response(request, row, cache_control="no-store")
 
 
@@ -1481,7 +1481,21 @@ async def public_deliverable_download(request: Request, token: str) -> Response:
     row = await _shared_deliverable(request, token)
     if row.format == "markdown":
         return await _markdown_response(request, row, cache_control="no-store")
-    return await _single_html_response(request, row, cache_control="no-store")
+    return await _single_html_response(request, _for_link_reader(row), cache_control="no-store")
+
+
+def _for_link_reader(row: DeliverableRow) -> DeliverableRow:
+    """The document as a page or file for somebody with a link: both embed its definition.
+
+    The renderers project quiz solutions themselves, and the printed form needs them.
+    """
+    from cognis.models.rich_quiz import without_instructions
+
+    if not row.rich_payload:
+        return row
+    shown = copy.copy(row)
+    shown.rich_payload = without_instructions(row.rich_payload)
+    return shown
 
 
 async def _shared_deliverable(request: Request, token: str) -> DeliverableRow:

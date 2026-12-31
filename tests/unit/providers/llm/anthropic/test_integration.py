@@ -819,7 +819,7 @@ def test_frozen_native_chain_rejects_provider_thinking_and_bundle_corruption() -
         NATIVE_REQUEST_CONTEXT_KWARG: context.to_dict(),
         NATIVE_TOOL_BUNDLE_KWARG: bundle.to_dict(),
     }
-    with pytest.raises(AnthropicContinuationRejected, match="identity mismatch"):
+    with pytest.raises(AnthropicContinuationRejected, match="identity mismatch") as rejected:
         build_native_request(
             provider=_provider(),
             model="claude-test",
@@ -828,6 +828,17 @@ def test_frozen_native_chain_rejects_provider_thinking_and_bundle_corruption() -
             request_kwargs={**base_kwargs, "thinking": {"type": "enabled"}},
             credential_ref="$credential:test",
         )
+    assert rejected.value.mismatched_fields == ("thinking_fingerprint",)
+    with pytest.raises(AnthropicContinuationRejected, match="identity mismatch") as rejected:
+        build_native_request(
+            provider=_provider(),
+            model="claude-other",
+            model_info=ModelInfo(model_id="claude-other"),
+            messages=[{"role": "user", "content": "hello"}],
+            request_kwargs=base_kwargs,
+            credential_ref="$credential:test",
+        )
+    assert rejected.value.mismatched_fields == ("model",)
     corrupt_bundle = bundle.to_dict()
     corrupt_bundle["fingerprint"] = sha256_fingerprint({"corrupt": True})
     with pytest.raises(AnthropicContinuationRejected, match="Corrupt frozen"):

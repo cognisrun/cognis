@@ -14,6 +14,7 @@ from cognis.api.routes.knowledgebases import router
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.knowledgebase.service import KnowledgebaseService
 from cognis.models.agent import AgentPermissions
+from cognis.rendering.render_worker import RenderWorkerError, set_render_offload
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
     Agent,
@@ -679,6 +680,31 @@ def test_document_content_reader_enforces_size_bound(tmp_path: object) -> None:
     anyio.run(_oversize)
     response = client.get("/api/v1/knowledgebases/kb_owner/documents/kba_1/content")
     assert response.status_code == 413
+
+
+def test_document_content_reader_reports_a_missing_worker_as_retryable(
+    tmp_path: object,
+) -> None:
+    client = _client(tmp_path)
+
+    class _NoWorker:
+        async def render_job(self, *_args: object, **_kwargs: object) -> None:
+            raise RenderWorkerError("worker_unavailable")
+
+    async def _as_pdf() -> None:
+        async with client.app.state.session_factory() as session:
+            artifact = await session.get(ArtifactRecordRow, "artifact_1")
+            assert artifact is not None
+            artifact.mime_type = "application/pdf"
+            await session.commit()
+
+    anyio.run(_as_pdf)
+    set_render_offload(_NoWorker())
+    try:
+        response = client.get("/api/v1/knowledgebases/kb_owner/documents/kba_1/content")
+    finally:
+        set_render_offload(None)
+    assert response.status_code == 503
 
 
 def test_document_detail_fetches_last_job_outside_newest_hundred(

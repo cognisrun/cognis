@@ -19,6 +19,8 @@ from sqlalchemy import select, update
 from cognis import json_codec as json
 from cognis.api.common import require_admin, require_current_user
 from cognis.api.inference_usage import observe_error, observe_outcome, observe_response
+from cognis.providers.llm.harness.request import HarnessOptionUnsupported
+from cognis.providers.llm.harness.sessions import HARNESS_API_SCOPE_KWARG, HarnessApiScope
 from cognis.providers.llm.inference_accounting import attribution_from_headers
 from cognis.providers.llm.inference_api import (
     InferenceAPIService,
@@ -114,6 +116,27 @@ def principal_for(request: Request) -> InferencePrincipal:
     )
 
 
+# Session headers of coding clients. They only narrow which API session of a harness
+# model a request may continue; the history decides.
+_CLIENT_SESSION_HEADERS = ("x-session-id", "x-opencode-session", "x-session-affinity")
+
+
+def harness_api_scope(
+    request: Request, principal: InferencePrincipal, owner: str
+) -> HarnessApiScope:
+    """Return the caller that the API sessions of a request belong to."""
+    token = getattr(request.state, "api_key_id", None)
+    if principal.auth_type == "inference_companion":
+        token = principal.token_id
+    client_session = next(
+        (value for name in _CLIENT_SESSION_HEADERS if (value := request.headers.get(name))),
+        None,
+    )
+    if client_session is not None and len(client_session) > 256:
+        raise InferenceError(400, "invalid_request", "Session ID is too long")
+    return HarnessApiScope(user_email=owner, api_token_id=token, client_session=client_session)
+
+
 def service_for(request: Request) -> InferenceAPIService:
     return cast(InferenceAPIService, request.app.state.inference_api)
 
@@ -134,6 +157,8 @@ def failure(exc: InferenceError) -> JSONResponse:
 
 def upstream_failure(exc: Exception) -> JSONResponse:
     """Expose only allowlisted metadata, distinguishing request failures from outages."""
+    if isinstance(exc, HarnessOptionUnsupported):
+        return failure(InferenceError(400, "unsupported_option", str(exc)))
     safe = safe_inference_error(exc)
     status = safe["upstream_status"]
     if safe["error_category"] == "request" or status in {400, 422}:
@@ -169,6 +194,7 @@ async def chat(request: Request, payload: ChatRequest) -> Any:
     try:
         principal = principal_for(request)
         target = await service.resolve(principal, payload.model, "chat")
+        api_scope = harness_api_scope(request, principal, target.owner)
     except InferenceError as exc:
         return failure(exc)
     except ValueError:
@@ -216,6 +242,8 @@ async def chat(request: Request, payload: ChatRequest) -> Any:
         operation="chat",
         parameters={**kwargs, "_usage_streaming": payload.stream},
     )
+    # Only a harness model reads it: the request then belongs to an API session.
+    kwargs[HARNESS_API_SCOPE_KWARG] = api_scope
     started = time.monotonic()
     usage: dict[str, Any] = {}
     if not payload.stream:

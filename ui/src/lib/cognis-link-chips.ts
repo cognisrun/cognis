@@ -72,7 +72,8 @@ export function cognisLinkChips(root: HTMLElement, options: CognisLinkChipsOptio
     generation += 1;
     const run = generation;
     clear();
-    if (current.enabled === false) return;
+    // What another instance wrote must not look like something of this one.
+    if (current.enabled === false || root.closest('[data-foreign-instance]')) return;
     const resolve = current.resolve ?? ((href: string) => linkPreviews.resolve(href));
     const peek = current.peek ?? ((href: string) => linkPreviews.peek(href));
     const remembered = current.remembered ?? ((href: string) => linkPreviews.remembered(href));

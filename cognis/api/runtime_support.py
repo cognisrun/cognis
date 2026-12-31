@@ -7,7 +7,7 @@ import contextlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 from prometheus_client import Counter, Histogram
@@ -31,13 +31,28 @@ from cognis.core.executor_policy import (
     is_executor_type_allowed,
     load_executor_policy,
 )
-from cognis.core.executor_pool import ExecutorPool
+from cognis.core.executor_pool import (
+    ExecutorAvailability,
+    ExecutorPool,
+    pin_belongs_to_binding,
+)
 from cognis.core.executor_recovery import (
     EXECUTOR_RECOVERY_WINDOW_SECONDS,
     ExecutorRecoveryTimeout,
     begin_executor_recovery,
     clear_executor_recovery,
 )
+from cognis.core.executor_rules import (
+    ExecutorAudience,
+    ExecutorRulesError,
+    load_executor_rules,
+    matching_rule,
+    parse_executor_rules,
+    pin_source,
+    rule_execution,
+    work_audience,
+)
+from cognis.core.external_managed_policy import PERSONAL_ACCOUNT_TOOLS
 from cognis.core.mcp_oauth import MCPOAuthError, oauth_required_mcp_status
 from cognis.core.mcp_values import (
     ExecutorMCPRuntime,
@@ -54,10 +69,13 @@ from cognis.core.program_policy import ProgramPolicyResolver
 from cognis.core.runtime import (
     ExecutorConfigurationError,
     ExecutorEnvironmentSnapshot,
+    ExecutorNotAssignedError,
+    ExecutorRulesInvalid,
     ResolvedStepRuntime,
     TransientExecutorUnavailable,
     build_local_executor_environment,
     environment_from_metadata,
+    hide_executor_names,
 )
 from cognis.core.turn_timing import turn_stage
 from cognis.core.value_references import ValueReferenceResolver
@@ -105,6 +123,7 @@ from cognis.tools.builtin.dashboard_notices import (
     dashboard_notices_tools,
 )
 from cognis.tools.builtin.datetime_tools import build_datetime_tool_handlers, datetime_tools
+from cognis.tools.builtin.foreign_projects import ForeignProjects
 from cognis.tools.builtin.image import image_tools
 from cognis.tools.builtin.knowledgebase import (
     build_knowledgebase_tool_handlers,
@@ -113,6 +132,11 @@ from cognis.tools.builtin.knowledgebase import (
 from cognis.tools.builtin.mcp_management import mcp_management_tools
 from cognis.tools.builtin.memory import memory_tools
 from cognis.tools.builtin.orchestration import orchestration_tools
+from cognis.tools.builtin.personal import (
+    FEDERATION_TOOLS,
+    build_personal_tool_handlers,
+    personal_tools,
+)
 from cognis.tools.builtin.projects import build_project_tool_handlers, project_tools
 from cognis.tools.builtin.skill_management import (
     materialize_loaded_skill_context,
@@ -569,6 +593,18 @@ async def _execution_project_id(
     return None
 
 
+class ExecutorScope(NamedTuple):
+    """Which binding a piece of work has, and whose executors it names."""
+
+    execution: dict[str, Any]
+    owner_email: str
+    allow_default: bool
+    # An executor rule of the agent's owner chose the binding.
+    rule_bound: bool = False
+    # The work serves somebody who must not learn the names of the owner's executors.
+    hides_names: bool = False
+
+
 async def _resolve_executor_scope(
     session: Any,
     agent: AgentDefinition,
@@ -576,13 +612,18 @@ async def _resolve_executor_scope(
     *,
     conversation_id: str | None,
     task_id: str | None,
-) -> tuple[dict[str, Any], str, bool]:
-    """Resolve grant-scoped executor identity without selecting or pinning a target."""
+) -> ExecutorScope:
+    """Decide the binding that applies now, without selecting or pinning a target.
+
+    Everything that asks for an agent's executors asks here. The owner's executor rules
+    are read fresh, so an edit also counts for a turn that is already running.
+    """
     from cognis.core.project_access import resolve_agent_use_grant
 
     execution = agent.execution if isinstance(agent.execution, dict) else {}
     executor_owner_email = user_email
     allow_default = False
+    audience: set[ExecutorAudience] = set()
     if user_email != agent.owner_email:
         grant = await resolve_agent_use_grant(
             session,
@@ -598,10 +639,73 @@ async def _resolve_executor_scope(
             executor_scope = normalize_executor_scope(str(getattr(grant, "executor_scope", "")))
             if executor_scope == "owner_executor":
                 executor_owner_email = agent.owner_email
+                audience.add("shared")
             else:
-                execution = _grant_execution(grant)
-                allow_default = True
-    return execution, executor_owner_email, allow_default
+                # The person's own executors: the owner's rules do not apply to them.
+                return ExecutorScope(_grant_execution(grant), executor_owner_email, True)
+    scope = ExecutorScope(execution, executor_owner_email, allow_default)
+    raw_rules = await load_executor_rules(session, agent, user_email)
+    if raw_rules is None:
+        return scope
+    scope = scope._replace(hides_names="shared" in audience)
+    audience |= await work_audience(
+        session, user_email=user_email, conversation_id=conversation_id, task_id=task_id
+    )
+    return apply_executor_rules(agent, scope, raw_rules, audience)
+
+
+def apply_executor_rules(
+    agent: AgentDefinition,
+    scope: ExecutorScope,
+    raw_rules: object,
+    audience: set[ExecutorAudience],
+) -> ExecutorScope:
+    """Replace a scope's binding by the first of the agent's rules for the audience."""
+    if not audience:
+        return scope
+    try:
+        rule = matching_rule(parse_executor_rules(raw_rules), audience)
+    except ExecutorRulesError as exc:
+        logger.warning(
+            "executor rules are malformed",
+            extra={"extra_data": {"agent_id": agent.agent_id, "error": str(exc)}},
+        )
+        raise ExecutorRulesInvalid(
+            "The executor rules of this agent are not valid, so it cannot work for others. "
+            + (
+                "Its owner has to correct them."
+                if scope.hides_names
+                else f"Correct them in the agent's settings: {exc}."
+            )
+        ) from exc
+    if rule is None:
+        return scope
+    return scope._replace(execution=rule_execution(scope.execution, rule), rule_bound=True)
+
+
+async def _scoped_executor_pool(
+    session_factory: Any,
+    scope: ExecutorScope,
+    user_email: str,
+    policy: ExecutorPolicy,
+    *,
+    execution: dict[str, Any] | None = None,
+    **options: Any,
+) -> ExecutorPool:
+    """Resolve the executors that a scope assigns."""
+    from cognis.core.executor_pool import resolve_executor_pool
+
+    pool = await resolve_executor_pool(
+        session_factory=session_factory,
+        agent_execution=scope.execution if execution is None else execution,
+        user_email=user_email,
+        executor_owner_email=scope.owner_email,
+        policy=policy,
+        **options,
+    )
+    pool.rule_bound = scope.rule_bound
+    pool.hides_names = scope.hides_names
+    return pool
 
 
 async def _resolve_eligible_executor_config(
@@ -618,7 +722,7 @@ async def _resolve_eligible_executor_config(
     conversation_id: str | None = None,
     task_id: str | None = None,
     read_only: bool = False,
-    executor_scope: tuple[dict[str, Any], str, bool] | None = None,
+    executor_scope: ExecutorScope | None = None,
     executor_pool: ExecutorPool | None = None,
 ) -> dict[str, Any]:
     """Resolve the only executor eligible for an agent execution.
@@ -648,7 +752,7 @@ async def _resolve_eligible_executor_config(
     if session_factory is None:
         raise RuntimeError("Session factory unavailable; cannot resolve executor")
 
-    from cognis.core.executor_pool import pick_initial_active, resolve_executor_pool
+    from cognis.core.executor_pool import pick_initial_active
     from cognis.store.queries import (
         get_conversation,
         get_executor_row,
@@ -657,7 +761,22 @@ async def _resolve_eligible_executor_config(
         initialize_task_active_executor,
         initialize_task_and_conversation_active_executor,
         list_executors,
+        release_executor_pin,
     )
+
+    async def assigned_pool() -> ExecutorPool:
+        if executor_pool is not None:
+            return executor_pool
+        return await _scoped_executor_pool(session_factory, scope, user_email, policy)
+
+    async def require_assigned_winner(executor_id: str) -> None:
+        """Take a concurrent turn's choice only while this turn's binding has it too."""
+        if (scope.rule_bound or chosen_again) and not (await assigned_pool()).is_assigned(
+            executor_id
+        ):
+            raise RuntimeError(
+                "The executor for this work changed while the turn started. Try again."
+            )
 
     async def _persist_initial_active_executor(
         session: Any, executor_id: str, *, source: str
@@ -665,6 +784,7 @@ async def _resolve_eligible_executor_config(
         """Idempotently persist the initial active executor on conversation+task."""
         if read_only:
             return executor_id
+        source = pin_source(source, rule_bound=scope.rule_bound)
 
         try:
             if (
@@ -707,7 +827,7 @@ async def _resolve_eligible_executor_config(
         return executor_id
 
     async with session_factory() as session:
-        execution, executor_owner_email, allow_default = (
+        scope = (
             executor_scope
             if executor_scope is not None
             else await _resolve_executor_scope(
@@ -718,6 +838,8 @@ async def _resolve_eligible_executor_config(
                 task_id=task_id,
             )
         )
+        execution, executor_owner_email, allow_default = scope[:3]
+        chosen_again = False
 
         if (
             conversation_active_executor_id
@@ -752,17 +874,23 @@ async def _resolve_eligible_executor_config(
         # we raise so the tool dispatch path returns a factual error — the
         # controller never silently re-routes.
         if isinstance(conversation_active_executor_id, str) and conversation_active_executor_id:
-            pool = (
-                executor_pool
-                if executor_pool is not None
-                else await resolve_executor_pool(
-                    session_factory=session_factory,
-                    agent_execution=execution,
-                    user_email=user_email,
-                    executor_owner_email=executor_owner_email,
-                    policy=policy,
-                )
-            )
+            pool = await assigned_pool()
+            if not pin_belongs_to_binding(
+                pool, conversation_active_executor_id, conversation_active_executor_source
+            ):
+                # The rules changed since this executor was chosen, so it is chosen again.
+                if not read_only:
+                    await release_executor_pin(
+                        session,
+                        conversation_id=conversation_id,
+                        task_id=task_id,
+                        expected_executor_id=conversation_active_executor_id,
+                        expected_generation=conversation_active_executor_generation,
+                    )
+                    await session.commit()
+                conversation_active_executor_id = None
+                chosen_again = True
+        if isinstance(conversation_active_executor_id, str) and conversation_active_executor_id:
             lifecycle = None
             if (conversation_id or task_id) and not read_only:
                 settings = await load_executor_pin_lifecycle_settings(session_factory)
@@ -836,6 +964,7 @@ async def _resolve_eligible_executor_config(
             if persisted_executor_id != target.executor_id:
                 target = pool.by_id(persisted_executor_id)
                 if target is None:
+                    await require_assigned_winner(persisted_executor_id)
                     winner_row = await get_executor_row(
                         session,
                         persisted_executor_id,
@@ -885,6 +1014,7 @@ async def _resolve_eligible_executor_config(
                 session, str(explicit_id), source="explicit_primary"
             )
             if persisted_executor_id != str(explicit_id):
+                await require_assigned_winner(persisted_executor_id)
                 winner_row = await get_executor_row(
                     session,
                     persisted_executor_id,
@@ -952,17 +1082,7 @@ async def _resolve_eligible_executor_config(
         # by id) and persists it as the conversation's initial active
         # executor.
         assert isinstance(selector, dict)
-        pool = (
-            executor_pool
-            if executor_pool is not None
-            else await resolve_executor_pool(
-                session_factory=session_factory,
-                agent_execution=execution,
-                user_email=user_email,
-                executor_owner_email=executor_owner_email,
-                policy=policy,
-            )
-        )
+        pool = await assigned_pool()
         initial = pick_initial_active(pool)
         if initial is None or initial.row is None:
             usable_count = len(pool.usable_primaries())
@@ -974,6 +1094,8 @@ async def _resolve_eligible_executor_config(
         )
         if persisted_executor_id != initial.executor_id:
             initial = pool.by_id(persisted_executor_id)
+            if initial is None:
+                await require_assigned_winner(persisted_executor_id)
             if (
                 initial is None
                 or initial.row is None
@@ -1072,6 +1194,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         *dashboard_dock_tools(),
         *dashboard_notices_tools(),
         *app_keymap_tools(),
+        *personal_tools(),
         *channel_tools(),
         *(knowledgebase_tools() if knowledgebase_enabled else []),
         *task_continuation_tools(),
@@ -1122,11 +1245,17 @@ def _management_tools_allowed(
     return bool(access_context is not None and access_context.is_root_owner_primary_chat)
 
 
+def can_federate(sharing: Any | None) -> bool:
+    """Whether this deployment has a federation key, so that tools for it are of use."""
+    return sharing is not None and sharing.federation.runtime is not None
+
+
 def select_static_tools(
     agent: Any | None = None,
     *,
     access_context: RuntimeAccessContext | None = None,
     knowledgebase_enabled: bool = False,
+    federation_enabled: bool = True,
     for_management_assignment: bool = False,
     candidates: list[ToolDefinition] | None = None,
 ) -> list[ToolDefinition]:
@@ -1141,6 +1270,8 @@ def select_static_tools(
         if candidates is not None
         else static_tool_definitions(knowledgebase_enabled=knowledgebase_enabled)
     )
+    if not federation_enabled:
+        definitions = [tool for tool in definitions if tool.name not in FEDERATION_TOOLS]
     if agent is None:
         return [tool for tool in definitions if tool.name not in DEFAULT_OFF_BUILTIN_TOOLS]
 
@@ -1195,6 +1326,12 @@ def select_static_tools(
     selected: list[ToolDefinition] = []
     for tool in definitions:
         if memory_disabled and tool.category == "memory":
+            continue
+        if (
+            tool.name in PERSONAL_ACCOUNT_TOOLS
+            and access_context is not None
+            and not access_context.runs_own_agent
+        ):
             continue
         default_off_allowed = False
         if tool.name in DEFAULT_OFF_BUILTIN_TOOLS:
@@ -1413,6 +1550,8 @@ def _build_handler_map(
     user_preferences_service: Any | None = None,
     llm: Any | None = None,
     dock_open_items_service: Any | None = None,
+    federation_sharing: Any | None = None,
+    external_agents: Any | None = None,
 ) -> dict[str, Any]:
     """Build a combined handler map for all tool sources."""
     handlers: dict[str, Any] = {}
@@ -1424,6 +1563,11 @@ def _build_handler_map(
 
         handlers.update(build_package_tool_handlers(package_service_ref, usage_access_context))
     handlers.update(build_system_tool_handlers(session_factory, status_provider))
+    foreign_projects = (
+        ForeignProjects(federation_sharing.projects, session_factory)
+        if federation_sharing is not None
+        else None
+    )
     if guardrails_provider is not None:
         handlers.update(
             build_conversation_tool_handlers(
@@ -1432,6 +1576,7 @@ def _build_handler_map(
                 compaction_strategy,
                 event_bus=event_bus,
                 llm=llm,
+                foreign=foreign_projects,
             )
         )
     handlers.update(
@@ -1439,6 +1584,7 @@ def _build_handler_map(
             session_factory,
             management_service=project_management_service,
             package_service_ref=package_service_ref,
+            foreign=foreign_projects,
         )
     )
     if channel_target_ref_secret:
@@ -1449,6 +1595,7 @@ def _build_handler_map(
                 binding_lookup=channel_binding_lookup,
                 channel_manager_ref=channel_manager_ref,
                 recipient_service=recipient_service,
+                remote_people=federation_sharing.people if federation_sharing else None,
             )
         )
     if knowledgebase_service is not None:
@@ -1471,6 +1618,16 @@ def _build_handler_map(
         )
         handlers.update(
             build_app_keymap_tool_handlers(user_preferences_service, usage_access_context)
+        )
+    if federation_sharing is not None and external_agents is not None:
+        handlers.update(
+            build_personal_tool_handlers(
+                session_factory,
+                federation_sharing,
+                artifact_store,
+                usage_access_context,
+                external_agents,
+            )
         )
     if is_executor_type_available("in_process"):
         try:
@@ -1530,7 +1687,10 @@ def _build_remote_runtime_registry(
 
 
 def build_static_registry(
-    agent: AgentDefinition | None = None, *, knowledgebase_enabled: bool = False
+    agent: AgentDefinition | None = None,
+    *,
+    knowledgebase_enabled: bool = False,
+    federation_enabled: bool = True,
 ) -> ToolRegistry:
     """Build a static ToolRegistry for one agent's builtin tools.
 
@@ -1539,7 +1699,9 @@ def build_static_registry(
     build_registry_with_handlers().
     """
     registry = ToolRegistry()
-    for tool in select_static_tools(agent, knowledgebase_enabled=knowledgebase_enabled):
+    for tool in select_static_tools(
+        agent, knowledgebase_enabled=knowledgebase_enabled, federation_enabled=federation_enabled
+    ):
         registry.register(RegisteredTool(definition=tool))
     return registry
 
@@ -1551,6 +1713,7 @@ async def build_shared_runtime(
 ) -> ResolvedStepRuntime:
     """Build the shared builtin runtime used as the template for step runtimes."""
     session_factory = getattr(providers, "_session_factory", None)
+    federation_enabled = can_federate(getattr(providers, "federation_sharing", None))
     if session_factory is not None:
         policy = await load_executor_policy(session_factory)
         if not policy.allow_in_process or not is_executor_type_available("in_process"):
@@ -1559,7 +1722,10 @@ async def build_shared_runtime(
                 "using static-only template"
             )
             return ResolvedStepRuntime(
-                tool_registry=build_static_registry(knowledgebase_enabled=knowledgebase_enabled),
+                tool_registry=build_static_registry(
+                    knowledgebase_enabled=knowledgebase_enabled,
+                    federation_enabled=federation_enabled,
+                ),
                 executor_connection=None,
                 cleanup=noop_cleanup,
                 executor_environment=ExecutorEnvironmentSnapshot.unavailable(
@@ -1576,7 +1742,9 @@ async def build_shared_runtime(
         )
     )
     connection = await providers.executor.get_executor(handle)
-    registry = build_static_registry(knowledgebase_enabled=knowledgebase_enabled)
+    registry = build_static_registry(
+        knowledgebase_enabled=knowledgebase_enabled, federation_enabled=federation_enabled
+    )
 
     async def cleanup() -> None:
         await providers.executor.cancel(handle)
@@ -1823,6 +1991,7 @@ def build_step_runtime_factory(
         agent: AgentDefinition,
         user_email: str,
         *,
+        observed_scopes: list[ExecutorScope],
         executor_agent: AgentDefinition | None = None,
         access_context: RuntimeAccessContext | None = None,
         conversation_id: str | None = None,
@@ -1942,25 +2111,23 @@ def build_step_runtime_factory(
                     conversation_id=conversation_id,
                     task_id=task_id,
                 )
-        from cognis.core.executor_pool import (
-            refresh_executor_eligibility,
-            resolve_executor_pool,
-        )
+        observed_scopes.append(initial_scope)
+        if initial_scope.rule_bound:
+            selection_source, hard_bound_executor = _agent_executor_binding_from_execution(
+                initial_scope.execution
+            )
+        from cognis.core.executor_pool import refresh_executor_eligibility
 
         executor_pool_obj = None
-        initial_execution, initial_owner, _ = initial_scope
+        initial_execution = initial_scope.execution
         if conversation_active_executor_id or (
             not initial_execution.get("executor_id") and initial_execution.get("executor_selector")
         ):
             # Selection and inventory share one build-owned observation. Later
             # context/tool admission still refreshes eligibility independently.
             with turn_stage("runtime.pool_resolve"):
-                executor_pool_obj = await resolve_executor_pool(
-                    session_factory=session_factory,
-                    agent_execution=initial_execution,
-                    user_email=user_email,
-                    executor_owner_email=initial_owner,
-                    policy=policy,
+                executor_pool_obj = await _scoped_executor_pool(
+                    session_factory, initial_scope, user_email, policy
                 )
         with turn_stage("runtime.executor_select"):
             executor_config = await _resolve_eligible_executor_config(
@@ -1984,8 +2151,8 @@ def build_step_runtime_factory(
         # Stage 36: resolve the agent's full executor pool (primary + additional)
         # so downstream code can route per-call to other assigned executors.
         async def current_pool_scope(
-            resolved: tuple[dict[str, Any], str, bool] | None = None,
-        ) -> tuple[dict[str, Any], str]:
+            resolved: ExecutorScope | None = None,
+        ) -> tuple[dict[str, Any], ExecutorScope]:
             if resolved is None:
                 async with session_factory() as db_session:
                     resolved = await _resolve_executor_scope(
@@ -1995,16 +2162,16 @@ def build_step_runtime_factory(
                         conversation_id=conversation_id,
                         task_id=task_id,
                     )
-            execution, owner_email, allow_default = resolved
+            execution = resolved.execution
             if (
-                allow_default
+                resolved.allow_default
                 and not execution.get("executor_id")
                 and not execution.get("executor_selector")
             ):
                 execution = {**execution, "executor_id": executor_config["executor_id"]}
-            return execution, owner_email
+            return execution, resolved
 
-        execution_for_pool, executor_owner_email_for_pool = await current_pool_scope(initial_scope)
+        execution_for_pool, _ = await current_pool_scope(initial_scope)
         try:
             if (
                 executor_pool_obj is None
@@ -2013,28 +2180,51 @@ def build_step_runtime_factory(
                 # A concurrent pin winner outside the original observation
                 # requires a fresh pool, just like explicit/default selection.
                 with turn_stage("runtime.pool_resolve"):
-                    executor_pool_obj = await resolve_executor_pool(
-                        session_factory=session_factory,
-                        agent_execution=execution_for_pool,
-                        user_email=user_email,
-                        executor_owner_email=executor_owner_email_for_pool,
-                        policy=policy,
+                    executor_pool_obj = await _scoped_executor_pool(
+                        session_factory,
+                        initial_scope,
+                        user_email,
+                        policy,
+                        execution=execution_for_pool,
                     )
         except Exception:
             logger.debug("stage36: executor pool resolution failed", exc_info=True)
             executor_pool_obj = None
 
         async def refresh_executor_pool_snapshot(pool: ExecutorPool) -> ExecutorPool:
-            execution, owner_email = await current_pool_scope()
+            execution, scope = await current_pool_scope()
             current_policy = await load_executor_policy(session_factory_for_policy)
-            return await refresh_executor_eligibility(
+            refreshed = await refresh_executor_eligibility(
                 pool,
                 session_factory=session_factory,
                 agent_execution=execution,
                 user_email=user_email,
-                executor_owner_email=owner_email,
+                executor_owner_email=scope.owner_email,
                 policy=current_policy,
             )
+            refreshed.rule_bound = scope.rule_bound
+            refreshed.hides_names = scope.hides_names
+            return refreshed
+
+        async def admit_executor(executor_id: str) -> None:
+            """Refuse an executor that an executor rule keeps out of this turn now.
+
+            The last check before a dispatch: an edit of the rules can come after the
+            eligibility refresh, while the call waits for its evaluation or a reconnect.
+            Without a rule, now and at the start of the turn, there is nothing to check.
+            """
+            _, scope = await current_pool_scope()
+            if not (scope.rule_bound or initial_scope.rule_bound):
+                return
+            pool = await _scoped_executor_pool(
+                session_factory, scope, user_email, policy, defer_observed_tools=True
+            )
+            target = pool.by_id(executor_id)
+            if target is None or target.state in {
+                ExecutorAvailability.NOT_FOUND,
+                ExecutorAvailability.UNAUTHORIZED,
+            }:
+                raise ExecutorNotAssignedError()
 
         enabled_tools = executor_config.get("enabled_tools") if executor_config else None
         enabled_groups = executor_config.get("enabled_tool_groups") if executor_config else None
@@ -2086,6 +2276,7 @@ def build_step_runtime_factory(
                     tool_agent,
                     access_context=selection_context,
                     knowledgebase_enabled=knowledgebase_enabled,
+                    federation_enabled=can_federate(getattr(providers, "federation_sharing", None)),
                 )
                 if t.category != "web"
             ]
@@ -2246,6 +2437,7 @@ def build_step_runtime_factory(
                 ),
                 executor_pool=executor_pool_obj,
                 refresh_executor_pool=refresh_executor_pool_snapshot,
+                admit_executor=admit_executor,
                 active_executor_id=executor_config.get("executor_id"),
             )
 
@@ -2311,6 +2503,8 @@ def build_step_runtime_factory(
                 user_preferences_service=getattr(providers, "user_preferences", None),
                 llm=getattr(providers, "llm", None),
                 dock_open_items_service=getattr(providers, "dock_open_items", None),
+                federation_sharing=getattr(providers, "federation_sharing", None),
+                external_agents=getattr(providers, "external_agents", None),
             )
             handle = await providers.executor.spawn(
                 ExecutorConfig(
@@ -2370,6 +2564,7 @@ def build_step_runtime_factory(
                 executor_pool=executor_pool_obj,
                 program_policy=program_policy,
                 refresh_executor_pool=refresh_executor_pool_snapshot,
+                admit_executor=admit_executor,
                 active_executor_id=executor_config.get("executor_id"),
             )
 
@@ -2499,6 +2694,8 @@ def build_step_runtime_factory(
                             user_preferences_service=getattr(providers, "user_preferences", None),
                             llm=getattr(providers, "llm", None),
                             dock_open_items_service=getattr(providers, "dock_open_items", None),
+                            federation_sharing=getattr(providers, "federation_sharing", None),
+                            external_agents=getattr(providers, "external_agents", None),
                         )
                     )
                     with turn_stage("runtime.registry_build"):
@@ -2640,6 +2837,7 @@ def build_step_runtime_factory(
                         ),
                         executor_pool=executor_pool_obj,
                         refresh_executor_pool=refresh_executor_pool_snapshot,
+                        admit_executor=admit_executor,
                         active_executor_id=executor_id,
                     )
                     if conversation_active_executor_unavailable_since is not None:
@@ -2681,6 +2879,18 @@ def build_step_runtime_factory(
         raise RuntimeError(f"Executor type '{resolved_type}' is not supported for agent execution")
 
     async def factory(
+        agent: AgentDefinition, user_email: str, **kwargs: Any
+    ) -> ResolvedStepRuntime:
+        observed_scopes: list[ExecutorScope] = []
+        try:
+            return await admit_runtime(agent, user_email, observed_scopes=observed_scopes, **kwargs)
+        except RuntimeError as exc:
+            # What the person whom the agent works for reads about it names no executor.
+            if observed_scopes and observed_scopes[-1].hides_names:
+                hide_executor_names(exc)
+            raise
+
+    async def admit_runtime(
         agent: AgentDefinition, user_email: str, **kwargs: Any
     ) -> ResolvedStepRuntime:
         cancel_event = kwargs.get("cancel_event")

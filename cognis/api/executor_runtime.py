@@ -9,7 +9,7 @@ from typing import Any
 
 from cognis.core.cpu_offload import run_cpu_bound
 from cognis.core.executor_connection_ownership import ExecutorConnectionOwner
-from cognis.core.mcp_credentials import executor_supports_mcp_credentials
+from cognis.core.harness_executors import normalize_harness_runtimes
 from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.mcp_values import (
     MCP_REVISIONS_KEY,
@@ -20,6 +20,7 @@ from cognis.core.mcp_values import (
     with_unsettled,
 )
 from cognis.logging import get_logger
+from cognis.login_binding import CREDENTIAL_SITE_BINDING_PROTOCOL
 from cognis.models.agent import AgentDefinition
 from cognis.models.executor_calls import normalize_executor_call_snapshot
 from cognis.models.executor_inference import (
@@ -28,10 +29,21 @@ from cognis.models.executor_inference import (
 )
 from cognis.models.executor_resources import normalize_executor_resource_snapshot
 from cognis.models.local_models import OllamaRuntimeCapability
+from cognis.models.program import PROGRAM_ENVIRONMENTS_PROTOCOL, PROGRAM_FULL_RESULTS_PROTOCOL
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
-from cognis.models.tool import ExecutorCapabilities, ToolDefinition
+from cognis.models.tool import (
+    BACKGROUND_SHELL_STOP_PROTOCOL,
+    CREDENTIAL_MASKING_PROTOCOL,
+    MCP_CREDENTIAL_BINDING_PROTOCOL,
+    MCP_SERVER_REPLACE_PROTOCOL,
+    ExecutorCapabilities,
+    ToolDefinition,
+)
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.executor.delivery import DeliveryState
+from cognis.providers.llm.harness_contracts import HARNESS_PROTOCOL, HARNESS_RUNTIMES_KEY
+from cognis.providers.llm.litellm_environment import ENVIRONMENT_REFERENCES_PROTOCOL
+from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.store.queries import (
     bump_executor_reconfigure_generation,
     get_executor_row,
@@ -41,6 +53,7 @@ from cognis.store.queries import (
 )
 from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
 from cognis.tools.skills import executor_recipe_tools, resolve_skills_for_agent
+from cognis.transfers.models import BINARY_TRANSFER_PROTOCOL
 
 _logger = get_logger(__name__)
 
@@ -51,7 +64,52 @@ CONFIGURE_CAPABILITY_MCP_RUNTIME_STATUS = "mcp_runtime_status_v1"
 MAX_SAFE_ERROR_LENGTH = 240
 MAX_SAFE_STDERR_LENGTH = 240
 RESOURCE_SNAPSHOT_MIN_PERSIST_INTERVAL_SECONDS = 30
+HARNESS_SESSION_COUNT_PERSIST_INTERVAL_SECONDS = 30
 MCP_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0)
+
+
+# Negotiated once at executor.ready and owned by that connection: executor.configure neither
+# grants nor revokes them. ``ExecutorCapabilities`` flag -> (executor.ready parameter, the value
+# that grants it). Every rebuild of a connection's capabilities copies these flags from the live
+# connection, or the connection loses them when it is marked ready.
+_READY_NEGOTIATION: dict[str, tuple[str, object]] = {
+    "binary_transfers": ("binary_transfer_protocol", BINARY_TRANSFER_PROTOCOL),
+    "durable_tool_receipts": ("durable_tool_receipts", True),
+    "mcp_credential_bindings": (
+        "mcp_credential_binding_protocol",
+        MCP_CREDENTIAL_BINDING_PROTOCOL,
+    ),
+    "program_full_results": ("program_result_protocol", PROGRAM_FULL_RESULTS_PROTOCOL),
+    "program_environments": ("program_environment_protocol", PROGRAM_ENVIRONMENTS_PROTOCOL),
+    "background_shell_stop": ("background_shell_stop_protocol", BACKGROUND_SHELL_STOP_PROTOCOL),
+    "mcp_server_replace": ("mcp_server_replace_protocol", MCP_SERVER_REPLACE_PROTOCOL),
+    "credential_masking": ("credential_masking_protocol", CREDENTIAL_MASKING_PROTOCOL),
+    "credential_sites": ("credential_site_binding_protocol", CREDENTIAL_SITE_BINDING_PROTOCOL),
+    "stt_segments_v1": ("stt_protocol", STT_SEGMENTS_PROTOCOL),
+    "harness_v1": ("harness_protocol", HARNESS_PROTOCOL),
+    "harness_without_local_inference": ("harness_without_local_inference", True),
+    "environment_references": (
+        "environment_reference_protocol",
+        ENVIRONMENT_REFERENCES_PROTOCOL,
+    ),
+}
+READY_NEGOTIATED_CAPABILITIES = tuple(_READY_NEGOTIATION)
+
+
+def negotiate_ready_capabilities(params: dict[str, Any]) -> dict[str, bool]:
+    """The capabilities an executor.ready request grants its connection."""
+
+    return {
+        flag: params.get(name) is True if granted is True else params.get(name) == granted
+        for flag, (name, granted) in _READY_NEGOTIATION.items()
+    }
+
+
+def ready_negotiated_capabilities(connection: Any) -> dict[str, bool]:
+    """The capabilities ``connection`` negotiated at executor.ready."""
+
+    live = getattr(connection, "capabilities", None)
+    return {flag: getattr(live, flag, False) is True for flag in READY_NEGOTIATED_CAPABILITIES}
 
 
 def executor_replaces_mcp_servers(connection: Any) -> bool:
@@ -232,16 +290,8 @@ async def publish_mcp_runtime_change(
     capabilities = ExecutorCapabilities.model_validate(
         (row.runtime_metadata or {}).get("capabilities") or {}
     )
-    live = getattr(connection, "capabilities", None)
-    capabilities.mcp_credential_bindings = executor_supports_mcp_credentials(live)
-    for flag in (
-        "program_full_results",
-        "program_environments",
-        "background_shell_stop",
-        "credential_masking",
-        "mcp_server_replace",
-    ):
-        setattr(capabilities, flag, getattr(live, flag, False) is True)
+    for flag, negotiated in ready_negotiated_capabilities(connection).items():
+        setattr(capabilities, flag, negotiated)
     capabilities.tools = [str(tool["name"]) for tool in observed_tools]
     runtime_metadata["capabilities"] = capabilities.model_dump(mode="json")
     persisted = await _persist_runtime_state(
@@ -594,52 +644,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     runtime_metadata,
                 )
                 capabilities = ExecutorCapabilities(
-                    durable_tool_receipts=getattr(
-                        getattr(current_conn, "capabilities", None), "durable_tool_receipts", False
-                    )
-                    is True,
-                    mcp_credential_bindings=executor_supports_mcp_credentials(
-                        getattr(current_conn, "capabilities", None)
-                    ),
-                    binary_transfers=(
-                        getattr(
-                            getattr(current_conn, "capabilities", None), "binary_transfers", False
-                        )
-                        is True
-                    ),
-                    program_full_results=(
-                        getattr(
-                            getattr(current_conn, "capabilities", None),
-                            "program_full_results",
-                            False,
-                        )
-                        is True
-                    ),
-                    program_environments=(
-                        getattr(
-                            getattr(current_conn, "capabilities", None),
-                            "program_environments",
-                            False,
-                        )
-                        is True
-                    ),
-                    background_shell_stop=(
-                        getattr(
-                            getattr(current_conn, "capabilities", None),
-                            "background_shell_stop",
-                            False,
-                        )
-                        is True
-                    ),
-                    credential_masking=(
-                        getattr(
-                            getattr(current_conn, "capabilities", None),
-                            "credential_masking",
-                            False,
-                        )
-                        is True
-                    ),
-                    mcp_server_replace=executor_replaces_mcp_servers(current_conn),
+                    **ready_negotiated_capabilities(current_conn),
                     tools=observed_tool_names,
                     inference=local_inference_enabled,
                     local_inference=local_inference_enabled,
@@ -689,6 +694,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 )
                 if _retryable_mcp_server_ids(runtime_metadata):
                     schedule_executor_mcp_retries(app, executor_id, current_conn, target_version)
+                _prepare_harnesses(app, executor_id)
                 return True
 
             _logger.info(
@@ -812,50 +818,12 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 # unknown telemetry rather than unavailable capability data.
                 runtime_metadata.pop("observed_capabilities", None)
                 runtime_metadata["observed_capabilities_state"] = "unknown"
+            negotiated = ready_negotiated_capabilities(current_conn)
+            # These two also need the configured executor's own report.
+            for flag in ("mcp_credential_bindings", "binary_transfers"):
+                negotiated[flag] = negotiated[flag] and caps_raw.get(flag) is True
             capabilities = ExecutorCapabilities(
-                durable_tool_receipts=getattr(
-                    getattr(current_conn, "capabilities", None), "durable_tool_receipts", False
-                )
-                is True,
-                mcp_credential_bindings=(
-                    caps_raw.get("mcp_credential_bindings") is True
-                    and executor_supports_mcp_credentials(
-                        getattr(current_conn, "capabilities", None)
-                    )
-                ),
-                binary_transfers=(
-                    caps_raw.get("binary_transfers") is True
-                    and getattr(
-                        getattr(current_conn, "capabilities", None), "binary_transfers", False
-                    )
-                    is True
-                ),
-                # Negotiated at executor.ready only, like durable_tool_receipts.
-                program_full_results=(
-                    getattr(
-                        getattr(current_conn, "capabilities", None), "program_full_results", False
-                    )
-                    is True
-                ),
-                program_environments=(
-                    getattr(
-                        getattr(current_conn, "capabilities", None), "program_environments", False
-                    )
-                    is True
-                ),
-                background_shell_stop=(
-                    getattr(
-                        getattr(current_conn, "capabilities", None), "background_shell_stop", False
-                    )
-                    is True
-                ),
-                credential_masking=(
-                    getattr(
-                        getattr(current_conn, "capabilities", None), "credential_masking", False
-                    )
-                    is True
-                ),
-                mcp_server_replace=executor_replaces_mcp_servers(current_conn),
+                **negotiated,
                 tools=list(caps_raw.get("tools") or []),
                 inference=bool(caps_raw.get("inference", False)),
                 local_inference=caps_raw.get("local_inference") is True,
@@ -929,7 +897,14 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
             )
             if _retryable_mcp_server_ids(runtime_metadata):
                 schedule_executor_mcp_retries(app, executor_id, current_conn, applied_version)
+            _prepare_harnesses(app, executor_id)
             return True
+
+
+def _prepare_harnesses(app: Any, executor_id: str) -> None:
+    preparation = getattr(app.state, "harness_preparation", None)
+    if preparation is not None:
+        preparation.executor_changed(executor_id)
 
 
 async def _persist_runtime_state(
@@ -1067,6 +1042,72 @@ async def persist_executor_resource_snapshot(
 
     await publish_executor_monitor_change(app, executor_id)
     return True
+
+
+async def persist_executor_harness_runtimes(
+    app: Any,
+    executor_id: str,
+    payload: Any,
+    *,
+    connection: Any,
+) -> bool:
+    """Store and announce the harness statuses of a heartbeat when they changed.
+
+    Session counts change with every conversation, so a change of only the counts is
+    stored at a limited rate; the next heartbeat repeats it.
+    """
+
+    statuses = normalize_harness_runtimes(payload)
+    async with _get_executor_lock(app, executor_id):
+        if not _is_current_connection(app, executor_id, connection):
+            return False
+        # The handle holds what this lock stored last, so an unchanged heartbeat reads nothing.
+        handle = app.state.providers.executor.websocket.get_handle(executor_id)
+        known = handle.metadata.get("runtime_metadata") or {}
+        previous = known.get(HARNESS_RUNTIMES_KEY)
+        if statuses == previous:
+            return False
+        now = asyncio.get_running_loop().time()
+        if _without_session_counts(statuses) == _without_session_counts(previous) and (
+            now - connection.harness_runtimes_stored_at
+            < HARNESS_SESSION_COUNT_PERSIST_INTERVAL_SECONDS
+        ):
+            return False
+        async with app.state.session_factory() as session:
+            row = await get_executor_row(session, executor_id, defer_observed_tools=True)
+            if row is None:
+                return False
+            updated = await _update_owned_runtime_state(
+                app,
+                session,
+                connection,
+                executor_id=executor_id,
+                runtime_metadata={
+                    **(row.runtime_metadata or {}),
+                    HARNESS_RUNTIMES_KEY: statuses,
+                    # Tells open settings pages to read this executor again.
+                    "monitor_runtime_revision": datetime.now(UTC).isoformat(),
+                },
+            )
+            await session.commit()
+        if updated is None:
+            return False
+        connection.harness_runtimes_stored_at = now
+        handle.metadata = {
+            **handle.metadata,
+            "runtime_metadata": {**known, HARNESS_RUNTIMES_KEY: statuses},
+        }
+    from cognis.api.executor_monitor import publish_executor_monitor_change
+
+    await publish_executor_monitor_change(app, executor_id)
+    return True
+
+
+def _without_session_counts(statuses: dict[str, Any] | None) -> dict[str, Any]:
+    return {
+        kind: {key: value for key, value in status.items() if key != "live_sessions"}
+        for kind, status in (statuses or {}).items()
+    }
 
 
 async def persist_executor_call_snapshot(
@@ -1443,6 +1484,9 @@ async def _build_configure_payload(
             dict(previous_environment) if isinstance(previous_environment, dict) else {}
         ),
     }
+    metadata[HARNESS_RUNTIMES_KEY] = normalize_harness_runtimes(
+        previous_metadata.get(HARNESS_RUNTIMES_KEY)
+    )
     previous_snapshot = normalize_executor_resource_snapshot(
         previous_metadata.get("resource_snapshot")
     )
@@ -1581,6 +1625,8 @@ def _sanitize_reported_runtime_metadata(value: Any) -> dict[str, Any]:
     ollama_runtime = _ollama_runtime_capability(value.get("ollama_runtime"))
     if ollama_runtime is not None:
         sanitized["ollama_runtime"] = ollama_runtime.model_dump(mode="json")
+    if isinstance(value.get(HARNESS_RUNTIMES_KEY), dict):
+        sanitized[HARNESS_RUNTIMES_KEY] = normalize_harness_runtimes(value[HARNESS_RUNTIMES_KEY])
     if isinstance(value.get("local_inference_enabled"), bool):
         sanitized["local_inference_enabled"] = value["local_inference_enabled"]
     mcp_servers = value.get("mcp_servers")

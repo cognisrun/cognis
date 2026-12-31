@@ -10,7 +10,6 @@ CORE_ROUTES = (
     "default",
     "classifier",
     "auxiliary_generation",
-    "compaction",
     "evaluator",
     "speech_to_text",
     "recording_transcription",
@@ -42,7 +41,7 @@ EMBEDDING_ROUTES = frozenset(
     {"embedding", "companion_embedding", "intaris_embedding", "mnemory_embedding"}
 )
 TEXT_ROUTING_TASK_TYPES = frozenset(
-    {"default", "classifier", "auxiliary_generation", "compaction", "evaluator", "audio_narrative"}
+    {"default", "classifier", "auxiliary_generation", "evaluator", "audio_narrative"}
     | ((set(COMPANION_DEFAULTS) | set(COMPANION_ROUTES)) - EMBEDDING_ROUTES)
 )
 

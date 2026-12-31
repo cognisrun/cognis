@@ -14,7 +14,7 @@
   import { richIdentity, richTextFields, renderedField } from '$lib/feedback/annotations/rich';
   import { stripMarkdown } from '$lib/markdown';
   import { canonicalText, domTextRange, mapUniqueQuote, selectText, looseQuoteRange } from '$lib/feedback/annotations/text';
-  import { nativeSelection, elementGeometry, rangeGeometry, targetView, clearNativeSelection } from '$lib/feedback/annotations/native-selection';
+  import { nativeSelection, elementGeometry, rangeGeometry, targetView, clearNativeSelection, prepareOnSelection } from '$lib/feedback/annotations/native-selection';
   import { exposeGeometry } from '$lib/feedback/annotations/expose-target';
   import { createTableRanges, type TableRangeController } from '$lib/feedback/annotations/table-range';
   let { block, index, semantic, children, anchorId, gridColumn }: {
@@ -325,28 +325,6 @@
     return () => { controller.destroy(); tables = undefined; };
   });
   $effect(() => { tables?.update(binding ?? undefined); });
-  // Text selection needs no mode: the first selection loads comments for this source, then the
-  // existing native selection observer maps it once the binding exists.
-  let awaitingBinding = false;
-  $effect(() => {
-    const node = root, current = surface;
-    if (binding || !node || !current?.prepare) return;
-    function intent() {
-      const selection = node!.ownerDocument.getSelection();
-      if (awaitingBinding || !selection || selection.isCollapsed || !node!.contains(selection.anchorNode)
-        || !node!.contains(selection.focusNode) || !selection.toString().trim()) return;
-      awaitingBinding = true;
-      void Promise.resolve(current!.prepare?.()).catch(() => { awaitingBinding = false; });
-    }
-    node.addEventListener('pointerup', intent); node.addEventListener('keyup', intent);
-    return () => { node.removeEventListener('pointerup', intent); node.removeEventListener('keyup', intent); };
-  });
-  $effect(() => {
-    if (!binding || !root || !awaitingBinding) return;
-    awaitingBinding = false;
-    const node = root;
-    queueMicrotask(() => node.dispatchEvent(new Event('pointerup')));
-  });
   $effect(() => {
     if (!binding) return;
     return binding.registerAdapter(instance, {
@@ -358,6 +336,7 @@
 </script>
 <div bind:this={root} id={anchorId} style:grid-column={gridColumn} tabindex="-1"
   class="rich-block-anchor relative" data-feedback-rich-block={blockId}
+  use:prepareOnSelection={{ bound: !!binding, prepare: surface?.prepare }}
   use:nativeSelection={{ binding: nativeBinding, instance, map, error: message => { error = message; } }}
    use:crosshair={binding?.mode === 'comment'} aria-label="Document block">
   {@render children()}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -10,6 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 from cognis import __version__
 from cognis.api.common import (
@@ -25,6 +27,8 @@ from cognis.api.models import (
     ClientDiscoveryProtocol,
     ClientDiscoveryResponse,
     ClientDiscoveryServer,
+    FederationHealthResponse,
+    FederationStatusResponse,
     HealthResponse,
     OnboardingStateRequest,
     OnboardingStateResponse,
@@ -270,6 +274,16 @@ async def health(request: Request) -> HealthResponse:
     status = "healthy"
     if any(item.status not in {"healthy", "unknown"} for item in providers.values()):
         status = "degraded"
+    # Federation is optional, so being inactive never degrades the controller. Without
+    # the database its state is unknown, and readiness reports that outage.
+    federation = None
+    with contextlib.suppress(SQLAlchemyError, OSError):
+        state = await request.app.state.federation.policy.read()
+        federation = FederationHealthResponse(
+            active=state.active,
+            reason=state.unavailable_reason,
+            home_login_origin=request.app.state.home_logins.offered_at(state),
+        )
     return HealthResponse(
         status=status,
         providers={name: provider.model_dump() for name, provider in providers.items()},
@@ -280,6 +294,7 @@ async def health(request: Request) -> HealthResponse:
             "admission_enabled": request.app.state.remember_queue.trusted_evidence_enabled,
             "active_policy_mismatch": request.app.state.remember_queue.policy_mismatch_active,
         },
+        federation=federation,
     )
 
 
@@ -432,6 +447,16 @@ async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
             "log_level": config.log_level,
             "log_format": config.log_format,
             "cors_origins": config.cors_origins,
+            # Outcome of the last request to each identity provider; never contacts one.
+            "sso_providers": [
+                {
+                    "id": sso.config.id,
+                    "type": sso.config.type,
+                    "status": (health := await sso.health()).status,
+                    "error": health.error,
+                }
+                for sso in request.app.state.sso_logins.providers.values()
+            ],
         },
         providers=provider_rows,
         agents={
@@ -441,6 +466,14 @@ async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
         key_fingerprint=request.app.state.jwt_public_key_fingerprint,
         redis=_redis_diagnostics(request),
     )
+
+
+@router.get("/api/v1/system/federation", response_model=FederationStatusResponse)
+async def federation_status(request: Request) -> FederationStatusResponse:
+    """Admin-only federation status. Changes are ordinary settings writes."""
+    require_admin(request)
+    status = await request.app.state.federation.status()
+    return FederationStatusResponse.model_validate(status)
 
 
 @router.get("/api/metrics")
@@ -507,13 +540,4 @@ async def client_discovery(request: Request, response: Response) -> ClientDiscov
         ),
         paths=ClientDiscoveryPaths(),
         capabilities=ClientDiscoveryCapabilities(),
-    )
-
-
-@router.get("/.well-known/agent.json")
-async def default_agent_card() -> JSONResponse:
-    raise api_exception(
-        501,
-        "not_implemented",
-        "Default public agent card requires additional discovery metadata and is deferred in MVP.",
     )

@@ -28,6 +28,7 @@ from cognis.core.compaction import (
 from cognis.core.compaction.publication import CompactionOwnershipLost
 from cognis.core.direct_turn_runtime import StaleDirectTurnOwner
 from cognis.core.external_managed_policy import restrict_external_memory_policy
+from cognis.core.harness_context import HARNESS_COMPACT_KWARG, request_harness_summary
 from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.models.agent import AgentDefinition
@@ -46,8 +47,13 @@ async def prepare_detached_inference(
     agent: AgentDefinition,
     snapshot: Any,
     instruction: str,
+    compact: bool = False,
 ) -> AuxiliaryInference:
-    """Prepare the conversation's request from ``snapshot`` with ``instruction`` appended."""
+    """Prepare the conversation's request from ``snapshot`` with ``instruction`` appended.
+
+    ``compact`` marks the instruction as a compaction request, which a harness
+    answers with its own compaction.
+    """
 
     runtime = await runtime_factory(
         agent,
@@ -77,7 +83,7 @@ async def prepare_detached_inference(
             ),
         )
         prepared: AuxiliaryInference = await agent_loop.prepare_handoff_inference(
-            ctx, snapshot, instruction
+            ctx, snapshot, instruction, compact=compact
         )
         return prepared
     finally:
@@ -121,25 +127,28 @@ def detached_summary_request(
             # Like a turn's request: the service sends the prepared request as
             # is, and an explicit model selection lets it move to another
             # account of the same model when the bound one is unavailable. A
-            # session without one keeps its resolved target, because the
-            # compaction task resolves its own route when no model is given.
+            # session without one keeps its resolved target.
             request_kwargs["cognis_prepare_candidate"] = prepared.prepare_candidate
             if prepared.selection_model is not None:
                 model, provider_id = prepared.selection_model, prepared.selection_provider_id
 
         async def summarize() -> str:
-            response = await providers.llm.generate(
-                prepared.messages,
-                tools=prepared.tools,
-                model=model,
-                provider_id=provider_id,
-                task_type="compaction",
-                acting_user_email=session.user_email,
-                cognis_session_id=session.session_id,
-                cognis_conversation_id=session.conversation_id,
-                cognis_agent_id=session.agent_id,
+            call_kwargs = {
+                "tools": prepared.tools,
+                "model": model,
+                "provider_id": provider_id,
+                "task_type": "compaction",
+                "acting_user_email": session.user_email,
+                "cognis_session_id": session.session_id,
+                "cognis_conversation_id": session.conversation_id,
+                "cognis_agent_id": session.agent_id,
                 **request_kwargs,
-            )
+            }
+            if HARNESS_COMPACT_KWARG in request_kwargs:
+                return await request_harness_summary(
+                    providers.llm, prepared.messages, **call_kwargs
+                )
+            response = await providers.llm.generate(prepared.messages, **call_kwargs)
             return extract_visible_text_from_response(response)
 
         return LiveSummaryRequest(

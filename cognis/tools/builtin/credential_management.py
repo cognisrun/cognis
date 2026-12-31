@@ -134,6 +134,18 @@ def _credential_operations(prefix: str = "") -> list[NativeToolOperation]:
             ("credential_id",),
             confirmed,
         ),
+        _operation(
+            f"{prefix}trash_vault_item",
+            ToolMutationKind.DELETE,
+            "Move the item behind a linked credential to the trash of the user's vault, never "
+            "delete it for good. The link stays, so restoring the item in the vault brings the "
+            "credential back. Without a confirmation it changes nothing and returns one with "
+            "every use; get does not return this one. Only when the user asked to remove the "
+            "item itself, and only on a vault connection its owner opened for changes.",
+            {**_CREDENTIAL, **_CONFIRM},
+            ("credential_id",),
+            {**example, "confirmation": "<confirmation from the first call>"},
+        ),
     ]
 
 
@@ -272,8 +284,12 @@ async def run_credential_action(
             key: arguments[key] for key in ("label", "description", "metadata") if key in arguments
         }
         return {"credential": await service.update_credential(store, credential_id, changes)}
-    if operation in {"revoke", "delete"}:
-        remove = service.revoke_credential if operation == "revoke" else service.delete_credential
+    removals = {
+        "revoke": service.revoke_credential,
+        "delete": service.delete_credential,
+        "trash_vault_item": service.trash_vault_item,
+    }
+    if remove := removals.get(operation):
         return await remove(store, credential_id, confirmation=arguments.get("confirmation"))
     raise ValueError("Unknown credential operation")
 

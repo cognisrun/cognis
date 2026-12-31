@@ -19,6 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cognis.artifacts.store import ArtifactStore
 from cognis.store.feedback_models import FeedbackPayloadRow
 
+# Authors outside this instance. What they wrote reaches an agent only after the owner chose it.
+EXTERNAL_AUTHOR_KINDS = frozenset({"guest_unverified", "federated_user"})
+
 
 def identifier(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(16)}"
@@ -58,7 +61,11 @@ def affected(result: Result[Any]) -> int:
 
 
 def source_actor(actor: Actor) -> str:
-    return f"share:{actor.share_id}" if actor.share_id else actor.identity
+    if actor.share_id:
+        return f"share:{actor.share_id}"
+    if actor.federation_grant_id:
+        return f"grant:{actor.federation_grant_id}"
+    return actor.identity
 
 
 class FeedbackError(ValueError):
@@ -80,17 +87,61 @@ class FeedbackError(ValueError):
 
 @dataclass(frozen=True)
 class Actor:
-    """Identity resolved from application auth or a checked share session."""
+    """Identity resolved from application auth, a checked share session or a federation grant."""
 
     identity: str
     label: str
     user_email: str | None = None
     share_id: str | None = None
     guest_session_id: str | None = None
+    # A person on another instance, and the grant they use. Always set together. For a
+    # document of a shared project it is ``<grant>-<document>``, so that everything bound to
+    # it holds for this document only.
+    federated_principal_id: str | None = None
+    federation_grant_id: str | None = None
 
     @classmethod
     def user(cls, email: str) -> Actor:
         return cls(identity=email, label=email, user_email=email)
+
+    @classmethod
+    def federated(cls, *, principal_id: str, handle: str, grant_id: str) -> Actor:
+        """A person on another instance. Naming them authorizes nothing yet."""
+        return cls(
+            identity=f"federated:{principal_id}",
+            label=handle,
+            federated_principal_id=principal_id,
+            federation_grant_id=grant_id,
+        )
+
+    @property
+    def grant_row_id(self) -> str | None:
+        """The grant in the database that a federated person uses."""
+        named = self.federation_grant_id
+        return None if named is None else named.partition("-")[0]
+
+    @property
+    def is_external(self) -> bool:
+        """Whether this reader is outside this instance: a link guest or a federated person.
+
+        They read on the owner's authority, and never see other people's runs, where work
+        goes, or email addresses. Every branch about that asks this.
+        """
+        return self.share_id is not None or self.federated_principal_id is not None
+
+    @property
+    def is_guest(self) -> bool:
+        """Whether this reader came through a comment link.
+
+        Guests have their own discussions and smaller limits. A federated person is proven by
+        their instance, and has what a person here with the same grant has.
+        """
+        return self.share_id is not None
+
+    @property
+    def audience(self) -> str:
+        """The audience of the threads this reader starts."""
+        return f"public:{self.share_id}" if self.is_guest else "internal"
 
 
 class Tokens:

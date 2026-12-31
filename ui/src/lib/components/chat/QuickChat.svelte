@@ -2,11 +2,14 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import ArrowUp from 'lucide-svelte/icons/arrow-up';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import Globe from 'lucide-svelte/icons/globe';
   import X from 'lucide-svelte/icons/x';
 
   import { api } from '$lib/api/client';
   import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+  import { acceptedAgents } from '$lib/chat/new-chat-agents';
+  import { isExternalAgentId, isRemoteAgentId } from '$lib/chat/remote-agents';
   import { profileOptionsForAgent } from '$lib/agents';
   import { QuickChatRouter } from '$lib/chat/quick-chat-router';
   import { openStartedConversation, sendQuickChat } from '$lib/chat/quick-chat-send';
@@ -36,10 +39,14 @@
   const initial = untrack(() => request);
   // A chat that carries something (a recording, a handoff) neither takes up nor leaves behind unsent text.
   const carries = initial.attachments.length > 0 || initial.handoff !== null;
+  // Neither can go to another instance: a handoff belongs to a chat here, and a recording stays here.
+  const localOnly = initial.handoff !== null || initial.attachments.some((item) => item.kind === 'recording');
   let message = $state(initial.text || (carries ? '' : unsentQuickChatText.get()));
   let attachments = $state<AttachmentRef[]>(initial.attachments.map((item) => ({ ...item })));
   let textarea = $state<HTMLTextAreaElement | null>(null);
-  let agents = $state<Agent[]>([]);
+  let localAgents = $state<Agent[]>([]);
+  let remoteAgents = $state<Agent[]>([]);
+  const agents = $derived([...localAgents, ...remoteAgents]);
   let projects = $state<Project[]>([]);
   let agentId = $state(initial.agentId ?? '');
   let projectId = $state<string | null>(initial.projectId);
@@ -55,11 +62,14 @@
   let attempt = newStartAttempt();
   let attemptKey = '';
   let sent = false;
+  // Settles when the agents are here, or cannot be loaded.
+  let loading: Promise<void> = Promise.resolve();
 
   const eligible = $derived(quickChatAgents(agents, projectId, initial.agentIds));
   const agent = $derived(eligible.find((item) => item.agent_id === agentId) ?? null);
   const project = $derived(projects.find((item) => item.project_id === projectId) ?? null);
   const agentName = (item: Agent) => item.display_name ?? item.name;
+  const remote = $derived(agent?.remote_agent ?? null);
   const choices = $derived(quickChatAgentChoices(eligible, alternatives, agentId));
   // The profile list is the chosen agent's; a pick never outlives its agent.
   const showProfile = $derived(agent !== null && profileOptionsForAgent(agent).length > 0);
@@ -75,7 +85,8 @@
       if (!eligible.some((item) => item.agent_id === route.agent_id)) return;
       agentId = route.agent_id;
       alternatives = route.alternatives;
-      routed = true;
+      // Only a real pick is "chosen automatically"; a kept default is just the usual agent.
+      routed = route.reason === 'classified';
     },
   );
   // An agent named by the caller is a pick: the router stays out of it.
@@ -90,10 +101,20 @@
   onMount(() => {
     let cancelled = false;
     void attachmentUploads.limits();
-    void Promise.all([api.agents.listAll(), api.projects.list().catch(() => [] as Project[])]).then(([loaded, projectList]) => {
+    // The agents of other instances join the list when they arrive, unless the chat is meant for one of them.
+    const elsewhere = localOnly ? Promise.resolve<Agent[]>([]) : acceptedAgents();
+    void elsewhere.then((found) => { if (!cancelled) remoteAgents = found; });
+    const toRemote = isRemoteAgentId(agentId);
+    loading = Promise.all([
+      api.agents.listAll(), api.projects.list().catch(() => [] as Project[]), toRemote ? elsewhere : [],
+    ]).then(([local, projectList, chosen]) => {
       if (cancelled) return;
-      agents = loaded;
+      localAgents = local;
       projects = projectList;
+      const loaded = [...local, ...chosen];
+      if (toRemote && !loaded.some((item) => item.agent_id === agentId)) {
+        error = `This agent cannot be used at the moment. See ${isExternalAgentId(agentId) ? 'External agents on the Agents page' : 'Shared with me in the Library'}.`;
+      }
       if (!agentId || !quickChatAgents(loaded, projectId, initial.agentIds).some((item) => item.agent_id === agentId)) {
         agentId = preferredNewChatAgentId(quickChatAgents(loaded, projectId, initial.agentIds), []);
       }
@@ -115,6 +136,8 @@
   function pick(item: Agent): void {
     agentId = item.agent_id;
     routed = false;
+    // The router's runners-up were close to its own choice, not to this one.
+    alternatives = [];
     router.lock();
     pickerOpen = false;
     adoptProjectOfAgent();
@@ -126,12 +149,20 @@
     if (agent?.shared_via_project_ids?.length) {
       agentId = preferredNewChatAgentId(quickChatAgents(agents, null), []);
       routed = false;
+      alternatives = [];
     }
   }
 
   async function send(): Promise<void> {
     if (busy) return;
     if (!message.trim() && attachments.length === 0) return;
+    if (!agent) {
+      // Somebody can write faster than the agents load.
+      busy = true;
+      await loading;
+      busy = false;
+      if (error) return;
+    }
     if (!agent) {
       error = agents.length ? 'Choose an agent first.' : 'Create or activate a primary agent before starting a conversation.';
       return;
@@ -143,7 +174,7 @@
     try {
       const conversationId = await sendQuickChat({
         text: message, attachments: $state.snapshot(attachments) as AttachmentRef[], agentId: agent.agent_id,
-        projectId, attempt, profileId: profile.profileId, profileMode: profile.mode,
+        toRemoteAgent: remote !== null, projectId, attempt, profileId: profile.profileId, profileMode: profile.mode,
         sendAttachments: initial.attachments.length === 0, handoff: initial.handoff ?? undefined,
       });
       sent = true;
@@ -192,7 +223,7 @@
     <Sheet open label="Choose agent" onClose={() => { pickerOpen = false; }}>
       {#snippet header()}<h2 class="text-base font-semibold text-foreground">Choose agent</h2>{/snippet}
       {#snippet children()}
-        <QuickChatAgentPicker testId="quick-chat-agent-picker" suggested={choices.suggested} others={choices.others} onPick={pick} />
+        <QuickChatAgentPicker testId="quick-chat-agent-picker" chosen={choices.chosen} suggested={choices.suggested} others={choices.others} onPick={pick} />
       {/snippet}
     </Sheet>
   {/if}
@@ -212,7 +243,7 @@
       {@render form()}
       {#if pickerOpen}
         <QuickChatAgentPicker class="mt-3 max-h-64 border-t border-separator pt-1" testId="quick-chat-agent-picker"
-          suggested={choices.suggested} others={choices.others} onPick={pick} />
+          chosen={choices.chosen} suggested={choices.suggested} others={choices.others} onPick={pick} />
       {/if}
       <p class="mt-3 text-xs text-muted [@media(pointer:coarse)]:hidden" data-testid="quick-chat-hint">
         {enterToSend ? 'Enter to start · Shift+Enter for a new line' : 'Ctrl+Enter to start · Enter for a new line'} · {quickChatShortcutLabel()} opens it anywhere
@@ -254,6 +285,8 @@
       minRows={phone ? 3 : 2}
       showSend={false}
       busy={busy}
+      allowSlashCommands={remote === null}
+      showMic={remote === null}
       placeholder="Write a message…"
       ariaLabel="Message to start a new conversation"
       textareaTestId="quick-chat-input"
@@ -267,6 +300,12 @@
     <div class="mt-3 flex flex-wrap items-center gap-x-2 gap-y-2" data-testid="quick-chat-to">
       <span class="text-xs font-medium text-muted">To</span>
       {@render agentChip()}
+      {#if remote}
+        <span class="flex min-w-0 items-center gap-1 text-xs text-secondary" data-testid="quick-chat-remote-agent">
+          <Globe size={12} class="shrink-0" aria-hidden="true" />
+          <span class="min-w-0 [overflow-wrap:anywhere]">{#if remote.is_external}External agent on {remote.instance}{:else}on {remote.instance}, shared by <bdi>{remote.owner_name}</bdi>{/if}</span>
+        </span>
+      {/if}
       {#if routed && agent}
         <span class="text-xs text-muted" data-testid="quick-chat-auto-hint">chosen automatically</span>
       {/if}
@@ -295,7 +334,7 @@
   <Button variant="ghost" data-testid="quick-chat-agent"
     class="h-9 min-h-0 min-w-0 max-w-[12rem] gap-1.5 bg-raised px-2 py-0 font-medium text-foreground md:min-h-0 md:py-0"
     aria-haspopup="listbox" aria-expanded={pickerOpen}
-    aria-label={agent ? `Agent: ${agentName(agent)}. Change agent` : 'Choose agent'}
+    aria-label={agent ? `Agent: ${agentName(agent)}${remote ? ` on ${remote.instance}` : ''}. Change agent` : 'Choose agent'}
     disabled={busy || eligible.length === 0}
     onclick={() => { pickerOpen = !pickerOpen; }}>
     {#if agent}

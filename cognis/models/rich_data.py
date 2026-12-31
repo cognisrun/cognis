@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from cognis.models.artifact import ARTIFACT_PURPOSE_PATTERN
+from cognis.models.artifact import ARTIFACT_PURPOSE_PATTERN, SHARED_CONTENT_ID_PATTERN
 from cognis.models.rich_live import LIVE_FORMS, is_live_block
 from cognis.rendering.rich_pages import rich_block_roots
 
@@ -610,15 +610,32 @@ class DeliverableDataResponse(Definition):
 
 class WatchDocument(Definition):
     view_id: str = Field(min_length=1, max_length=96)
-    deliverable_id: str = Field(pattern=r"^dlv_[0-9a-f]{32}$")
+    # Any document: a file (``art_``) has discussions too.
+    deliverable_id: str = Field(pattern=r"^(?:dlv|art)_[0-9a-f]{32}$")
     mode: Literal["follow", "pinned"]
     # The reader's conversation; a managed child's output is readable only there.
     accessor_conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class WatchSharedDocument(Definition):
+    """Watch the current revision of a document that a person on another instance shared."""
+
+    view_id: str = Field(min_length=1, max_length=96)
+    # An incoming item, or a document of a project that is one.
+    item_id: str = Field(pattern=rf"^fit_[0-9a-f]{{32}}(?:-{SHARED_CONTENT_ID_PATTERN})?$")
+
+
+class WatchSharedProject(Definition):
+    """Watch a project of another instance that a person takes part in."""
+
+    view_id: str = Field(min_length=1, max_length=96)
+    item_id: str = Field(pattern=r"^fit_[0-9a-f]{32}$")
+
+
 class DocumentChanged(Definition):
     type: Literal["document_changed"] = "document_changed"
     action_runs_changed: bool = False
+    comments_changed: bool = False
     view_id: str
     lineage_id: str
     head_id: str | None

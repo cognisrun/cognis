@@ -1910,10 +1910,19 @@ function carryPriorRuntimeItems(
     if (isIncompleteApplyPatchPreparation(item)) {
       continue;
     }
+    // An agent on another instance can take back what it writes until its answer is
+    // complete, and nothing would tell this device later.
+    if (isUnstoredRemoteText(item)) {
+      continue;
+    }
     const settled = terminalizeSettledItem(item);
     byId.set(item.id, { ...settled, sort_key: carriedSortKey(settled.sort_key) });
   }
   return sortTimelineItems([...byId.values()]);
+}
+
+function isUnstoredRemoteText(item: TimelineItem): boolean {
+  return item.kind === 'message' && !!item.remote_answer && item.status === 'running';
 }
 
 function isIncompleteApplyPatchPreparation(item: TimelineItem): boolean {

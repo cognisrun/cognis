@@ -143,7 +143,11 @@ async def test_publish_private_get_set_up_and_update_with_grown_capabilities(
         assert product["got"] is None and product["audiences"] == []
         assert product["can_install"] == [USER]
         assert product["publisher_can_manage"] is True
-        assert product["publisher_visibility"] == {"visibility": "private", "targets": []}
+        assert product["publisher_visibility"] == {
+            "visibility": "private",
+            "targets": [],
+            "target_usernames": {},
+        }
         assert product["information"]["source_label"] == "Shared in this Cognis"
         assert [
             (v["version"], v["capabilities_grew"], v["withdrawn"]) for v in product["versions"]
@@ -289,6 +293,15 @@ async def test_visibility_decides_who_sees_a_package(tmp_path: Path, backend: st
             f"{PRODUCT}/visibility", json={"visibility": "people", "targets": [OTHER]}
         )
         assert people.status_code == 200, people.text
+        by_email = (await alice.get(PRODUCT)).json()["publisher_visibility"]
+        assert by_email["targets"] == [OTHER]
+        username = by_email["target_usernames"][OTHER]
+        by_username = await alice.patch(
+            f"{PRODUCT}/visibility",
+            json={"visibility": "people", "targets": [f"@{username}", OTHER]},
+        )
+        assert by_username.status_code == 200, by_username.text
+        assert (await alice.get(PRODUCT)).json()["publisher_visibility"] == by_email
         visible = (await bob.get(PRODUCT)).json()
         assert visible["publisher_can_manage"] is False
         assert visible["publisher_visibility"] is None

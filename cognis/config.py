@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 from sqlalchemy.engine import make_url
 
 from cognis import json_codec as json
+from cognis.core.federation.destinations import parse_private_destinations
+from cognis.sso_config import SsoProviderConfig, load_sso_providers, sso_url_allowed
 
 
 def _expand_path(path: str) -> Path:
@@ -132,6 +134,14 @@ def mcp_oauth_trusted_destinations() -> dict[tuple[str, int], tuple[str, ...]]:
         ) from exc
 
 
+def _federation_private_destinations() -> dict[str, tuple[IPv4Network | IPv6Network, ...]]:
+    name = "COGNIS_FEDERATION_PRIVATE_DESTINATIONS"
+    try:
+        return parse_private_destinations(os.environ.get(name, ""))
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+
+
 def _trusted_evidence_owner_allowlist(raw: str) -> tuple[str, ...]:
     """Parse the owner-selection list, preserving deterministic order."""
     if not raw.strip():
@@ -177,6 +187,7 @@ class CognisConfig:
     jwt_private_key_path: Path
     jwt_public_key_path: Path
     secrets_key_path: Path
+    federation_keys_path: Path
 
     # Logging
     log_level: str
@@ -261,6 +272,12 @@ class CognisConfig:
     mcp_oauth_refresh_timeout_seconds: float
     mcp_oauth_trusted_destinations: dict[tuple[str, int], tuple[str, ...]]
 
+    # Other Cognis instances that may be reached on a private network, by host
+    federation_private_destinations: dict[str, tuple[IPv4Network | IPv6Network, ...]]
+
+    # PEM bundle of private authorities trusted for calls to other instances only
+    federation_ca_file: Path | None = None
+
     # Trusted Mnemory evidence rollout and bounded availability
     trusted_evidence_enabled: bool = False
     trusted_evidence_owner_allowlist: tuple[str, ...] = ()
@@ -294,6 +311,9 @@ class CognisConfig:
     recording_max_duration_hours: int = 12
     recording_max_total_duration_hours: int = 8
     recording_scratch_max_bytes: int = 2048 * 1024 * 1024
+
+    # Identity providers people can sign in with (COGNIS_SSO_PROVIDERS)
+    sso_providers: tuple[SsoProviderConfig, ...] = ()
 
 
 def load_config() -> CognisConfig:
@@ -401,6 +421,12 @@ def load_config() -> CognisConfig:
             os.environ.get(
                 "COGNIS_SECRETS_KEY_PATH",
                 str(data_dir / "secrets.key"),
+            )
+        ),
+        federation_keys_path=_expand_path(
+            os.environ.get(
+                "COGNIS_FEDERATION_KEYS_PATH",
+                str(data_dir / "keys" / "federation.json"),
             )
         ),
         log_level=os.environ.get("COGNIS_LOG_LEVEL", "info"),
@@ -572,12 +598,19 @@ def load_config() -> CognisConfig:
             maximum=7 * 24 * 60 * 60,
         ),
         mcp_oauth_trusted_destinations=mcp_oauth_trusted_destinations(),
+        federation_private_destinations=_federation_private_destinations(),
+        federation_ca_file=(
+            _expand_path(os.environ["COGNIS_FEDERATION_CA_FILE"])
+            if os.environ.get("COGNIS_FEDERATION_CA_FILE")
+            else None
+        ),
         mcp_oauth_refresh_timeout_seconds=_bounded_float_env(
             "COGNIS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS",
             30.0,
             minimum=5.0,
             maximum=120.0,
         ),
+        sso_providers=load_sso_providers(),
     )
     _validate_config(config, controller_id_explicit=controller_id_explicit)
     return config
@@ -606,6 +639,11 @@ def _validate_config(config: CognisConfig, *, controller_id_explicit: bool) -> N
             or parsed.path not in {"", "/"}
         ):
             raise ValueError("COGNIS_CONTROLLER_INTERNAL_URL must be an absolute HTTP(S) origin")
+    if config.sso_providers and not sso_url_allowed(config.public_base_url):
+        raise ValueError(
+            "COGNIS_PUBLIC_BASE_URL must be an https URL when single sign-on is configured "
+            "(http only for localhost): identity providers send sign-ins to it"
+        )
     if config.runtime_mode != "ha":
         return
     errors: list[str] = []
@@ -681,6 +719,7 @@ ENV_TEMPLATE = """\
 # COGNIS_JWT_PRIVATE_KEY_PATH=~/.cognis/keys/private.pem
 # COGNIS_JWT_PUBLIC_KEY_PATH=~/.cognis/keys/public.pem
 # COGNIS_SECRETS_KEY_PATH=~/.cognis/secrets.key
+# COGNIS_FEDERATION_KEYS_PATH=~/.cognis/keys/federation.json
 # COGNIS_REQUIRE_EXTERNAL_CRYPTO=false
 
 # Trusted Mnemory evidence (disabled by default during rollout)
@@ -712,9 +751,25 @@ ENV_TEMPLATE = """\
 # COGNIS_SESSION_COOKIE_DOMAIN=
 # COGNIS_SESSION_COOKIE_SAMESITE=lax
 
+# Single sign-on (needs COGNIS_PUBLIC_BASE_URL). Register
+# <COGNIS_PUBLIC_BASE_URL>/api/auth/sso/<id>/callback at each provider.
+# COGNIS_SSO_PROVIDERS=google,company
+# COGNIS_SSO_GOOGLE_CLIENT_ID=
+# COGNIS_SSO_GOOGLE_CLIENT_SECRET=
+# COGNIS_SSO_COMPANY_TYPE=oidc
+# COGNIS_SSO_COMPANY_NAME=Company account
+# COGNIS_SSO_COMPANY_ISSUER=https://id.example.com/realms/main
+# COGNIS_SSO_COMPANY_CLIENT_ID=cognis
+# COGNIS_SSO_COMPANY_CLIENT_SECRET=
+
 # MCP OAuth refresh (controller-owned, wall-clock bounded)
 # COGNIS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS=30
 # COGNIS_MCP_OAUTH_TRUSTED_DESTINATIONS={"oauth-gateway.example.test:443":["10.73.5.19/32"]}
+
+# Other Cognis instances on a private network (comma-separated host=CIDR entries)
+# COGNIS_FEDERATION_PRIVATE_DESTINATIONS=cognis-b.example.test=10.20.0.5/32
+# Private certificate authorities, trusted in addition to the public ones
+# COGNIS_FEDERATION_CA_FILE=
 
 # LSP diagnostics (auto-detect language servers for edit feedback)
 # COGNIS_LSP_ENABLED=true

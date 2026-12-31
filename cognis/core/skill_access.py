@@ -104,6 +104,7 @@ async def list_readable_skills_in_work_project(
     access_context: RuntimeAccessContext | None = None,
     agent_owner_email: str | None = None,
     project_id: str | None = None,
+    own_skill_ids: Collection[str] = (),
 ) -> tuple[list[SkillRow], set[str], dict[str, str]]:
     """Readable skills, the ids of those shared with the work project, and package pins.
 
@@ -116,6 +117,9 @@ async def list_readable_skills_in_work_project(
     only under a fresh agent-use grant. ``agent_owner_email`` lets a caller that
     already knows the agent is the actor's own skip loading it. This grants no
     mutation or general artifact entitlement.
+
+    Work for a member of the project on another instance reads only the skills of the
+    project, and ``own_skill_ids``, which the agent loads as a part of its instructions.
     """
     from cognis.tools.skills import extract_agent_skill_refs, is_agent_assignable_skill
 
@@ -203,9 +207,11 @@ async def list_readable_skills_in_work_project(
     )
     project_skill_ids: set[str] = set()
     if scope.project_id is None or not rows:
-        return rows, project_skill_ids, pins
-    _, resolution = await resolve_project_role_by_id(session, scope.project_id, actor_email)
-    if role_satisfies(resolution.role, "view"):
+        role = None
+    else:
+        _, resolution = await resolve_project_role_by_id(session, scope.project_id, actor_email)
+        role = resolution.role
+    if role_satisfies(role, "view"):
         project_skill_ids = set(
             await session.scalars(
                 select(SkillShareRow.skill_id).where(
@@ -216,4 +222,7 @@ async def list_readable_skills_in_work_project(
                 )
             )
         )
+    if scope.only:
+        allowed = project_skill_ids.union(own_skill_ids)
+        rows = [row for row in rows if row.skill_id in allowed]
     return rows, project_skill_ids, pins

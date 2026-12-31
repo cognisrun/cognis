@@ -66,6 +66,15 @@ A symbol without a quote stays in `evidence.sources` as `failed: …`.
 `prepare` and in `publish`, which reads them again. A morning whose only
 source has no rows for the day ends as `unavailable` in `prepare`.
 
+## Story verification (0.4.9)
+
+Publish checks stories in the editor's order, each with up to 45 seconds, and
+starts no check that could end later than 200 seconds after the program began;
+the step's limit is 300. A story that is not verified, or not reached in time,
+is left out. When the editor chose stories and none remain, the edition is
+published with `news_missing:<receipt>` in `meta`, which the overview, the News
+tab and the short message report. An edition with no other evidence still fails.
+
 ## Shared counts and channel message (0.3.8)
 
 Overdue, due today, on you and waiting for others are defined once in the

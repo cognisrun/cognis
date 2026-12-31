@@ -5,6 +5,7 @@
   import { lifecycleFailure, versionOf } from '$lib/store-lifecycle';
   import type { StoreProduct } from '$lib/types/api';
   import CapabilityList from './CapabilityList.svelte';
+  import RemotePublisher from './RemotePublisher.svelte';
 
   /**
    * Getting an app is a decision each person makes for themselves. The sheet says what the app can do and,
@@ -55,6 +56,11 @@
 <Sheet {open} {onClose} side="center" label={`Get ${product.name}`} dismissible={!busy}>
   {#snippet header()}<h2 class="m-0 text-base font-semibold text-foreground">Get “{product.name}”</h2>{/snippet}
   <div class="space-y-4 text-sm">
+    {#if product.remote}
+      <p class="m-0 text-secondary" data-testid="get-remote">
+        Made by <RemotePublisher listing={product} />. Cognis Store has not reviewed it. You get your own copy, and your data stays here.
+      </p>
+    {/if}
     {#if product.executable}
       <p class="m-0 rounded-xl border border-warning-border bg-warning-subtle p-3 text-foreground" data-testid="get-trust">
         This app runs its own programs on your agents’ computer. Get it only if you trust {product.publisher.name}.

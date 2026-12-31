@@ -13,10 +13,27 @@ from pathlib import Path
 from typing import Any
 
 from cognis.core.executor_pool import ExecutorPoolRefresher
+from cognis.core.executor_rules import without_executor_names
+
+EXECUTOR_CONFIGURATION_INVALID = "executor_configuration_invalid"
 
 
 class ExecutorConfigurationError(RuntimeError):
     """Executor configuration must be corrected before execution can start."""
+
+
+class ExecutorRulesInvalid(ExecutorConfigurationError):
+    """The agent's executor rules are malformed. The message is safe to show as it is."""
+
+
+class ExecutorNotAssignedError(RuntimeError):
+    """An executor rule keeps an executor out of this work. Nothing was sent to it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The executors for this work changed, so nothing was sent to this executor. "
+            "The next turn chooses an executor again."
+        )
 
 
 def require_explicit_executor(execution: dict[str, Any] | None) -> None:
@@ -43,6 +60,21 @@ class TransientExecutorUnavailable(RuntimeError):
         super().__init__(message)
         self.executor_id = executor_id
         self.retry_after_seconds = retry_after_seconds
+        # Whoever reads the error may not see ``executor_id``; recovery still uses it.
+        self.hides_executor = False
+
+
+def hide_executor_names(error: RuntimeError) -> None:
+    """Make an executor error safe for somebody who must not learn executor names."""
+    from cognis.core.executor_recovery import ExecutorRecoveryTimeout
+
+    error.args = tuple(
+        without_executor_names(item) if isinstance(item, str) else item for item in error.args
+    )
+    if isinstance(error, TransientExecutorUnavailable):
+        error.hides_executor = True
+    elif isinstance(error, ExecutorRecoveryTimeout):
+        error.detail = {key: value for key, value in error.detail.items() if key != "executor_id"}
 
 
 @dataclass(slots=True)
@@ -103,6 +135,8 @@ class ResolvedStepRuntime:
     rebuild_tool_registry: Callable[[Any], Awaitable[Any]] | None = None
     program_policy: Callable[[Any], Awaitable[bool]] | None = None
     refresh_executor_pool: ExecutorPoolRefresher | None = None
+    # Raises ``ExecutorNotAssignedError`` for an executor that a rule keeps out now.
+    admit_executor: Callable[[str], Awaitable[None]] | None = None
 
 
 def build_local_executor_environment(

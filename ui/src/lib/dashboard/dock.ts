@@ -5,7 +5,8 @@
  */
 import type { ActivityAvatarState } from '$lib/conversation-activity';
 import { pinnedActivityRank } from '$lib/dashboard/pinned-dock';
-import type { Agent, Conversation, ConversationContext, PackageConfigurationSummary, Project } from '$lib/types/api';
+import type { ListedProject } from '$lib/projects/shared';
+import type { Agent, Conversation, ConversationContext, PackageConfigurationSummary } from '$lib/types/api';
 
 export type DockLeftKind = 'agent' | 'app' | 'project' | 'chat';
 
@@ -31,7 +32,7 @@ export interface DockAppEntry {
 /** A project the main dashboard offers in the dock. */
 export interface DockProjectEntry {
   key: string;
-  project: Project;
+  project: ListedProject;
   /** Rank by the server's activity order, newest highest; 0 is never used. */
   lastActivity: number;
 }
@@ -58,7 +59,7 @@ export interface DockLauncher {
   newTopicChat(agent: Agent): void;
   showRunningWork(entry: DockAgentEntry): void;
   openApp(app: PackageConfigurationSummary): void;
-  openProject(project: Project): void;
+  openProject(project: ListedProject): void;
   /** Opens or focuses the chat's window. */
   openChat(conversation: Conversation): void;
   /** Resolves to whether the change was saved; the launcher reports a failure itself. */

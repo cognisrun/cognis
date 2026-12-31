@@ -51,6 +51,8 @@ class _Session:
             return self.transition
         if name == "Conversation":
             return self.conversation
+        if name == "Agent":
+            return None
         return self.active
 
     async def execute(self, _statement: Any) -> Any:
@@ -86,8 +88,10 @@ async def test_notice_dispatch_uses_stable_key_and_exactly_once() -> None:
         user_email="u",
         agent_id="a",
     )
-    transition = SimpleNamespace(notice_id="executor_failover:conv:2", notice_appended_at=None)
-    conversation = SimpleNamespace(active_session_id="session")
+    transition = SimpleNamespace(
+        notice_id="executor_failover:conv:2", notice_appended_at=None, new_executor_id="exec-b"
+    )
+    conversation = SimpleNamespace(active_session_id="session", agent_id="a", user_email="u")
     active = SimpleNamespace(intaris_session_id="intaris", user_email="u", agent_id="a")
     session = _Session(row, transition, conversation, active)
     keys: list[str | None] = []
@@ -137,11 +141,11 @@ async def test_append_failure_keeps_outbox_recoverable() -> None:
         user_email="u",
         agent_id="a",
     )
-    transition = SimpleNamespace(notice_id="n", notice_appended_at=None)
+    transition = SimpleNamespace(notice_id="n", notice_appended_at=None, new_executor_id="exec-b")
     session = _Session(
         row,
         transition,
-        SimpleNamespace(active_session_id="session"),
+        SimpleNamespace(active_session_id="session", agent_id="a", user_email="u"),
         SimpleNamespace(intaris_session_id="intaris", user_email="u", agent_id="a"),
     )
 

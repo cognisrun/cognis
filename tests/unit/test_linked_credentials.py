@@ -25,12 +25,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from cognis.bootstrap import bootstrap_runtime
 from cognis.config import load_config
 from cognis.core.agent_loop import PauseWaiter
+from cognis.core.credential_link import link_metadata
 from cognis.core.notification_resolution import (
     build_auth_challenge_resolution_data,
     resolve_credential_notification,
 )
 from cognis.core.notifications import NotificationService
 from cognis.core.tool_router import ToolRouter
+from cognis.login_binding import UnreadableSiteError, login_bindings
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.credential import CredentialAccessError
 from cognis.models.tool import ToolCall
@@ -123,13 +125,25 @@ class _RecordingSource:
         self.enforce_closed_sessions = True
 
     async def resolve(
-        self, external_ref: Any, field: str, *, user_email: str, confirm: Any = None
-    ) -> str:
+        self,
+        external_ref: Any,
+        field: str,
+        *,
+        user_email: str,
+        confirm: Any = None,
+        known_revision: Any = None,
+    ) -> Any:
         assert not self.enforce_closed_sessions or self.factory.open_sessions == 0, (
             "a DB session is open during the source call"
         )
         self.calls.append(("resolve", field))
-        return await self.inner.resolve(external_ref, field, user_email=user_email)
+        return await self.inner.resolve(
+            external_ref,
+            field,
+            user_email=user_email,
+            confirm=confirm,
+            known_revision=known_revision,
+        )
 
     def record_use(self, external_ref: Any, *, user_email: str) -> None:
         self.inner.record_use(external_ref, user_email=user_email)
@@ -147,9 +161,25 @@ class _RecordingSource:
         self.calls.append(("browse", connection_id))
         return await self.inner.browse(user_email=user_email, connection_id=connection_id)
 
-    async def get_item(self, external_ref: Any, *, user_email: str) -> Any:
+    async def get_item(
+        self, external_ref: Any, *, user_email: str, allow_stale: bool = False
+    ) -> Any:
         assert self.factory.open_sessions == 0, "a DB session is open during the source call"
-        return await self.inner.get_item(external_ref, user_email=user_email)
+        return await self.inner.get_item(
+            external_ref, user_email=user_email, allow_stale=allow_stale
+        )
+
+    async def create_item(self, item: Any, **kwargs: Any) -> Any:
+        assert self.factory.open_sessions == 0, "a DB session is open during the source call"
+        return await self.inner.create_item(item, **kwargs)
+
+    async def update_item(self, external_ref: Any, changes: Any, **kwargs: Any) -> Any:
+        assert self.factory.open_sessions == 0, "a DB session is open during the source call"
+        return await self.inner.update_item(external_ref, changes, **kwargs)
+
+    async def trash_item(self, external_ref: Any, **kwargs: Any) -> None:
+        assert self.factory.open_sessions == 0, "a DB session is open during the source call"
+        await self.inner.trash_item(external_ref, **kwargs)
 
     def health(self) -> list[Any]:
         return self.inner.health()
@@ -161,8 +191,14 @@ class _FailingSource:
         self.calls = 0
 
     async def resolve(
-        self, external_ref: Any, field: str, *, user_email: str, confirm: Any = None
-    ) -> str:
+        self,
+        external_ref: Any,
+        field: str,
+        *,
+        user_email: str,
+        confirm: Any = None,
+        known_revision: Any = None,
+    ) -> Any:
         self.calls += 1
         raise self.error
 
@@ -177,7 +213,9 @@ class _FailingSource:
         self.calls += 1
         raise self.error
 
-    async def get_item(self, external_ref: Any, *, user_email: str) -> Any:
+    async def get_item(
+        self, external_ref: Any, *, user_email: str, allow_stale: bool = False
+    ) -> Any:
         self.calls += 1
         raise self.error
 
@@ -673,6 +711,155 @@ async def test_a_changed_revision_is_picked_up_by_the_next_check(env: _Env) -> N
     )
 
     assert resolved.value == "second-value"
+
+
+# -- sites a value may be sent to -------------------------------------------------------
+
+
+async def _sites(
+    env: _Env, *uris: str, linked_as: dict[str, str] | None = None
+) -> list[dict[str, str]]:
+    """The sites of a credential linked to an item with ``uris``.
+
+    ``linked_as`` is the metadata of a link made while the item listed something else.
+    """
+
+    item_id = env.server.add(
+        env.server.item_key_cipher(login={"password": SECRET, "uris": list(uris)})
+    )
+    env.clock[0] += 31
+    item = await env.provider.describe_external_item(
+        OWNER, {"connection_id": "home", "item_id": item_id}
+    )
+    await _link(
+        env,
+        "web",
+        external_ref={"connection_id": "home", "item_id": item_id},
+        metadata=link_metadata(item) if linked_as is None else linked_as,
+    )
+    record = await env.provider.get_credential("web", OWNER)
+    assert record is not None
+    return await env.provider.site_bindings(record)
+
+
+async def test_every_website_of_the_item_is_a_site_of_the_linked_credential(env: _Env) -> None:
+    assert await _sites(
+        env, "https://one.example/login", "http://two.example:8080", "three.example"
+    ) == [
+        {"domain": "one.example"},
+        {"origin": "https://one.example"},
+        {"domain": "two.example"},
+        {"origin": "http://two.example:8080"},
+        {"domain": "three.example"},
+    ]
+
+
+async def test_an_app_of_the_item_is_no_site(env: _Env) -> None:
+    # app.example.com could belong to anybody who owns the reversed name.
+    assert await _sites(env, "androidapp://com.example.app", "https://bank.example") == [
+        {"domain": "bank.example"},
+        {"origin": "https://bank.example"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "uri", ["androidapp://com.example.app", "localhost", "https://[bank.example", "^https?://[a-z]"]
+)
+async def test_an_item_that_lists_nothing_readable_never_passes_for_one_without_a_site(
+    env: _Env, uri: str
+) -> None:
+    # Linked while the item listed nothing: the link itself names no site.
+    assert await _sites(env, linked_as={}) == []
+    assert await env.provider.delete_credential("web", OWNER)
+    with pytest.raises(UnreadableSiteError):
+        await _sites(env, uri, linked_as={})
+
+    # The value says so too, or it would pass a check made just before the item changed.
+    resolved = await env.provider.resolve_ref(
+        "$credential:web.password", agent=_agent("web"), user_email=OWNER
+    )
+    with pytest.raises(UnreadableSiteError):
+        login_bindings({}, resolved.linked_websites)
+
+
+async def test_an_unreadable_address_does_not_hide_a_readable_one(env: _Env) -> None:
+    assert await _sites(env, "https://[broken", "bank.example") == [{"domain": "bank.example"}]
+
+
+async def test_a_credential_stored_again_under_the_same_id_is_another_one(env: _Env) -> None:
+    await _sites(env, "https://one.example")
+    record = await env.provider.get_credential("web", OWNER)
+    assert record is not None
+    assert await env.provider.delete_credential("web", OWNER)
+    await _sites(env, "https://two.example")
+
+    resolved = await env.provider.resolve_ref(
+        "$credential:web.password", agent=_agent("web"), user_email=OWNER
+    )
+
+    assert resolved.version == record.version
+    assert resolved.instance_id != record.instance_id
+
+
+async def test_a_website_added_to_or_removed_from_the_item_counts_at_the_next_check(
+    env: _Env,
+) -> None:
+    assert len(await _sites(env, "https://one.example", "https://two.example")) == 4
+    record = await env.provider.get_credential("web", OWNER)
+    assert record is not None
+    cipher = env.server.ciphers[-1]
+    cipher["login"]["uris"] = cipher["login"]["uris"][1:]
+    env.server.revision += 1
+    env.clock[0] += 31
+    assert await env.provider.site_bindings(record) == [
+        {"domain": "two.example"},
+        {"origin": "https://two.example"},
+    ]
+    # A value names the websites of the very item it came from.
+    resolved = await env.provider.resolve_ref(
+        "$credential:web.password", agent=_agent("web"), user_email=OWNER
+    )
+    assert (resolved.value, resolved.linked_websites) == (SECRET, ("https://two.example",))
+
+    # Without any website the site of the link stays: never a value for every page.
+    cipher["login"]["uris"] = []
+    env.server.revision += 1
+    env.clock[0] += 31
+    assert await env.provider.site_bindings(record) == [
+        {"domain": "one.example"},
+        {"origin": "https://one.example"},
+    ]
+
+
+async def test_the_sites_come_from_the_same_older_snapshot_as_the_value_in_an_outage(
+    env: _Env,
+) -> None:
+    expected = await _sites(env, "https://one.example", "https://two.example")
+    record = await env.provider.get_credential("web", OWNER)
+    assert record is not None
+    env.clock[0] += 31
+    env.server.online = False
+
+    resolved = await env.provider.resolve_ref(
+        "$credential:web.password", agent=_agent("web"), user_email=OWNER
+    )
+
+    assert resolved.value == SECRET
+    assert await env.provider.site_bindings(record) == expected
+
+
+async def test_the_sites_of_an_unreadable_item_are_an_error_not_an_empty_list(env: _Env) -> None:
+    await _link(env, metadata={"domain": "one.example"})
+    record = await env.provider.get_credential("mail", OWNER)
+    assert record is not None
+    env.provider.register_external_source(
+        "vaultwarden", _FailingSource(VaultwardenItemNotFoundError("gone"))
+    )
+
+    with pytest.raises(CredentialAccessError) as caught:
+        await env.provider.site_bindings(record)
+
+    assert caught.value.code == "credential_source_item_missing"
 
 
 # -- listing and reading ----------------------------------------------------------------
@@ -1203,10 +1390,21 @@ async def test_linking_accepts_only_domain_and_origin_strings_as_metadata(
     assert await env.provider.get_credential("mail", OWNER) is None
 
 
+def _quiet_sqlite_driver_trace(caplog: pytest.LogCaptureFixture) -> None:
+    """Keep aiosqlite's DEBUG trace out: it prints every bound SQL parameter.
+
+    The stored row must hold its locators, so that trace always contains them; it is the
+    test database driver's, not a log line of the linked paths. Without this, whether the
+    trace was captured depended on test order (a stale logger level cache).
+    """
+    caplog.set_level(logging.INFO, logger="aiosqlite")
+
+
 async def test_no_log_line_of_the_linked_paths_contains_the_item_id(
     env: _Env, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    _quiet_sqlite_driver_trace(caplog)
     await _link(env)
     await _link(env, "gone", external_ref={"connection_id": "home", "item_id": "item-gone-91"})
     await env.provider.list_credentials(OWNER)
@@ -1484,6 +1682,7 @@ async def test_an_unexpected_integrity_error_becomes_a_chainless_link_failure(
     env: _Env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    _quiet_sqlite_driver_trace(caplog)
     await add_store_connection(env.provider, env.session_factory, OWNER, "conn-locator-77")
     first = await _link(env, "first")
     first_row = await _row(env, first.credential_id)
@@ -1690,7 +1889,8 @@ async def test_list_store_items_returns_metadata_only_for_the_owner(env: _Env) -
     result = await _vault_listing(env)
 
     assert result["_is_error"] is False
-    assert result["store"] == {"connection_id": "home", "name": "home"}
+    # An agent reads here whether the vault takes changes.
+    assert result["store"] == {"connection_id": "home", "name": "home", "read_only": True}
     assert result["collections"] == [{"id": COLLECTION_ID, "name": COLLECTION_NAME}]
     by_name = {entry["name"]: entry for entry in result["items"]}
     assert set(by_name) == {"Mail", "Notes", "Deploy key"}
@@ -1826,12 +2026,17 @@ async def test_a_store_resolves_by_id_by_name_and_as_vault(env: _Env) -> None:
         row = await session.get(CredentialStoreConnectionRow, "home")
         assert row is not None
         row.name = "Family vault"
+        row.read_only = False
         await session.commit()
 
     for store in ("home", "Family vault", "vault"):
         result = await _vault_listing(env, store=store)
         assert result["_is_error"] is False, store
-        assert result["store"] == {"connection_id": "home", "name": "Family vault"}
+        assert result["store"] == {
+            "connection_id": "home",
+            "name": "Family vault",
+            "read_only": False,
+        }
 
 
 async def test_an_unknown_foreign_or_disabled_store_is_the_same_store_not_found(env: _Env) -> None:
@@ -2076,7 +2281,6 @@ def test_request_argument_rules_cover_required_fields_link_scope_and_the_id() ->
 
 
 def test_link_metadata_reads_the_first_origin_in_either_form() -> None:
-    from cognis.core.credential_link import link_metadata
     from cognis.providers.credentials.external import ExternalItem
 
     def item(*origins: str) -> ExternalItem:

@@ -20,6 +20,13 @@ from cognis.core.compaction.fallback import build_sliding_window_summary
 from cognis.core.compaction.input_format import format_events_for_compaction
 from cognis.core.compaction.publication import compaction_publication_guard
 from cognis.core.compaction.recovery import append_recoverable_tool_output_handles
+from cognis.core.harness_context import (
+    NativeCompaction,
+    last_event_harness_response_id,
+    native_compaction_tail_start,
+    summary_anchor_data,
+    summary_harness_response_id,
+)
 from cognis.core.json_utils import extract_text_from_response
 from cognis.core.session_cache import is_retry_admission_notice
 from cognis.logging import get_logger
@@ -28,7 +35,9 @@ from cognis.runtime_context import scoped_runtime_context
 from cognis.store.queries import get_setting_value
 
 logger = get_logger(__name__)
-SAME_SESSION_MODEL_SENTINEL = "__same_session_model__"
+# Summarizing another conversation from outside it has no conversation model to
+# reuse; it runs on the auxiliary generation route.
+SUMMARY_PREVIEW_TASK_TYPE = "auxiliary_generation"
 _PRESERVED_TAIL_TOKEN_RATIO = 0.30
 _DEFAULT_PRESERVED_TAIL_EVENT_COUNT = 50
 _MAX_PRESERVED_TAIL_EVENT_COUNT = 200
@@ -210,10 +219,6 @@ COMPACTION_DEFERRED_TAIL_SEEDED = Counter(
 )
 
 
-class CompactionConfigurationError(RuntimeError):
-    """Compaction cannot proceed because model routing/configuration is invalid."""
-
-
 def _is_retryable_llm_error(exc: BaseException) -> bool:
     """Return True for transient errors that warrant a single LLM retry."""
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
@@ -254,15 +259,8 @@ class CompactionResult(BaseModel):
     tokens_after: int = 0
     preserved_tail_events: list[Any] = []
     tail_start_seq: int | None = None
-
-
-class CompactionModelContext(BaseModel):
-    """Resolved model context for same-session compaction."""
-
-    model: str | None = None
-    provider_id: str | None = None
-    reasoning_effort: str | None = None
-    compaction_id: str | None = None
+    # Newest harness response of the compacted session; the anchor its harness keeps.
+    harness_response_id: str | None = None
 
 
 def _split_events(
@@ -709,91 +707,33 @@ class CompactionStrategy:
         self.max_recursion = settings["max_recursion"]
         self.fallback_enabled = settings["fallback_enabled"]
 
-    async def _resolve_compaction_target(
-        self,
-        model_context: CompactionModelContext | None = None,
-        *,
-        acting_user_email: str | None = None,
-    ) -> tuple[str | None, bool]:
+    async def _resolve_preview_model(self, acting_user_email: str | None) -> str | None:
+        """Resolve the auxiliary generation model that summarizes another conversation."""
         try:
-            try:
-                resolved_model = await self.llm.resolve_model(
-                    task_type="compaction",
-                    acting_user_email=acting_user_email,
-                )
-            except TypeError:
-                resolved_model = await self.llm.resolve_model(task_type="compaction")
-        except Exception:
-            logger.debug("Failed to resolve compaction model route", exc_info=True)
-            return None, False
-        if resolved_model == SAME_SESSION_MODEL_SENTINEL:
-            same_session_model = model_context.model if model_context is not None else None
-            if same_session_model and same_session_model != SAME_SESSION_MODEL_SENTINEL:
-                return same_session_model, True
-            raise CompactionConfigurationError(
-                "compaction route uses __same_session_model__ but no resolved session model "
-                "context was provided"
+            model: str | None = await self.llm.resolve_model(
+                task_type=SUMMARY_PREVIEW_TASK_TYPE,
+                acting_user_email=acting_user_email,
             )
-        return resolved_model, False
-
-    async def _resolve_compaction_model(
-        self,
-        model_context: CompactionModelContext | None = None,
-        *,
-        acting_user_email: str | None = None,
-    ) -> str | None:
-        resolved_model, _use_same_session_model = await self._resolve_compaction_target(
-            model_context,
-            acting_user_email=acting_user_email,
-        )
-        return resolved_model
+            return model
+        except Exception:
+            logger.debug("Failed to resolve summary preview model route", exc_info=True)
+            return None
 
     async def _resolve_max_input_tokens(
-        self,
-        model_context: CompactionModelContext | None = None,
-        *,
-        acting_user_email: str | None = None,
+        self, model: str | None, *, acting_user_email: str | None
     ) -> int | None:
-        """Resolve effective token budget for compaction input.
+        """Resolve effective token budget for summary input.
 
         Uses the explicit setting when set; otherwise derives from the
-        compaction model's ``max_input_tokens`` with 15% headroom reserved
+        summary model's ``max_input_tokens`` with 15% headroom reserved
         for system prompt, wrappers, and recovery-handle trailer.
         """
         if self.max_input_tokens is not None:
             return self.max_input_tokens
+        if model is None:
+            return None
         try:
-            resolved_model, use_same_session_model = await self._resolve_compaction_target(
-                model_context,
-                acting_user_email=acting_user_email,
-            )
-            if resolved_model is None:
-                return None
-            provider_id = (
-                model_context.provider_id
-                if use_same_session_model and model_context is not None
-                else None
-            )
-            if provider_id is not None:
-                try:
-                    model_info = await self.llm.get_model_info(
-                        resolved_model,
-                        provider_id=provider_id,
-                        acting_user_email=acting_user_email,
-                    )
-                except TypeError:
-                    model_info = await self.llm.get_model_info(
-                        resolved_model,
-                        provider_id=provider_id,
-                    )
-            else:
-                try:
-                    model_info = await self.llm.get_model_info(
-                        resolved_model,
-                        acting_user_email=acting_user_email,
-                    )
-                except TypeError:
-                    model_info = await self.llm.get_model_info(resolved_model)
+            model_info = await self.llm.get_model_info(model, acting_user_email=acting_user_email)
             raw = getattr(model_info, "max_input_tokens", None)
             if isinstance(raw, int) and raw > 0:
                 return int(raw * 0.85)
@@ -922,7 +862,6 @@ class CompactionStrategy:
         except SummaryPreparationFailed as exc:
             last_exc = exc
         model = summary_request.model if summary_request is not None else None
-        provider_id = summary_request.provider_id if summary_request is not None else None
         older_events, preserved_events = self._tail_split(
             session.session_id, entry, summary_request
         )
@@ -955,9 +894,6 @@ class CompactionStrategy:
                     continue
                 break
 
-        model_context = CompactionModelContext(
-            model=model, provider_id=provider_id, compaction_id=compaction_id
-        )
         if summary is None:
             logger.warning(
                 "compaction: summary request failed (preparation %s)",
@@ -980,7 +916,8 @@ class CompactionStrategy:
                 preserved_events=preserved_events,
                 previous_summary=entry.last_compaction_summary,
                 trigger=trigger,
-                model_context=model_context,
+                resolved_model=model,
+                compaction_id=compaction_id,
                 record=True,
             )
 
@@ -999,6 +936,43 @@ class CompactionStrategy:
             compaction_id=compaction_id,
         )
 
+    async def native_compaction_result(
+        self, session: SessionModel, native: NativeCompaction, *, model: str | None
+    ) -> CompactionResult:
+        """Describe a compaction the model's harness already did, ready to rotate.
+
+        The verbatim tail is what the harness still sees: everything since the
+        compaction, plus the pinned admission of its turn. Records nothing, so
+        the session keeps its history until the rotation commits.
+        """
+        entry = await self._context_snapshot(session)
+        events = entry.events
+        start = native_compaction_tail_start(
+            events, anchors=native.anchors, response_id=native.response_id
+        )
+        if start is None:
+            return CompactionResult(compacted=False, method="noop")
+        latest_turn_start = max(
+            (index for index, event in enumerate(events) if event.type == "user_message"),
+            default=None,
+        )
+        older_events, preserved_events = _pin_tail_admissions(events, start, latest_turn_start)
+        if not _has_summarizable_history(older_events):
+            return CompactionResult(compacted=False, method="noop")
+        COMPACTION_TOTAL.labels(trigger="harness_compaction", method="llm").inc()
+        return self._build_compaction_result(
+            session=session,
+            summary=append_recoverable_tool_output_handles(native.summary, older_events),
+            formatted_input=format_events_for_compaction(
+                _summary_input_events(older_events, preserved_events)
+            ),
+            older_events=older_events,
+            preserved_tail_events=preserved_events,
+            method="llm",
+            resolved_model=model,
+            compaction_seq=None,
+        )
+
     async def preview_summary_from_events(
         self,
         session: SessionModel,
@@ -1006,15 +980,14 @@ class CompactionStrategy:
         events: list[Any],
         last_compaction_summary: str | None = None,
         trigger: str = "preview",
-        model_context: CompactionModelContext | None = None,
         long_lived_chat: bool = False,
     ) -> CompactionResult:
         """Summarize another conversation's events without mutating any session.
 
         Used by the ``summarize_conversation`` tool, which reads a conversation
         from outside it: there is no conversation request to reuse, so the
-        events are rendered as text into a separate request on the compaction
-        route, sized to its model's input budget.
+        events are rendered as text into a separate request on the auxiliary
+        generation route, sized to its model's input budget.
         """
         await self.refresh_settings()
         entry = SimpleNamespace(
@@ -1024,20 +997,12 @@ class CompactionStrategy:
 
         # Resolve the model and token budget before splitting so the preserved
         # tail itself is budgeted, not just the summary input.
+        resolved_model = await self._resolve_preview_model(session.user_email)
         max_input_tokens = await self._resolve_max_input_tokens(
-            model_context,
-            acting_user_email=session.user_email,
-        )
-        resolved_model, use_same_session_model = await self._resolve_compaction_target(
-            model_context,
-            acting_user_email=session.user_email,
+            resolved_model, acting_user_email=session.user_email
         )
         count_tokens_fn = self._calibrated_count_tokens_fn(
-            session.session_id,
-            model=resolved_model,
-            provider_id=model_context.provider_id
-            if use_same_session_model and model_context is not None
-            else None,
+            session.session_id, model=resolved_model, provider_id=None
         )
         tail_token_budget = _preserved_tail_token_budget(entry, max_input_tokens)
         older_events, preserved_events = _split_events(
@@ -1095,18 +1060,11 @@ class CompactionStrategy:
             try:
                 response = await self.llm.generate(
                     prompt_messages,
-                    model=resolved_model if use_same_session_model else None,
-                    task_type="compaction",
+                    task_type=SUMMARY_PREVIEW_TASK_TYPE,
                     cognis_session_id=session.session_id,
                     cognis_conversation_id=session.conversation_id,
                     cognis_agent_id=session.agent_id,
                     acting_user_email=session.user_email,
-                    provider_id=model_context.provider_id
-                    if use_same_session_model and model_context is not None
-                    else None,
-                    reasoning_effort=model_context.reasoning_effort
-                    if use_same_session_model and model_context is not None
-                    else None,
                 )
                 candidate = extract_text_from_response(response).strip()
                 if not candidate:
@@ -1153,7 +1111,7 @@ class CompactionStrategy:
                 preserved_events=preserved_events,
                 previous_summary=entry.last_compaction_summary,
                 trigger=trigger,
-                model_context=model_context,
+                resolved_model=resolved_model,
                 record=False,
             )
 
@@ -1201,7 +1159,8 @@ class CompactionStrategy:
             preserved_events=preserved_events,
             previous_summary=entry.last_compaction_summary,
             trigger=trigger,
-            model_context=CompactionModelContext(compaction_id=compaction_id),
+            resolved_model=None,
+            compaction_id=compaction_id,
             record=True,
         )
 
@@ -1213,7 +1172,8 @@ class CompactionStrategy:
         preserved_events: list[Any],
         previous_summary: str | None = None,
         trigger: str,
-        model_context: CompactionModelContext | None = None,
+        resolved_model: str | None,
+        compaction_id: str | None = None,
         record: bool = True,
     ) -> CompactionResult:
         summary_input_events = _summary_input_events(older_events, preserved_events)
@@ -1221,13 +1181,6 @@ class CompactionStrategy:
             summary_input_events,
             previous_summary=previous_summary,
         )
-        try:
-            resolved_model = await self._resolve_compaction_model(
-                model_context,
-                acting_user_email=session.user_email,
-            )
-        except Exception:
-            resolved_model = None
         formatted_input = format_events_for_compaction(summary_input_events)
         if not record:
             return self._build_compaction_result(
@@ -1250,7 +1203,7 @@ class CompactionStrategy:
             preserved_tail_events=preserved_events,
             method="mechanical_sliding_window",
             resolved_model=resolved_model,
-            compaction_id=model_context.compaction_id if model_context else None,
+            compaction_id=compaction_id,
         )
 
     async def _record_compaction(
@@ -1300,6 +1253,7 @@ class CompactionStrategy:
                 # stable timeline ID, so a successful rotation replaces this
                 # provisional card instead of creating a duplicate.
                 "timeline_visible": True,
+                **summary_anchor_data(result),
             },
         )
         # Retry is handled by the Intaris provider (exponential backoff).
@@ -1325,6 +1279,7 @@ class CompactionStrategy:
             session,
             summary=summary,
             compaction_seq=append_result.last_seq,
+            **summary_anchor_data(result),
         )
         result.compaction_seq = append_result.last_seq
         return result
@@ -1341,7 +1296,6 @@ class CompactionStrategy:
         resolved_model: str | None,
         compaction_seq: int | None,
     ) -> CompactionResult:
-        del session
         count_tokens = getattr(self.llm, "count_tokens", None)
         if callable(count_tokens) and resolved_model:
             tokens_before = count_tokens(formatted_input, resolved_model)
@@ -1365,4 +1319,9 @@ class CompactionStrategy:
             tokens_after=tokens_after,
             preserved_tail_events=preserved_tail_events,
             tail_start_seq=tail_start_seq,
+            harness_response_id=(
+                last_event_harness_response_id(preserved_tail_events)
+                or last_event_harness_response_id(older_events)
+                or summary_harness_response_id(self.session_cache, session.session_id)
+            ),
         )

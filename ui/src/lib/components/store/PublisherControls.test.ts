@@ -20,7 +20,7 @@ const { ApiError } = await import('$lib/api/client');
 
 const project = (project_id: string, name: string, caller_role: string) => ({ project_id, name, caller_role, status: 'active' });
 const shown = (visibility: 'private' | 'projects' | 'people' | 'everyone' = 'everyone', targets: string[] = []) =>
-  notesApp({ publisher_can_manage: true, publisher_visibility: { visibility, targets } });
+  notesApp({ publisher_can_manage: true, publisher_visibility: { visibility, targets, target_usernames: Object.fromEntries(targets.filter((item) => item.includes('@')).map((item) => [item, item.split('@')[0]])) } });
 const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
 describe('who can see my app', () => {
@@ -70,24 +70,24 @@ describe('who can see my app', () => {
     expect(setVisibility).toHaveBeenCalledExactlyOnceWith('local.alice.notes', { visibility: 'projects', targets: ['proj_a'] });
   });
 
-  it('adds people by their email and can take one back', async () => {
+  it('adds people by their email or username and can take one back', async () => {
     render(PublisherControls, { product: shown('private'), onChanged: vi.fn() });
     await fireEvent.click(screen.getByRole('radio', { name: 'People' }));
-    const field = screen.getByLabelText('Cognis user email');
+    const field = screen.getByLabelText('Email or username');
     const add = screen.getByRole('button', { name: 'Add' });
     expect(add).toBeDisabled();
     await fireEvent.input(field, { target: { value: 'not an email' } });
     expect(add).toBeDisabled();
     await fireEvent.input(field, { target: { value: 'Bob@Example.org' } });
     await fireEvent.click(add);
-    await fireEvent.input(field, { target: { value: 'carol@example.org' } });
+    await fireEvent.input(field, { target: { value: '@Carol' } });
     await fireEvent.click(add);
     const chosen = screen.getByRole('list', { name: 'People that can see it' });
-    expect(chosen).toHaveTextContent('bob@example.org');
-    expect(chosen).toHaveTextContent('carol@example.org');
-    await fireEvent.click(screen.getByRole('button', { name: 'Remove carol@example.org' }));
+    expect(chosen).toHaveTextContent('Bob@Example.org');
+    expect(chosen).toHaveTextContent('@Carol');
+    await fireEvent.click(screen.getByRole('button', { name: 'Remove @Carol' }));
     await save();
-    expect(setVisibility).toHaveBeenCalledExactlyOnceWith('local.alice.notes', { visibility: 'people', targets: ['bob@example.org'] });
+    expect(setVisibility).toHaveBeenCalledExactlyOnceWith('local.alice.notes', { visibility: 'people', targets: ['Bob@Example.org'] });
   });
 
   it('shows the plain reason when someone cannot be chosen, and keeps the choice', async () => {
@@ -95,7 +95,7 @@ describe('who can see my app', () => {
     const onChanged = vi.fn();
     render(PublisherControls, { product: shown('private'), onChanged });
     await fireEvent.click(screen.getByRole('radio', { name: 'People' }));
-    await fireEvent.input(screen.getByLabelText('Cognis user email'), { target: { value: 'nobody@example.org' } });
+    await fireEvent.input(screen.getByLabelText('Email or username'), { target: { value: 'nobody@example.org' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
     await save();
     expect(await screen.findByRole('alert')).toHaveTextContent('Choose people with an account.');
@@ -108,6 +108,6 @@ describe('who can see my app', () => {
     await fireEvent.click(screen.getByRole('radio', { name: 'Only me' }));
     await rerender({ product: shown('people', ['bob@example.org']), onChanged: vi.fn() });
     expect(screen.getByRole('radio', { name: 'People' })).toBeChecked();
-    expect(screen.getByRole('list', { name: 'People that can see it' })).toHaveTextContent('bob@example.org');
+    expect(screen.getByRole('list', { name: 'People that can see it' })).toHaveTextContent('bob@example.org (@bob)');
   });
 });

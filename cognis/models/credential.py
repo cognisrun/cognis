@@ -56,6 +56,8 @@ class CredentialRecord(BaseModel):
     # The vault connection of a linked credential (never the item); None when built in.
     connection_id: str | None = None
     field_names: list[str] = Field(default_factory=list)
+    # The stored row: another one after a delete, also under the same credential ID.
+    instance_id: str | None = Field(default=None, exclude=True, repr=False)
     version: int = 1
     status: CredentialStatus = "active"
     created_at: datetime | None = None
@@ -77,6 +79,8 @@ class CredentialResolution(BaseModel):
     # never dumped, printed or logged.
     linked_source: str | None = Field(default=None, exclude=True, repr=False)
     linked_ref: dict[str, str] | None = Field(default=None, exclude=True, repr=False)
+    # The websites the vault item listed when this very value was read from it.
+    linked_websites: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
 
 
 class SourceConfirmation:
@@ -129,6 +133,18 @@ AUTH_CHALLENGE_CREDENTIAL_PREFIX = "challenge_"
 # Metadata that marks the answer to an auth challenge. Only the challenge
 # resolution writes it, so resolution can trust it.
 AUTH_CHALLENGE_METADATA_KEYS = frozenset({"ephemeral", "notification_id"})
+
+
+def is_auth_challenge_answer(credential_id: str, metadata: Mapping[str, Any] | None) -> bool:
+    """Whether a stored row is the answer to a sign-in challenge, not a credential.
+
+    It belongs to that challenge alone and expires within minutes, so nobody lists or manages
+    it. The ID alone does not tell: before the prefix was reserved, a person could use it.
+    """
+
+    return credential_id.startswith(
+        AUTH_CHALLENGE_CREDENTIAL_PREFIX
+    ) and AUTH_CHALLENGE_METADATA_KEYS.issubset(metadata or {})
 
 
 def reserved_credential_write_error(

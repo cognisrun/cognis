@@ -172,7 +172,17 @@ reader, including share links, exactly like an image column; `action_input` is
 refused. With `link: {"param", "value"}` a tap sets that text or single-select
 enum parameter to the row's column, as choosing it in the filter would; for an
 enum only rows whose value is one of its current options are tappable. Without
-`link` a tap enlarges the picture. `fallback_image` (a media declaration such as
+`link` a tap enlarges the picture.
+
+A row can also carry `regions`, places to highlight on its picture, such as one
+entry on a register scan: a list of `[x1, y1, x2, y2]` rectangles in percent of
+the image, top left to bottom right (the `photo_crop` convention); `[]` or null
+means none, and any other shape fails the block. The rectangles are outlined on
+the tile, which then shows the whole picture instead of a 4:3 crop, and on the
+enlarged picture, where they follow zoom and pan. With `link` a tap navigates,
+so only the tile shows them.
+
+`fallback_image` (a media declaration such as
 `{"ref": "art_…", "alt": "…"}`, authorized like figure media) is shown on cards
 whose row has no image instead of the placeholder. `empty` is the text for no rows. PDF, HTML and
 Markdown exports show the authored `fallback` or a static note; a live app keeps
@@ -694,7 +704,8 @@ with access to every data source also see the underlying binding error.
 Document owners and project members with write access can use **Source → View
 source** to inspect and copy read-only Rich JSON. References to unreadable
 artifacts are redacted. Share-link guests never receive source JSON or artifact
-links. The Rich payload byte size is separate from the Markdown fallback size.
+links. Their page knows that actions and a chat exist, with their labels and
+inputs, but gets no workflows, prompts or instructions. The Rich payload byte size is separate from the Markdown fallback size.
 
 Rich payloads can declare `data_sources`, typed bounded `params`, and an IANA
 `timezone`. `sources` remains the citation list. Source declarations follow an
@@ -1319,7 +1330,15 @@ optional `inputs`, `params` and `idempotency_key`) and follow a run with
 access to the document, the run uses the latest revision and is recorded as the
 person's own run, like a click on its button, and Intaris evaluates every run
 before it starts. Use it to test an action end to end after publishing, or to
-operate a micro app on the person's request. File inputs are not supported.
+operate a micro app on the person's request.
+
+An agent gives a file input a list of IDs of the person's saved files that it can read, for
+example `{"image": ["art_…"]}`. Cognis copies each file into an upload for that
+run and checks its type, size and image content as for a person's upload. The
+source file does not change. An ID whose file has a newer revision is refused
+with `file_revised`, which names the newest revision to pass. Everyone who can see the document can see the copy.
+This works only with the person's own files on documents that the person owns.
+An agent cannot give files or recordings to an intake input.
 
 ### Action input presentation
 
@@ -1865,7 +1884,8 @@ so a frozen copy would show stale data and could not run actions.
 
 `family_tree`, `person_profile`, `person_grid` and `photo_grid` turn a live
 document into a family-tree app: a pan-and-zoom tree of photo cards around one
-person, a person card with photo, life events, family, photos, notes and sources
+person, which the reader can switch to an ancestor or a descendant fan chart
+(sunburst; the block's optional `views` chooses which views it offers), a person card with photo, life events, family, photos, notes and sources
 that opens on click (side panel on wide screens, sheet on phones), searchable
 people and a photo wall with a lightbox. Rows come from ordinary bind/query
 definitions over the document's data sources; photos are artifact IDs granted to
@@ -1884,6 +1904,12 @@ Any row with a `photo` can carry `photo_crop` (`[x1, y1, x2, y2]` in percent
 of the photo): avatars in the tree, the person grid, the profile header and the
 relatives list then show only that part. An `image_crop` action input lets a
 reader choose such a crop (see Image crop inputs).
+An optional `evidence` column (`documented`, `probable`, `family`, `other_tree`
+or `unknown`) shows a small chip in the document language: on a tree card for
+the person's parentage claim (`family_tree.people`), and beside a profile's
+`events` and `relatives` rows. A missing or null value shows nothing; any other
+value fails the block. The fan views (ancestors, descendants) do not show
+evidence.
 Exports never contain the family rows or photos these blocks show. `transient` params (the focused and the opened
 person) stay in the URL but not in remembered filters. A `data_table` column
 with `link: {param, value}` opens a person from any table. `language` (`cs` or
@@ -1926,13 +1952,15 @@ sheet. Do not declare it for a one-off answer or a document nobody else reads.
 | `greeting` | none | Shown at the top of an empty chat (up to 500 characters) |
 | `suggestions` | `[]` | Up to 4 prompts (1–120 characters) shown until the first message |
 | `instructions` | none | Owner guidance for the agent (up to 4,000 characters) |
-| `allow_revisions` | `false` | Lets the chat agent change both the document and its data sources: it can publish a new revision of the document, and read and write the declared, unpinned data sources in full. Only for readers who may run actions |
+| `allow_revisions` | `false` | Lets the chat agent change both the document and its data sources: it can publish a new revision of the document, and read the declared data sources in full and change the unpinned ones, except where private notes close them (see **What the chat reads for whom**). Only for readers who may run actions |
 | `actions` | all declared | The declared actions the agent may run |
 | `guests` | `read_only` | What readers who cannot chat see: a read-only notice, or `hidden` for no entry |
 
 Each reader has one conversation per document, kept across visits and
 revisions. A revision that changes `chat.agent` starts a new conversation with
-that agent, because a conversation belongs to one agent. The agent always sees the latest revision, its evaluated data and the
+that agent, because a conversation belongs to one agent. A person who joins or
+leaves the document's project also starts a new one, because the agent reads
+more of the document for members. The agent always sees the latest revision, its evaluated data and the
 reader's current params. The default `system:document-chat` profile is hard: it
 offers only reading the document, running the chat's actions and, with
 `allow_revisions`, revising the document and changing its declared data sources.
@@ -1956,8 +1984,22 @@ that reader, and a revision goes through the normal revision check, so it fails
 when someone else published first. The chat shows a small "Ran ‹action›" or
 "Revised · revision N" event, and the document updates live.
 
+### What the chat reads for whom
+
+The agent reads what its reader may read. For the owner and the project's members that
+is the whole document. For everybody else (email recipients and link readers) the
+definition comes without the workflows and prompts of `actions` and without the content
+of `chat`; the agent still gets `instructions` as guidance, so do not put secrets there.
+
+When the document keeps private notes on its items (`detail.notes`), their chat never
+reads or changes a data source directly, also with `allow_revisions`, because a source
+holds the notes too. The agent gets a refusal that says so. It still reads the data that
+the reader sees, runs the declared actions and revises text. Of a block that shows data,
+a revision may change only the title, the description, the caption and the column labels.
+
 Chat permission follows actions. Owners and project members can chat. Email
-recipients need **Can act**. Link readers need **Allow actions**; their first
+recipients need **Can act**, and people on another Cognis instance need **Allow actions**;
+their conversation runs on the owner's instance too. Link readers need **Allow actions**; their first
 message joins the document as a named guest session, so a signed-out link reader
 without Allow actions never chats. Reader messages reach the agent as untrusted
 input, the chat runs in the owner's context, and only the owner can open the

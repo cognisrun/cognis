@@ -22,6 +22,8 @@
   import { chatArrivalContext, ChatArrivalRegistry } from '$lib/chat-v2/motion';
   import { commentReplyPresentation, type AgentCommentReply } from '$lib/feedback/agent-replies';
   import DeferredView from '$lib/components/DeferredView.svelte';
+  import LiveDots from '$lib/components/LiveDots.svelte';
+  import { remoteActivityLabel } from '$lib/chat-v2/remote-activity';
   import { getSideThreads } from '$lib/side-threads/context';
   import type { SideThread } from '$lib/side-threads/types';
 
@@ -122,6 +124,11 @@
     return next.rows;
   });
   const activeGroupId = $derived(activeActivityGroupId(rows, runtime));
+  // An agent of another instance shows no tool calls here, only what kind of work runs.
+  const remoteActivity = $derived(remoteActivityLabel(runtime?.active_turn?.remote_activity));
+  // The message that is being written already moves.
+  const remoteWrites = $derived(Boolean(remoteActivity && runtime?.volatile_items.some((item: ChatV2TimelineItem) =>
+    item.kind === 'message' && item.role === 'assistant' && item.status === 'running')));
   // Every row reads these. Each streaming frame brings a new runtime and a new item list, so rows read only
   // values that keep their identity until they really change; otherwise every frame re-checks every row.
   const runtimeKnown = $derived(runtime !== undefined);
@@ -259,6 +266,11 @@
 {#each tailCards as thread (thread.thread_id)}
   {@render sideThreadCard(thread)}
 {/each}
+{#if remoteActivity}
+  <p class="px-3 py-2 text-xs font-medium text-secondary sm:px-4" role="status" data-testid="remote-agent-activity">
+    {#if remoteWrites}{remoteActivity}{:else}<LiveDots inline tone="slate" size="sm" label={remoteActivity ?? ''} />{/if}
+  </p>
+{/if}
 
 {#snippet sideThreadCard(thread: SideThread)}
   <div class="mb-8 last:mb-0" data-side-thread-card={thread.thread_id}>

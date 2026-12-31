@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goto } from '$app/navigation';
 import type { LibraryItem } from '$lib/library';
+import { DOCUMENT_WATCH, type DocumentChange, type DocumentWatcher } from '$lib/components/rich/live-data';
+import { CUSTOM_CHANNEL } from '$lib/rich-custom/protocol';
 import ResourceReader from './ResourceReader.svelte';
 
 const mocks = vi.hoisted(() => ({
@@ -105,6 +107,53 @@ describe('Library reader audio toolbar', () => {
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.getByRole('button', { name: 'Listen to this document' })).toHaveAttribute('aria-expanded', 'false');
   });
+});
+
+describe('Library reader revisions', () => {
+  it('gives the revision it was opened with its data again after a newer one arrived', async () => {
+    const [first, second] = [1, 2].map(n => 'dlv_' + String(n).repeat(32));
+    const payload = {
+      title: 'Bags', data_sources: { bags: { artifact: 'art_' + 'd'.repeat(32) } },
+      blocks: [{ type: 'custom', title: 'Stock', source: '<p>stock</p>', data: { stock: { bind: '{{ data.bags.stock }}' } }, fallback: 'The stock.' }],
+    };
+    const revision = (id: string, n: number, latest: number) => ({ deliverable_id: id, revision: n, is_latest: n === latest, created_at: null });
+    mocks.content.mockResolvedValue({ deliverable_id: first, title: 'Bags', format: 'rich', content: '', rich_payload: payload, metadata: {}, revision: 1, revision_count: 1, latest_revision: 1, is_latest: true });
+    mocks.revisions.mockImplementation(async (id: string) => ({ revisions: id === first ? [revision(first, 1, 1)] : [revision(second, 2, 2), revision(first, 1, 2)] }));
+    const watchers: ((event: DocumentChange) => void)[] = [];
+    const watch: DocumentWatcher = (_view, _id, _mode, changed) => { watchers.push(changed); return () => { watchers.splice(watchers.indexOf(changed), 1); }; };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      if (String(input).includes('/definition')) return Response.json({ deliverable_id: second, rich_payload: payload });
+      const id = /\/deliverables\/(dlv_[12]{32})\/data/.exec(String(input))?.[1];
+      if (!id) return new Response('', { status: 404 });
+      return Response.json({
+        deliverable_id: id, params: {}, default_params: {}, source_vector: {}, options: {}, invalid_params: [], evaluated_at: '2026-11-26T10:00:00Z', evaluator_version: 'rich-data-2',
+        blocks: { '$.blocks[0]': { status: 'fresh', fields: { data: { stock: id === first ? 640 : 999 } }, error: null, source_time: null } },
+      });
+    });
+    // What the code of the view is told.
+    const told: unknown[] = [];
+    const connect = async (not?: HTMLElement) => {
+      await waitFor(() => expect(screen.getByTestId('rich-custom-frame')).not.toBe(not), { timeout: 5000 });
+      const frame = screen.getByTestId('rich-custom-frame') as HTMLIFrameElement;
+      told.length = 0;
+      vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(message => { told.push((message as { state?: { data: unknown } }).state?.data); });
+      window.dispatchEvent(new MessageEvent('message', { data: { channel: CUSTOM_CHANNEL, type: 'ready' }, source: frame.contentWindow, origin: 'null' }));
+      return frame;
+    };
+    render(ResourceReader, { props: { item: { ...item('rich'), id: first } }, context: new Map([[DOCUMENT_WATCH, watch]]) });
+    const opened = await connect();
+    await waitFor(() => expect(told.at(-1)).toEqual({ stock: 640 }));
+    for (const changed of [...watchers]) changed({ head_id: second, heads: {} });
+    const newer = await connect(opened);
+    await waitFor(() => expect(told.at(-1)).toEqual({ stock: 999 }));
+
+    await fireEvent.click((await screen.findAllByLabelText(/^More (document )?actions$/))[0]);
+    await fireEvent.click(await screen.findByText('Revision 2 of 2'));
+    await fireEvent.click(await screen.findByRole('option', { name: /Revision 1\b/ }));
+    await connect(newer);
+    await waitFor(() => expect(told.at(-1)).toEqual({ stock: 640 }));
+    expect(told, 'its code hears nothing of the newer one').not.toContainEqual({ stock: 999 });
+  }, 20_000);
 });
 
 describe('Library reader fullscreen and panels', () => {

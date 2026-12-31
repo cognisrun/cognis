@@ -27,6 +27,7 @@ from cognis.api.package_models import (
 )
 from cognis.core.packages.audiences import ExpectedAudience
 from cognis.core.packages.catalog import StoreCatalogService
+from cognis.core.packages.federated_release import is_federated
 from cognis.core.packages.make_app import make_app, preview_app
 from cognis.core.packages.planner import PackageError
 from cognis.core.packages.service import PackageService
@@ -223,6 +224,7 @@ def build_package_tool_handlers(
             return problem
         owner = runtime_access.user_email
         store_status, store_packages = await service.store.store_listings()
+        instances, instance_packages = await service.store.instance_listings()
         return {
             "packages": [
                 item.model_dump(mode="json") for item in await service.list_packages(owner)
@@ -232,6 +234,9 @@ def build_package_tool_handlers(
             ],
             "store_status": store_status,
             "store_packages": store_packages,
+            "instances": instances,
+            "instance_packages": instance_packages,
+            "offered_to_instances": await service.store.offers.offered_by(owner),
         }
 
     async def package_get(arguments: dict[str, Any], context: Any) -> Any:
@@ -267,8 +272,22 @@ def build_package_tool_handlers(
         except PackageError as exc:
             if exc.code not in {"package_not_installed", "package_not_found"}:
                 return failed(exc)
-            # Not got yet: a Cognis Store package reads as its listing metadata.
+            # Not got yet: a package from elsewhere reads as its listing metadata.
             listings: list[dict[str, Any]] = []
+            if is_federated(arguments["package_id"]):
+                try:
+                    remote = await service.store.instance_listing(arguments["package_id"])
+                except PackageError as refused:
+                    return failed(refused)
+                if remote is not None:
+                    return {
+                        **remote,
+                        "next": (
+                            "Show the user what it can do and who offers it. Install it with "
+                            "package_install (package_id, and the version and release_digest "
+                            "in inspected) when they asked for it."
+                        ),
+                    }
             if await service.store.from_store(arguments["package_id"]):
                 _status, listings = await service.store.store_listings(arguments["package_id"])
             if not listings:
@@ -381,11 +400,38 @@ def build_package_tool_handlers(
         service, problem = await changing()
         if service is None:
             return problem
+        owner, offered = runtime_access.user_email, arguments.get("offer_to_instances")
+        archive_id, package_id = arguments.get("archive_artifact_id"), arguments.get("package_id")
         validate_only = bool(arguments.get("validate_only"))
+        if (archive_id is None) == (package_id is None) or (
+            offered is None if package_id is not None else validate_only and offered is not None
+        ):
+            return {
+                "error": "invalid_request",
+                "message": "Give archive_artifact_id to publish a release, or package_id with "
+                "offer_to_instances to change only the offer of a published app.",
+            }
+
+        async def offer(package_id: str) -> None:
+            await service.store.set_offered(
+                owner,
+                package_id,
+                bool(offered),
+                agent_id=runtime_access.agent_id,
+                creation_origin=turn_origin(context),
+            )
+
+        if package_id is not None:
+            try:
+                await offer(package_id)
+            except PackageError as exc:
+                return failed(exc)
+            return {"package_id": package_id, "offered_to_instances": offered}
+        assert archive_id is not None  # Checked above.
         try:
             result = await service.store.publish(
-                runtime_access.user_email,
-                arguments["archive_artifact_id"],
+                owner,
+                archive_id,
                 arguments.get("visibility", "private"),
                 list(arguments.get("targets") or []),
                 agent_id=runtime_access.agent_id,
@@ -396,11 +442,20 @@ def build_package_tool_handlers(
         report = result.report.model_dump(mode="json")
         if validate_only:
             return {"published": False, "report": report}
+        outcome: dict[str, Any] = {}
+        if offered is not None:
+            try:
+                await offer(report["package_id"])
+                outcome = {"offered_to_instances": offered}
+            except PackageError as exc:
+                # The release is published either way.
+                outcome = {"offer": failed(exc)}
         return {
             "published": True,
             "package_id": report["package_id"],
             "version": report["version"],
             "report": report,
+            **outcome,
             "next": (
                 "Install it with package_install (package_id, version) when the user "
                 "asked to use it, then set it up with package_plan."

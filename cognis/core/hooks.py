@@ -6,11 +6,18 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, update
 
+from cognis.core.hook_composition import COMBINED_HOOK_ID, combinable, run_parts
 from cognis.core.workflow_rendering import WorkflowRenderer, WorkflowRenderError
 from cognis.models.hooks import HookAssignment, HookDefinition, HookResponse
-from cognis.store.models import AgentHookAssignmentRow, AgentHookRow, AgentHookRunRow
+from cognis.store.models import (
+    AgentHookAssignmentRow,
+    AgentHookRow,
+    AgentHookRunRow,
+    PackageConfigurationRow,
+    PackageVersionRow,
+)
 from cognis.store.queries import get_agent
 
 
@@ -40,7 +47,7 @@ BUNDLED_HOOKS: dict[str, HookDefinition] = {
     ),
     "system:memory-consolidation": HookDefinition(
         name="Consolidate useful memories",
-        description="After 15 minutes idle, preserve durable knowledge using Cognis memory tools.",
+        description="When the chat goes quiet, preserve durable knowledge using Cognis memory tools.",
         trigger="conversation_idle",
         mode="fork",
         prompt=(
@@ -54,14 +61,13 @@ BUNDLED_HOOKS: dict[str, HookDefinition] = {
     "system:self-improvement": HookDefinition(
         name="Learn reusable skills",
         description=(
-            "After 25 minutes idle, when the latest user turn produced work or successful tool calls, "
+            "When the chat goes quiet after work or successful tool calls, "
             "turn verified discoveries and corrections into reusable "
             "Cognis skills. Updates or creates versioned skills, not just suggestions."
         ),
         trigger="conversation_idle",
         mode="fork",
         condition="{{ work.has_work or work.successful_tool_calls > 0 }}",
-        idle_seconds=1500,
         prompt=(
             "Improve your reusable procedural knowledge from this conversation using Cognis "
             "skill tools. This is a bounded learning pass, not a continuation of the user's task.\n"
@@ -99,13 +105,30 @@ BUNDLED_HOOKS: dict[str, HookDefinition] = {
 }
 
 
-def hook_response(hook_id: str, definition: HookDefinition, revision: int = 1) -> dict[str, Any]:
+APP_HOOK_PREFIX = "app:"
+
+
+def app_hook_id(package_id: str, name: str) -> str:
+    """The stable ID of a hook an app brings: ``app:<package_id>:<name>``."""
+    return f"{APP_HOOK_PREFIX}{package_id}:{name}"
+
+
+def hook_response(
+    hook_id: str,
+    definition: HookDefinition,
+    revision: int = 1,
+    *,
+    package: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     """Return the same public definition for every transport."""
     return HookResponse(
         **definition.model_dump(),
         hook_id=hook_id,
         revision=revision,
         bundled=hook_id in BUNDLED_HOOKS,
+        package_id=package[0] if package else None,
+        package_version=package[1] if package else None,
+        combinable=combinable(definition),
     ).model_dump(mode="json")
 
 
@@ -141,14 +164,64 @@ def _validate_hook_templates(definition: HookDefinition) -> None:
         validate_value(definition.tool_call.args)
 
 
-async def require_hook(db: Any, owner: str, hook_id: str) -> tuple[HookDefinition, int]:
-    """Resolve a bundled or actor-owned definition without an admin bypass."""
+async def installed_app_hooks(
+    db: Any, owner: str, package_id: str | None = None, *, lock: bool = False
+) -> dict[str, tuple[HookDefinition, tuple[str, str]]]:
+    """Hooks of the apps ``owner`` has set up, from each app's newest installed release.
+
+    An app's hooks exist for the person who set the app up, while a setup of it is
+    not removed. They are read-only like bundled hooks and change with app updates.
+    """
+    from cognis.core.packages.releases import version_key
+
+    query = select(
+        PackageConfigurationRow.package_id, PackageConfigurationRow.package_version
+    ).where(
+        PackageConfigurationRow.owner_email == owner,
+        PackageConfigurationRow.status != "removed",
+    )
+    if package_id is not None:
+        query = query.where(PackageConfigurationRow.package_id == package_id)
+    if lock:
+        # Orders a dispatch claim with a concurrent removal of the setup.
+        query = query.with_for_update()
+    newest: dict[str, str] = {}
+    for package, version in (await db.execute(query)).all():
+        if package not in newest or version_key(version) > version_key(newest[package]):
+            newest[package] = version
+    hooks: dict[str, tuple[HookDefinition, tuple[str, str]]] = {}
+    for package, version in sorted(newest.items()):
+        release = await db.get(PackageVersionRow, (package, version))
+        for spec in (release.manifest if release is not None else {}).get("hooks", []):
+            hooks[app_hook_id(package, spec["name"])] = (
+                HookDefinition.model_validate(spec["definition"]),
+                (package, version),
+            )
+    return hooks
+
+
+async def resolve_hook(
+    db: Any, owner: str, hook_id: str, *, lock: bool = False
+) -> tuple[HookDefinition, int, tuple[str, str] | None] | None:
+    """A bundled, installed-app or actor-owned definition, or None without an admin bypass."""
     if hook_id in BUNDLED_HOOKS:
-        return BUNDLED_HOOKS[hook_id], 1
+        return BUNDLED_HOOKS[hook_id], 1, None
+    if hook_id.startswith(APP_HOOK_PREFIX):
+        package_id = hook_id.removeprefix(APP_HOOK_PREFIX).rpartition(":")[0]
+        found = (await installed_app_hooks(db, owner, package_id, lock=lock)).get(hook_id)
+        return (found[0], 1, found[1]) if found else None
     row = await db.get(AgentHookRow, hook_id)
     if row is None or row.owner_email != owner:
+        return None
+    return HookDefinition.model_validate(row.definition), row.revision, None
+
+
+async def require_hook(db: Any, owner: str, hook_id: str) -> tuple[HookDefinition, int]:
+    """Resolve a bundled, installed-app or actor-owned definition without an admin bypass."""
+    found = await resolve_hook(db, owner, hook_id)
+    if found is None:
         raise HookError("Hook not found")
-    return HookDefinition.model_validate(row.definition), row.revision
+    return found[0], found[1]
 
 
 async def require_hook_agent(db: Any, owner: str, agent_id: str) -> Any:
@@ -222,6 +295,10 @@ async def manage_hooks(
             "items": [
                 *(hook_response(key, value) for key, value in BUNDLED_HOOKS.items()),
                 *(
+                    hook_response(key, value, package=package)
+                    for key, (value, package) in (await installed_app_hooks(db, owner)).items()
+                ),
+                *(
                     hook_response(
                         row.hook_id, HookDefinition.model_validate(row.definition), row.revision
                     )
@@ -256,7 +333,12 @@ async def manage_hooks(
             ).all()
             return {
                 "items": [
-                    {"hook_id": row.hook_id, "enabled": row.enabled, "parameters": row.parameters}
+                    {
+                        "hook_id": row.hook_id,
+                        "enabled": row.enabled,
+                        "parameters": row.parameters,
+                        "run_separately": row.run_separately,
+                    }
                     for row in rows
                 ]
             }
@@ -290,6 +372,7 @@ async def manage_hooks(
                 row.activated_at = datetime.now(UTC)
             row.enabled = parsed_assignment.enabled
             row.parameters = parsed_assignment.parameters
+            row.run_separately = parsed_assignment.run_separately
             return parsed_assignment.model_dump(mode="json")
         if action == "hook_assignments_remove":
             await db.execute(
@@ -305,12 +388,38 @@ async def manage_hooks(
         if agent_id:
             await require_hook_agent(db, owner, agent_id)
             query = query.where(AgentHookRunRow.agent_id == agent_id)
-        if hook_id:
-            await require_hook(db, owner, hook_id)
+        if hook_id and hook_id != COMBINED_HOOK_ID:
+            # History stays readable after an app that brought a hook is removed; the
+            # query is scoped to the owner's runs either way.
+            if not hook_id.startswith(APP_HOOK_PREFIX):
+                await require_hook(db, owner, hook_id)
+            # A hook's runs include the combined runs it took part in.
+            query = query.where(AgentHookRunRow.hook_id.in_([hook_id, COMBINED_HOOK_ID]))
+        elif hook_id:
             query = query.where(AgentHookRunRow.hook_id == hook_id)
-        rows = (
-            await db.scalars(query.order_by(AgentHookRunRow.created_at.desc()).limit(100))
-        ).all()
+        query = query.order_by(AgentHookRunRow.created_at.desc(), AgentHookRunRow.run_id.desc())
+        runs: list[Any] = []
+        page_query = query
+        while len(runs) < 100:
+            page = (await db.scalars(page_query.limit(500))).all()
+            runs.extend(
+                row
+                for row in page
+                if not hook_id or hook_id == row.hook_id or hook_id in run_parts(row)
+            )
+            if len(page) < 500:
+                break
+            # Keyset paging: runs added meanwhile do not shift later pages.
+            last = page[-1]
+            page_query = query.where(
+                or_(
+                    AgentHookRunRow.created_at < last.created_at,
+                    and_(
+                        AgentHookRunRow.created_at == last.created_at,
+                        AgentHookRunRow.run_id < last.run_id,
+                    ),
+                )
+            )
         return {
             "items": [
                 {
@@ -329,17 +438,21 @@ async def manage_hooks(
                 | {
                     "created_at": row.created_at.isoformat(),
                     "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+                    "parts": run_parts(row) if row.hook_id == COMBINED_HOOK_ID else [],
                 }
-                for row in rows
+                for row in runs[:100]
             ]
         }
     if not hook_id:
         raise HookError("hook_id is required")
-    current, revision = await require_hook(db, owner, hook_id)
+    found = await resolve_hook(db, owner, hook_id)
+    if found is None:
+        raise HookError("Hook not found")
+    current, revision, package = found
     if action == "hooks_get":
-        return hook_response(hook_id, current, revision)
-    if hook_id in BUNDLED_HOOKS:
-        raise HookError("Bundled definitions are read-only; create a copy to customize")
+        return hook_response(hook_id, current, revision, package=package)
+    if hook_id in BUNDLED_HOOKS or hook_id.startswith(APP_HOOK_PREFIX):
+        raise HookError("Bundled and app definitions are read-only; create a copy to customize")
     if expected_revision != revision:
         raise HookError("Hook revision changed; reload before editing")
     if action == "hooks_update":

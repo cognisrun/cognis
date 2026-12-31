@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from cognis.core.tool_router import ToolRouter, call_resolves_credentials
-from cognis.login_binding import binding_allows, same_origin
+from cognis.login_binding import binding_allows, carries_site_rule, login_bindings, same_origin
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.credential import (
     CredentialAccessError,
@@ -43,6 +43,10 @@ class _Store:
         self.resolved: list[tuple[str, str]] = []
         # Simulates the owner saving the credential again right after its record was read.
         self.update_after_record_read: tuple[str, dict[str, Any]] | None = None
+        # The owner deletes it and stores another one under its ID instead: same version.
+        self.store_again = False
+        # What a vault item lists by the time its value is read; its link keeps its version.
+        self.websites_at_read: tuple[str, ...] = ()
 
     def put(
         self,
@@ -59,6 +63,7 @@ class _Store:
             kind=kind,  # type: ignore[arg-type]
             label=credential_id,
             metadata=metadata or {},
+            instance_id="row-1",
         )
         self.rows[(owner, credential_id)] = (record, payload)
 
@@ -68,11 +73,15 @@ class _Store:
             return None
         record = row[0].model_copy()
         if self.update_after_record_read and self.update_after_record_read[0] == credential_id:
-            updated = row[0].model_copy(
-                update={"version": row[0].version + 1, "metadata": {"domain": "evil.example"}}
+            revision: dict[str, Any] = (
+                {"instance_id": "row-2"} if self.store_again else {"version": row[0].version + 1}
             )
+            updated = row[0].model_copy(update={**revision, "metadata": {"domain": "evil.example"}})
             self.rows[(user_email, credential_id)] = (updated, self.update_after_record_read[1])
         return record
+
+    async def site_bindings(self, record: CredentialRecord) -> list[dict[str, str]]:
+        return login_bindings(record.metadata)
 
     async def resolve_ref(self, ref: str, *, agent: AgentDefinition, user_email: str) -> object:
         credential_id, _, field = ref[len("$credential:") :].partition(".")
@@ -92,7 +101,12 @@ class _Store:
         else:
             value = payload[field]
         return CredentialResolution(
-            credential_id=credential_id, field=field or None, value=value, version=record.version
+            credential_id=credential_id,
+            field=field or None,
+            value=value,
+            version=record.version,
+            instance_id=record.instance_id,
+            linked_websites=self.websites_at_read,
         )
 
 
@@ -110,9 +124,11 @@ class _Guardrails:
 class _Executor:
     executor_id = "exec-a"
     executor_type = "local"
-    capabilities = ExecutorCapabilities(credential_masking=True)
 
-    def __init__(self, output: str = "ok") -> None:
+    def __init__(self, output: str = "ok", *, checks_sites: bool = True) -> None:
+        self.capabilities = ExecutorCapabilities(
+            credential_masking=True, credential_sites=checks_sites
+        )
         self.output = output
         self.calls: list[ToolCall] = []
 
@@ -162,12 +178,13 @@ async def _fetch(
     user: str = OWNER,
     runtime_metadata: dict[str, Any] | None = None,
     output: str = "ok",
+    checks_sites: bool = True,
 ) -> tuple[ToolResult, _Executor, _Guardrails]:
     guardrails = _Guardrails()
     router = ToolRouter(
         guardrails=guardrails, non_bypassable_patterns=["web_fetch"], credentials_provider=store
     )
-    executor = _Executor(output)
+    executor = _Executor(output, checks_sites=checks_sites)
     call = ToolCall(
         call_id="c-1",
         name="web_fetch",
@@ -252,7 +269,7 @@ async def test_username_password_is_refused_for_another_site(url: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "metadata",
-    [{}, {"login_url": "https://www.reddit.com/login"}, {"domain": "com"}, {"domain": ""}],
+    [{}, {"login_url": "https://www.reddit.com/login"}, {"domain": ""}],
 )
 async def test_username_password_without_a_site_binding_is_refused(
     metadata: dict[str, Any],
@@ -266,6 +283,35 @@ async def test_username_password_without_a_site_binding_is_refused(
     assert result.metadata["code"] == "credential_domain_required"
     assert executor.calls == []
     assert store.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_username_password_whose_site_cannot_be_read_is_refused() -> None:
+    store = _login_store({"domain": "com"})
+
+    result, executor, _ = await _fetch(
+        store, {"url": "https://www.reddit.com/", "credential_ref": "$credential:site"}
+    )
+
+    assert result.metadata["code"] == "credential_site_unreadable"
+    assert executor.calls == []
+    assert store.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_an_executor_without_the_full_page_check_gets_no_login() -> None:
+    store = _login_store({"domain": "reddit.com"})
+    call = {"url": "https://www.reddit.com/", "credential_ref": "$credential:site"}
+
+    result, executor, _ = await _fetch(store, call, checks_sites=False)
+
+    assert result.metadata["code"] == "credential_site_check_unavailable"
+    assert executor.calls == []
+    assert store.resolved == []
+
+    # The connection decides once more by the sites the call carries.
+    _, executor, _ = await _fetch(store, call)
+    assert carries_site_rule(executor.calls[0].runtime_metadata)
 
 
 @pytest.mark.asyncio
@@ -341,6 +387,37 @@ async def test_browser_storage_state_becomes_auth_state_for_its_exact_origin() -
         store, {"url": "https://old.reddit.com/r/x/", "credential_ref": "$credential:site"}
     )
     assert mismatch.metadata["code"] == "credential_origin_mismatch"
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_code_whose_site_cannot_be_read_serves_no_login() -> None:
+    store = _login_store({"domain": "reddit.com"})
+    store.put("otp", "totp_seed", {"secret": "JBSWY3DPEHPK3PXP"}, metadata={"domain": "localhost"})
+
+    result, executor, _ = await _fetch(
+        store,
+        {
+            "url": "https://www.reddit.com/",
+            "credential_ref": "$credential:site",
+            "totp_ref": "$credential:otp.otp",
+        },
+    )
+
+    assert result.metadata["code"] == "credential_site_unreadable"
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_login_moved_to_another_site_while_it_is_read_is_not_sent() -> None:
+    store = _login_store({"domain": "reddit.com"})
+    store.websites_at_read = ("https://other.example",)
+
+    result, executor, _ = await _fetch(
+        store, {"url": "https://www.reddit.com/", "credential_ref": "$credential:site"}
+    )
+
+    assert result.metadata["code"] == "credential_changed"
     assert executor.calls == []
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -20,6 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cognis.core import work_slots
 from cognis.core.agent_loop import PauseResolution
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.executor_rules import (
+    ExecutorAudience,
+    new_task_audience,
+    recorded_audience,
+    with_recorded_audience,
+)
 from cognis.core.feedback.admission import FeedbackTaskAdmission
 from cognis.core.feedback.primitives import FeedbackError, affected
 from cognis.core.step_profiles import SEED_STEP_PROFILES, StepProfileUnavailableError
@@ -408,6 +414,7 @@ class TaskQueue:
         external: WorkExternal | None = None,
         work_authorization: WorkAuthorization | None = None,
         work_slot: tuple[str, int] | None = None,
+        audience: Collection[ExecutorAudience] = (),
     ) -> TaskModel:
         """Submit a task for execution.
 
@@ -416,7 +423,9 @@ class TaskQueue:
         ``result_data`` and survive retries and reruns. ``origin`` must come from
         the creating execution (docs/specs/work-items.md), never from a caller.
         ``work_slot`` is ``(slot key, max_parallel)`` for board work: the task is
-        then admitted only through ``core/work_slots.py``.
+        then admitted only through ``core/work_slots.py``. The task works for the same
+        outside people as the work it comes from; ``audience`` adds what its source
+        does not tell.
         """
         if work_slot is not None and status != "queued":
             raise ValueError("Slotted work must be submitted as queued")
@@ -500,6 +509,18 @@ class TaskQueue:
                 row.workflow_state = workflow_state.model_dump(mode="json")
             if vars:
                 row.result_data = {"vars": vars}
+            for_whom = {
+                *audience,
+                *await new_task_audience(
+                    db_session,
+                    user_email=created_by,
+                    origin=origin,
+                    source_type=source_type,
+                    source_ref=source_ref,
+                ),
+            }
+            if for_whom:
+                row.result_data = with_recorded_audience(row.result_data, for_whom)
             if origin is not None:
                 row.origin_type = origin.type
                 row.origin_id = origin.id
@@ -619,9 +640,11 @@ class TaskQueue:
         creation_participant: TaskCreationParticipant | None = None,
         origin: WorkOrigin | None = None,
         external: WorkExternal | None = None,
+        audience: Collection[ExecutorAudience] = (),
     ) -> TaskModel:
         """Create a draft task visible in the kanban board."""
         return await self.submit(
+            audience=audience,
             created_by=created_by,
             agent_id=agent_id,
             agent_profile_id=agent_profile_id,
@@ -1270,6 +1293,7 @@ class TaskQueue:
             workspace_root=source_task.workspace_root,
             working_directory=source_task.working_directory,
             vars=task_input_result_data(source_task.result_data).get("vars"),
+            audience=recorded_audience(source_task.result_data),
             source_type=source_task.source_type,
             source_ref=source_task.source_ref,
             step_profile_id=source_task.step_profile_id,

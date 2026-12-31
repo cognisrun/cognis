@@ -364,6 +364,52 @@ it('a document data client reporting lost access also forgets loaded pages', asy
   expect(get(live.state).result).toBeNull();
 });
 
+it.each(['', 'dlv_' + 'e'.repeat(32)])('stops asking when the data never is of the revision of the definition (%s)', async named => {
+  let honest = false;
+  const evaluate = vi.fn(async () => response(honest ? first : named, 'one'));
+  const client: DocumentDataClient = {
+    evaluate,
+    definition: async () => ({ deliverable_id: first, rich_payload: payload as never }),
+    watch: () => () => {},
+  };
+  const live = context();
+  stop = startLiveData({
+    id: first, payload, context: live, endpoint: '/api/v1/public/feedback',
+    embedded: false, mode: 'follow', definition: vi.fn(), page: () => shown, client,
+  });
+  await vi.waitFor(() => expect(get(live.state).error).toContain('Data is unavailable.'));
+  await settled(live);
+  expect(evaluate).toHaveBeenCalledTimes(4);
+
+  honest = true;
+  show(live, 'two');
+  await vi.waitFor(() => expect(get(live.state).result?.deliverable_id).toBe(first));
+  expect(get(live.state).error).toBe('');
+});
+
+it('stops asking when a removed choice and another revision take turns', async () => {
+  const params = { item: { type: 'enum', options: { query: 'SELECT id AS value FROM s' }, history: true, default: 0 } };
+  // Never the choice that is asked for, and every second time another revision.
+  let asked = 0;
+  const evaluate = async (wanted: Record<string, unknown>) => ++asked % 2
+    ? { ...response(first, 'one'), options: { item: [Number(wanted.item ?? 0) + 1] }, invalid_params: ['item'] }
+    : response(second, 'one');
+  const client: DocumentDataClient = {
+    evaluate,
+    definition: async () => ({ deliverable_id: first, rich_payload: { ...payload, params } as never }),
+    watch: () => () => {},
+  };
+  const live = context();
+  stop = startLiveData({
+    id: first, payload: { ...payload, params }, context: live, endpoint: '/api/v1/public/feedback',
+    embedded: false, mode: 'follow', definition: vi.fn(), page: () => shown, client,
+  });
+  await vi.waitFor(() => expect(asked).toBeGreaterThan(2));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  expect(asked).toBeLessThan(6);
+  expect(get(live.state).loading).toBe(false);
+});
+
 it('a response authorized before access ended is dropped when it arrives after the denial', async () => {
   const pending: Record<string, { resolve: (value: RichDataResponse) => void; reject: (error: unknown) => void }> = {};
   const evaluate = vi.fn((_params: Record<string, unknown>, page?: string) => page === 'one'

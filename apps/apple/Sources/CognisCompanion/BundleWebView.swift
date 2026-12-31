@@ -93,6 +93,10 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     /// so a hidden window releases it even when the web process cannot answer.
     private var keepAwakeRequested = false
     private var documentVisible = false
+    /// One single sign-on at a time; the page drops answers it no longer waits for.
+    private var signInPending = false
+    var signInRunner: @MainActor (SingleSignOnRequest, ServerProfile, NSWindow?) async -> SingleSignOnRequest.Outcome
+        = { request, profile, anchor in await SingleSignOnSession.run(request, profile: profile, anchor: anchor) }
 
     init(profile: ServerProfile, root: URL, surface: String = "main",
          externalOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
@@ -244,6 +248,10 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
                 displayAwake.hold(on && documentVisible)
                 return
             }
+            if case .signIn(let request) = decoded {
+                signIn(request)
+                return
+            }
             if case .openReference(let path) = decoded {
                 guard let url = URL(string: path, relativeTo: profile.origin)?.absoluteURL,
                       profile.contains(url) else { return }
@@ -269,6 +277,29 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         } catch HostError.incompatibleProtocol {
             onFailure?("The bundled web/native host protocol is incompatible. Rebuild this app from one source revision.")
         } catch { /* Invalid messages have no side effects and no payload logging. */ }
+    }
+
+    /// Sign in with an identity provider of this server and hand the page what its session ended with.
+    /// The result is useless without the secret, which only the page has.
+    private func signIn(_ request: SingleSignOnRequest) {
+        guard trusted, !signInPending else { return }
+        signInPending = true
+        let interaction = onOwnedInteraction
+        interaction?(true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.signInRunner(request, self.profile, self.web.window)
+            interaction?(false)
+            self.signInPending = false
+            var reply: [String: Any] = ["type": "sign-in-result", "provider": request.provider]
+            switch outcome {
+            case .result(let value): reply["result"] = value
+            case .cancelled: reply["error"] = "cancelled"
+            case .failed: reply["error"] = "failed"
+            }
+            // `send` does nothing once this document was replaced or torn down.
+            self.send(reply)
+        }
     }
 
     private func saveDiagnostic(_ file: DiagnosticExport) {

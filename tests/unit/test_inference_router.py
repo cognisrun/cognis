@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -10,6 +12,15 @@ from cognis.executor.inference_types import CognisInferenceRequest
 from cognis.models.config import GeneratedImage, ImageGenerationResult
 from cognis.providers.llm.errors import LLMStreamProviderError
 from cognis.providers.llm.inference_router import InferenceRouter
+from cognis.store.database import create_engine, create_session_factory
+from cognis.store.models import (
+    Base,
+    LLMProvider,
+    LocalModelDeployment,
+    LocalModelTargetStatus,
+    User,
+)
+from cognis.store.queries import create_executor
 
 
 def _handle(executor_id: str, metadata: dict[str, object]) -> SimpleNamespace:
@@ -74,6 +85,43 @@ class _Provider:
     async def get_executor(self, handle: SimpleNamespace):
         assert handle.executor_id == "exec-1"
         return self.connection
+
+
+class _TimedOutConnection(_Connection):
+    """The transport gave up waiting; the executor may still be answering."""
+
+    def __init__(self, ended: bool) -> None:
+        super().__init__()
+        self.ended = ended
+        self.requests: list[str] = []
+        self.cancelled: list[str] = []
+
+    async def llm_complete_stream(self, *, request_id: str, **_: object):
+        self.requests.append(request_id)
+        yield {"content": "Hel"}
+        yield {
+            "error": "LLM inference timed out",
+            "mid_stream_failure": True,
+            **({"done": True} if self.ended else {}),
+        }
+
+    async def cancel_inference(self, request_id: str) -> None:
+        self.cancelled.append(request_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [False, True], ids=["timed-out-here", "ended-there"])
+async def test_a_failure_made_on_the_way_cancels_the_request_on_the_executor(
+    ended: bool,
+) -> None:
+    provider = _Provider()
+    connection = provider.connection = _TimedOutConnection(ended)
+    router = InferenceRouter(provider)
+
+    chunks = [chunk async for chunk in router.route_stream(messages=[], model="gpt-5.4")]
+
+    assert chunks[-1]["error"] == "LLM inference timed out"
+    assert connection.cancelled == ([] if ended else connection.requests)
 
 
 @pytest.mark.asyncio
@@ -350,30 +398,238 @@ async def test_inference_router_route_generate_can_target_explicit_executor_with
     assert provider.selected_executor_id == "empty-labels"
 
 
-@pytest.mark.asyncio
-async def test_inference_router_affinity_selects_pinned_executor_and_validates_labels() -> None:
-    provider = _MultiProvider()
-    router = InferenceRouter(provider)
+class _PoolConnection:
+    def __init__(self, executor_id: str) -> None:
+        self.executor_id = executor_id
+        self.requests: list[dict[str, Any]] = []
 
-    await router.route_generate(
+    async def llm_complete_stream(self, **request: Any):
+        self.requests.append(request)
+        yield {"content": f"served by {self.executor_id}"}
+        yield {"done": True, "finish_reason": "stop"}
+
+    async def rpc_call(self, method: str, params: dict[str, Any], timeout: float | None = None):
+        del method, timeout
+        self.requests.append(params)
+        return {"choices": [{"message": {"content": f"served by {self.executor_id}"}}]}
+
+    async def cancel_inference(self, request_id: str) -> None:
+        del request_id
+
+
+class _Pool:
+    """Connected executors, listed in selection order."""
+
+    def __init__(self, *handles: SimpleNamespace) -> None:
+        self.handles = list(handles)
+        self.connections = {
+            handle.executor_id: _PoolConnection(handle.executor_id) for handle in handles
+        }
+
+    async def list_active(self):
+        return self.handles
+
+    async def get_executor(self, handle: SimpleNamespace):
+        return self.connections[handle.executor_id]
+
+
+def _pool() -> _Pool:
+    local = {"location": "local"}
+    no_inference = _handle("no-inference", {"shared": True, "labels": local})
+    no_inference.capabilities.local_inference = False
+    return _Pool(
+        _handle("tools", {"shared": True, "labels": local}),
+        _handle("harness", {"shared": True, "labels": {**local, "harness": "claude"}}),
+        no_inference,
+        _handle("private", {"owner_email": "owner@example.com", "labels": local}),
+    )
+
+
+def _content(response: dict[str, Any]) -> str:
+    return response["choices"][0]["message"]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selector", "preferred", "expected"),
+    [
+        pytest.param({"executor_id": "harness"}, "tools", "harness", id="executor-id-decides"),
+        pytest.param(
+            {"executor_labels": {"harness": "claude"}},
+            "tools",
+            "harness",
+            id="preferred-fails-labels",
+        ),
+        pytest.param(
+            {"executor_labels": {"location": "local"}},
+            "harness",
+            "harness",
+            id="preferred-matches",
+        ),
+        pytest.param(
+            {"executor_labels": {"location": "local"}},
+            "offline",
+            "tools",
+            id="preferred-not-connected",
+        ),
+        pytest.param(
+            {"executor_labels": {"location": "local"}},
+            "no-inference",
+            "tools",
+            id="preferred-without-inference",
+        ),
+        pytest.param(
+            {"executor_labels": {"location": "local"}},
+            "private",
+            "tools",
+            id="preferred-not-shared",
+        ),
+    ],
+)
+async def test_inference_router_treats_executor_affinity_as_preference(
+    selector: dict[str, Any], preferred: str, expected: str
+) -> None:
+    pool = _pool()
+
+    response = await InferenceRouter(pool).route_generate(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gpt-5.4",
+        request_kwargs={"_cognis_executor_affinity_id": preferred},
+        backend_metadata={"_cognis_executor_affinity_id": preferred},
+        **selector,
+    )
+
+    assert _content(response) == f"served by {expected}"
+    sent = pool.connections[expected].requests[-1]
+    assert "_cognis_executor_affinity_id" not in sent["request_kwargs"]
+    assert "_cognis_executor_affinity_id" not in sent["backend_metadata"]
+
+
+@pytest.mark.asyncio
+async def test_inference_router_affinity_does_not_replace_unavailable_executor_id() -> None:
+    with pytest.raises(RuntimeError, match="No executor matches the provider selector"):
+        await InferenceRouter(_pool()).route_generate(
+            messages=[{"role": "user", "content": "hi"}],
+            model="gpt-5.4",
+            executor_id="offline",
+            request_kwargs={"_cognis_executor_affinity_id": "tools"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_inference_router_nonstreaming_request_prefers_affinity() -> None:
+    pool = _pool()
+
+    response = await InferenceRouter(pool).route_generate(
         messages=[{"role": "user", "content": "hi"}],
         model="gpt-5.4",
         executor_labels={"location": "local"},
-        request_kwargs={
-            "cognis_llm_api": "responses",
-            "_cognis_executor_affinity_id": "labeled",
-        },
+        request_kwargs={"cognis_nonstreaming": True, "_cognis_executor_affinity_id": "harness"},
     )
 
-    assert provider.selected_executor_id == "labeled"
+    assert _content(response) == "served by harness"
+    assert (
+        "_cognis_executor_affinity_id"
+        not in pool.connections["harness"].requests[-1]["request_kwargs"]
+    )
 
-    with pytest.raises(RuntimeError, match="No executor matches"):
-        await router.route_generate(
-            messages=[{"role": "user", "content": "hi"}],
-            model="gpt-5.4",
-            executor_labels={"location": "local"},
-            request_kwargs={"_cognis_executor_affinity_id": "empty-labels"},
+
+@pytest.mark.asyncio
+async def test_inference_router_affinity_respects_managed_model_readiness(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / 'affinity.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    session_factory = create_session_factory(engine)
+    owner = "owner@example.com"
+    try:
+        async with session_factory() as session:
+            session.add(User(email=owner, name="Owner", role="user"))
+            await session.flush()
+            for executor_id in ("cold", "warm", "warm-too"):
+                row = await create_executor(
+                    session,
+                    executor_id=executor_id,
+                    name=executor_id,
+                    executor_type="websocket",
+                    owner_email=owner,
+                )
+                row.runtime_state = "active"
+                row.desired_config_version = 1
+                row.applied_config_version = 1
+                row.runtime_metadata = {
+                    "local_inference_enabled": True,
+                    "ollama_runtime": {
+                        "runtime_type": "ollama",
+                        "port": 11434,
+                        "endpoint": "http://127.0.0.1:11434",
+                        "management_enabled": True,
+                        "max_concurrent_pulls": 1,
+                        "disk_headroom_bytes": 5 * 1024**3,
+                    },
+                }
+            session.add(
+                LLMProvider(
+                    provider_id="ollama-provider",
+                    display_name="Ollama",
+                    location="executor",
+                    backend="litellm",
+                    owner_email=owner,
+                    config={"preset": "ollama"},
+                    status="active",
+                )
+            )
+            session.add(
+                LocalModelDeployment(
+                    deployment_id="lmd-affinity",
+                    owner_email=owner,
+                    provider_id="ollama-provider",
+                    requested_ref="llama3.2",
+                    canonical_name="llama3.2:latest",
+                    runtime_name="llama3.2:latest",
+                    source="ollama",
+                    revision="latest",
+                    selector={"executor_ids": ["cold", "warm", "warm-too"], "match_labels": {}},
+                )
+            )
+            for executor_id, state in (
+                ("cold", "pending"),
+                ("warm", "ready"),
+                ("warm-too", "ready"),
+            ):
+                session.add(
+                    LocalModelTargetStatus(
+                        target_id=f"lmt-{executor_id}",
+                        deployment_id="lmd-affinity",
+                        executor_id=executor_id,
+                        generation=1,
+                        observed_generation=1,
+                        state=state,
+                    )
+                )
+            await session.commit()
+
+        router = InferenceRouter(
+            _Pool(*(_handle(name, {}) for name in ("cold", "warm", "warm-too"))), session_factory
         )
+
+        async def served_with_preference(preferred: str) -> str:
+            return _content(
+                await router.route_generate(
+                    messages=[{"role": "user", "content": "hi"}],
+                    model="ollama/llama3.2:latest",
+                    executor_labels={},
+                    provider_id="ollama-provider",
+                    owner_email=owner,
+                    request_kwargs={"_cognis_executor_affinity_id": preferred},
+                )
+            )
+
+        assert await served_with_preference("cold") == "served by warm"
+        assert await served_with_preference("warm-too") == "served by warm-too"
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -482,7 +738,9 @@ async def test_inference_router_forwards_response_item_metadata() -> None:
 
 class _ErrorConnection:
     async def llm_complete_stream(self, **_: object):
+        # The executor's own llm.done, which ends the request there.
         yield {
+            "done": True,
             "error": "provider rate limit",
             "response_error": {
                 "category": "rate_limit",

@@ -37,7 +37,15 @@ from cognis.providers.llm.responses_bridge import messages_to_responses_input
 from cognis.providers.memory.policy import resolve_memory_policy
 from cognis.runtime_context import current_agent_id, current_agent_owner_email, current_user_email
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Agent, Conversation, Session, StepRun, Task, User
+from cognis.store.models import (
+    Agent,
+    Conversation,
+    DirectTurnRequestRow,
+    Session,
+    StepRun,
+    Task,
+    User,
+)
 from cognis.store.queries import (
     create_conversation,
     create_managed_conversation_link,
@@ -1583,6 +1591,69 @@ async def test_managed_policy_snapshot_rotates_once_from_creation_flow(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_a_rotated_session_lists_the_current_skills(tmp_path) -> None:
+    """A session keeps its skill catalog; the session that follows it gets a current one."""
+    from tests.unit.test_context_assembler import _agent_planning
+
+    engine, session_factory = await _session_factory(tmp_path)
+    providers = _StreamProviders()
+    cache = SessionCache(providers.guardrails)
+    manager = SessionManager(session_factory, providers, cache)
+    conversation, session = await manager.create_conversation_with_root_session(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="web"),
+        title="Release",
+    )
+
+    async def system_prompt(description: str, replica: SessionCache = cache) -> str:
+        agent = _agent_planning({"release": description})
+        agent.capabilities.memory_backend = "none"
+        assembled = await ContextAssembler(
+            memory=providers.memory,
+            guardrails=providers.guardrails,
+            llm=_ContextLLM(),
+            session_cache=replica,
+            session_manager=manager,
+            max_context_tokens=4096,
+        ).assemble(
+            session=session,
+            conversation=conversation,
+            agent=agent,
+            user_message="Continue",
+            tool_definitions=[],
+        )
+        return str(assembled.messages[0]["content"])
+
+    first = await system_prompt("Drafts releases")
+    assert "Drafts releases" in first
+    assert await system_prompt("Publishes releases") == first
+
+    session = await manager.rotate_session(
+        conversation_id=conversation.conversation_id,
+        current_session=session,
+        intention="Continue",
+        compaction_summary="The release is prepared.",
+    )
+    # What rotation recorded must resolve on a replica that never saw the session.
+    other_replica = SessionCache(providers.guardrails)
+    await other_replica.refresh(session)
+    carried = other_replica.get_prefix_entries(session.session_id)
+    assert [entry.source for entry in carried] == ["identity", "compaction_summary"]
+    assert carried[-1].content == "The release is prepared."
+
+    rotated = await system_prompt("Publishes releases", other_replica)
+    assert "The release is prepared." in rotated
+    assert "Publishes releases" in rotated
+    assert "Drafts releases" not in rotated
+    assert await system_prompt("Announces releases") == rotated
+
+    await other_replica.aclose()
+    await cache.aclose()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_evaluation_task_override_survives_child_rotation_and_refresh(tmp_path) -> None:
     from cognis.runtime_context import RuntimeAccessContext, current_runtime_access_context
 
@@ -2002,6 +2073,21 @@ async def test_session_manager_recovery_commits_when_intaris_rejects_notice(tmp_
                 status="active",
                 started_at=now - timedelta(hours=1),
                 updated_at=now - timedelta(minutes=20),
+            )
+        )
+        # The stopped controller was running a turn in this chat.
+        session.add(
+            DirectTurnRequestRow(
+                conversation_id="conv-recovery-rejected-notice",
+                session_id="stale-rejected-notice",
+                agent_id="agent-1",
+                user_id="user@example.com",
+                idempotency_scope="conv-recovery-rejected-notice",
+                idempotency_key="turn-1",
+                admission_hash="hash",
+                payload_hash="hash",
+                payload={},
+                status="running",
             )
         )
         await session.commit()

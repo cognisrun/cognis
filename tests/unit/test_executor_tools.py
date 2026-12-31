@@ -8,8 +8,11 @@ import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import threading
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -163,6 +166,24 @@ class TestReadTool:
         assert "3: line3" in result.output
         assert "4: line4" in result.output
         assert "line1" not in result.output
+
+    @pytest.mark.asyncio()
+    async def test_read_of_a_long_file_stops_within_the_output_budget(self, tmp_path: Path) -> None:
+        target = tmp_path / "long.txt"
+        target.write_text("".join(f"row {index} " + "x" * 80 + "\n" for index in range(1, 1_501)))
+
+        result = await handle_read({"file_path": str(target)}, _DUMMY_CONTEXT)
+
+        assert not result.is_error
+        # Stays under the default 30,000-character tool output budget, so the
+        # controller never cuts the view in the middle.
+        assert len(result.output) < 30_000
+        assert result.output.startswith("1: row 1 ")
+        last_shown = int(result.output.split("\n\n(")[0].splitlines()[-1].split(":")[0])
+        assert last_shown < 1_500
+        assert "PARTIAL view: " in result.output
+        assert f"Showing lines 1-{last_shown} of 1500" in result.output
+        assert f"Use offset={last_shown + 1}" in result.output
 
     @pytest.mark.asyncio()
     async def test_read_directory(self, tmp_path: Path) -> None:
@@ -2208,8 +2229,168 @@ class TestGlobTool:
         to_thread.assert_awaited_once_with(
             search_module._glob_with_python_sync,
             tmp_path,
-            "*.py",
+            search_module._compile_glob("*.py"),
         )
+
+    @pytest.fixture(params=["fd", "python"])
+    def glob_engine(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+        from cognis.tools.executor import search as search_module
+
+        if request.param == "python":
+            monkeypatch.setattr(search_module, "_FD_PATH", None)
+        elif search_module._FD_PATH is None:
+            pytest.skip("fd is not installed")
+        return str(request.param)
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize(
+        ("pattern", "expected"),
+        [
+            ("*.ts", "Caps.TS src/a/y.ts src/b/deep/z.ts src/x.ts top.ts"),
+            ("x.ts", "src/x.ts"),
+            ("*.TS", "Caps.TS"),
+            ("?.ts", "src/a/y.ts src/b/deep/z.ts src/x.ts"),
+            ("[!x].ts", "src/a/y.ts src/b/deep/z.ts"),
+            ("[x-y].ts", "src/a/y.ts src/x.ts"),
+            ("{x,top}.ts", "src/x.ts top.ts"),
+            ("src/*.ts", "src/x.ts"),
+            ("./*.ts", "Caps.TS top.ts"),
+            ("src/*/*.ts", "src/a/y.ts"),
+            ("src/**/*.ts", "src/a/y.ts src/b/deep/z.ts src/x.ts"),
+            ("**/*.ts", "Caps.TS src/a/y.ts src/b/deep/z.ts src/x.ts top.ts"),
+            ("**/deep/*", "src/b/deep/z.ts"),
+            ("src/b/**", "src/b/deep/z.ts"),
+            ("src/**.ts", "src/x.ts"),
+            ("src/{a,b/**}/*.ts", "src/a/y.ts src/b/deep/z.ts"),
+            ("{src/{x,a/y},t{o,}p}.ts", "src/a/y.ts src/x.ts top.ts"),
+            ("*{o,p}*.ts", "Caps.TS top.ts"),
+            ("s*c/*/**/?.ts", "src/a/y.ts src/b/deep/z.ts"),
+            ("{base}/src/*.ts", "src/x.ts"),
+            ("/elsewhere/*.ts", ""),
+            ("../*.ts", ""),
+            (r"odd \[1\]/*", "odd [1]/a+b.txt"),
+            ("*.pyc", "src/cache.pyc"),
+            ("build", ""),
+            ("**/node_modules/**", ""),
+            (".hidden.ts", ""),
+            (".config/*.ts", ""),
+            ("link.ts", ""),
+        ],
+    )
+    async def test_glob_matches_paths_the_same_way_with_both_engines(
+        self, tmp_path: Path, glob_engine: str, pattern: str, expected: str
+    ) -> None:
+        base = tmp_path / "Base (1)"
+        for name in (
+            "top.ts",
+            "Caps.TS",
+            "src/x.ts",
+            "src/a/y.ts",
+            "src/b/deep/z.ts",
+            "src/cache.pyc",
+            "src/build",
+            "odd [1]/a+b.txt",
+            ".hidden.ts",
+            ".config/h.ts",
+            "node_modules/pkg/n.ts",
+            "src/dist/d.ts",
+            "../outside.ts",
+        ):
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            os.utime(path, (1000, 1000))
+        (base / "link.ts").symlink_to(base / "top.ts")
+        (base / "linked").symlink_to(base / "src")
+
+        result = await handle_glob(
+            {"pattern": pattern.replace("{base}", str(base)), "path": str(base)}, _DUMMY_CONTEXT
+        )
+
+        assert not result.is_error
+        if expected:
+            found = [Path(line).relative_to(base).as_posix() for line in result.output.splitlines()]
+            assert " ".join(found) == expected
+        else:
+            assert result.output == "No files found matching the pattern."
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("pattern", ["*a" * 40 + "b", "**/" * 40 + "b", "{*a,*aa}" * 40 + "b"])
+    async def test_glob_with_many_wildcards_ends_soon(
+        self, tmp_path: Path, glob_engine: str, pattern: str
+    ) -> None:
+        path = tmp_path.joinpath(*["a"] * 40, "a" * 200)
+        path.parent.mkdir(parents=True)
+        path.touch()
+        # A thread that backtracks cannot be stopped, but a process can.
+        code = (
+            "import asyncio, json, sys\n"
+            "from tests.unit.test_executor_tools import _DUMMY_CONTEXT, handle_glob\n"
+            "from cognis.tools.executor import search\n"
+            "pattern, path, engine = sys.argv[1:]\n"
+            "if engine == 'python': search._FD_PATH = None\n"
+            "arguments = {'pattern': pattern, 'path': path}\n"
+            "print(asyncio.run(handle_glob(arguments, _DUMMY_CONTEXT)).output)"
+        )
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", code, pattern, str(tmp_path), glob_engine],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        assert result.stdout.strip() == "No files found matching the pattern."
+
+    @pytest.mark.asyncio()
+    async def test_glob_accepts_an_absolute_pattern_through_a_link(
+        self, tmp_path: Path, glob_engine: str
+    ) -> None:
+        workspace = tmp_path / "real"
+        workspace.mkdir()
+        (workspace / "a.ts").touch()
+        link = tmp_path / "link"
+        link.symlink_to(workspace)
+        # A workspace root makes the tools resolve links in the search path.
+        context = replace(_DUMMY_CONTEXT, runtime_metadata={"workspace_root": str(workspace)})
+
+        result = await handle_glob({"pattern": f"{link}/*.ts", "path": str(link)}, context)
+
+        assert result.output == str(workspace / "a.ts")
+
+    @pytest.mark.asyncio()
+    async def test_glob_lists_recent_files_first(self, tmp_path: Path, glob_engine: str) -> None:
+        for name, modified in (("a.ts", 1000), ("c.ts", 3000), ("b.ts", 3000), ("d.ts", 2000)):
+            (tmp_path / name).touch()
+            os.utime(tmp_path / name, (modified, modified))
+
+        result = await handle_glob({"pattern": "*.ts", "path": str(tmp_path)}, _DUMMY_CONTEXT)
+
+        names = [Path(line).name for line in result.output.splitlines()]
+        assert names == ["b.ts", "c.ts", "d.ts", "a.ts"]
+
+    @pytest.mark.asyncio()
+    async def test_glob_searches_a_skipped_directory_named_as_path(
+        self, tmp_path: Path, glob_engine: str
+    ) -> None:
+        package = tmp_path / ".cache" / "node_modules" / "pkg"
+        (package / "node_modules").mkdir(parents=True)
+        (package / "index.js").touch()
+        (package / "node_modules" / "dep.js").touch()
+
+        result = await handle_glob({"pattern": "*.js", "path": str(package)}, _DUMMY_CONTEXT)
+
+        assert result.output == str(package / "index.js")
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("pattern", ["[ab.ts", "src/{a,b.ts", "[z-a].ts"])
+    async def test_glob_rejects_a_malformed_pattern(
+        self, tmp_path: Path, glob_engine: str, pattern: str
+    ) -> None:
+        result = await handle_glob({"pattern": pattern, "path": str(tmp_path)}, _DUMMY_CONTEXT)
+
+        assert result.is_error
+        assert result.output.startswith("Glob error: ")
 
     @pytest.mark.asyncio()
     async def test_glob_defaults_to_home_when_path_omitted(
@@ -2259,6 +2440,16 @@ class TestGlobTool:
 
 class TestGrepTool:
     """Test the grep search tool."""
+
+    @pytest.fixture(params=["rg", "python"])
+    def grep_engine(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+        from cognis.tools.executor import search as search_module
+
+        if request.param == "python":
+            monkeypatch.setattr(search_module, "_RG_PATH", None)
+        elif search_module._RG_PATH is None:
+            pytest.skip("ripgrep is not installed")
+        return str(request.param)
 
     @pytest.mark.asyncio()
     async def test_grep_finds_content(self, tmp_path: Path) -> None:
@@ -2477,6 +2668,389 @@ class TestGrepTool:
         assert "a.ts" in result.output
         assert "b.svelte" in result.output
         assert "c.py" not in result.output
+
+    @pytest.mark.asyncio()
+    async def test_grep_file_type_filters_directory_search(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        for name in ("a.py", "b.pyi", "c.rs", "d.txt"):
+            (tmp_path / name).write_text("needle\n")
+
+        result = await handle_grep(
+            {
+                "pattern": "needle",
+                "path": str(tmp_path),
+                "file_type": "py",
+                "output_mode": "files_with_matches",
+            },
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output.splitlines() == [str(tmp_path / "a.py"), str(tmp_path / "b.pyi")]
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("output_mode", ["content", "files_with_matches", "count"])
+    async def test_grep_file_type_and_include_both_apply(
+        self, tmp_path: Path, grep_engine: str, output_mode: str
+    ) -> None:
+        for name in ("test_a.py", "test_b.rs", "other.py"):
+            (tmp_path / name).write_text("needle\n")
+
+        result = await handle_grep(
+            {
+                "pattern": "needle",
+                "path": str(tmp_path),
+                "file_type": "py",
+                "include": "test_*",
+                "output_mode": output_mode,
+            },
+            _DUMMY_CONTEXT,
+        )
+
+        assert str(tmp_path / "test_a.py") in result.output
+        assert "test_b.rs" not in result.output
+        assert "other.py" not in result.output
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("target", ["", "a.py"])
+    async def test_grep_unknown_file_type_is_an_error(
+        self, tmp_path: Path, grep_engine: str, target: str
+    ) -> None:
+        (tmp_path / "a.py").write_text("needle\n")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(tmp_path / target), "file_type": "nope"},
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.is_error
+        assert "unrecognized file type: nope" in result.output
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("target", ["", "a.py"])
+    async def test_grep_multiline_matches_across_lines(
+        self, tmp_path: Path, grep_engine: str, target: str
+    ) -> None:
+        source = tmp_path / "a.py"
+        source.write_text("x1\nfoo\nbar\nx2\nx3\nfoo\nbar\nx4\n")
+        arguments = {"pattern": "foo.bar", "path": str(tmp_path / target)}
+
+        single_line = await handle_grep(arguments, _DUMMY_CONTEXT)
+        result = await handle_grep(
+            {**arguments, "multiline": True, "context_lines": 1}, _DUMMY_CONTEXT
+        )
+
+        assert single_line.output == "No matches found."
+        assert result.output.splitlines() == [
+            f"{source}-1- x1",
+            f"{source}:2: foo",
+            f"{source}:3: bar",
+            f"{source}-4- x2",
+            f"{source}-5- x3",
+            f"{source}:6: foo",
+            f"{source}:7: bar",
+            f"{source}-8- x4",
+        ]
+
+    @pytest.mark.asyncio()
+    async def test_grep_multiline_keeps_blank_lines_of_a_match(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        source = tmp_path / "a.py"
+        source.write_text("foo\n\n\nbar\n")
+
+        result = await handle_grep(
+            {"pattern": r"foo\n\n\n", "path": str(source), "multiline": True}, _DUMMY_CONTEXT
+        )
+
+        assert result.output.splitlines() == [
+            f"{source}:1: foo",
+            f"{source}:2: ",
+            f"{source}:3: ",
+        ]
+
+    @pytest.mark.asyncio()
+    async def test_grep_multiline_counts_matches(self, tmp_path: Path, grep_engine: str) -> None:
+        (tmp_path / "a.py").write_text("foo\nbar\nfoo\nbar\n")
+
+        result = await handle_grep(
+            {
+                "pattern": "foo.bar",
+                "path": str(tmp_path),
+                "multiline": True,
+                "output_mode": "count",
+            },
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output.splitlines() == [f"{tmp_path / 'a.py'}: 2", "Total matches: 2"]
+
+    @pytest.mark.asyncio()
+    async def test_grep_counts_matches_in_a_single_file(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        source = tmp_path / "a.py"
+        source.write_text("needle\nother\nneedle\n")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(source), "output_mode": "count"},
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output.splitlines() == [f"{source}: 2", "Total matches: 2"]
+
+    @pytest.mark.asyncio()
+    async def test_grep_marks_a_match_inside_the_context_of_another(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        source = tmp_path / "a.py"
+        source.write_text("x1\nneedle 1\nneedle 2\nx2\n")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(source), "context_lines": 1},
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output.splitlines() == [
+            f"{source}-1- x1",
+            f"{source}:2: needle 1",
+            f"{source}:3: needle 2",
+            f"{source}-4- x2",
+        ]
+
+    @pytest.mark.asyncio()
+    async def test_grep_searches_a_skipped_directory_named_as_path(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        package = tmp_path / "node_modules" / "pkg"
+        (package / "node_modules" / "nested").mkdir(parents=True)
+        (package / "index.js").write_text("needle\n")
+        (package / "node_modules" / "nested" / "dep.js").write_text("needle\n")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(package), "output_mode": "files_with_matches"},
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output == str(package / "index.js")
+
+    @pytest.mark.asyncio()
+    async def test_grep_include_with_a_slash_is_relative_to_path(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "a.py").write_text("needle\n")
+        (tmp_path / "b.py").write_text("needle\n")
+
+        result = await handle_grep(
+            {
+                "pattern": "needle",
+                "path": str(tmp_path),
+                "include": "src/*.py",
+                "output_mode": "files_with_matches",
+            },
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.output == str(tmp_path / "src" / "a.py")
+
+    @pytest.mark.asyncio()
+    async def test_grep_shows_a_line_that_is_not_utf8(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        source = tmp_path / "latin1.txt"
+        source.write_bytes(b"caf\xe9 needle\n")
+
+        result = await handle_grep({"pattern": "needle", "path": str(tmp_path)}, _DUMMY_CONTEXT)
+
+        assert result.output == f"{source}:1: caf\ufffd needle"
+
+    @pytest.mark.asyncio()
+    async def test_grep_accepts_a_pattern_that_only_rg_understands(self, tmp_path: Path) -> None:
+        from cognis.tools.executor import search as search_module
+
+        if search_module._RG_PATH is None:
+            pytest.skip("ripgrep is not installed")
+        source = tmp_path / "a.py"
+        source.write_text("needle\n")
+
+        result = await handle_grep(
+            {"pattern": r"\p{L}eedle", "path": str(tmp_path)}, _DUMMY_CONTEXT
+        )
+
+        assert not result.is_error
+        assert result.output == f"{source}:1: needle"
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("target", ["", "a.py"])
+    async def test_grep_invalid_pattern_is_an_error(
+        self, tmp_path: Path, grep_engine: str, target: str
+    ) -> None:
+        (tmp_path / "a.py").write_text("needle\n")
+
+        result = await handle_grep(
+            {"pattern": "(needle", "path": str(tmp_path / target)}, _DUMMY_CONTEXT
+        )
+
+        assert result.is_error
+        assert "regex" in result.output
+
+    @pytest.fixture()
+    def unreadable(self) -> Iterator[Callable[[Path], None]]:
+        if os.geteuid() == 0:
+            pytest.skip("root reads files without permission bits")
+        locked: list[tuple[Path, int]] = []
+
+        def lock(path: Path) -> None:
+            locked.append((path, path.stat().st_mode))
+            path.chmod(0)
+
+        yield lock
+        for path, mode in locked:
+            path.chmod(mode)
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize(
+        ("output_mode", "expected"),
+        [
+            ("content", "{path}:1: needle"),
+            ("files_with_matches", "{path}"),
+            ("count", "{path}: 1\nTotal matches: 1"),
+        ],
+    )
+    async def test_grep_returns_matches_beside_unreadable_paths(
+        self,
+        tmp_path: Path,
+        grep_engine: str,
+        unreadable: Callable[[Path], None],
+        output_mode: str,
+        expected: str,
+    ) -> None:
+        readable = tmp_path / "a.txt"
+        readable.write_text("needle\n")
+        (tmp_path / "b.txt").write_text("needle\n")
+        (tmp_path / "sub").mkdir()
+        unreadable(tmp_path / "b.txt")
+        unreadable(tmp_path / "sub")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(tmp_path), "output_mode": output_mode},
+            _DUMMY_CONTEXT,
+        )
+
+        assert not result.is_error
+        assert result.output == expected.format(path=readable) + "\n\n(2 paths could not be read)"
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("output_mode", ["content", "files_with_matches", "count"])
+    async def test_grep_reports_an_unreadable_path_without_matches(
+        self,
+        tmp_path: Path,
+        grep_engine: str,
+        unreadable: Callable[[Path], None],
+        output_mode: str,
+    ) -> None:
+        (tmp_path / "a.txt").write_text("nothing here\n")
+        (tmp_path / "b.txt").write_text("needle\n")
+        unreadable(tmp_path / "b.txt")
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(tmp_path), "output_mode": output_mode},
+            _DUMMY_CONTEXT,
+        )
+
+        assert not result.is_error
+        assert result.output == "No matches found.\n\n(1 path could not be read)"
+
+    @pytest.mark.asyncio()
+    @pytest.mark.parametrize("output_mode", ["content", "count"])
+    @pytest.mark.parametrize(
+        ("locked", "target"),
+        [
+            ("dir", "dir"),
+            ("dir/a.txt", "dir"),
+            ("dir/a.txt", "dir/a.txt"),
+            ("dir", "dir/a.txt"),
+        ],
+    )
+    async def test_grep_fails_when_nothing_can_be_read(
+        self,
+        tmp_path: Path,
+        grep_engine: str,
+        unreadable: Callable[[Path], None],
+        output_mode: str,
+        locked: str,
+        target: str,
+    ) -> None:
+        (tmp_path / "dir").mkdir()
+        (tmp_path / "dir" / "a.txt").write_text("needle\n")
+        unreadable(tmp_path / locked)
+
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(tmp_path / target), "output_mode": output_mode},
+            _DUMMY_CONTEXT,
+        )
+
+        assert result.is_error
+        assert "Permission denied" in result.output
+
+    @pytest.mark.asyncio()
+    async def test_grep_max_results_limits_matching_lines(
+        self, tmp_path: Path, grep_engine: str
+    ) -> None:
+        older = tmp_path / "older.py"
+        newer = tmp_path / "newer.py"
+        older.write_text("needle 1\nneedle 2\nneedle 3\n")
+        newer.write_text("needle 4\ngap\nneedle 5\n")
+        os.utime(older, (1_000, 1_000))
+        os.utime(newer, (2_000, 2_000))
+        arguments = {"pattern": "needle", "path": str(tmp_path), "context_lines": 1}
+
+        limited = await handle_grep({**arguments, "max_results": 3}, _DUMMY_CONTEXT)
+        exact = await handle_grep({**arguments, "max_results": 5}, _DUMMY_CONTEXT)
+
+        assert limited.output.splitlines() == [
+            f"{newer}:1: needle 4",
+            f"{newer}-2- gap",
+            f"{newer}:3: needle 5",
+            f"{older}:1: needle 1",
+            "",
+            "(Results limited to max_results=3 matching lines)",
+        ]
+        assert "needle 3" in exact.output
+        assert "Results limited" not in exact.output
+
+    @pytest.mark.asyncio()
+    async def test_grep_max_results_limits_files(self, tmp_path: Path, grep_engine: str) -> None:
+        for name in ("a.py", "b.py", "c.py"):
+            (tmp_path / name).write_text("needle\n")
+        arguments = {"pattern": "needle", "path": str(tmp_path), "max_results": 2}
+
+        files = await handle_grep(
+            {**arguments, "output_mode": "files_with_matches"}, _DUMMY_CONTEXT
+        )
+        counts = await handle_grep({**arguments, "output_mode": "count"}, _DUMMY_CONTEXT)
+
+        assert files.output.splitlines() == [
+            str(tmp_path / "a.py"),
+            str(tmp_path / "b.py"),
+            "",
+            "(3 files matched, showing first 2)",
+        ]
+        assert counts.output.splitlines() == [
+            f"{tmp_path / 'a.py'}: 1",
+            f"{tmp_path / 'b.py'}: 1",
+            "Total matches: 3 (showing 2 of 3 files)",
+        ]
+
+    @pytest.mark.asyncio()
+    async def test_grep_rejects_max_results_below_one(self, tmp_path: Path) -> None:
+        result = await handle_grep(
+            {"pattern": "needle", "path": str(tmp_path), "max_results": 0}, _DUMMY_CONTEXT
+        )
+
+        assert result.is_error
+        assert result.output == "max_results must be >= 1."
 
     @pytest.mark.asyncio()
     async def test_grep_rg_uses_end_of_options_separator(

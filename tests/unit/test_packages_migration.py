@@ -45,6 +45,8 @@ COLUMNS = {
         "executable": False,
         # Added by migration 221.
         "source_artifact_id": True,
+        # Added by migration 245.
+        "remote_source": True,
     },
     "package_configurations": {
         "configuration_id": False,

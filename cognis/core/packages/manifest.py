@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from markdown_it import MarkdownIt
+from packaging.version import Version
 from PIL import Image, ImageSequence
 from pydantic import (
     BaseModel,
@@ -35,6 +36,7 @@ from cognis.core.deliverable_media import RICH_MEDIA_MAX_DIMENSION, RICH_MEDIA_M
 from cognis.core.packages.config_schema import check_schema
 from cognis.core.packages.files import DirectoryPackageFiles, PackageFileLimitError, PackageFiles
 from cognis.core.svg_sanitizer import sanitize_svg
+from cognis.models.hooks import HookDefinition
 
 MANIFEST_FILENAME = "cognis-package.json"
 BUNDLED_ROOT = Path(__file__).resolve().parents[2] / "system_skills"
@@ -42,6 +44,9 @@ _KEY = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$"
 StoreCategoryId = Literal[
     "productivity", "home", "family", "money", "health", "work", "developer", "fun"
 ]
+# Where a package came from: with Cognis, published here, or fetched from Cognis Store or
+# from another Cognis instance.
+PackageSource = Literal["bundled", "instance", "store", "federated"]
 _IMAGE_FORMATS = {".png": "PNG", ".webp": "WEBP", ".jpg": "JPEG", ".jpeg": "JPEG"}
 _SEMVER = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
 
@@ -95,11 +100,40 @@ class PackageImageSpec(_Model):
     alt: str = Field(default="", max_length=200)
 
 
+class PackageHookSpec(_Model):
+    """A hook the app brings, as ``app:<package id>:<name>``.
+
+    It exists for the person who set the app up (``core.hooks.installed_app_hooks``)
+    and runs only on agents they enable it for. It is a prompt: it runs with the
+    agent's own tools and authorization, never code of the package.
+    """
+
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")]
+    definition: HookDefinition
+
+    @model_validator(mode="after")
+    def _prompt_only(self) -> PackageHookSpec:
+        if self.definition.action != "prompt":
+            raise ValueError(f"hook {self.name!r}: an app hook must be a prompt")
+        # Imported here: hook management builds on the store, the manifest must not.
+        from cognis.core.hooks import HookError, validate_hook
+
+        try:
+            validate_hook(self.definition)
+        except HookError as exc:
+            raise ValueError(f"hook {self.name!r}: {exc}") from exc
+        return self
+
+
 class StoreScreenshotSpec(_Model):
     """A package screenshot and its short caption."""
 
     src: str
     caption: str = Field(max_length=80)
+
+
+# The first Cognis that reads ``store.source``; older ones reject a manifest that has it.
+SOURCE_REQUIRES_COGNIS = "0.28.0"
 
 
 class StoreSpec(_Model):
@@ -113,6 +147,10 @@ class StoreSpec(_Model):
     screenshots: list[StoreScreenshotSpec] = Field(default_factory=list, max_length=8)
     homepage: str | None = None
     support: str | None = None
+    # Where the package's source can be read and improved. Cognis before 0.28.0 rejects a
+    # manifest with this field, so a version that sets it must require at least
+    # SOURCE_REQUIRES_COGNIS (checked in ``PackageManifest``).
+    source: str | None = Field(default=None, max_length=2000, pattern=r"^https://\S+$")
 
     def media_kind(self, path: str) -> Literal["icon", "banner", "screenshot"] | None:
         """Return the role of an exactly declared media path."""
@@ -464,6 +502,7 @@ class PackageManifest(_Model):
     resources: list[ResourceSpec]
     badge: dict[str, Any] | None = None
     images: list[PackageImageSpec] = Field(default_factory=list, max_length=32)
+    hooks: list[PackageHookSpec] = Field(default_factory=list, max_length=16)
 
     @model_validator(mode="after")
     def _consistent(self) -> PackageManifest:
@@ -485,6 +524,9 @@ class PackageManifest(_Model):
         names = [image.name for image in self.images]
         if len(names) != len(set(names)):
             raise ValueError("image names must be unique")
+        hook_names = [hook.name for hook in self.hooks]
+        if len(hook_names) != len(set(hook_names)):
+            raise ValueError("hook names must be unique")
         if any(key == "image" or key.startswith("image.") for key in keys):
             raise ValueError("resource keys starting with image are reserved for images")
         if self.app is not None and self.app.icon.image not in {None, *names}:
@@ -505,6 +547,18 @@ class PackageManifest(_Model):
                 resource, ScheduleSpec | RichDocumentSpec
             ) and resource.adopt_slot not in (slots | {None}):
                 raise ValueError(f"{resource.key}: unknown adopt_slot")
+        if (
+            self.store is not None
+            # Older Cognis rejects the key itself, also with a null value.
+            and "source" in self.store.model_fields_set
+            and (
+                self.requires_cognis is None
+                or Version(self.requires_cognis) < Version(SOURCE_REQUIRES_COGNIS)
+            )
+        ):
+            raise ValueError(
+                f"store.source needs requires_cognis {SOURCE_REQUIRES_COGNIS} or later"
+            )
         check_schema(self.config_schema)
         return self
 
@@ -550,7 +604,7 @@ class LoadedPackage:
     raw: dict[str, Any]
     files: PackageFiles
     content_hash: str
-    source: Literal["bundled", "instance", "store"]
+    source: PackageSource
 
     def read_asset(self, relative: str) -> str:
         """Return one asset of the package as text."""
@@ -571,15 +625,14 @@ def store_publisher_media_url(publisher_id: str) -> str:
     return f"/api/v1/store/media/publisher/{publisher_id}"
 
 
-def media_url(
-    manifest: PackageManifest, source: Literal["bundled", "instance", "store"], path: str
-) -> str:
+def media_url(manifest: PackageManifest, source: PackageSource, path: str) -> str:
     """The version-pinned media route of one declared media path of a release.
 
-    A Cognis Store release is served by the store media route, whose names are the
-    files in ``media/``; bundled and instance releases by the package route.
+    A release from Cognis Store or another instance is served by the store media route,
+    whose names are the files in ``media/``; bundled and instance releases by the package
+    route.
     """
-    if source == "store":
+    if source in {"store", "federated"}:
         return store_media_url(manifest.id, manifest.version, path.removeprefix("media/"))
     return f"/api/v1/store/packages/{manifest.id}/versions/{manifest.version}/media/{quote(path)}"
 
@@ -935,9 +988,9 @@ def load_package_dir(root: Path) -> LoadedPackage:
 
 
 def load_release_files(
-    files: PackageFiles, release_digest: str, source: Literal["instance", "store"]
+    files: PackageFiles, release_digest: str, source: PackageSource
 ) -> LoadedPackage:
-    """An instance or store release from its verified archive files (blocking parse)."""
+    """A published or fetched release from its verified archive files (blocking parse)."""
     raw = json.loads(files.read_text(MANIFEST_FILENAME))
     try:
         manifest = PackageManifest.model_validate(raw)

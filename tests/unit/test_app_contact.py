@@ -17,6 +17,7 @@ from cognis.channels.delivery import ChannelDeliveryService
 from cognis.channels.managed import ManagedChannelService, managed_route_key
 from cognis.core.events import EventBus
 from cognis.models.session import EventAppendResult
+from cognis.models.tool import ExecutorHandle
 from cognis.runtime_context import current_user_email
 from cognis.store import queries
 from cognis.store.database import create_session_factory
@@ -31,6 +32,8 @@ from cognis.store.models import (
     ManagedChannelBinding,
     ManagedConversationLink,
 )
+from cognis.tools.builtin.channels import build_channel_tool_handlers
+from cognis.tools.registry import ToolExecutionContext
 
 OWNER = "sender@example.com"
 RECIPIENT = "recipient@example.com"
@@ -437,6 +440,43 @@ async def test_exact_user_lookup_reuses_observed_target_refs(contact_env):
         )
         assert len(targets) == 1
         assert targets[0].chat_id == targets[0].sender_id == RECIPIENT
+
+
+async def test_exact_username_lookup_needs_the_at_sign(contact_env):
+    env = contact_env
+    async with env.factory() as db:
+        await queries.update_user(db, RECIPIENT, username="native.reader")
+        await db.commit()
+        accounts = list((await db.execute(select(ChannelAccountRow))).scalars())
+
+        async def observed(query: str) -> list[str]:
+            await observe_app_recipient(db, accounts=accounts, user_email=OWNER, query=query)
+            rows = await queries.list_channel_observed_targets(
+                db, user_email=OWNER, account_ids=["app-account"]
+            )
+            return [row.chat_id for row in rows]
+
+        for query in ("native.reader", "@native", "@", "@@native.reader"):
+            assert await observed(query) == []
+        assert await observed("@Native.Reader") == [RECIPIENT]
+        await queries.update_user(db, "other@example.com", username="native.reader2")
+        await db.commit()
+        assert sorted(await observed("@native.reader2")) == sorted([RECIPIENT, "other@example.com"])
+
+    search = build_channel_tool_handlers(env.factory, application_secret="synthetic-secret")[
+        "search_channel_targets"
+    ]
+    context = ToolExecutionContext(
+        executor_handle=ExecutorHandle(executor_id="test", executor_type="in_process"),
+        runtime_metadata={"runtime_access": {"user_email": OWNER}},
+    )
+    # Both people are observed now, and one username starts with the other.
+    for query in ("@native.reader", "native.reader"):
+        found = (await search({"query": query}, context))["targets"]
+        assert {target["username"] for target in found} == {"native.reader"}
+    # "@example.com" is part of both observed addresses, but as a handle it names nobody.
+    for query in ("@native", "@example.com"):
+        assert (await search({"query": query}, context))["targets"] == []
 
 
 async def test_app_send_reuses_delivery_callbacks_without_an_external_adapter(contact_env):

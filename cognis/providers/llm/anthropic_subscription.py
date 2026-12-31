@@ -38,6 +38,11 @@ ANTHROPIC_OAUTH_SCOPES = (
     "user:mcp_servers",
     "user:file_upload",
 )
+# What `claude setup-token` requests: a token that can only run inference and lasts a year,
+# so nobody has to refresh it (Claude Code 1.0.128 `cli.js`: `inferenceOnly` selects the
+# single scope, `expiresIn: 31536000` becomes `expires_in` of the code exchange).
+CLAUDE_CODE_TOKEN_SCOPES = ("user:inference",)
+CLAUDE_CODE_TOKEN_LIFETIME_SECONDS = 31_536_000
 ANTHROPIC_REQUIRED_BETAS = (
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
@@ -111,7 +116,9 @@ def parse_authorized_record(raw: str) -> dict[str, str]:
     return result
 
 
-def generate_authorization_state() -> dict[str, Any]:
+def generate_authorization_state(
+    scopes: tuple[str, ...] = ANTHROPIC_OAUTH_SCOPES,
+) -> dict[str, Any]:
     verifier = _base64_url(secrets.token_bytes(64))
     challenge = _base64_url(hashlib.sha256(verifier.encode("utf-8")).digest())
     state = secrets.token_hex(16)
@@ -120,7 +127,7 @@ def generate_authorization_state() -> dict[str, Any]:
         "client_id": ANTHROPIC_OAUTH_CLIENT_ID,
         "response_type": "code",
         "redirect_uri": ANTHROPIC_CODE_CALLBACK_URL,
-        "scope": " ".join(ANTHROPIC_OAUTH_SCOPES),
+        "scope": " ".join(scopes),
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
@@ -164,6 +171,36 @@ async def exchange_authorization_code(
     callback_input: str,
     pending: dict[str, Any],
 ) -> dict[str, Any]:
+    data = await _exchange_code(callback_input=callback_input, pending=pending, extra={})
+    return _auth_record_from_token_response(data, require_refresh_token=True)
+
+
+async def exchange_long_lived_token(
+    *,
+    callback_input: str,
+    pending: dict[str, Any],
+) -> dict[str, Any]:
+    """Exchange the code for the one-year token `claude setup-token` creates.
+
+    The record has no refresh token: Cognis never renews this token, the user signs in again.
+    """
+
+    data = await _exchange_code(
+        callback_input=callback_input,
+        pending=pending,
+        extra={"expires_in": CLAUDE_CODE_TOKEN_LIFETIME_SECONDS},
+    )
+    record = _auth_record_from_token_response(data, require_refresh_token=False)
+    record.pop("refresh_token", None)
+    return record
+
+
+async def _exchange_code(
+    *,
+    callback_input: str,
+    pending: dict[str, Any],
+    extra: dict[str, Any],
+) -> Any:
     parsed = parse_callback_input(callback_input)
     if parsed is None:
         raise RuntimeError("Claude subscription OAuth callback is invalid")
@@ -190,12 +227,12 @@ async def exchange_authorization_code(
                 "client_id": ANTHROPIC_OAUTH_CLIENT_ID,
                 "redirect_uri": redirect_uri,
                 "code_verifier": verifier,
+                **extra,
             },
         )
     if response.status_code >= 400:
         raise RuntimeError("Claude subscription OAuth exchange failed")
-    data = response.json()
-    return _auth_record_from_token_response(data, require_refresh_token=True)
+    return response.json()
 
 
 async def refresh_authorized_record(

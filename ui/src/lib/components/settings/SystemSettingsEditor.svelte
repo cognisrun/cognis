@@ -40,7 +40,10 @@
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let mutationVersion = 0;
   let refreshRequestId = 0;
-  let groups = $derived(groupSystemSettings(settings));
+  // Federation has its own settings section; its rate limits are left to agents.
+  let groups = $derived(groupSystemSettings(
+    settings.filter((category: SettingsCategory) => category.category !== 'federation')
+  ));
   let hasDirtyDrafts = $derived(Object.entries(drafts).some(([key, draft]) => {
     const setting = settings
       .flatMap((category: SettingsCategory) => category.items)

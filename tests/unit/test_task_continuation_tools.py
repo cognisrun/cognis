@@ -14,6 +14,7 @@ from cognis.store.queries import (
     create_conversation,
     create_deliverable,
     create_managed_conversation_link,
+    create_step_run,
 )
 from cognis.tools.builtin.task_continuation import build_task_continuation_tool_handlers
 from cognis.tools.registry import ToolExecutionContext
@@ -203,6 +204,35 @@ async def test_list_task_step_runs_allows_owned_task_from_main_chat(
             "runtime_info": {"source": "test"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_task_step_runs_leaves_out_the_tool_exposure_manifest(
+    task_continuation_db,
+) -> None:
+    manifest = [{"tool_id": f"builtin:tool_{index}", "visible": True} for index in range(400)]
+    async with task_continuation_db() as session:
+        await create_step_run(
+            session,
+            step_run_id="sr-agent",
+            task_id="task-owner",
+            step_name="research",
+            step_type="agent",
+            agent_id="agent-owner",
+            conversation_id="conv-owner",
+            status="approved",
+            runtime_info={"visible_tool_count": 12, "exposure_manifest": manifest},
+        )
+        await session.commit()
+    handlers = build_task_continuation_tool_handlers(task_continuation_db)
+
+    result = await handlers["list_task_step_runs"](
+        {"task_id": "task-owner"}, _context("owner@example.com")
+    )
+
+    runs = {run["step_run_id"]: run for run in result["step_runs"]}
+    assert runs["sr-agent"]["runtime_info"] == {"visible_tool_count": 12}
+    assert runs["sr-owner"]["runtime_info"] == {"source": "test"}
 
 
 @pytest.mark.asyncio

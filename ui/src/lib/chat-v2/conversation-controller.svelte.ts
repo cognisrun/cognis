@@ -11,6 +11,7 @@ import { conversationOrigin, type ConversationOrigin } from './conversation-orig
 import { dispatchChatComposerMessage } from './composer-dispatch';
 import { createIndexedDbChatV2Outbox, createMemoryChatV2Outbox, type ChatV2Outbox, type OutboxEntry } from './outbox';
 import { OutboxRetryScheduler } from './outbox-retry';
+import { remoteAgent } from '$lib/chat/remote-agents';
 import { drainConversationOutbox, updateFailedOutboxEntry, type FailedOutboxAction } from './outbox-send';
 import { shouldAwaitCanonicalUserMessage } from './oversized-message';
 import { PendingInteractions } from './pending-interactions.svelte';
@@ -46,6 +47,7 @@ function summaryOf(conversation: Conversation): ConversationSummary {
     status: conversation.status,
     active_session_id: conversation.active_session_id,
     last_message_at: conversation.last_message_at,
+    remote_agent: conversation.remote_agent,
   };
 }
 
@@ -305,6 +307,12 @@ export class ConversationController {
   private readAgentWhenShown(): void {
     const agentId = this.summary?.agent_id;
     if (this.accessWatchers === 0 || !agentId) return;
+    const remote = this.summary?.remote_agent;
+    if (remote) {
+      // It works on another instance: the chat knows everything about it that there is to know here.
+      untrack(() => { if (this.agent?.agent_id !== remote.agent_id) this.agent = remoteAgent(remote); });
+      return;
+    }
     untrack(() => {
       if (this.agentRequested === agentId) return;
       this.agentRequested = agentId;

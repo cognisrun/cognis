@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 import re
 import uuid
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -15,6 +16,8 @@ from sqlalchemy import select, update
 from cognis import json_codec as json
 from cognis.api.error_sanitizer import sanitize_client_error_detail
 from cognis.api.serializers import agent_to_response
+from cognis.core.a2a.access_keys import AccessKeys
+from cognis.core.a2a.agents import RemoteAgents, is_remote_grant
 from cognis.core.agent_management_catalog import assignable_knowledgebases
 from cognis.core.agent_profiles import (
     agent_profile_options,
@@ -30,7 +33,21 @@ from cognis.core.credential_grants import (
     update_credential_assignment,
 )
 from cognis.core.events import Event, EventType
+from cognis.core.executor_policy import load_executor_policy
+from cognis.core.executor_pool import resolve_executor_pool
 from cognis.core.executor_resolution import labels_match
+from cognis.core.executor_rules import (
+    EXECUTOR_RULES_KEY,
+    ExecutorRulesError,
+    dump_executor_rules,
+    executor_rules_of,
+    parse_executor_rules,
+    validate_executor_rules,
+    without_executor_rules,
+    work_audience,
+)
+from cognis.core.federation.errors import FederationSharingError
+from cognis.core.federation.grants import FederationGrant
 from cognis.core.skill_access import list_readable_skills
 from cognis.core.system_agent_overrides import (
     SYSTEM_AGENT_OVERRIDE_FIELDS,
@@ -84,6 +101,12 @@ from cognis.store.queries import (
     update_agent,
     update_agent_grant,
     update_agent_if_updated_at,
+)
+from cognis.store.usernames import (
+    RemotePersonError,
+    names_remote_person,
+    person_email,
+    usernames_by_email,
 )
 from cognis.tools.builtin.image import _image_bytes
 from cognis.tools.builtin.knowledgebase import knowledgebase_tools
@@ -212,7 +235,13 @@ class AgentManagementDependencies:
     assignable_tools: list[Any] | None = None
     assignable_knowledgebase_ids: set[str] | None = None
     caller_agent_id: str | None = None
+    # The conversation whose turn manages the agents.
+    caller_conversation_id: str | None = None
     credentials: CredentialsProvider | None = None
+    # Sharing with people on other instances.
+    remote_agents: RemoteAgents | None = None
+    # Programs outside Cognis that use an agent.
+    access_keys: AccessKeys | None = None
 
 
 def slugify_agent_id(text: str) -> str:
@@ -365,6 +394,10 @@ async def handle_agent_management_action(
             return await _bindings_set(deps, actor_email, current_agent_id, arguments)
         if action == "avatar_remove":
             return await _avatar_remove(deps, actor_email, current_agent_id, arguments)
+        if action in {"federation_get", "federation_update"}:
+            return await _federation(deps, actor_email, current_agent_id, arguments, action)
+        if action in {"access_keys_list", "access_key_issue", "access_key_revoke"}:
+            return await _access_keys(deps, actor_email, current_agent_id, arguments, action)
         if action == "shares_list":
             return await _shares_list(deps, actor_email, current_agent_id, arguments)
         if action == "share_create":
@@ -467,8 +500,8 @@ async def _get_agent(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
-    agent = agent_to_response(row).model_dump(mode="json")
-    agent["settings"] = _agent_settings_payload(row, deps)
+    agent = await _agent_payload(deps, actor_email, row)
+    agent["settings"] = await _agent_settings_with_rule_states(row, deps)
     return {"status": "ok", "agent": agent}
 
 
@@ -482,7 +515,7 @@ async def _settings_get(
     return {
         "status": "ok",
         "agent_id": row.agent_id,
-        "settings": _agent_settings_payload(row, deps),
+        "settings": await _agent_settings_with_rule_states(row, deps),
     }
 
 
@@ -512,8 +545,8 @@ async def _settings_update(
     return {
         "status": "updated",
         "agent_id": row.agent_id,
-        "settings": _agent_settings_payload(row, deps),
-        "agent": agent_to_response(row).model_dump(mode="json"),
+        "settings": await _agent_settings_with_rule_states(row, deps),
+        "agent": await _agent_payload(deps, actor_email, row),
     }
 
 
@@ -1414,7 +1447,7 @@ async def _update_agent(
     if profile_changed:
         await _publish_profile_updated(deps, row.agent_id)
     await _audit(deps, actor_email, row.agent_id, "update", "success", arguments)
-    return {"status": "updated", "agent": agent_to_response(row).model_dump(mode="json")}
+    return {"status": "updated", "agent": await _agent_payload(deps, actor_email, row)}
 
 
 async def _activate_agent(
@@ -1546,7 +1579,89 @@ async def _shares_list(
     row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
     async with deps.session_factory() as session:
         grants = await list_agent_grants(session, row.agent_id)
-    return {"status": "ok", "shares": [_grant_payload(grant) for grant in grants]}
+        usernames = await usernames_by_email(
+            session, (grant.grantee_user_email for grant in grants)
+        )
+    shares = [_grant_payload(grant, usernames) for grant in grants]
+    if deps.remote_agents is not None:
+        shares += [
+            _remote_grant_payload(grant, row.agent_id)
+            for grant in await deps.remote_agents.shares(actor_email, row.agent_id)
+        ]
+    return {"status": "ok", "shares": shares}
+
+
+async def _federation(
+    deps: AgentManagementDependencies,
+    actor_email: str,
+    current_agent_id: str,
+    arguments: dict[str, Any],
+    action: str,
+) -> dict[str, Any]:
+    row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
+    remote_agents = _remote_agents(deps)
+    if action == "federation_get":
+        exposure = await remote_agents.exposure(actor_email, row.agent_id)
+        return {"status": "ok", "agent_id": row.agent_id, "federation": asdict(exposure)}
+    try:
+        exposure = await remote_agents.set_exposure(
+            actor_email,
+            row.agent_id,
+            step_profile_id=_optional_string(arguments.get("step_profile_id")),
+            returns_documents=arguments.get("returns_documents"),
+        )
+    except FederationSharingError as exc:
+        raise AgentManagementError(str(exc)) from exc
+    await _audit(deps, actor_email, row.agent_id, action, "success", arguments)
+    return {"status": "updated", "agent_id": row.agent_id, "federation": asdict(exposure)}
+
+
+async def _access_keys(
+    deps: AgentManagementDependencies,
+    actor_email: str,
+    current_agent_id: str,
+    arguments: dict[str, Any],
+    action: str,
+) -> dict[str, Any]:
+    row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
+    keys = deps.access_keys
+    if keys is None:
+        raise AgentManagementError("Access keys are not available")
+    try:
+        if action == "access_keys_list":
+            found = await keys.list_keys(actor_email, row.agent_id)
+            return {"status": "ok", "access_keys": [key.model_dump(mode="json") for key in found]}
+        if action == "access_key_revoke":
+            await keys.revoke(actor_email, row.agent_id, str(arguments["access_key_id"]))
+            result: dict[str, Any] = {"status": "revoked"}
+        else:
+            expires_at = _optional_string(arguments.get("expires_at"))
+            issued = await keys.issue(
+                actor_email,
+                row.agent_id,
+                name=str(arguments["name"]),
+                expires_at=datetime.fromisoformat(expires_at) if expires_at else None,
+                step_profile_id=_optional_string(arguments.get("step_profile_id")),
+                returns_documents=arguments.get("returns_documents"),
+                origin=_optional_string(arguments.get("origin")),
+            )
+            result = {
+                "status": "issued",
+                "access_key": issued.model_dump(mode="json"),
+                "message": "The key has no secret yet and does not work yet. Its owner sees it "
+                f"once at /agents/{row.agent_id}, under Access keys, with Show key. You cannot "
+                "see it, and nobody should paste it into a chat.",
+            }
+    except (FederationSharingError, ValueError) as exc:
+        raise AgentManagementError(str(exc)) from exc
+    await _audit(deps, actor_email, row.agent_id, action, "success", arguments)
+    return result
+
+
+def _remote_agents(deps: AgentManagementDependencies) -> RemoteAgents:
+    if deps.remote_agents is None:
+        raise AgentManagementError("Sharing with people on other instances is not available")
+    return deps.remote_agents
 
 
 async def _share_create(
@@ -1563,11 +1678,22 @@ async def _share_create(
     grantee_email = str(arguments.get("grantee_email") or "").strip()
     if not grantee_email:
         raise AgentManagementError("grantee_email is required")
-    if grantee_email == actor_email:
-        raise AgentManagementError("Agent owner cannot be granted their own agent")
     executor_scope = str(arguments.get("executor_scope") or "owner_executor")
     if executor_scope not in {"owner_executor", "grantee_executor"}:
         raise AgentManagementError("executor_scope must be owner_executor or grantee_executor")
+    if names_remote_person(grantee_email):
+        try:
+            remote_grant = await _remote_agents(deps).share(
+                actor_email,
+                row.agent_id,
+                grantee_email,
+                executor_scope=executor_scope,
+                note=_optional_string(arguments.get("note")),
+            )
+        except FederationSharingError as exc:
+            raise AgentManagementError(str(exc)) from exc
+        await _audit(deps, actor_email, row.agent_id, "share_create", "success", arguments)
+        return {"status": "shared", "share": _remote_grant_payload(remote_grant, row.agent_id)}
     if executor_scope == "owner_executor":
         from cognis.core.runtime import ExecutorConfigurationError, require_explicit_executor
 
@@ -1576,6 +1702,12 @@ async def _share_create(
         except ExecutorConfigurationError as exc:
             raise AgentManagementError(str(exc)) from exc
     async with deps.session_factory() as session:
+        try:
+            grantee_email = await person_email(session, grantee_email)
+        except RemotePersonError as exc:
+            raise AgentManagementError(str(exc)) from exc
+        if grantee_email == actor_email:
+            raise AgentManagementError("Agent owner cannot be granted their own agent")
         if await get_active_user(session, grantee_email) is None:
             raise AgentManagementError("Grantee user not found")
         from cognis.store.queries import lock_resource_share_transition
@@ -1627,10 +1759,11 @@ async def _share_create(
             if change
             else None
         )
+        usernames = await usernames_by_email(session, [grantee_email])
         await session.commit()
     await publish_notification(deps.event_bus, notice)
     await _audit(deps, actor_email, row.agent_id, "share_create", "success", arguments)
-    return {"status": "shared", "share": _grant_payload(grant)}
+    return {"status": "shared", "share": _grant_payload(grant, usernames)}
 
 
 async def _share_update(
@@ -1685,10 +1818,11 @@ async def _share_update(
             if changed
             else None
         )
+        usernames = await usernames_by_email(session, [grant.grantee_user_email])
         await session.commit()
     await publish_notification(deps.event_bus, notice)
     await _audit(deps, actor_email, row.agent_id, "share_update", "success", arguments)
-    return {"status": "updated", "share": _grant_payload(updated)}
+    return {"status": "updated", "share": _grant_payload(updated, usernames)}
 
 
 async def _share_revoke(
@@ -1703,6 +1837,13 @@ async def _share_revoke(
     grant_id = str(arguments.get("grant_id") or "").strip()
     if not grant_id:
         raise AgentManagementError("grant_id is required")
+    if is_remote_grant(grant_id):
+        try:
+            await _remote_agents(deps).revoke(actor_email, row.agent_id, grant_id)
+        except FederationSharingError as exc:
+            raise AgentManagementError(str(exc)) from exc
+        await _audit(deps, actor_email, row.agent_id, "share_revoke", "success", arguments)
+        return {"status": "revoked", "ok": True, "grant_id": grant_id}
     running_task_ids: list[str] = []
     async with deps.session_factory() as session:
         from cognis.store.queries import lock_resource_share_transition
@@ -2147,6 +2288,106 @@ def _agent_updates(arguments: dict[str, Any]) -> dict[str, Any]:
     return {key: arguments[key] for key in allowed if key in arguments}
 
 
+async def _serves_others(deps: AgentManagementDependencies, actor_email: str) -> bool:
+    """Whether the calling conversation works for somebody who must not see the rules."""
+    if deps.caller_conversation_id is None:
+        return False
+    async with deps.session_factory() as session:
+        return bool(
+            await work_audience(
+                session, user_email=actor_email, conversation_id=deps.caller_conversation_id
+            )
+        )
+
+
+async def _agent_payload(
+    deps: AgentManagementDependencies, actor_email: str, row: Any
+) -> dict[str, Any]:
+    """The agent as the calling conversation may see it."""
+    viewer_email = None if await _serves_others(deps, actor_email) else actor_email
+    return agent_to_response(row, viewer_email=viewer_email).model_dump(mode="json")
+
+
+async def _agent_settings_with_rule_states(
+    row: Any, deps: AgentManagementDependencies
+) -> dict[str, Any]:
+    """The settings, with the executors that each executor rule matches now."""
+    settings = _agent_settings_payload(row, deps)
+    if await _serves_others(deps, row.owner_email):
+        settings["execution"] = without_executor_rules(settings["execution"])
+        return settings
+    rules = executor_rules_of(row.execution)
+    if rules is None:
+        return settings
+    settings["executor"][EXECUTOR_RULES_KEY] = rules
+    try:
+        parsed = parse_executor_rules(rules)
+    except ExecutorRulesError as exc:
+        settings["executor"]["executor_rules_error"] = str(exc)
+        return settings
+    policy = await load_executor_policy(deps.session_factory)
+    states: list[dict[str, Any]] = []
+    for rule in parsed:
+        pool = await resolve_executor_pool(
+            session_factory=deps.session_factory,
+            agent_execution=rule.binding(),
+            user_email=row.owner_email,
+            executor_owner_email=row.owner_email,
+            policy=policy,
+            defer_observed_tools=True,
+        )
+        states.append(
+            {
+                "audience": rule.when.audience,
+                "usable": bool(pool.usable_primaries()),
+                "executors": [
+                    {
+                        "executor_id": target.executor_id,
+                        "primary": target.is_primary,
+                        "state": str(target.state),
+                    }
+                    for target in pool.all
+                ],
+            }
+        )
+    settings["executor"]["executor_rule_states"] = states
+    return settings
+
+
+async def _validated_executor_rules(
+    deps: AgentManagementDependencies, actor_email: str, value: Any, executors: list[Any]
+) -> list[dict[str, Any]]:
+    """Rules as they are stored. Every executor and label has to exist when they are set."""
+    if await _serves_others(deps, actor_email):
+        raise AgentManagementError(
+            "executor_rules cannot change in a conversation that works for others"
+        )
+    try:
+        rules = validate_executor_rules([] if value is None else value)
+    except ExecutorRulesError as exc:
+        raise AgentManagementError(str(exc)) from exc
+    executor_ids = {executor.executor_id for executor in executors}
+    for index, rule in enumerate(rules):
+        bindings = [(f"{EXECUTOR_RULES_KEY}[{index}]", rule)] + [
+            (f"{EXECUTOR_RULES_KEY}[{index}].additional_executors[{position}]", binding)
+            for position, binding in enumerate(rule.additional_executors)
+        ]
+        for path, binding in bindings:
+            if binding.executor_id is not None and binding.executor_id not in executor_ids:
+                raise AgentManagementError(
+                    f"{path}.executor_id: no executor '{binding.executor_id}'. Available: "
+                    + (", ".join(sorted(executor_ids)) or "none")
+                )
+            selector = binding.executor_selector
+            if selector is not None and not any(
+                labels_match(executor.labels, selector) for executor in executors
+            ):
+                raise AgentManagementError(
+                    f"{path}.executor_selector: no executor has the labels {selector}"
+                )
+    return dump_executor_rules(rules)
+
+
 def _agent_settings_payload(
     row: Any, deps: AgentManagementDependencies | None = None
 ) -> dict[str, Any]:
@@ -2336,7 +2577,13 @@ async def _settings_updates(
         key=lambda item: 0 if item[0] == "provider_id" else 1 if item[0] == "model" else 2,
     )
     for field, value in ordered_settings:
-        if field in {"tools", "skills", "permissions", "llm_config", "execution"}:
+        if field == EXECUTOR_RULES_KEY:
+            rules = await _validated_executor_rules(deps, actor_email, value, list(executors))
+            execution.pop(field, None)
+            if rules:
+                execution[field] = rules
+            updates["execution"] = execution
+        elif field in {"tools", "skills", "permissions", "llm_config", "execution"}:
             raw_updates[field] = _nullable_object(value, field)
         elif field == "enabled_skills":
             selected = _validated_string_list(value, field, valid=skill_ids)
@@ -2430,6 +2677,7 @@ def _settings_field_names() -> set[str]:
         "auto_profile_selection",
         "executor_id",
         "executor_selector",
+        EXECUTOR_RULES_KEY,
         "provider_id",
         "model",
         "temperature",
@@ -3067,12 +3315,13 @@ async def _audit(
         await session.commit()
 
 
-def _grant_payload(row: Any) -> dict[str, Any]:
+def _grant_payload(row: Any, usernames: Mapping[str, str]) -> dict[str, Any]:
     return {
         "grant_id": row.grant_id,
         "agent_id": row.agent_id,
         "grantee_type": row.grantee_type,
         "grantee_user_email": row.grantee_user_email,
+        "grantee_username": usernames.get(row.grantee_user_email or ""),
         "grantee_group_id": row.grantee_group_id,
         "permission": row.permission,
         "executor_scope": row.executor_scope,
@@ -3080,6 +3329,19 @@ def _grant_payload(row: Any) -> dict[str, Any]:
         "granted_at": row.granted_at.isoformat() if row.granted_at else None,
         "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
         "note": row.note,
+    }
+
+
+def _remote_grant_payload(grant: FederationGrant, agent_id: str) -> dict[str, Any]:
+    return {
+        "grant_id": grant.grant_id,
+        "agent_id": agent_id,
+        "grantee_type": "remote_person",
+        "grantee_handle": grant.person.handle,
+        "grantee_name": grant.person.display_name,
+        "permission": "use",
+        "executor_scope": "owner_executor",
+        "granted_at": grant.created_at.isoformat(),
     }
 
 

@@ -113,6 +113,11 @@ export class CognisWebSocketClient {
   private subscriptions = new Map<string, ConversationSubscription>();
   private chatV2Subscriptions = new Map<string, ChatV2Subscription>();
   private documentWatches = new Map<string, { deliverable_id: string; mode: 'follow' | 'pinned'; accessor_conversation_id?: string }>();
+  /** Open documents of other instances, by view: the item that each was shared as. */
+  private sharedDocumentWatches = new Map<string, string>();
+  private sharedProjectWatches = new Map<string, string>();
+  /** Views that are watched again after a lost connection, until the first news about each. */
+  private resumedWatches = new Set<string>();
   private queuedMessages: string[] = [];
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -165,6 +170,26 @@ export class CognisWebSocketClient {
     return () => {
       this.documentWatches.delete(viewId);
       if (this.authenticated) this.sendRaw({ type: 'unwatch_document', view_id: viewId });
+    };
+  }
+
+  /** Like `watchDocument`, for a document that a person on another instance shared; it answers with `document_changed` too. */
+  watchSharedDocument(viewId: string, itemId: string): () => void {
+    this.sharedDocumentWatches.set(viewId, itemId);
+    if (this.authenticated) this.sendRaw({ type: 'watch_shared_document', view_id: viewId, item_id: itemId });
+    return () => {
+      this.sharedDocumentWatches.delete(viewId);
+      if (this.authenticated) this.sendRaw({ type: 'unwatch_shared_document', view_id: viewId });
+    };
+  }
+
+  /** Hear with `project_changed` which parts of a project of another instance changed. */
+  watchSharedProject(viewId: string, projectId: string): () => void {
+    this.sharedProjectWatches.set(viewId, projectId);
+    if (this.authenticated) this.sendRaw({ type: 'watch_shared_project', view_id: viewId, item_id: projectId });
+    return () => {
+      this.sharedProjectWatches.delete(viewId);
+      if (this.authenticated) this.sendRaw({ type: 'unwatch_shared_project', view_id: viewId });
     };
   }
 
@@ -645,9 +670,12 @@ export class CognisWebSocketClient {
         this.clearPongTimeout();
         this.state.set({ status: 'connected', attempts: 0, lastError: null, offline: false });
         this.startHeartbeat();
+        this.resumedWatches = new Set([...this.documentWatches.keys(), ...this.sharedDocumentWatches.keys()]);
         for (const [view_id, definition] of this.documentWatches) {
           this.sendRaw({ type: 'watch_document', view_id, ...definition });
         }
+        for (const [view_id, item_id] of this.sharedDocumentWatches) this.sendRaw({ type: 'watch_shared_document', view_id, item_id });
+        for (const [view_id, item_id] of this.sharedProjectWatches) this.sendRaw({ type: 'watch_shared_project', view_id, item_id });
         if (this.executorMonitorRefs > 0) {
           this.sendRaw({ type: 'executor_monitor_subscribe' });
         }
@@ -733,6 +761,8 @@ export class CognisWebSocketClient {
       // state this hint announces rather than join an older request.
       metadataReadFlights.seal();
     }
+    // The answer to a repeated watch names the revisions of now. Nobody knows what was commented meanwhile.
+    if (payload.type === 'document_changed' && this.resumedWatches.delete(payload.view_id)) payload = { ...payload, comments_changed: true };
     for (const listener of this.listeners) {
       listener(payload);
     }

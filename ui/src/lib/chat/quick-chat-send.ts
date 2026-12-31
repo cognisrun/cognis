@@ -4,6 +4,8 @@ import { api } from '$lib/api/client';
 import { executeComposerCommandWithRetry, normalizeChatComposerInput } from '$lib/chat-v2/composer-dispatch';
 import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
 import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+import { acceptedAgents } from '$lib/chat/new-chat-agents';
+import { isRemoteAgentId } from '$lib/chat/remote-agents';
 import { currentProjectContext, openQuickChat, quickChatAgents, type QuickChatHandoff } from '$lib/chat/quick-chat';
 import { createWebConversation, startSeededConversation, type StartAttempt } from '$lib/chat/start-conversation';
 import { getDashboardLauncher } from '$lib/dashboard/launcher';
@@ -14,6 +16,8 @@ export interface QuickChatSend {
   text: string;
   attachments: AttachmentRef[];
   agentId: string;
+  /** The agent works on another instance. */
+  toRemoteAgent?: boolean;
   projectId: string | null;
   /** The profile picked for the agent; empty and no mode starts from the agent's Auto/default, as the New conversation dialog did. */
   profileId?: string;
@@ -51,7 +55,10 @@ export async function sendQuickChat(input: QuickChatSend): Promise<string> {
     throw new Error(`"${failed.ref.filename}" cannot be sent: ${reason}. Remove it or try again.`);
   }
   const attachments = settled.map((item) => item.server!);
-  const normalized = normalizeChatComposerInput({ content: input.text });
+  // For an agent of another instance everything is a message, also what looks like a command here.
+  const normalized = input.toRemoteAgent
+    ? { kind: 'message' as const, content: input.text.trim(), chatMode: undefined }
+    : normalizeChatComposerInput({ content: input.text });
   if (normalized.kind === 'command' && attachments.length === 0) {
     input.attempt.conversationId ??= (await createWebConversation(start)).conversation_id;
     await executeComposerCommandWithRetry(input.attempt.conversationId, input.attempt.clientTxnId, normalized.content);
@@ -85,8 +92,11 @@ export async function openStartedConversation(conversationId: string, projectId:
 export async function sendTextAsNewChat(text: string, attempt: StartAttempt, chosenAgentId?: string): Promise<void> {
   const projectId = currentProjectContext();
   try {
-    const agents = quickChatAgents(await api.agents.listAll(), projectId);
+    const remote = Boolean(chosenAgentId && isRemoteAgentId(chosenAgentId));
+    const agents = quickChatAgents(remote ? await acceptedAgents() : await api.agents.listAll(), projectId);
     let agentId = agents.find((agent) => agent.agent_id === chosenAgentId)?.agent_id ?? '';
+    // Nobody else gets what was meant for an agent of another instance.
+    if (remote && !agentId) throw new Error('This agent cannot be used at the moment.');
     if (!agentId) {
       // A routing failure keeps the person's usual agent; the same rule as the composer's chip.
       const routed = await api.conversations.routeAgent({ text, project_id: projectId }).catch(() => null);
@@ -96,7 +106,9 @@ export async function sendTextAsNewChat(text: string, attempt: StartAttempt, cho
     if (!agentId) throw new Error('Create or activate a primary agent before starting a conversation.');
     const agent = agents.find((item) => item.agent_id === agentId);
     const project = projectId ?? agent?.shared_via_project_ids?.[0] ?? null;
-    const conversationId = await sendQuickChat({ text, attachments: [], agentId, projectId: project, attempt });
+    const conversationId = await sendQuickChat({
+      text, attachments: [], agentId, toRemoteAgent: Boolean(agent?.remote_agent), projectId: project, attempt,
+    });
     await openStartedConversation(conversationId, project);
   } catch (caught) {
     addToast(caught instanceof Error ? caught.message : 'Could not start the conversation.', 'error');

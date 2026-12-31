@@ -28,6 +28,7 @@ from cognis import json_codec as json
 from cognis.core.agent_registry import SYSTEM_AGENTS
 from cognis.core.events import Event, EventBus, EventType
 from cognis.logging import get_logger
+from cognis.models.artifact import SHARED_CONTENT_ID_PATTERN
 from cognis.providers.guardrails.events import EventStoreAuthority
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.models import (
@@ -89,6 +90,7 @@ def _bounded_revision(revision: str | int | datetime) -> str:
 class ClusterSignalKind(StrEnum):
     ACTION_RUN_CHANGED = "action_run_changed"
     LINEAGE_CHANGED = "lineage_changed"
+    COMMENTS_CHANGED = "comments_changed"
     CHAT_SCOPE_CHANGED = "chat_scope_changed"
     CHANNEL_OUTBOX_CHANGED = "channel_outbox_changed"
     TASK_PROGRESS_CHANGED = "task_progress_changed"
@@ -108,6 +110,8 @@ class ClusterSignalKind(StrEnum):
     TURN_CANCEL_REQUESTED = "turn_cancel_requested"
     USAGE_CHANGED = "usage_changed"
     USAGE_PRICING_CHANGED = "usage_pricing_changed"
+    FEDERATION_CHANGED = "federation_changed"
+    SHARED_DOCUMENT_CHANGED = "shared_document_changed"
 
 
 class ClusterEventStoreId(StrEnum):
@@ -134,6 +138,10 @@ class ClusterSignalScope(BaseModel):
     work_scope_key: str | None = Field(default=None, min_length=1, max_length=320)
     work_materialized: bool | None = None
     direct_request_id: str | None = Field(default=None, min_length=1, max_length=160)
+    # A document or project of another instance that a person here has open.
+    incoming_item_id: str | None = Field(
+        default=None, pattern=rf"^fit_[0-9a-f]{{32}}(?:-{SHARED_CONTENT_ID_PATTERN})?$"
+    )
 
 
 class ClusterSignal(BaseModel):
@@ -163,13 +171,21 @@ class ClusterSignal(BaseModel):
                 or re.fullmatch(r"run_[0-9a-f]{32}:[a-zA-Z0-9:.+ _-]{1,80}", self.revision) is None
             ):
                 raise ValueError("action_run_changed requires only lineage and run watermark")
+        elif self.kind == ClusterSignalKind.COMMENTS_CHANGED:
+            if self.scope.model_dump(exclude_none=True).keys() != {"lineage_id"}:
+                raise ValueError("comments_changed requires only a lineage")
         elif self.scope.lineage_id is not None:
             raise ValueError("lineage scope is reserved for lineage_changed")
+        if (self.kind == ClusterSignalKind.SHARED_DOCUMENT_CHANGED) != (
+            self.scope.incoming_item_id is not None
+        ):
+            raise ValueError("shared_document_changed requires an item, and nothing else has one")
         if self.kind in (
             ClusterSignalKind.USAGE_CHANGED,
             ClusterSignalKind.USAGE_PRICING_CHANGED,
+            ClusterSignalKind.FEDERATION_CHANGED,
         ) and self.scope.model_dump(exclude_none=True):
-            raise ValueError("Usage wake scope must be identity-free")
+            raise ValueError("Usage and federation wake scope must be identity-free")
         event_scope = (self.scope.event_store_id, self.scope.event_session_token)
         if self.kind == ClusterSignalKind.EVENT_STORE_SESSION_INVALIDATED:
             if any(value is None for value in event_scope):
@@ -274,6 +290,8 @@ class ClusterSignalService:
         owner_token_secret: str = "",
         usage_waker: Callable[[], None] | None = None,
         usage_pricing_waker: Callable[[], None] | None = None,
+        federation_waker: Callable[[], None] | None = None,
+        shared_document_waker: Callable[[str, str], None] | None = None,
     ) -> None:
         self.enabled = enabled and database_url.startswith(
             ("postgresql://", "postgresql+asyncpg://")
@@ -285,6 +303,8 @@ class ClusterSignalService:
         self._event_store = event_store
         self._usage_waker = usage_waker
         self._usage_pricing_waker = usage_pricing_waker
+        self._federation_waker = federation_waker
+        self._shared_document_waker = shared_document_waker
         self._owner_token_secret = owner_token_secret.encode("utf-8")
         self._transport = transport or (
             AsyncpgClusterSignalTransport(database_url) if self.enabled else None
@@ -580,6 +600,14 @@ class ClusterSignalService:
             if self._usage_pricing_waker is not None:
                 self._usage_pricing_waker()
             return
+        if signal.kind == ClusterSignalKind.FEDERATION_CHANGED:
+            if self._federation_waker is not None:
+                self._federation_waker()
+            return
+        if signal.kind == ClusterSignalKind.SHARED_DOCUMENT_CHANGED:
+            if self._shared_document_waker is not None and signal.scope.incoming_item_id:
+                self._shared_document_waker(signal.scope.incoming_item_id, signal.revision)
+            return
         key = (signal.kind, signal.scope.model_dump_json(exclude_none=True), signal.revision)
         if key in self._dedup:
             self._dedup.move_to_end(key)
@@ -811,6 +839,8 @@ class ClusterSignalService:
                     self._usage_waker()
                 if self._usage_pricing_waker is not None:
                     self._usage_pricing_waker()
+                if self._federation_waker is not None:
+                    self._federation_waker()
                 failures = 0
                 self._reconcile_now.set()
                 while not self._stopping.is_set() and not connection.is_closed():

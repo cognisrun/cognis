@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,6 +12,11 @@ from pydantic import ValidationError
 from cognis.api.models import CreateScheduleRequest
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.executor_rules import (
+    ExecutorAudience,
+    recorded_audience,
+    with_recorded_audience,
+)
 from cognis.core.packages.ownership import ApplyClaim, OwnedByAppError, structure_owner
 from cognis.models.agent import AgentDefinition
 from cognis.models.workflow import CompletionDeliveryPolicy
@@ -36,6 +41,20 @@ _OPERATIONAL_FIELDS = frozenset(
         "configured_by_agent_id",
     }
 )
+
+
+def changes_definition(schedule: Any, fields: dict[str, Any]) -> bool:
+    """Whether an edit changes more of a schedule than whether it runs."""
+
+    def differs(name: str, value: Any) -> bool:
+        before = getattr(schedule, name, None)
+        if name == "trigger_lineages":
+            return list(before or []) != list(value or [])
+        return bool(before != value)
+
+    return any(
+        differs(name, value) for name, value in fields.items() if name not in _OPERATIONAL_FIELDS
+    )
 
 
 async def refuse_app_schedule_change(
@@ -65,15 +84,7 @@ async def refuse_app_schedule_change(
     if current is None:
         return
 
-    def differs(name: str, value: Any) -> bool:
-        before = getattr(current, name, None)
-        if name == "trigger_lineages":
-            return list(before or []) != list(value or [])
-        return bool(before != value)
-
-    if fields is not None and not any(
-        differs(name, value) for name, value in fields.items() if name not in _OPERATIONAL_FIELDS
-    ):
+    if fields is not None and not changes_definition(current, fields):
         return
     owner = await structure_owner(db, ("schedule",), current.schedule_id, apply_claim)
     if owner is not None:
@@ -222,6 +233,11 @@ async def write_schedule_update(
     from cognis.store.queries import update_schedule
 
     fields = dict(fields)
+    if isinstance(fields.get("task_template"), dict):
+        # Whom the schedule works for is not part of an edit.
+        fields["task_template"] = with_recorded_audience(
+            fields["task_template"], recorded_audience(existing.task_template)
+        )
     fields["trigger_lineages"] = await validated_trigger_lineages(
         db,
         fields.get("trigger_lineages", existing.trigger_lineages),
@@ -375,10 +391,12 @@ async def create_user_schedule(
     schedule_id: str | None = None,
     project_id: str | None = None,
     fence: Callable[[Any], Awaitable[None]] | None = None,
+    audience: Collection[ExecutorAudience] = (),
 ) -> Any:
     """Create a user-owned schedule after validation.
 
     ``project_id`` puts it in a project; the caller has checked the owner's access.
+    ``audience`` names the outside people for whom an agent's turn creates it.
 
     ``configured_by_agent_id`` names the agent that configured it (None for the
     owner). ``schedule_id`` is a caller-chosen identity; ``fence(db)`` runs in the
@@ -462,6 +480,7 @@ async def create_user_schedule(
     task_template = dict(request_model.task_template)
     if request_model.session_policy:
         task_template["session_policy"] = request_model.session_policy.model_dump()
+    task_template = with_recorded_audience(task_template, audience)
 
     async with session_factory() as db:
         if fence is not None:

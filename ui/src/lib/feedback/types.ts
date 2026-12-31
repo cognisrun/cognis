@@ -77,10 +77,12 @@ export interface ResolvedFeedbackSource {
   context: FeedbackContext; lineage_id: string | null; revision: number | null; latest_content_ref: string | null;
   capabilities: FeedbackCapabilities; title: string | null; format: string;
   canonical_text: CanonicalFeedbackText | null;
+  /** The caller can have a selection explained beside their own chat that produced the document. */
+  explainable?: boolean;
 }
 export interface FeedbackEntryVersion {
   entry_id: string; entry_version_id: string; version: number; thread_id: string; body: string;
-  author: { kind: 'verified_user' | 'guest_unverified' | 'agent'; label: string; is_self: boolean; avatar_url?: string | null; disabled?: boolean }; audience: string;
+  author: { kind: 'verified_user' | 'guest_unverified' | 'federated_user' | 'agent'; label: string; handle?: string | null; is_self: boolean; avatar_url?: string | null; disabled?: boolean }; audience: string;
   reply_to_entry_id: string | null; created_at: string;
   delivery: { submission_id: string; manifest_hash: string; delivery: SubmissionReceipt['delivery'] }[];
 }

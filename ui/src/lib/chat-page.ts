@@ -1,3 +1,4 @@
+import { isWebContextType } from '$lib/chat/remote-agents';
 import type {
   Agent,
   ChatMode,
@@ -1171,11 +1172,14 @@ export function conversationChannel(conversation: Pick<Conversation, 'context'>)
   const kind = conversation.context?.platform_data?.kind;
   if (kind === 'task_control') return TASKS_CHANNEL;
   if (kind === 'document_chat') return DOCUMENT_CHAT_CHANNEL;
-  return conversation.context?.type?.toLowerCase() ?? 'unknown';
+  const type = conversation.context?.type?.toLowerCase() ?? 'unknown';
+  // As on the server, a chat with an agent of another instance is one of the person's own.
+  return isWebContextType(type) ? 'web' : type;
 }
 
 export function channelDisplayLabel(channel: string): string {
   if (channel === TASKS_CHANNEL) return 'Tasks';
+  if (channel === 'a2a') return 'Remote person';
   const label = (channel === 'managed_agent_conversation' ? 'agent_work' : channel).replace(/_/g, ' ');
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
@@ -2430,7 +2434,7 @@ export function isRestorableChatConversation(conversation: {
   context?: { type?: string | null; platform_data?: Record<string, unknown> | null } | null;
 } | null | undefined): boolean {
   return conversation?.status === 'active'
-    && (conversation.context?.type ?? '').toLowerCase() === 'web'
+    && isWebContextType(conversation.context?.type)
     && conversation.context?.platform_data?.kind !== 'agent_direct';
 }
 

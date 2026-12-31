@@ -29,9 +29,6 @@ work, but they are explicitly deferred until these tracks are complete.
 - [`06-tool-system.md`](06-tool-system.md)
 - [`13-nfr-operations.md`](13-nfr-operations.md)
 - [`14-workflow-engine.md`](14-workflow-engine.md)
-- [`17-agent-runtimes.md`](17-agent-runtimes.md)
-- [`18-runtime-contract.md`](18-runtime-contract.md)
-- [`19-runtime-implementation-plan.md`](19-runtime-implementation-plan.md)
 - [`20-auto-routing-implementation-plan.md`](20-auto-routing-implementation-plan.md)
 - [`21-workflow-deliverables.md`](21-workflow-deliverables.md)
 - [`22-step-profiles.md`](22-step-profiles.md)
@@ -140,7 +137,6 @@ cannot silently corrupt behavior under horizontal deployment.
 - step profiles and tool classification filtering
 - workflow composability primitives such as sub-workflows or parallel step
   groups
-- full runtime abstraction changes from specs 17-19 (deferred Stage 28)
 - product/UI redesign outside what is needed to surface stabilization behavior
 
 ## Track A: Correctness and Concurrency Stabilization

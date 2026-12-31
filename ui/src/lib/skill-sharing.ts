@@ -1,9 +1,11 @@
 import { ApiError } from '$lib/api/client';
 import type { Project, SkillShare, SkillShareAudience } from '$lib/types/api';
+import { usernameHandle } from '$lib/user-identity';
 
 /** "Shared with Marketing" for a person or project, "Everyone in this Cognis" for the whole instance. */
-export function shareText(share: Pick<SkillShare, 'audience_type' | 'audience_label'>): string {
-  return share.audience_type === 'instance' ? 'Everyone in this Cognis' : `Shared with ${share.audience_label}`;
+export function shareText(share: Pick<SkillShare, 'audience_type' | 'audience_label' | 'audience_username'>): string {
+  if (share.audience_type === 'instance') return 'Everyone in this Cognis';
+  return `Shared with ${share.audience_label}${share.audience_username ? ` (${usernameHandle(share.audience_username)})` : ''}`;
 }
 
 /** Projects the person may share into: the ones they own or manage. */
@@ -30,6 +32,6 @@ export function shareFailure(error: unknown, action: ShareAction): string {
     return 'Only the person who owns this skill can share it.';
   }
   if (status === 404) return action === 'project' ? 'That project or this skill is no longer available.' : 'This skill is no longer available.';
-  if (status === 422) return action === 'user' ? 'Enter the email of another active Cognis user.' : 'This skill cannot be shared that way.';
+  if (status === 422) return action === 'user' ? 'Enter the email or username of another active Cognis user.' : 'This skill cannot be shared that way.';
   return 'The skill could not be shared. Try again.';
 }

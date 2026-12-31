@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from cognis.core.cluster_signals import CHANNEL, ClusterSignal, ClusterSignalService
 from cognis.core.document_watches import DocumentWatches
 from cognis.core.events import Event, EventBus, EventType
-from cognis.core.lineage_events import LineageEvents
+from cognis.core.lineage_events import LineageEvents, comments_changed
 from cognis.models.rich_data import WatchDocument
 from cognis.store.models import Agent, ArtifactRecordRow, Base, User
 from cognis.store.queries import create_conversation
@@ -95,6 +95,83 @@ async def test_savepoints_publish_only_outer_committed_changes(
             )
         )
         assert set(committed) == expected
+
+
+async def test_only_readers_of_the_discussions_hear_that_one_changed(
+    lineage_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With every commit, and without anybody else learning that somebody wrote."""
+    factory, _url = lineage_db
+    bus = EventBus()
+    publisher = LineageEvents(bus, "comments-test-controller")
+    factory.configure(info={"lineage_events": publisher})
+    # Nothing is evaluated here, so there is no cache to clear when the access ends.
+    nothing = SimpleNamespace(evict=lambda _: None)
+    monkeypatch.setattr("cognis.core.rich_data.data_service", lambda _: nothing)
+    watches = DocumentWatches(factory, bus, None)
+    file, other = ("art_" + uuid4().hex for _ in range(2))
+    heard: dict[str, list[dict]] = {"member": [], "guest": [], "stream": []}
+    reads = dict.fromkeys(heard, 0)
+    allowed = True
+
+    async def commented(lineage: str, *, commit: bool = True) -> None:
+        async with factory() as session:
+            await session.execute(select(1))
+            comments_changed(session, lineage)
+            await (session.commit() if commit else session.rollback())
+        await publisher.close()
+        # Nobody can wait for what must not come.
+        await asyncio.sleep(0.1)
+
+    async def told(*counts: int) -> None:
+        async with asyncio.timeout(20):
+            while (len(heard["member"]), len(heard["stream"])) != counts:
+                await asyncio.sleep(0.01)
+
+    definition = WatchDocument(view_id="view", deliverable_id=file, mode="follow")
+    try:
+        for reader in heard:
+
+            async def send(value: dict, reader: str = reader) -> None:
+                heard[reader].append(value)
+
+            async def resolve(reader: str = reader):
+                reads[reader] += 1
+                row = ArtifactRecordRow(artifact_id=file, lineage_id=file)
+                return row if allowed else None
+
+            await watches.watch(
+                reader,
+                definition,
+                resolve,
+                send,
+                comments=reader != "guest",
+                send_checks_access=reader == "stream",
+            )
+        for messages in heard.values():
+            [current] = messages
+            assert current["heads"] == {file: file} and not current.get("comments_changed")
+            messages.clear()
+        opened = dict(reads)
+        await commented(file, commit=False)
+        await commented(other)
+        assert not any(heard.values()) and reads == opened
+        for count in (1, 2):
+            await commented(file)
+            await told(count, count)
+        for reader in ("member", "stream"):
+            assert [event["comments_changed"] for event in heard[reader]] == [True, True]
+        assert heard["guest"] == []
+        # A comment asks for the access once. A stream does that itself, for many at once.
+        assert reads == {**opened, "member": opened["member"] + 2}
+        allowed = False
+        await commented(file)
+        await told(3, 3)
+        assert heard["member"][-1]["unavailable"] is True
+        assert "comments_changed" not in heard["member"][-1]
+    finally:
+        for reader in heard:
+            watches.unwatch(reader)
 
 
 async def test_commit_publishes_locally_and_postgres_notifies_only_on_commit(lineage_db) -> None:

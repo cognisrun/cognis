@@ -31,12 +31,19 @@ from cognis.core.credential_management import (
     ManagedStore,
 )
 from cognis.core.executor_management import ExecutorManagementDependencies
+from cognis.core.federation.management import FederationManagement, rotate_key
+from cognis.core.federation.service import FederationService
+from cognis.core.harness_preparation import HarnessPreparation
 from cognis.core.management_access import ManagementActor
-from cognis.core.provider_management import ProviderManagement
+from cognis.core.provider_management import ProviderManagement, credential_refusal
 from cognis.core.settings_management import SettingsManagement
 from cognis.core.step_profile_management import StepProfileManagement
 from cognis.guardrails_redaction import redact_runtime_evidence
 from cognis.models.tool import ToolResult
+from cognis.providers.llm.config_masking import MASK, is_masked_url
+from cognis.providers.llm.credential_policy import ProviderCredentialError
+from cognis.providers.llm.harness_contracts import HarnessRuntimeConfig
+from cognis.providers.llm.harness_presets import HARNESS_CREDENTIAL_KINDS
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.route_store import InferenceRouteStore
 from cognis.runtime_context import RuntimeAccessContext
@@ -68,6 +75,8 @@ class SystemManagementDependencies:
     provider_test_results: dict[str, Any]
     step_profiles: StepProfileManagement | None = None
     usage_price_publisher: Any | None = None
+    harness_preparation: HarnessPreparation | None = None
+    federation: FederationService | None = None
     stored_values: CredentialManagement | None = None
 
 
@@ -87,8 +96,14 @@ _SECRET_KEYS = frozenset(
 )
 
 
-def _safe_configuration(value: Any, *, writing: bool = False, parent: str = "") -> Any:
-    """Never accept literal credential fields or echo credential-bearing configuration."""
+def _safe_configuration(
+    value: Any, *, writing: bool = False, parent: str = "", keeps_masked: bool = False
+) -> Any:
+    """Never accept literal credential fields or echo credential-bearing configuration.
+
+    ``keeps_masked``: the provider update, which replaces a value it showed masked with the
+    stored one (``config_masking``), so the masked values may come back.
+    """
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
@@ -98,16 +113,29 @@ def _safe_configuration(value: Any, *, writing: bool = False, parent: str = "") 
                 "extra_headers",
             }
             if sensitive and item:
-                if writing:
+                if writing and not (keeps_masked and parent == "extra_headers" and item == MASK):
                     raise ValueError(
                         "Use stored secret references, never literal credentials or environment/header values"
                     )
-                result[key] = "[REDACTED]"
+                result[key] = MASK
             else:
-                result[key] = _safe_configuration(item, writing=writing, parent=key)
+                result[key] = _safe_configuration(
+                    item, writing=writing, parent=key, keeps_masked=keeps_masked
+                )
         return result
     if isinstance(value, list):
-        return [_safe_configuration(item, writing=writing, parent=parent) for item in value]
+        return [
+            _safe_configuration(item, writing=writing, parent=parent, keeps_masked=keeps_masked)
+            for item in value
+        ]
+    # Shown as it is: a URL whose credentials provider serialization already masked.
+    if (
+        isinstance(value, str)
+        and "://" in value
+        and (keeps_masked or not writing)
+        and is_masked_url(value)
+    ):
+        return value
     if isinstance(value, str) and "://" in value:
         parsed = urlsplit(value)
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -133,7 +161,7 @@ class _ExecutorProvisioningResponse:
 class _StoredValueResponse:
     """What is known about stored values. It never holds one, but its keys look as if it did."""
 
-    payload: dict[str, Any]
+    payload: Any
 
 
 def _output(value: Any) -> Any:
@@ -227,9 +255,41 @@ async def _dispatch(
         return await _executors(action, args, deps, actor, agent_id=agent_id)
     if name == "manage_settings":
         return await _settings(action, args, deps, actor)
+    if name == "manage_federation":
+        return await _federation(action, args, deps, actor)
     if name == MANAGE_CREDENTIALS:
         return await _stored_values(args, deps, actor, agent_id=agent_id)
     raise ValueError("Unknown management tool")
+
+
+async def _federation(
+    action: str, args: dict[str, Any], deps: SystemManagementDependencies, actor: ManagementActor
+) -> Any:
+    actor.require_admin()
+    if deps.federation is None:
+        raise api_exception(503, "unavailable", "Federation service unavailable")
+    if action == "status":
+        return await deps.federation.status()
+    if action == "rotate_key":
+        return await rotate_key(deps.federation, preview=args.get("preview", False))
+    service = FederationManagement(deps.session_factory, deps.federation.policy, deps.settings)
+    if action == "list_instances":
+        return await service.list_instances(
+            limit=args.get("limit", 50), offset=args.get("offset", 0)
+        )
+    if action == "set_mode":
+        return await service.set_mode(actor, args["mode"], preview=args.get("preview", False))
+    origin = args["origin"]
+    if action == "instance_detail":
+        return await service.instance_detail(origin)
+    if action == "retry_delivery":
+        return await service.retry_delivery(origin)
+    preview = args.get("preview", False)
+    if action in {"trust", "untrust"}:
+        return await service.set_trusted(actor, origin, action == "trust", preview=preview)
+    if action in {"block", "unblock"}:
+        return await service.set_blocked(actor, origin, action == "block", preview=preview)
+    raise ValueError("Unknown federation operation")
 
 
 async def _stored_values(
@@ -245,6 +305,22 @@ async def _stored_values(
     return _StoredValueResponse(await run_credential_action(deps.stored_values, store, args))
 
 
+def _provider_output(row: Any, *, reader: ManagementActor) -> _StoredValueResponse:
+    """Redact a provider but keep the typed credential reference ``reader`` may see.
+
+    An update replaces the configuration, so an agent must be able to send the reference back.
+    """
+
+    response = llm_provider_to_response(row, reader=reader)
+    payload = _output(response)
+    auth = response.config.get("auth_config")
+    if isinstance(auth, dict) and set(auth) <= {"mode", "provider", "secret_name", "env_var"}:
+        payload["config"]["auth_config"] = auth
+    if response.config.get("credential_kind") in HARNESS_CREDENTIAL_KINDS:
+        payload["config"]["credential_kind"] = response.config["credential_kind"]
+    return _StoredValueResponse(payload)
+
+
 async def _providers(
     action: str, args: dict[str, Any], deps: SystemManagementDependencies, actor: ManagementActor
 ) -> Any:
@@ -252,16 +328,43 @@ async def _providers(
         return {
             "create": LLMProviderRequest.model_json_schema(),
             "update": LLMProviderUpdateRequest.model_json_schema(),
-            "secrets": "Use config.api_key_secret to reference a stored credential; never pass inline credentials. config replaces, not merges.",
+            "secrets": (
+                'config.auth_config references a stored credential with the mode "secret" and '
+                'the name of the stored secret in "secret_name". Never pass inline credentials. '
+                'Only a shared provider may use the mode "env". config replaces, not merges.'
+            ),
+            "harness_presets": (
+                'config.preset "claude_code" (Claude Code) and "codex_cli" (Codex) run on '
+                'executors: location "executor", credential_kind "api_key" or '
+                '"subscription_token", and '
+                "executor_id or executor_labels. create without config.models adds the current "
+                "models and a default_model; discover_models lists what can be saved later. A Claude Code subscription_token is "
+                "stored in the credential auth_config names (created as "
+                "claude_code_token_<provider_id> when none is given). The person creates it with "
+                "Sign in with Claude in the provider form, or saves the output of `claude "
+                'setup-token` there; auth_status with auth_provider "anthropic" says whether it '
+                "comes from a sign-in (authorized, token_expired) and its token_expires_at. A "
+                "Codex subscription_token "
+                'uses auth_config mode "oauth" with provider "chatgpt"; sign in with auth_start. '
+                "A personal provider may select its owner's private executors and shared "
+                "ones, a shared provider only shared ones. "
+                "`harnesses` in manage_executors get says whether it is ready and what to do "
+                "(shared_provider_message: why a shared provider cannot use it). It is "
+                "installed automatically; harness_prepare repeats that after a failure. test "
+                "starts a session without calling the model."
+            ),
         }
     if action == "list":
         async with deps.session_factory() as session:
             rows = await list_llm_providers(
                 session, acting_user_email=actor.email, include_inactive=True
             )
-        return [llm_provider_to_response(row) for row in rows]
+        return _StoredValueResponse([_provider_output(row, reader=actor).payload for row in rows])
     service = ProviderManagement(
-        deps.session_factory, deps.llm, usage_price_publisher=deps.usage_price_publisher
+        deps.session_factory,
+        deps.llm,
+        usage_price_publisher=deps.usage_price_publisher,
+        harness_preparation=deps.harness_preparation,
     )
     preview = args.get("preview", False)
     if action == "create":
@@ -271,14 +374,14 @@ async def _providers(
         if not payload.provider_id:
             raise ValueError("An explicit provider_id is required for retry reconciliation")
         result = await service.create(actor, payload, preview=preview)
-        return result if preview else llm_provider_to_response(result)
+        return result if preview else _provider_output(result, reader=actor)
     provider_id = args["provider_id"]
     async with deps.session_factory() as session:
         row = await get_visible_llm_provider(session, provider_id, actor.email)
     if row is None:
         raise api_exception(404, "not_found", "LLM provider not found")
     if action == "get":
-        return llm_provider_to_response(row)
+        return _provider_output(row, reader=actor)
     if action == "health_get":
         return await deps.provider_monitor.get(provider_id, refresh_if_due=False)
     if action == "health_refresh":
@@ -287,7 +390,7 @@ async def _providers(
     actor.require_owner(row.owner_email)
     if action == "update":
         update_payload = LLMProviderUpdateRequest.model_validate(
-            _safe_configuration(args["payload"], writing=True)
+            _safe_configuration(args["payload"], writing=True, keeps_masked=True)
         )
         result = await service.update(
             actor,
@@ -296,13 +399,16 @@ async def _providers(
             expected_updated_at=args["expected_updated_at"],
             preview=preview,
         )
-        return result if preview else llm_provider_to_response(result)
+        return result if preview else _provider_output(result, reader=actor)
     if action in {"delete", "set_default"}:
         return await getattr(service, action)(
             actor, provider_id, expected_updated_at=args["expected_updated_at"], preview=preview
         )
     if action == "discover_models":
-        return {"models": await deps.llm.discover_models(provider_id)}
+        try:
+            return {"models": await deps.llm.discover_models(provider_id)}
+        except ProviderCredentialError as exc:
+            raise credential_refusal(exc) from exc
     if action == "enrich_models":
         return {
             "models": [
@@ -312,6 +418,10 @@ async def _providers(
                 for mid in args["model_ids"]
             ]
         }
+    if action == "harness_prepare":
+        if deps.harness_preparation is None:
+            raise ValueError("Harness installation is not available")
+        return {"executor_ids": await deps.harness_preparation.prepare_provider(provider_id)}
     if action == "test":
         last = deps.provider_test_cooldowns.get(provider_id)
         if last is not None and monotonic() - last < 10:
@@ -448,6 +558,7 @@ async def _executors(
         return {
             "create": ExecutorCreateRequest.model_json_schema(),
             "update": ExecutorUpdateRequest.model_json_schema(),
+            "config.harness_runtime": HarnessRuntimeConfig.model_json_schema(),
             "tokens": "Use provision_token for an encrypted agent-scoped reference, or the secure Settings UI for manual rotation.",
         }
     if action == "list":

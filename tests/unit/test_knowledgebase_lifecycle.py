@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from docx import Document
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -23,6 +25,7 @@ from cognis.models.knowledgebase import (
     KnowledgebaseFilter,
     KnowledgebaseSearchRequest,
 )
+from cognis.rendering.render_worker import RenderWorkerError, set_render_offload
 from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
@@ -245,10 +248,12 @@ def _indexer(
     factory: async_sessionmaker[Any],
     vector: _VectorBackend,
     llm: _EmbeddingProvider,
+    *,
+    new_content: bytes = b"new replacement",
 ) -> KnowledgebaseIndexer:
     return KnowledgebaseIndexer(
         session_factory=factory,
-        artifact_store=_ArtifactStore({"old": b"old content", "new": b"new replacement"}),
+        artifact_store=_ArtifactStore({"old": b"old content", "new": new_content}),
         llm=llm,
         vector_backend=vector,
         enabled=True,
@@ -626,6 +631,51 @@ async def test_indexer_uses_bounded_extraction_boundary(
     try:
         assert await _indexer(factory, vector, _EmbeddingProvider()).run_once()
         assert calls == ["guide.txt"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_indexer_retries_a_document_when_no_worker_could_extract_it(tmp_path: Path) -> None:
+    engine, factory, vector = await _seed_replacement(tmp_path)
+    source = Document()
+    source.add_paragraph("new replacement")
+    content = io.BytesIO()
+    source.save(content)
+
+    class _NoWorker:
+        async def render_job(self, *_args: object, **_kwargs: object) -> None:
+            raise RenderWorkerError("worker_unavailable")
+
+    async with factory() as session:
+        artifact = await session.get(ArtifactRecordRow, "artifact-new")
+        assert artifact is not None
+        artifact.filename = "guide.docx"
+        artifact.mime_type = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        await session.commit()
+    indexer = _indexer(factory, vector, _EmbeddingProvider(), new_content=content.getvalue())
+    try:
+        set_render_offload(_NoWorker())
+        try:
+            # False keeps the indexer loop from claiming the job again at once.
+            assert not await indexer.run_once()
+        finally:
+            set_render_offload(None)
+        async with factory() as session:
+            attachment = await session.get(KnowledgebaseArtifactRow, "kba-1")
+            assert attachment is not None
+            assert attachment.status == "queued"
+            assert attachment.active_generation == 1
+
+        assert await indexer.run_once()
+        async with factory() as session:
+            attachment = await session.get(KnowledgebaseArtifactRow, "kba-1")
+            chunks = await list_knowledgebase_chunks(session, knowledgebase_id="kb-1")
+            assert attachment is not None
+            assert attachment.status == "indexed"
+            assert [chunk.text for chunk in chunks] == ["new replacement"]
     finally:
         await engine.dispose()
 

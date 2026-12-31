@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from typing import Any
 
 from sqlalchemy import event, inspect, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, SessionTransaction
 
 from cognis.core.cluster_signals import (
@@ -54,9 +56,27 @@ class LineageEvents:
                 )
             )
 
-    def committed(self, pointers: dict[str, str]) -> None:
+    async def publish_comments(self, lineages: set[str]) -> None:
+        """Tell this controller's subscribers whose discussions changed."""
+        for lineage in lineages:
+            await self.bus.publish(
+                Event(
+                    type=EventType.CLUSTER_SCOPE_INVALIDATED,
+                    data={
+                        "kind": ClusterSignalKind.COMMENTS_CHANGED,
+                        "scope": {"lineage_id": lineage},
+                    },
+                )
+            )
+
+    def committed(self, pointers: dict[str, str], commented: set[str]) -> None:
         """Schedule local delivery only after the owning write transaction commits."""
-        task = asyncio.create_task(self.publish(pointers), name="lineage-after-commit")
+
+        async def deliver() -> None:
+            await self.publish(pointers)
+            await self.publish_comments(commented)
+
+        task = asyncio.create_task(deliver(), name="lineage-after-commit")
         self._tasks.add(task)
         task.add_done_callback(self._settled)
 
@@ -68,6 +88,15 @@ class LineageEvents:
     async def close(self) -> None:
         """Drain deliveries started by completed transactions."""
         await asyncio.gather(*self._tasks)
+
+
+def comments_changed(session: AsyncSession, lineage_id: str | None) -> None:
+    """Say with the commit of ``session`` that the discussions of a document changed.
+
+    Only that they did: whoever hears it reads them again with their own access.
+    """
+    if lineage_id is not None and _DOCUMENT_LINEAGE.fullmatch(lineage_id):
+        session.sync_session.info.setdefault("commented_lineages", set()).add(lineage_id)
 
 
 @event.listens_for(Session, "before_flush")
@@ -127,12 +156,21 @@ def _notify(session: Session) -> None:
     session.flush()
     if session.bind is None or session.bind.dialect.name != "postgresql":
         return
-    for lineage, head in session.info.get("lineage_pointers", {}).items():
+    changes = [
+        (ClusterSignalKind.LINEAGE_CHANGED, lineage, head)
+        for lineage, head in session.info.get("lineage_pointers", {}).items()
+    ]
+    changes += [
+        # Receivers drop a signal that repeats, and every change counts.
+        (ClusterSignalKind.COMMENTS_CHANGED, lineage, uuid.uuid4().hex)
+        for lineage in session.info.get("commented_lineages", ())
+    ]
+    for kind, lineage, revision in changes:
         signal = ClusterSignal(
-            kind=ClusterSignalKind.LINEAGE_CHANGED,
+            kind=kind,
             origin_controller_id=service.controller_id,
             scope=ClusterSignalScope(lineage_id=lineage),
-            revision=head,
+            revision=revision,
         )
         session.execute(
             text("SELECT pg_notify(:channel, :payload)"),
@@ -150,9 +188,10 @@ def _committed(session: Session) -> None:
         return
     session.info.pop("lineage_savepoints", None)
     pointers = session.info.pop("lineage_pointers", {})
+    commented = session.info.pop("commented_lineages", set())
     service = session.info.get("lineage_events")
-    if service and pointers:
-        service.committed(pointers)
+    if service and (pointers or commented):
+        service.committed(pointers, commented)
 
 
 @event.listens_for(Session, "after_rollback")
@@ -161,6 +200,7 @@ def _rolled_back(session: Session) -> None:
         return
     session.info.pop("lineage_savepoints", None)
     session.info.pop("lineage_pointers", None)
+    session.info.pop("commented_lineages", None)
 
 
 @event.listens_for(Session, "after_soft_rollback")

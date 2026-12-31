@@ -15,6 +15,7 @@ from cognis.api.chat_v2.snapshot_coordinator import (
     build_chat_snapshot_coordinated,
     load_conversation_snapshot_context,
 )
+from cognis.core.a2a.messages import ANY_TOOL, TOOL_WORDS
 
 
 class ParticipantToolCall(StrictModel):
@@ -72,3 +73,18 @@ async def participant_tool_activity(
         )
         for item in sorted(calls.values(), key=lambda item: item.sort_key)
     ]
+
+
+_AT_WORK = {"pending", "running", "waiting"}
+
+
+async def tools_at_work(app: Any, *, owner_email: str, conversation_id: str) -> list[str]:
+    """Say what the running turn uses right now, for somebody outside."""
+    calls = await participant_tool_activity(
+        app, owner_email=owner_email, conversation_id=conversation_id
+    )
+    return list(
+        dict.fromkeys(
+            TOOL_WORDS.get(call.tool_name, ANY_TOOL) for call in calls if call.status in _AT_WORK
+        )
+    )

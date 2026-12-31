@@ -12,13 +12,17 @@
   import ChevronsDownUp from 'lucide-svelte/icons/chevrons-down-up';
   import Search from 'lucide-svelte/icons/search';
   import Button from '$lib/components/ui/Button.svelte';
+  import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { dataFailureText } from '../data-failure';
   import { getLiveContext } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import PersonAvatar from './PersonAvatar.svelte';
+  import FanChart from './FanChart.svelte';
+  import EvidenceChip from './EvidenceChip.svelte';
+  import { MAX_FAN_ANCESTORS, MAX_FAN_DESCENDANTS, layoutAncestorFan, layoutDescendantFan, type FanLayout } from './fan';
   import {
-    COMPACT_TREE_METRICS, TREE_METRICS, buildGraph, fold, genealogyCopy, layoutTree, lifeSpan, rowsOf,
+    COMPACT_TREE_METRICS, TREE_METRICS, buildGraph, evidenceOf, fold, genealogyCopy, layoutTree, lifeSpan, rowsOf,
     type Box, type TreeLayout, type TreeNode,
   } from './genealogy';
   import { rememberPeople } from './registry';
@@ -39,7 +43,13 @@
   let viewHeight = $state(0);
   let fillHeight = $state(0);
   const compact = $derived(viewWidth > 0 && viewWidth < 640);
-  const metrics = $derived(compact ? COMPACT_TREE_METRICS : TREE_METRICS);
+  // Cards grow by one line for the evidence chip when any person carries `evidence`.
+  const EVIDENCE_LINE = 18;
+  const evident = $derived([...graph.people.values()].some((person) => evidenceOf(person.row.evidence)));
+  const metrics = $derived.by(() => {
+    const base = compact ? COMPACT_TREE_METRICS : TREE_METRICS;
+    return evident ? { ...base, height: base.height + EVIDENCE_LINE } : base;
+  });
   const requestedFocus = $derived(String($liveState?.params[focusParam] ?? ''));
   // While the focus param is empty (its default should be ''), the tree centres on the `home`
   // query's person: the reader's own, or the document's fallback; else the first person.
@@ -51,6 +61,16 @@
   const focus = $derived(graph.people.has(requestedFocus) ? requestedFocus
     : home || (graph.people.keys().next().value ?? ''));
   const selected = $derived(openParam ? String($liveState?.params[openParam] ?? '') : '');
+  // The views a reader switches between: the document's `views` in its order, else all three.
+  type View = 'tree' | 'fan' | 'descendants';
+  const ALL_VIEWS: readonly View[] = ['tree', 'fan', 'descendants'];
+  const views: View[] = $derived.by(() => {
+    const listed = Array.isArray(block.views)
+      ? [...new Set(block.views)].filter((value): value is View => ALL_VIEWS.includes(value as View)) : [];
+    return listed.length ? listed : [...ALL_VIEWS];
+  });
+  let chosen = $state<View | null>(null);
+  const view = $derived(chosen && views.includes(chosen) ? chosen : views[0]);
   // Lines the reader expanded in place, and whether every generation is shown. Both belong to
   // one focus: a new focus starts from the document's depth again.
   let expandUp = $state<ReadonlySet<string>>(new Set());
@@ -80,6 +100,12 @@
     }
     return result;
   });
+  // The sunbursts open with the inner rings readable; Whole tree (fit) shows every ring.
+  const fan: FanLayout | null = $derived(view === 'fan'
+    ? layoutAncestorFan(graph, focus, copy.unknownParent, MAX_FAN_ANCESTORS, compact ? 3 : 4)
+    : view === 'descendants' ? layoutDescendantFan(graph, focus, MAX_FAN_DESCENDANTS, compact ? 2 : 3) : null);
+  /** What the camera frames: the cards of the tree or the circle of a sunburst. */
+  const scene = $derived(fan ?? layout);
   const W = $derived(metrics.width);
   const H = $derived(metrics.height);
 
@@ -96,10 +122,12 @@
     if (animate) settleTimer = setTimeout(() => animate = false, 460);
     k = next.k ?? k; x = next.x; y = next.y;
   }
-  const clampZoom = (value: number) => Math.min(1.6, Math.max(0.25, value));
+  // A whole eight-generation fan is about 1,600 units across: it may shrink further than the cards.
+  const clampZoom = (value: number) => Math.min(1.6, Math.max(fan ? 0.1 : 0.25, value));
   const PHONE_SCALE = 0.78;
   const FIT_MARGIN = 16;
-  const TOOLBAR_HEIGHT = 64;
+  // On phones the view switch takes a second row of the bar above the tree.
+  const TOOLBAR_HEIGHT = $derived(compact && views.length > 1 ? 112 : 64);
   const BOTTOM_INSET = 8;
   /** The part of the viewport no control covers: the search (and on phones the buttons) on top,
    * the buttons on the right on wider screens. */
@@ -117,14 +145,15 @@
   }
   function fit(smooth = true) {
     userMoved = true;
-    show(layout.bounds, boxScale(layout.bounds), smooth);
+    show(scene.bounds, boxScale(scene.bounds), smooth);
   }
   /** The whole tree when it fits readably; otherwise the focus and its parents, just below the controls. */
   function frameFocus(smooth: boolean) {
     if (!viewWidth || !viewHeight) return;
     const readable = compact ? PHONE_SCALE : 0.8;
-    const whole = boxScale(layout.bounds);
-    if (whole >= readable) { show(layout.bounds, whole, smooth); return; }
+    const whole = boxScale(scene.bounds);
+    if (whole >= readable) { show(scene.bounds, whole, smooth); return; }
+    if (fan) { show(fan.frame, boxScale(fan.frame), smooth); return; }
     show(layout.frame, Math.min(readable, boxScale(layout.frame)), smooth, true);
   }
   function zoomBy(factor: number, cx = viewWidth / 2, cy = viewHeight / 2, smooth = true) {
@@ -138,11 +167,13 @@
   let userMoved = false;
   $effect(() => {
     const size = `${viewWidth}x${viewHeight}|${compact}`;
+    // A new focus or view reframes; only a new focus within one view moves smoothly.
+    const framing = `${view}|${focus}`;
     if (!focus || !viewWidth || !viewHeight) return;
-    if (focus === framedFocus && (size === framedSize || userMoved)) return;
-    const smooth = focus !== framedFocus && framedFocus !== '';
-    if (focus !== framedFocus) userMoved = false;
-    framedFocus = focus;
+    if (framing === framedFocus && (size === framedSize || userMoved)) return;
+    const smooth = framing !== framedFocus && framedFocus.startsWith(`${view}|`);
+    if (framing !== framedFocus) userMoved = false;
+    framedFocus = framing;
     framedSize = size;
     void tick().then(() => frameFocus(smooth));
   });
@@ -175,6 +206,17 @@
     if (dragged) return;
     if (openParam) setParam(openParam, id);
     else refocus(id);
+  }
+  /** A refocus by keyboard redraws the fan: keep the keyboard on the new centre. */
+  function activateWedge(id: string, keyboard: boolean) {
+    activate(id);
+    if (keyboard && !openParam) void tick().then(() => viewport?.querySelector<SVGElement>('.wedge.centre')?.focus());
+  }
+  /** Bring a wedge the keyboard reached into the part of the viewport no control covers. */
+  function revealWedge(point: { x: number; y: number }) {
+    const cx = point.x * k + x, cy = point.y * k + y;
+    if (cx >= free.left && cx <= free.right && cy >= free.top && cy <= free.bottom) return;
+    moveCamera({ x: x + (free.left + free.right) / 2 - cx, y: y + (free.top + free.bottom) / 2 - cy }, true);
   }
 
   // Pointer pan and pinch zoom; a press that moves less than a few pixels stays a click.
@@ -219,7 +261,7 @@
       start = { x, y, cx: c.cx, cy: c.cy, distance: c.distance, k };
     } else {
       start = null;
-      if (event.type === 'pointerup' && !dragged && !(event.target as HTMLElement).closest('button, a, input')) doubleTap(event);
+      if (event.type === 'pointerup' && !dragged && !(event.target as Element).closest('button, a, input, [role="button"]')) doubleTap(event);
       else lastTap = null;
       // The click that ends a drag arrives after this event; forget the drag afterwards.
       setTimeout(() => dragged = false);
@@ -292,7 +334,7 @@
     block.fill === true ? fillHeight || 560 : Number(block.height ?? 560), compact ? PHONE_MIN_HEIGHT : 0,
   ));
   // Size at natural scale, independent of user zoom. The camera measures inside the 1px border.
-  const contentHeight = $derived(layout.bounds.bottom - layout.bounds.top
+  const contentHeight = $derived(scene.bounds.bottom - scene.bounds.top
     + 2 * FIT_MARGIN + TOOLBAR_HEIGHT + BOTTOM_INSET + 2);
   const height = $derived(Math.min(availableHeight, Math.max(260, contentHeight)));
   const title = $derived(blockTitle(block) || copy.treeLabel);
@@ -310,6 +352,16 @@
       <p class="tree-message" role="status">{status === 'loading' ? copy.loading : copy.empty}</p>
     {:else}
       <div class="tree-canvas" class:animate style:transform={`translate(${x}px, ${y}px) scale(${k})`}>
+        {#if fan}
+          {#key fan}
+            <div class="fan-layer" in:fade={{ duration: 220, delay: animate ? 200 : 0 }}>
+              <FanChart layout={fan} {graph} kind={view === 'fan' ? 'ancestors' : 'descendants'} {selected}
+                label={view === 'fan' ? copy.fanLabel : copy.descendantFanLabel}
+                empty={view === 'fan' ? copy.noAncestors : copy.noDescendants}
+                onactivate={activateWedge} onreveal={revealWedge} />
+            </div>
+          {/key}
+        {:else}
         {#key layout}
           <svg class="tree-edges" aria-hidden="true" in:fade={{ duration: 220, delay: animate ? 260 : 0 }}>
             <!-- Family lines bridge each other over a halo; couple lines and their marks go on top. -->
@@ -332,16 +384,18 @@
         {#each layout.nodes as node (node.key)}
           {@const person = graph.people.get(node.id)}
           {#if person}
+            {@const evidence = evidenceOf(person.row.evidence)}
             <div class="tree-card" class:focus={node.kind === 'focus'} class:selected={selected === node.id}
               data-person={node.id} style:width={`${W}px`} style:height={`${H}px`}
               style:transform={`translate(${node.x - W / 2}px, ${node.y}px)`}
               in:fade={{ duration: 260, delay: animate ? 180 : 0 }} out:fade={{ duration: 120 }}>
               <Button class="tree-card-main" variant="ghost" size="inline" onclick={() => activate(node.id)}
-                aria-label={`${person.name}${lifeSpan(person) ? `, ${lifeSpan(person)}` : ''}`} aria-current={node.kind === 'focus' ? 'true' : undefined}>
+                aria-label={[person.name, lifeSpan(person), evidence && copy.evidence[evidence]].filter(Boolean).join(', ')} aria-current={node.kind === 'focus' ? 'true' : undefined}>
                 <PersonAvatar photo={person.photo} crop={person.crop} gender={person.gender} size={compact ? 52 : 54} {mediaUrlFor} />
                 <span class="tree-card-text">
                   <span class="tree-card-name">{person.name}</span>
                   {#if lifeSpan(person)}<span class="tree-card-years">{lifeSpan(person)}</span>{/if}
+                  {#if evidence}<EvidenceChip {evidence} {copy} />{/if}
                 </span>
               </Button>
               {#if node.kind !== 'focus'}
@@ -361,6 +415,7 @@
             </div>
           {/if}
         {/each}
+        {/if}
       </div>
     {/if}
     <div class="tree-toolbar">
@@ -384,14 +439,22 @@
           </div>
         {/if}
       </div>
+      {#if views.length > 1}
+        <div class="tree-views">
+          <SegmentedControl label={copy.view} value={view} onchange={(next) => { chosen = next; }}
+            options={views.map((value) => ({ value, label: copy.views[value] }))} />
+        </div>
+      {/if}
       <div class="tree-buttons">
         <Button variant="secondary" size="icon" aria-label={copy.zoomIn} title={copy.zoomIn} onclick={() => zoomBy(1.25)}><ZoomIn size={16} aria-hidden="true" /></Button>
         <Button variant="secondary" size="icon" aria-label={copy.zoomOut} title={copy.zoomOut} onclick={() => zoomBy(0.8)}><ZoomOut size={16} aria-hidden="true" /></Button>
         <Button variant="secondary" size="icon" aria-label={copy.fit} title={copy.fit} onclick={() => fit()}><Maximize size={16} aria-hidden="true" /></Button>
-        <Button variant="secondary" size="icon" aria-label={expanded ? copy.collapseAll : copy.expandAll}
-          title={expanded ? copy.collapseAll : copy.expandAll} onclick={toggleExpanded}>
-          {#if expanded}<ChevronsDownUp size={16} aria-hidden="true" />{:else}<ChevronsUpDown size={16} aria-hidden="true" />{/if}
-        </Button>
+        {#if !fan}
+          <Button variant="secondary" size="icon" aria-label={expanded ? copy.collapseAll : copy.expandAll}
+            title={expanded ? copy.collapseAll : copy.expandAll} onclick={toggleExpanded}>
+            {#if expanded}<ChevronsDownUp size={16} aria-hidden="true" />{:else}<ChevronsUpDown size={16} aria-hidden="true" />{/if}
+          </Button>
+        {/if}
         {#if home && home !== focus}
           <Button variant="secondary" size="icon" aria-label={copy.home} title={copy.home} onclick={() => refocus(home)}><House size={16} aria-hidden="true" /></Button>
         {/if}
@@ -414,6 +477,12 @@
   .tree-message { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--rich-text-secondary); }
   .tree-canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
   .tree-canvas.animate { transition: transform 440ms cubic-bezier(.2, .8, .2, 1); }
+  .fan-layer { position: absolute; left: 0; top: 0; }
+  /* Beside the search on wider screens; a row of its own in the phone bar. */
+  .tree-views { position: absolute; top: 0; left: calc(min(18rem, 100% - 3.25rem) + .5rem); }
+  .compact .tree-views { position: static; order: 3; flex: 1 0 100%; }
+  .compact .tree-views :global([role='radiogroup']) { display: flex; width: 100%; }
+  .compact .tree-views :global(.segmented-option) { flex: 1; }
   .tree-edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
   .tree-edges path { fill: none; stroke: color-mix(in srgb, var(--rich-muted) 70%, var(--rich-surface-wash)); stroke-width: 1.5; }
   /* Each line is drawn over a gap in the lines before it, so crossing families bridge. */
@@ -456,6 +525,9 @@
   /* Phones: photo above the name, so names keep whole words in a narrow card. */
   .compact .tree-card :global(.tree-card-main) { flex-direction: column; justify-content: flex-start; gap: .35rem; padding: .5rem .4rem .45rem; text-align: center; }
   .compact .tree-card-text { align-items: center; gap: .1rem; }
+  /* The chip sits below the crosshair, so it may use the card's right padding for longer labels. */
+  .tree-card-text :global(.evidence-chip) { max-width: calc(100% + 1.2rem); margin-right: -1.2rem; }
+  .compact .tree-card-text :global(.evidence-chip) { align-self: center; max-width: 100%; margin-right: 0; }
   .compact .tree-card-name { font-size: var(--rich-fs-xs, .75rem); }
   .compact .tree-card :global(.tree-card-center) { top: .15rem; right: .15rem; }
   .tree-card :global(.tree-card-center) {
@@ -496,7 +568,7 @@
   }
   /* Phones: search across the top, buttons in a row at the bottom; the opening view avoids both. */
   .compact .tree-toolbar {
-    inset: 0 0 auto 0; z-index: 1; display: flex; align-items: center; gap: .4rem; padding: .5rem;
+    inset: 0 0 auto 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; padding: .5rem;
     border-bottom: 1px solid var(--rich-line); background: var(--rich-surface-raised);
   }
   .compact .tree-search { flex: 1 1 0; width: auto; min-width: 0; }

@@ -3,9 +3,9 @@
 The operations read and change what is known about a stored value, or remove it. None of them
 takes or returns a value: a person types one into the form of ``request_credential``, or it stays
 in their vault. A removal always needs a confirmation bound to the value and the uses the caller
-was shown, so a call that is repeated later never removes a value stored in between. ``source``
-decides what a removal means: a linked credential loses only its link, so a later release can add
-writing to the vault behind the same operations.
+was shown, so a call that is repeated later never removes a value stored in between. Revoking or
+deleting a linked credential removes only the link; ``trash_vault_item`` is the one operation
+that touches the item in the vault.
 """
 
 from __future__ import annotations
@@ -28,16 +28,16 @@ from cognis.core.credential_search import (
 )
 from cognis.core.stored_value_uses import StoredValueUses, ValueUse, find_stored_value_uses
 from cognis.models.credential import (
-    AUTH_CHALLENGE_CREDENTIAL_PREFIX,
     AUTH_CHALLENGE_METADATA_KEYS,
     EXECUTOR_TOKEN_PURPOSE,
     USER_ONLY_CREDENTIAL_KINDS,
     CredentialAccessError,
     CredentialRecord,
+    is_auth_challenge_answer,
 )
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
-from cognis.providers.llm import anthropic_subscription, chatgpt_oauth
+from cognis.providers.llm import anthropic_subscription, chatgpt_oauth, claude_code_sign_in
 from cognis.store.models import AuditLog, LLMProvider, Secret, User
 
 BUILTIN_SOURCE = "builtin"
@@ -50,6 +50,7 @@ _FIXED_METADATA_KEYS = SITE_METADATA_KEYS | AUTH_CHALLENGE_METADATA_KEYS | {"pur
 _OAUTH_SECRET_PREFIXES = (
     f"{chatgpt_oauth.CHATGPT_OAUTH_SECRET_PREFIX}_",
     f"{anthropic_subscription.ANTHROPIC_SUBSCRIPTION_SECRET_PREFIX}_",
+    f"{claude_code_sign_in.SECRET_PREFIX}_",
 )
 
 _PROTECTED_MESSAGES = {
@@ -285,6 +286,114 @@ class CredentialManagement:
             result["vault_item_kept"] = True
         return result
 
+    async def trash_vault_item(
+        self, store: ManagedStore, credential_id: str, *, confirmation: str | None = None
+    ) -> dict[str, Any]:
+        """Move the vault item behind a linked credential to the vault's trash.
+
+        The links stay, so an item the user restores in the vault works again. The confirmation
+        binds the state of the item and the uses of every credential linked to it. The vault is
+        not part of the transaction that checks them; it refuses an item that changed since.
+        """
+
+        self._require_granted(store, credential_id)
+        async with self._session_factory() as session:
+            await self._require_current_grant(session, store, credential_id)
+        self._require_visible(
+            store,
+            credential_id,
+            await self._credentials.get_credential(credential_id, store.owner_email),
+        )
+        linked = await self._credentials.linked_item(credential_id, store.owner_email)
+        if linked is None:
+            raise CredentialManagementError(
+                "credential_not_linked",
+                f"Cognis itself keeps credential {credential_id}; there is no vault item. Use "
+                "delete to remove it.",
+            )
+        try:
+            connection = await self._credentials.resolve_store(
+                store.owner_email, linked.external_ref["connection_id"]
+            )
+            if connection.read_only:
+                raise CredentialManagementError(
+                    "vault_read_only",
+                    f"The connection to the vault {connection.name} is read-only, so nothing was "
+                    "changed. Its owner can allow changes in Settings.",
+                )
+            item = await self._credentials.describe_external_item(
+                store.owner_email, linked.external_ref
+            )
+            async with self._session_factory() as session, session.begin():
+                record = await self._locked_credential(session, store, credential_id)
+                siblings = await self._credentials.credentials_of_item_in(
+                    session, store.owner_email, linked.external_ref
+                )
+                if credential_id not in siblings:
+                    raise CredentialManagementError(
+                        "stored_value_changed",
+                        f"Credential {credential_id} no longer stands for this vault item.",
+                    )
+                found = await find_stored_value_uses(
+                    session, owner_email=store.owner_email, credential_ids=set(siblings)
+                )
+                others = [
+                    use
+                    for sibling in siblings
+                    for use in (
+                        self._others(store, found.of_credential(sibling))
+                        if sibling == credential_id
+                        else found.of_credential(sibling)
+                    )
+                ]
+                identity = [
+                    "vault_item",
+                    connection.vault,
+                    item.item_id,
+                    _timestamp(item.revision),
+                    record.version,
+                ]
+                _require_confirmation(
+                    f"The vault item {item.name}",
+                    others,
+                    _confirmation_of(identity, others),
+                    confirmation,
+                )
+            outcome = "unknown"
+            try:
+                await self._credentials.trash_external_item(
+                    store.owner_email,
+                    linked.external_ref,
+                    vault=connection.vault,
+                    expected_revision=item.revision,
+                )
+                outcome = "trashed"
+            except CredentialAccessError as exc:
+                outcome = exc.code
+                raise
+            finally:
+                async with self._session_factory() as session, session.begin():
+                    self._audit(
+                        session,
+                        store,
+                        "trash_vault_item",
+                        credential_id=credential_id,
+                        uses=len(others),
+                        outcome=outcome,
+                    )
+                # Also when the outcome is unknown: running consumers look again.
+                self._values_changed(store.owner_email)
+        except CredentialAccessError as exc:
+            raise CredentialManagementError(exc.code, exc.message) from None
+        return {
+            "credential_id": credential_id,
+            "vault_item": "in_trash",
+            "store_name": connection.name,
+            "item_name": item.name,
+            "linked_credentials_kept": siblings,
+            "stopped_uses": [use.as_dict() for use in others],
+        }
+
     async def list_secrets(self, store: ManagedStore) -> list[dict[str, Any]]:
         """Every stored secret, with what uses it and which others look alike."""
 
@@ -422,8 +531,7 @@ class CredentialManagement:
 
     @staticmethod
     def _visible(store: ManagedStore, record: CredentialRecord) -> bool:
-        # The answer to a sign-in challenge belongs to that challenge alone.
-        if record.credential_id.startswith(AUTH_CHALLENGE_CREDENTIAL_PREFIX):
+        if is_auth_challenge_answer(record.credential_id, record.metadata):
             return False
         return store.granted is None or (
             record.credential_id in store.granted

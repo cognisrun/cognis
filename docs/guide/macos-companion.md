@@ -110,6 +110,16 @@ An empty host means the active server; `cognis://host[:port]/…` must match the
 active server's host/port. A mismatched server raises an alert and **never**
 switches or adds a server. Signed-out users must sign in first.
 
+Sign-in offers the server's [single sign-on](deployment.md#single-sign-on)
+providers next to the password. **Continue with …** opens the provider in a
+system sign-in window (`ASWebAuthenticationSession`), which shares your sign-ins
+with Safari; Google and others refuse sign-in inside an app's own web view. The
+window ends at `cognis-sso://done`, a scheme only that window receives, with a
+result the server opens only together with a secret the app kept, so a copied
+result signs nobody in. The recording uploader offers the same buttons. Use the
+server address from `COGNIS_PUBLIC_BASE_URL`: the provider returns there. Link
+providers to your account in a browser.
+
 App links only navigate/show windows: they cannot send text, approve, delete,
 or run tools. Opening Home may resolve/create the caller's agent-direct
 conversation, just like clicking the rail; observing a visible focused chat

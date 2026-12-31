@@ -33,6 +33,7 @@ SYSTEM_MANAGEMENT_TOOLS = frozenset(
         "manage_routes",
         "manage_settings",
         "manage_executors",
+        "manage_federation",
         MANAGE_CREDENTIALS_TOOL.name,
     }
 )
@@ -135,6 +136,13 @@ _EXPECTED = {"expected_updated_at": _ID}
 _PROVIDER = {"provider_id": _ID}
 _EXECUTOR = {"executor_id": _ID}
 _NAMED = {"route_id": _ID}
+_ORIGIN = {
+    "origin": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The other instance, as https://host or https://host:port.",
+    }
+}
 _REVISION = {"expected_revision": {"type": "integer", "minimum": 1}}
 _ROUTE_SCOPE = {
     "owner_scope": {
@@ -242,7 +250,14 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                         (
                             "test",
                             _EXECUTE,
-                            "Run a potentially billable provider test with a cooldown.",
+                            "Run a provider test with a cooldown. It is potentially billable, except "
+                            "for claude_code and codex_cli, which start a session without the model.",
+                        ),
+                        (
+                            "harness_prepare",
+                            _EXECUTE,
+                            "Install Claude Code or Codex on the provider's executors, also after a "
+                            "failure. manage_executors get reports the result in harnesses.",
                         ),
                     )
                 ],
@@ -516,6 +531,72 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                     },
                     ("executor_id", "expected_updated_at", "operation_id"),
                 ),
+            ],
+        ),
+        _definition(
+            "manage_federation",
+            "Inspect federation with other Cognis instances and choose which may take part.",
+            [
+                _operation(
+                    "status",
+                    _READ,
+                    "Read whether federation is active, or why not, with backlogs, key IDs, the key "
+                    "that signs, and the next step of a key rotation.",
+                ),
+                _operation(
+                    "list_instances",
+                    _READ,
+                    "List instances that had contact with this one, the latest contact first.",
+                    {
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                        "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    },
+                ),
+                _operation(
+                    "instance_detail",
+                    _READ,
+                    "Read one instance's key IDs, versions, last contact, errors and backlogs.",
+                    _ORIGIN,
+                    ("origin",),
+                ),
+                _operation(
+                    "retry_delivery",
+                    _EXECUTE,
+                    "Try waiting events of one instance again now instead of after the backoff.",
+                    _ORIGIN,
+                    ("origin",),
+                ),
+                _operation(
+                    "set_mode",
+                    _UPDATE,
+                    "Allow every instance that is not blocked (open), only trusted ones "
+                    "(allowlist), or none (off).",
+                    {"mode": {"type": "string", "enum": ["open", "allowlist", "off"]}},
+                    ("mode",),
+                ),
+                _operation(
+                    "rotate_key",
+                    _UPDATE,
+                    "Replace this instance's signing key without losing contact. Cognis takes the "
+                    "later steps itself within about 75 minutes; status shows them. Refused with "
+                    "the manual steps when the deployment provides the key. Not for a leaked key: "
+                    "the deployment guide says how to replace one at once.",
+                ),
+                *[
+                    _operation(action, _UPDATE, summary, _ORIGIN, ("origin",))
+                    for action, summary in (
+                        (
+                            "trust",
+                            "Trust an instance: people get its shares without accepting, and "
+                            "its people search lists those here who chose to be listed. When it "
+                            "trusts this one too, theirs are found here. It can also sign in its "
+                            "people to the accounts here that they linked to it.",
+                        ),
+                        ("untrust", "Stop trusting an instance."),
+                        ("block", "Stop federating with an instance, in every mode."),
+                        ("unblock", "Remove the block of an instance."),
+                    )
+                ],
             ],
         ),
         MANAGE_CREDENTIALS_TOOL,

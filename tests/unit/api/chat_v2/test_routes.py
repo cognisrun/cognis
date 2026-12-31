@@ -1017,7 +1017,9 @@ async def test_send_message_claims_transaction_and_submits_once(
     request = _request(scheduler)
     tx = _tx("txn-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1083,7 +1085,9 @@ async def test_send_message_rejects_known_system_slash_command(
     scheduler = _Scheduler()
     request = _request(scheduler)
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1114,7 +1118,9 @@ async def test_send_message_accepts_unknown_slash_prefixed_text(
     request = _request(scheduler)
     tx = _tx("txn-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1187,7 +1193,9 @@ async def test_send_message_duplicate_replays_without_submit(
         },
     )
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1225,7 +1233,9 @@ async def test_send_message_duplicate_pending_reconciles_durable_admission(
         status="pending",
     )
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1282,7 +1292,9 @@ async def test_send_message_duplicate_failed_replays_error(
         error={"code": "queue_full", "message": "Queue is full"},
     )
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1310,7 +1322,9 @@ async def test_send_message_failed_retry_preserves_unknown_error_status(
     request = _request(scheduler)
     tx = _tx("txn-1", status="pending")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1373,7 +1387,9 @@ async def test_send_message_records_queued_status(
     request = _request(scheduler)
     tx = _tx("txn-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1417,7 +1433,9 @@ async def test_send_message_accepts_durable_fifo_head_still_staged_as_queued(
     request = _request(scheduler)
     tx = _tx("txn-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1458,7 +1476,9 @@ async def test_send_message_conflicting_retry_is_rejected(
     request = _request(scheduler)
     tx = _tx("txn-1", payload_hash="different")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1489,7 +1509,9 @@ async def test_cancel_turn_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> Non
     request = _request(scheduler)
     tx = _tx("cancel-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1539,7 +1561,9 @@ async def test_delete_queued_message_replays_duplicate(
         },
     )
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1580,7 +1604,9 @@ async def test_update_queued_message_updates_queue(
     request = _request(scheduler)
     tx = _tx("update-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1644,7 +1670,9 @@ async def test_update_queued_message_replays_duplicate(
         },
     )
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )
@@ -1675,7 +1703,9 @@ async def test_update_queued_message_returns_not_found(
     request = _request(scheduler)
     tx = _tx("update-1")
 
-    async def _require(_request: object, conversation_id: str) -> tuple[Any, Any]:
+    async def _require(
+        _request: object, conversation_id: str, **_options: object
+    ) -> tuple[Any, Any]:
         return SimpleNamespace(email="user@test.com"), SimpleNamespace(
             conversation_id=conversation_id
         )

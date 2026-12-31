@@ -26,6 +26,17 @@ MEMORY_MUTATION_TOOLS = frozenset(
         "memory_delete_artifact",
     }
 )
+# Tools that act for the person on their own account and relations with other instances.
+# Only their own agent in their own chats and tasks gets them, so no channel ever does.
+PERSONAL_ACCOUNT_TOOLS = frozenset(
+    {
+        "my_profile",
+        "incoming_shares",
+        "federation_blocks",
+        "document_people",
+        "external_agents",
+    }
+)
 
 
 MANAGED_CHANNEL_CONTROL_TOOL_IDS = (
@@ -79,6 +90,8 @@ def resolve_channel_tool_grant(
         named = by_reference.get(value)
         if not value or named is None:
             raise ChannelToolGrantError(f"Tool is not currently available: {value}")
+        if named.name in PERSONAL_ACCOUNT_TOOLS:
+            raise ChannelToolGrantError(f"Tool cannot be granted to a managed channel: {value}")
         if is_external_memory_floor_excluded(named.name):
             raise ChannelToolGrantError(
                 f"Tool cannot be granted to a managed channel: {value}. "
@@ -89,7 +102,9 @@ def resolve_channel_tool_grant(
         granted.extend(
             stable_tool_id(tool)
             for tool in candidates
-            if profile_selects(tool) and not is_external_memory_floor_excluded(tool.name)
+            if profile_selects(tool)
+            and tool.name not in PERSONAL_ACCOUNT_TOOLS
+            and not is_external_memory_floor_excluded(tool.name)
         )
     return list(dict.fromkeys(granted))
 
@@ -187,7 +202,7 @@ def external_tool_allowed(
         return False
     if tool_id not in allowlist and tool_name not in allowlist:
         return False
-    if is_external_memory_floor_excluded(tool_name):
+    if tool_name in PERSONAL_ACCOUNT_TOOLS or is_external_memory_floor_excluded(tool_name):
         return False
     if tool_name in MEMORY_SEARCH_TOOLS:
         return bool(

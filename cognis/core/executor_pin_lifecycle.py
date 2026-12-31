@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cognis.core.executor_pool import ExecutorPool, ResolvedExecutorTarget
+from cognis.core.executor_rules import base_pin_source, pin_source
 from cognis.logging import get_logger
 
 logger = get_logger(__name__)
@@ -24,6 +25,7 @@ def normalize_active_executor_source(
     execution: dict[str, Any] | None,
 ) -> str | None:
     """Normalize persisted pin provenance without consulting the resolved pool."""
+    source = base_pin_source(source)
     if source in CANONICAL_PIN_SOURCES:
         return source
     if source in {"additional_explicit", "additional"}:
@@ -258,10 +260,11 @@ async def ensure_active_executor_pin(
                 if active_executor_expires_at is None
                 else "secondary assignment expired"
             )
-            fallback_source = (
+            fallback_source = pin_source(
                 "explicit_primary"
                 if execution and execution.get("executor_id")
-                else "selector_primary"
+                else "selector_primary",
+                rule_bound=pool.rule_bound,
             )
             async with session_factory() as session:
                 persisted, _, _ = await cas_executor_failover(

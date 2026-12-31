@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from cognis.api.models import DeliverableResponse
+from cognis.api.models import DeliverableResponse, RemoteAgentIdentity
 from cognis.models.artifact import AttachmentRef
 from cognis.models.config import GenerationPerformanceSnapshot
 from cognis.models.deliverable import TaskOutputPresentation
@@ -212,6 +212,21 @@ class GoalNoticeDetails(StrictModel):
     feedback: str | None = None
 
 
+class RemoteAnswerFile(BaseModel):
+    """A file that an agent of another instance sent with its answer. It stays there."""
+
+    # Opens it like a shared document.
+    ref: str
+    name: str
+
+
+class RemoteAnswerMark(BaseModel):
+    """Says that an agent of another instance wrote a message. Show it like foreign content."""
+
+    instance: str
+    files: list[RemoteAnswerFile] = Field(default_factory=list)
+
+
 class MessageTimelineItem(TimelineItemBase):
     kind: Literal["message"] = "message"
     role: Literal["user", "assistant", "system"]
@@ -246,6 +261,7 @@ class MessageTimelineItem(TimelineItemBase):
     follow_up_conversation_id: str | None = None
     follow_up_session_id: str | None = None
     attachments: list[AttachmentRef] = Field(default_factory=list)
+    remote_answer: RemoteAnswerMark | None = None
     partial: bool = False
     text_streaming: bool | None = None
     chat_mode: ChatMode | None = None
@@ -575,6 +591,13 @@ class TimelineWindow(StrictModel):
         return self
 
 
+class RemoteTurnActivity(StrictModel):
+    """What an agent of another instance does right now, in fixed words."""
+
+    working_on: list[str] = Field(default_factory=list)
+    waits_for_owner: bool = False
+
+
 class RuntimeActiveTurn(StrictModel):
     turn_id: str
     primary_client_message_id: str | None = None
@@ -588,6 +611,11 @@ class RuntimeActiveTurn(StrictModel):
     retry_reason: str | None = None
     provider_id: str | None = None
     model: str | None = None
+    # Left out while there is none, because a controller of an earlier release refuses frames
+    # of other replicas that have it.
+    remote_activity: RemoteTurnActivity | None = Field(
+        default=None, exclude_if=lambda activity: activity is None
+    )
 
 
 RuntimeLifecycle = Literal[
@@ -660,6 +688,7 @@ class ConversationSummary(StrictModel):
     last_message_at: str | None = None
     last_read_at: str | None = None
     has_message_history: bool = False
+    remote_agent: RemoteAgentIdentity | None = None
 
 
 class QueueMessage(StrictModel):

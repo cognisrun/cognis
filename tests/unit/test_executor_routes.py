@@ -276,6 +276,31 @@ def test_executor_list_includes_shared_for_regular_users(
         assert next(row for row in payload if row["executor_id"] == "shared-exec")["shared"] is True
 
 
+def test_an_executor_id_is_used_once(monkeypatch: object, tmp_path: Path) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def _seed() -> None:
+            async with client.app.state.session_factory() as session:
+                password_hash = client.app.state.password_hasher.hash("password123")
+                await create_user(
+                    session,
+                    email="alice@example.com",
+                    name="Alice",
+                    password_hash=password_hash,
+                    role="user",
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        headers = _auth_headers(client.app, email="alice@example.com", role="user")
+        new = {"executor_id": "home", "name": "Home", "executor_type": "websocket"}
+        assert client.post("/api/v1/executors", json=new, headers=headers).status_code == 201
+        again = client.post("/api/v1/executors", json={**new, "name": "Other"}, headers=headers)
+        assert (again.status_code, again.json()["error"]["code"]) == (409, "conflict")
+        listed = client.get("/api/v1/executors", headers=headers).json()
+        assert [one["name"] for one in listed if one["executor_id"] == "home"] == ["Home"]
+
+
 def test_executor_resource_snapshot_is_typed_fresh_and_owner_scoped(
     monkeypatch: object,
     tmp_path: Path,

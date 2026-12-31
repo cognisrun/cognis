@@ -1018,6 +1018,11 @@ class StepEvaluation(BaseModel):
     evaluated_at: datetime | None = None
 
 
+# How the person who runs a document action reaches the document. ``federated`` is a person
+# on another instance.
+ActionSurface = Literal["owner", "grant", "project", "link", "federated"]
+
+
 class DeliverableActionContext(BaseModel):
     """Pinned owner data and untrusted caller values for an action task."""
 
@@ -1025,7 +1030,7 @@ class DeliverableActionContext(BaseModel):
     triggered_by: str
     deliverable_id: str
     action: str
-    surface: Literal["owner", "grant", "project", "link"]
+    surface: ActionSurface
     inputs: dict[str, Any] = Field(default_factory=dict)
     params: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, str] = Field(default_factory=dict)

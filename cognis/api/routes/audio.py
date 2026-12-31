@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
 from cognis.core.audio_context import document_audio_context
 from cognis.core.audio_jobs import AudioJobService
+from cognis.core.public_document_audio import is_for_visitors
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -28,6 +29,8 @@ async def create_audio_job(request: Request, payload: AudioJobCreate) -> AudioJo
     """Queue narration or a narrative podcast without holding the request open."""
     forbid_mutation_for_viewer(request)
     user = require_current_user(request)
+    if is_for_visitors(payload.idempotency_key):
+        raise api_exception(422, "validation_error", "This idempotency key is reserved")
     try:
         return await _service(request).create(user.email, payload)
     except PermissionError as exc:

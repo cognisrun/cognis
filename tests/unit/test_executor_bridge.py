@@ -27,6 +27,7 @@ from cognis.api.controller_ws import (
 from cognis.bootstrap import ensure_data_dir, ensure_jwt_keypair
 from cognis.config import load_config
 from cognis.core.executor_connection_ownership import ExecutorConnectionOwner
+from cognis.login_binding import CREDENTIAL_SITES_KEY
 from cognis.models.program import ProgramRuntimeBinding, ProgramToolCall
 from cognis.models.tool import ExecutorCapabilities, ExecutorHandle, ToolCall, ToolResult
 from cognis.providers.auth.jwt import JWTAuthProvider
@@ -4548,6 +4549,28 @@ def test_forwarded_background_start_is_rejected_on_the_live_capability_of_the_ow
     result = frame["result"]
     assert result["is_error"] is True
     assert result["metadata"]["code"] == "credential_masking_unavailable"
+    assert socket.sent == []
+
+
+def test_a_forwarded_value_for_a_site_is_rejected_on_the_live_capability_of_the_owner() -> None:
+    app, _physical, socket = _bridge_with_physical(ExecutorCapabilities(credential_masking=True))
+    call = _credential_tool_frame("fill")
+    call["payload"]["tool_call"]["name"] = "browser_fill"
+    call["payload"]["tool_call"]["runtime_metadata"][CREDENTIAL_SITES_KEY] = [
+        {"credential_id": "site", "bindings": [{"domain": "bank.example"}]}
+    ]
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        ws.send_json(call)
+        frame = ws.receive_json()
+        while frame.get("type") != "result":
+            frame = ws.receive_json()
+
+    result = frame["result"]
+    assert result["is_error"] is True
+    assert result["metadata"]["code"] == "credential_site_check_unavailable"
+    assert result["metadata"]["delivery_state"] == "not_sent"
     assert socket.sent == []
 
 

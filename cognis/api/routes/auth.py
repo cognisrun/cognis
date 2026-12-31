@@ -40,6 +40,10 @@ from cognis.api.models import (
 from cognis.api.proxy import trusted_request_scheme
 from cognis.api.routes.users import snapshot_user_avatar
 from cognis.api.serializers import user_avatar_url
+from cognis.core.federation.errors import FederationSharingError
+from cognis.core.federation.home_links import home_identities, unlink_home
+from cognis.core.federation.identity import InstanceOrigin
+from cognis.core.federation.sharing import FederationSharing
 from cognis.mfa import (
     CHALLENGE_TTL,
     MFA_POLICY_KEY,
@@ -60,7 +64,7 @@ from cognis.mfa import (
     verify_totp_or_recovery,
 )
 from cognis.security import generate_api_key_material
-from cognis.store.models import MfaChallenge, MfaRecoveryCode, UserTotpFactor
+from cognis.store.models import MfaChallenge, MfaRecoveryCode, User, UserTotpFactor
 from cognis.store.queries import (
     count_users,
     create_api_key,
@@ -72,6 +76,7 @@ from cognis.store.queries import (
     get_setting_value,
     get_user,
     list_api_keys,
+    lock_user,
     revoke_browser_session,
     revoke_native_session_by_token,
     rotate_native_session,
@@ -80,6 +85,7 @@ from cognis.store.queries import (
     update_user_last_login,
     update_user_password,
 )
+from cognis.store.usernames import UsernameError
 
 router = APIRouter()
 
@@ -174,8 +180,8 @@ async def _mfa_policy(session: AsyncSession) -> Literal["optional", "required"]:
     return "required" if value == "required" else "optional"
 
 
-def _verify_mfa_current_password(request: Request, user: Any, password: str) -> None:
-    """Verify and rate-limit current-password proofs for MFA management."""
+def verify_current_password(request: Request, user: Any, password: str) -> None:
+    """Verify and rate-limit current-password proofs for changes to how somebody signs in."""
 
     limiter = request.app.state.login_rate_limiter
     limiter_key = f"{MFA_PASSWORD_LIMITER_PREFIX}:{user.email}"
@@ -189,13 +195,14 @@ def _verify_mfa_current_password(request: Request, user: Any, password: str) -> 
     limiter.clear(limiter_key)
 
 
-async def _disconnect_user_websockets(request: Request, user_email: str) -> None:
+async def disconnect_user_websockets(request: Request, user_email: str) -> None:
+    """Close the user's live connections after their sessions ended."""
     manager = getattr(request.app.state, "ws_manager", None)
     if manager is not None:
         await manager.disconnect_user(user_email)
 
 
-async def _issue_authenticated_session(
+async def issue_authenticated_session(
     request: Request,
     session: AsyncSession,
     *,
@@ -203,6 +210,7 @@ async def _issue_authenticated_session(
     mode: Literal["browser", "native"],
     recovery_codes: list[str] | None = None,
 ) -> BrowserSessionResponse | NativeTokenResponse | Response:
+    """Sign the user in: the only place that creates browser and native sessions. Commits."""
     await update_user_last_login(session, user.email)
     if mode == "native":
         _, refresh_token = await create_native_session(
@@ -241,6 +249,86 @@ async def _issue_authenticated_session(
     response = JSONResponse(content=body.model_dump(mode="json"))
     _set_session_cookie(response, request, raw_token, _browser_session_max_age(request))
     return response
+
+
+async def finish_first_factor(
+    request: Request,
+    session: AsyncSession,
+    *,
+    user: User,
+    mode: Literal["browser", "native"],
+    home_origin: InstanceOrigin | None = None,
+) -> BrowserSessionResponse | NativeTokenResponse | MfaChallengeResponse | Response:
+    """Go on after the password, or after the home instance ``home_origin`` instead of it.
+
+    Either way the account's second factor is asked for here. Commits.
+    """
+    factor = await get_active_totp_factor(session, user.email)
+    policy = await _mfa_policy(session)
+    if factor is not None or policy == "required":
+        if await mfa_attempts_limited(session, user_email=user.email):
+            raise HTTPException(status_code=429, detail="Too many MFA attempts")
+        purpose: Literal["login_verify", "login_setup"] = (
+            "login_verify" if factor is not None else "login_setup"
+        )
+        challenge = await create_mfa_challenge(
+            session,
+            user_email=user.email,
+            purpose=purpose,
+            login_mode=mode,
+            auth_version=user.auth_version,
+            pending_secret=(
+                request.app.state.mfa_cipher.encrypt(pyotp.random_base32())
+                if purpose == "login_setup"
+                else None
+            ),
+            home_origin=home_origin,
+        )
+        await session.commit()
+        return MfaChallengeResponse(
+            status="mfa_required" if factor is not None else "mfa_setup_required",
+            challenge_token=challenge.token,
+            expires_in=int(CHALLENGE_TTL.total_seconds()),
+        )
+    return await issue_authenticated_session(request, session, user=user, mode=mode)
+
+
+async def _get_login_challenge(
+    request: Request, session: AsyncSession, token: str, *, purpose: str, now: datetime
+) -> MfaChallenge:
+    """Return a live challenge.
+
+    One that began with a home instance ends when that instance is not trusted any more.
+    Unlinking ends it as well, through the account's ``auth_version``.
+    """
+    purposes = {purpose, f"home_{purpose}"}
+    challenge = await get_live_challenge(session, token, purposes=purposes, now=now)
+    if challenge is None:
+        raise _challenge_ended()
+    await _require_home_trust(request, session, challenge)
+    return challenge
+
+
+async def _require_home_trust(
+    request: Request, session: AsyncSession, challenge: MfaChallenge, *, hold: bool = False
+) -> None:
+    """Refuse a challenge whose home instance is not trusted any more.
+
+    With ``hold`` that cannot change before the commit. It comes after the attempts and the
+    challenge, which a sign-in with a password locks before the account too, and before the
+    account's ``auth_version`` is compared, because it reads the account again.
+    """
+    if challenge.home_origin is None:
+        return
+    if hold:
+        await lock_user(session, challenge.user_email, no_key=True)
+    state = await request.app.state.federation.policy.read_in(session, hold=hold)
+    if not state.accepts_logins_from(InstanceOrigin(challenge.home_origin)):
+        raise _challenge_ended()
+
+
+def _challenge_ended() -> HTTPException:
+    return HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
 
 
 def _api_key_prefix(key_id: str) -> str:
@@ -309,48 +397,19 @@ async def login(
             app_state.login_rate_limiter.record_failure(payload.email)
             raise HTTPException(status_code=401, detail="Invalid credentials") from None
         app_state.login_rate_limiter.clear(payload.email)
-        factor = await get_active_totp_factor(session, user.email)
-        policy = await _mfa_policy(session)
-        if factor is not None or policy == "required":
-            if await mfa_attempts_limited(session, user_email=user.email):
-                raise HTTPException(status_code=429, detail="Too many MFA attempts")
-            purpose: Literal["login_verify", "login_setup"] = (
-                "login_verify" if factor is not None else "login_setup"
-            )
-            challenge = await create_mfa_challenge(
-                session,
-                user_email=user.email,
-                purpose=purpose,
-                login_mode=payload.mode,
-                auth_version=user.auth_version,
-                pending_secret=(
-                    app_state.mfa_cipher.encrypt(pyotp.random_base32())
-                    if purpose == "login_setup"
-                    else None
-                ),
-            )
-            await session.commit()
-            return MfaChallengeResponse(
-                status="mfa_required" if factor is not None else "mfa_setup_required",
-                challenge_token=challenge.token,
-                expires_in=int(CHALLENGE_TTL.total_seconds()),
-            )
-        return await _issue_authenticated_session(
-            request,
-            session,
-            user=user,
-            mode=payload.mode,
-        )
+        return await finish_first_factor(request, session, user=user, mode=payload.mode)
 
 
 @router.post("/api/auth/mfa/setup/start", response_model=MfaSetupResponse)
 async def start_login_mfa_setup(request: Request, payload: MfaChallengeRequest) -> MfaSetupResponse:
     async with request.app.state.session_factory() as session:
-        challenge = await get_live_challenge(
-            session, payload.challenge_token, purposes={"login_setup"}
+        challenge = await _get_login_challenge(
+            request,
+            session,
+            payload.challenge_token,
+            purpose="login_setup",
+            now=datetime.now(UTC),
         )
-        if challenge is None:
-            raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
         cipher: MfaSecretCipher = request.app.state.mfa_cipher
         if challenge.pending_secret is None:
             raise HTTPException(status_code=409, detail="MFA setup is not initialized")
@@ -411,13 +470,10 @@ async def _confirm_mfa_setup(
 ) -> BrowserSessionResponse | NativeTokenResponse | MfaEnabledResponse | Response:
     now = datetime.now(UTC)
     async with request.app.state.session_factory() as session:
-        challenge = await get_live_challenge(
-            session,
-            payload.challenge_token,
-            purposes={purpose},
-            now=now,
+        challenge = await _get_login_challenge(
+            request, session, payload.challenge_token, purpose=purpose, now=now
         )
-        if challenge is None or challenge.pending_secret is None:
+        if challenge.pending_secret is None:
             raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
         if bound_user_email is not None and challenge.user_email != bound_user_email:
             raise HTTPException(status_code=403, detail="MFA challenge belongs to another user")
@@ -455,6 +511,7 @@ async def _confirm_mfa_setup(
         )
         await clear_user_mfa_attempts(session, user_email=challenge.user_email)
         await revoke_user_auth_sessions(session, user_email=challenge.user_email)
+        await _require_home_trust(request, session, challenge, hold=True)
         user = await get_user(session, challenge.user_email)
         if user is None or not user.is_active:
             await session.rollback()
@@ -464,17 +521,17 @@ async def _confirm_mfa_setup(
             raise HTTPException(status_code=401, detail="MFA challenge was revoked")
         if challenge.purpose == "account_setup":
             await session.commit()
-            await _disconnect_user_websockets(request, user.email)
+            await disconnect_user_websockets(request, user.email)
             return MfaEnabledResponse(recovery_codes=recovery_codes)
         mode = cast(Literal["browser", "native"], challenge.login_mode)
-        result = await _issue_authenticated_session(
+        result = await issue_authenticated_session(
             request,
             session,
             user=user,
             mode=mode,
             recovery_codes=recovery_codes,
         )
-        await _disconnect_user_websockets(request, user.email)
+        await disconnect_user_websockets(request, user.email)
         return result
 
 
@@ -487,11 +544,9 @@ async def verify_login_mfa(
 ) -> BrowserSessionResponse | NativeTokenResponse | Response:
     now = datetime.now(UTC)
     async with request.app.state.session_factory() as session:
-        challenge = await get_live_challenge(
-            session, payload.challenge_token, purposes={"login_verify"}, now=now
+        challenge = await _get_login_challenge(
+            request, session, payload.challenge_token, purpose="login_verify", now=now
         )
-        if challenge is None:
-            raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
         if not await reserve_challenge_attempt(session, challenge.challenge_id, now=now):
             await session.commit()
             raise HTTPException(status_code=401, detail="MFA challenge attempts exhausted")
@@ -511,6 +566,7 @@ async def verify_login_mfa(
         if not await consume_challenge(session, challenge.challenge_id, now=now):
             await session.rollback()
             raise HTTPException(status_code=401, detail="MFA challenge already used")
+        await _require_home_trust(request, session, challenge, hold=True)
         user = await get_user(session, challenge.user_email)
         if user is None or not user.is_active:
             await session.rollback()
@@ -520,7 +576,7 @@ async def verify_login_mfa(
             raise HTTPException(status_code=401, detail="MFA challenge was revoked")
         await clear_user_mfa_attempts(session, user_email=challenge.user_email)
         mode = cast(Literal["browser", "native"], challenge.login_mode)
-        return await _issue_authenticated_session(
+        return await issue_authenticated_session(
             request,
             session,
             user=user,
@@ -654,13 +710,36 @@ async def feedback_identity(request: Request, response: Response) -> dict[str, s
     return {"token": token}
 
 
+def _profile_response(
+    row: User, *, name: str | None, role: str, home_identity: str | None
+) -> ProfileResponse:
+    return ProfileResponse(
+        email=row.email,
+        name=name,
+        role=role,
+        avatar_url=user_avatar_url(row),
+        username=row.username,
+        username_locked_at=row.username_locked_at,
+        bio=row.bio,
+        federation_discoverable=row.federation_discoverable,
+        federation_listed=row.federation_listed,
+        short_handle=row.short_handle,
+        home_identity=home_identity,
+        has_password=row.password_hash is not None,
+        profile_version=row.profile_version,
+    )
+
+
 @router.get("/api/auth/me", response_model=ProfileResponse)
 async def me(request: Request) -> ProfileResponse:
     user = request.state.user
     async with request.app.state.session_factory() as session:
         row = await get_user(session, user.email)
-    return ProfileResponse(
-        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(row)
+        identities = await home_identities(session, [user.email])
+    if row is None:
+        raise api_exception(404, "not_found", "User not found")
+    return _profile_response(
+        row, name=user.name, role=user.role, home_identity=identities.get(user.email)
     )
 
 
@@ -698,7 +777,7 @@ async def start_account_mfa_setup(
         user = await get_user(session, current.email)
         if user is None or user.password_hash is None or not user.is_active:
             raise HTTPException(status_code=401, detail="Invalid credentials")
-        _verify_mfa_current_password(request, user, payload.current_password)
+        verify_current_password(request, user, payload.current_password)
         if await get_active_totp_factor(session, current.email) is not None:
             raise HTTPException(status_code=409, detail="TOTP is already enabled")
         secret = pyotp.random_base32()
@@ -731,23 +810,31 @@ async def _verify_mfa_management(
     user = await get_user(session, current.email)
     if user is None or user.password_hash is None or not user.is_active:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    _verify_mfa_current_password(request, user, payload.current_password)
+    verify_current_password(request, user, payload.current_password)
+    await verify_second_factor(request, session, user, payload.code)
+    return user
+
+
+async def verify_second_factor(
+    request: Request, session: AsyncSession, user: Any, code: str
+) -> None:
+    """Verify and rate-limit a TOTP or recovery code of a signed-in person."""
     if not await reserve_user_mfa_attempt(session, user_email=user.email):
         await session.commit()
         raise HTTPException(status_code=429, detail="Too many MFA attempts")
     if not await verify_totp_or_recovery(
         session,
         user_email=user.email,
-        code=payload.code,
+        code=code,
         cipher=request.app.state.mfa_cipher,
     ):
         await session.commit()
         raise HTTPException(status_code=401, detail="Invalid MFA code")
     await clear_user_mfa_attempts(session, user_email=user.email)
-    return user
 
 
-def _revoke_presented_access_token(request: Request) -> None:
+def revoke_presented_access_token(request: Request) -> None:
+    """End the access token of this request at once, not when a cache forgets it."""
     claims = getattr(request.state, "claims", None)
     if claims is not None and (jti := claims.get("jti")) is not None:
         request.app.state.auth_provider.revoke_token(str(jti))
@@ -766,8 +853,8 @@ async def disable_mfa(request: Request, payload: MfaManageRequest) -> dict[str, 
         await session.execute(delete(UserTotpFactor).where(UserTotpFactor.user_email == user.email))
         await revoke_user_auth_sessions(session, user_email=user.email)
         await session.commit()
-    await _disconnect_user_websockets(request, user.email)
-    _revoke_presented_access_token(request)
+    await disconnect_user_websockets(request, user.email)
+    revoke_presented_access_token(request)
     return {"ok": True}
 
 
@@ -783,18 +870,31 @@ async def regenerate_mfa_recovery_codes(
         codes = await replace_recovery_codes(session, user_email=user.email)
         await revoke_user_auth_sessions(session, user_email=user.email)
         await session.commit()
-    await _disconnect_user_websockets(request, user.email)
-    _revoke_presented_access_token(request)
+    await disconnect_user_websockets(request, user.email)
+    revoke_presented_access_token(request)
     return MfaRecoveryCodesResponse(recovery_codes=codes)
 
 
 @router.patch("/api/auth/me", response_model=ProfileResponse)
 async def update_profile(request: Request, payload: ProfileUpdateRequest) -> ProfileResponse:
-    """Update the current user's name and avatar."""
-    current = require_current_user(request)
-    avatar_change: dict[str, str | None] = {}
+    """Update the current user's own profile, or unlink its home identity.
+
+    Unlinking signs the account out everywhere, this browser included.
+    """
+    unlink = "home_identity" in payload.model_fields_set
+    # Like every other change to how somebody signs in, this one is not for API keys.
+    current = require_session_user(request) if unlink else require_current_user(request)
+    clearable: dict[str, str | None] = {}
+    if "bio" in payload.model_fields_set:
+        clearable["bio"] = (payload.bio or "").strip() or None
+    if "short_handle" in payload.model_fields_set:
+        sharing: FederationSharing = request.app.state.federation_sharing
+        try:
+            clearable["short_handle"] = await sharing.short_handles.claim(payload.short_handle)
+        except FederationSharingError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
     if "avatar_image_id" in payload.model_fields_set:
-        avatar_change["avatar_image_id"] = (
+        clearable["avatar_image_id"] = (
             await snapshot_user_avatar(
                 request, payload.avatar_image_id, actor=current.email, owner=current.email
             )
@@ -802,12 +902,28 @@ async def update_profile(request: Request, payload: ProfileUpdateRequest) -> Pro
             else None
         )
     async with request.app.state.session_factory() as session:
-        user = await update_user(session, current.email, name=payload.name, **avatar_change)
+        try:
+            user = await update_user(
+                session,
+                current.email,
+                name=payload.name,
+                username=payload.username,
+                federation_discoverable=payload.federation_discoverable,
+                federation_listed=payload.federation_listed,
+                **clearable,
+            )
+        except UsernameError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
         if user is None:
             raise api_exception(404, "not_found", "User not found")
+        unlinked = unlink and await unlink_home(session, current.email)
+        identities = await home_identities(session, [current.email])
         await session.commit()
-    return ProfileResponse(
-        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(user)
+    if unlinked:
+        await disconnect_user_websockets(request, current.email)
+        revoke_presented_access_token(request)
+    return _profile_response(
+        user, name=user.name, role=user.role, home_identity=identities.get(current.email)
     )
 
 
@@ -821,8 +937,15 @@ async def change_password(request: Request, payload: PasswordChangeRequest) -> d
 
     async with app_state.session_factory() as session:
         row = await get_user(session, user.email)
-        if row is None or row.password_hash is None:
+        if row is None:
             raise api_exception(404, "not_found", "User not found")
+        if row.password_hash is None:
+            raise api_exception(
+                409,
+                "password_not_set",
+                "This account signs in through single sign-on only. An administrator can set "
+                "a password.",
+            )
         try:
             app_state.password_hasher.verify(row.password_hash, payload.current_password)
         except Exception as exc:
@@ -834,7 +957,7 @@ async def change_password(request: Request, payload: PasswordChangeRequest) -> d
         await revoke_user_auth_sessions(session, user_email=user.email)
         await session.commit()
 
-    await _disconnect_user_websockets(request, user.email)
+    await disconnect_user_websockets(request, user.email)
     app_state.login_rate_limiter.clear(limiter_key)
     return {"ok": True}
 

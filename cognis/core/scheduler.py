@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from cognis.core.cluster_signals import ClusterSignalKind
 from cognis.core.content_access import system_reads
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.executor_rules import ExecutorAudience
 from cognis.core.follow_up_progress import schedule_incident_handled
 from cognis.core.packages.ownership import app_owner
 from cognis.core.schedule_precheck import (
@@ -396,13 +397,18 @@ class Scheduler:
     # Fire logic
     # ------------------------------------------------------------------
 
-    async def trigger_now(self, schedule_id: str) -> str | None:
-        """Run a schedule immediately without consuming its recurring occurrence."""
+    async def trigger_now(
+        self, schedule_id: str, *, audience: Collection[ExecutorAudience] = ()
+    ) -> str | None:
+        """Run a schedule immediately without consuming its recurring occurrence.
+
+        ``audience`` names the outside people for whom an agent's turn triggers it.
+        """
         active = self._manual_triggers.get(schedule_id)
         if active is not None:
             return await asyncio.shield(active)
         trigger = asyncio.create_task(
-            self._trigger_now_owned(schedule_id),
+            self._trigger_now_owned(schedule_id, audience),
             name=f"schedule-manual-trigger:{schedule_id}",
         )
         self._manual_triggers[schedule_id] = trigger
@@ -412,7 +418,9 @@ class Scheduler:
             if self._manual_triggers.get(schedule_id) is trigger:
                 self._manual_triggers.pop(schedule_id, None)
 
-    async def _trigger_now_owned(self, schedule_id: str) -> str | None:
+    async def _trigger_now_owned(
+        self, schedule_id: str, audience: Collection[ExecutorAudience]
+    ) -> str | None:
         """Own one coalesced manual trigger for this controller."""
         lease = await self._lease_store.acquire(
             schedule_lease_key(schedule_id),
@@ -453,6 +461,7 @@ class Scheduler:
                         claim.scheduled_fire_at,
                         claim.task_id,
                         status="draft",
+                        audience=audience,
                     )
                 except IntegrityError:
                     async with self._db_session() as db:
@@ -807,6 +816,7 @@ class Scheduler:
         *,
         status: str = "queued",
         workflow_state: WorkflowState | None = None,
+        audience: Collection[ExecutorAudience] = (),
     ) -> Any:
         fields = self._task_fields(sched)
         workflow_id = sched.workflow_id
@@ -844,6 +854,7 @@ class Scheduler:
                 status=status,
                 workflow_state=workflow_state,
                 origin=await self._work_origin(sched.schedule_id),
+                **({"audience": audience} if audience else {}),
             )
         except BaseException:
             if created_workflow_id is not None:

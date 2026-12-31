@@ -51,6 +51,19 @@ def test_exact_match_returns_true() -> None:
     )
 
 
+def test_controller_notice_after_the_message_still_matches() -> None:
+    # A turn that waits for its executor records notices after the user message.
+    notices = [{"role": "system", "content": f"Executor is {s}."} for s in ("away", "back")]
+    for tail, expected in (([], True), ([{"role": "assistant", "content": "hi"}], False)):
+        found = _current_user_message_already_in_history(
+            history_messages=[{"role": "user", "content": "hello"}, *tail, *notices],
+            user_message="hello",
+            user_message_role="user",
+            user_attachments=None,
+        )
+        assert found is expected
+
+
 def test_whitespace_tolerant_match() -> None:
     # Both sides stripped before comparison.
     assert (

@@ -270,6 +270,15 @@ def mask_tool_result(result: ToolResult, secrets: ResolvedSecrets | Iterable[str
     return result.model_copy(update=update)
 
 
+def masked_error_text(error: Exception, runtime_metadata: dict[str, Any], *, limit: int) -> str:
+    """The start of an error's text without the values its call was dispatched with.
+
+    It is masked before it is cut: the rest of a value that was cut in two is not recognised.
+    """
+    secrets = ResolvedSecrets.from_dispatch(runtime_metadata)
+    return mask_tool_result(ToolResult(output=str(error)), secrets).output[:limit]
+
+
 def withhold_result_content(result: ToolResult, message: str) -> ToolResult:
     """Replace a result's content, keeping the typed state its consumers read.
 

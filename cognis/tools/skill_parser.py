@@ -19,6 +19,7 @@ from cognis.models.skill import (
     SkillToolRecipe,
     SkillToolSpec,
 )
+from cognis.models.tool import DEFAULT_TOOL_RESULT_MAX_CHARS
 
 logger = get_logger(__name__)
 
@@ -145,7 +146,7 @@ def _parse_tool_specs(raw_tools: Any) -> list[SkillToolSpec]:
                 read_only=bool(raw.get("read_only", False)),
                 non_bypassable=True,  # server-enforced
                 timeout_seconds=int(raw.get("timeout_seconds", 60)),
-                max_result_size=int(raw.get("max_result_size", 50_000)),
+                max_result_size=int(raw.get("max_result_size", DEFAULT_TOOL_RESULT_MAX_CHARS)),
             )
             if not spec.name:
                 logger.warning("Skipping tool spec without name")

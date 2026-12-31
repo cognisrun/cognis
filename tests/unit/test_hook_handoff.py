@@ -1,4 +1,5 @@
 # ruff: noqa: F811
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ from sqlalchemy import select
 
 from cognis.core.hook_handoff import pin_claim
 from cognis.core.result_content import RESULT_MAX_CHARS, project_result_content
+from cognis.core.session_cache import INTARIS_EVENT_DATA_MAX_CHARS
 from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.store.models import AgentHookRunRow, Conversation, DirectTurnRequestRow, Session
 from tests.unit.test_agent_hooks import (  # noqa: F401
@@ -18,14 +20,14 @@ from tests.unit.test_agent_hooks import (  # noqa: F401
 )
 
 
-async def prepare(factory):
+async def prepare(factory, prompt="Record reusable knowledge, best effort."):
     hook_id = await assign(
         factory,
         {
             "name": "Debrief",
             "trigger": "turn_completed",
             "mode": "fork",
-            "prompt": "Record reusable knowledge, best effort.",
+            "prompt": prompt,
         },
     )
     service = runtime(factory)
@@ -506,6 +508,45 @@ async def test_source_session_rollover_and_runtime_restart(factory):
     saved = await row(factory, second.run_id)
     assert saved.handoff["previous_run_id"] == first.run_id
     assert saved.handoff["boundary"]["session_id"] == rotated.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "kept"),
+    [
+        ("Kept " + "\U0001f600" * 30000, "Kept \U0001f600"),
+        # Its heading anchors alone outgrow the room.
+        (
+            "".join(
+                f"## {index} {'\U0001f600' * 120}{'a' * 600}\n\nok\n\n" for index in range(100)
+            ),
+            None,
+        ),
+    ],
+    ids=["long-text", "many-headings"],
+)
+async def test_a_large_previous_outcome_is_shortened_to_fit_the_childs_first_event(
+    factory, outcome, kept
+):
+    # A valid prompt near its size limit and a large earlier result kept as the handoff.
+    service, _ = await prepare(factory, prompt="&" * 32000)
+    first = await match(service, factory, "completed:large-first")
+    await service._run(first.run_id)
+    first = await finish(
+        service,
+        factory,
+        await row(factory, first.run_id),
+        outcome + "\n<!-- hook-handoff: replace -->",
+    )
+    assert first.status == "completed"
+    second = await match(service, factory, "completed:large-second")
+    await service._run(second.run_id)
+    prompt = service.scheduler.submit_turn.await_args.args[1]
+    # The child's first user message records the prompt twice in one Intaris event.
+    assert 2 * len(json.dumps(prompt, separators=(",", ":"))) < INTARIS_EVENT_DATA_MAX_CHARS
+    assert "shortened_to_fit" in prompt and first.run_id in prompt
+    if kept:
+        assert kept in prompt
 
 
 @pytest.mark.asyncio

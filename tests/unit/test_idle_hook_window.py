@@ -77,8 +77,8 @@ async def test_window_is_per_hook_and_failed_runs_do_not_consume_work(factory):
         "condition": "{{ work.has_work }}",
         "prompt": "{{ work.file_count }}",
     }
-    first = await assign(factory, definition)
-    second = await assign(factory, {**definition, "name": "Other learner"})
+    first = await assign(factory, definition, run_separately=True)
+    second = await assign(factory, {**definition, "name": "Other learner"}, run_separately=True)
     service = runtime(factory)
     service.providers.guardrails.streams["session-hooks"] = events()
     await match(service, "idle:first")

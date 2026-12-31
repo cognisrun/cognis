@@ -8,7 +8,7 @@
   "soon":"The morning edition arrives at","later":"The evening recap arrives at",
   "focus":"Today's decision","next":"Up next","goodnight":"Good evening",
   "unpublished":"The edition is not available yet.","quiet":"Nothing is scheduled for this day.",
-  "no_news":"No stories in this edition.","no_night":"No evening recap for this day.",
+  "no_news":"No stories in this edition.","news_missing":"News is missing from this edition: no story could be verified.","no_night":"No evening recap for this day.",
   "carry":"Moves to tomorrow","write":"Write to Journal","finished":"Done today",
   "yes":"Done","no":"Not done",
   "open":"Open","waiting":"Waiting","overdue":"Overdue","due":"Due today","done":"Mark done",

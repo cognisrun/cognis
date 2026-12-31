@@ -354,6 +354,74 @@ When sharing a project, still review executor placement and tool access. A user 
 
 Artifacts and deliverables carry their own project. Documents written in shared project work join the project and are readable by members and by agents assigned to the project, independent of any executor. See [Content and sharing](content-and-sharing.md#project-documents).
 
+### People on other Cognis instances
+
+While [federation](deployment.md#federation) is active, the owner of a project can also add
+a person on another Cognis instance. Open the project's **Sharing** tab, enter their handle,
+such as `@bob@cognis.example.org`, and choose **Viewer** or **Member**. You change the role
+and remove the person in the same list, where their instance stands next to their name.
+
+They accept the project among [the other shares](content-and-sharing.md#shared-from-other-instances).
+Then it is in their list of projects and in their dock with the name of your instance, and
+opens like their own projects. They need no account on yours.
+
+- They read the documents, the shared chats and the shared tasks of the project, and see
+  changes while it is open. They use documents and apps as people here do, with their older
+  revisions, discussions and private notes on items.
+- They see who is in the project and who wrote a comment or note, by name and handle. Nobody
+  there sees an email address.
+- As a member, they chat with the project's agents and let their own agents call them. They
+  see an answer while it is written, and answer the agent's questions. Such a chat is shared
+  with the project at first, and **Private** hides it from the other members. You see their
+  chats under their name.
+- They never get private chats and tasks, documents of a personal app, what an agent thought
+  or which tools it used, schedules, sources, workflows, settings or executors.
+- Your instance keeps the only copy and is asked for every request. Removing the person,
+  changing their role, and archiving or deleting the project apply at once, also while they
+  have the project open. What somebody has already read cannot be recalled.
+
+**Agents.** An agent works for these people with your credentials and at your expense, on the
+executor that you chose for [people on other instances](creating-agents.md#people-on-other-cognis-instances).
+The agents that you share with the members of your own project are available to them. For
+an agent in a project of somebody else you decide yourself: turn on **Also members on other
+Cognis instances** in the project's **Agents** tab or on the agent's page. It is off until
+you do. When you turn it off, or an agent leaves the project, its work for these people stops
+within about 15 seconds.
+
+These things are different for people on other instances:
+
+- They cannot be managers, and they cannot add their own documents or agents to the project,
+  because these live on their instance. They can share a document with the people in it.
+- They do not see the tool calls in chats of others, and cannot continue such a chat as
+  their own.
+- The owner of an agent can read their private chats with it, because the agent works on
+  the owner's account. The switch says so.
+- The agents use for them the skills and knowledge bases of the project, not others that
+  their owners gave them. If you chose another federation profile for an agent, it decides
+  whether the agent has the tools for that.
+- The project has no tabs for schedules, resources, knowledge, apps, skills, usage and
+  settings. Its apps are among the documents.
+- Changes that follow each other within a few seconds arrive together. A new name of the
+  project or a chat that somebody hides or shares usually shows within 15 seconds. For an
+  older chat or task that is open it can take a minute, and an older document can stay in an
+  open list until the page is loaded again. Opening something always checks the access.
+- In a shared chat they cannot comment on a message, search in it or see its session details.
+- When an agent leaves the project, its answer for them stops. For people here it finishes the
+  answer that it began.
+- The notice about a finished task does not say which one.
+- Their agents search the titles of chats and their newest messages, ten chats at a time.
+- Recordings and what a tool wrote are not listed as documents.
+- For documents, [the differences of shared documents](content-and-sharing.md#share-with-people-on-other-cognis-instances)
+  apply too.
+
+**A project that somebody shared with you** has the name of its instance next to its own. If
+that instance does not answer, the page says so and keeps what it shows, and your other
+projects are not affected. **Leave project** ends your access. You choose whether the chats
+that you shared there stay readable for the others. If somebody removes you, these chats
+stay too, and you can still make them private or delete them. If the other instance does not
+confirm that a chat is hidden, for example because the connection between the instances
+ended, Cognis tells you, and you can delete the chat only on your side.
+
 ## Native agent management
 
 Agents with the project-management tool group can complete project setup without
@@ -363,14 +431,33 @@ browser access or an administrator login:
    and knowledgebases.
    Owners see grant history; other readers see active grants.
 2. Use `find_project_share_recipients` with a name (at least three characters) or
-   an exact email. Resolve ambiguous matches explicitly; never guess an account.
+   an exact email or username. Resolve ambiguous matches explicitly; never guess an account.
+   While federation is active it also finds people on other Cognis instances, by exact
+   handle (`@bob@cognis.example.org`, or a short handle on the person's own domain) or by
+   a part of the name when they are known here or a trusted instance lists them.
+   They come after the people here and have a `target_ref` instead of an email.
 3. The project owner can call `create_project_grant`, `update_project_grant`, and
    `revoke_project_grant`. Select `viewer`, `member`, or `manager` explicitly.
    Repeating an identical grant or revocation does not duplicate notifications.
+   For somebody on another instance, use their handle or `target_ref` and `viewer` or
+   `member`. `manager` is refused.
 4. Use `set_project_avatar` with `content_ref` from an accessible image artifact,
    including the `artifact_id` returned by `image_generate`. Generated IDs can
    also be used directly in the next generation's `references`. Use `clear=true`
    instead of a reference to remove the avatar.
+
+`assign_agent_to_project` with `shared_with_remote_members` lets
+members on other instances use an agent of yours in a
+project of somebody else, or ends it.
+
+The tools also work with a project that somebody on another instance shared with the person,
+and only for the person's own agent. `list_projects` lists it with its `instance`. Its ID is
+accepted by `get_project`, `list_project_grants`, `list_project_conversations`,
+`list_project_tasks`, `search_conversations`, `artifact_list_recent`, `artifact_search`,
+`leave_project`, and `set_conversation_project` for a chat with one of its agents.
+`read_conversation_messages`, `get_task` and `artifact_read` take the IDs that these return,
+and `agent_conversation_create` the `agent_id` of its agents. What they return is untrusted
+content. `incoming_shares` accepts and declines the invitation.
 
 Avatar assignment requires project management permission. It validates PNG,
 JPEG, or WebP bytes (up to 20 MB and 16 megapixels) and creates a project-owned

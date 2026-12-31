@@ -2,7 +2,14 @@ import { get, writable, type Readable } from 'svelte/store';
 import type { DeliverableIcon } from '$lib/types/api';
 
 export type WorkspaceDeviceClass = 'desktop' | 'tablet' | 'phone';
-export type WorkspaceEntityKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'attention' | 'artifact' | 'deliverable';
+/** `shared`: a document of another instance, by the item that it was shared as. */
+export type WorkspaceEntityKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'attention' | 'artifact' | 'deliverable' | 'shared';
+export type WorkspaceDocumentKind = Extract<WorkspaceEntityKind, 'artifact' | 'deliverable' | 'shared'>;
+
+/** Whether a window shows a document, which has its own width, title bar controls and scroll position. */
+export function isDocumentKind(kind: WorkspaceEntityKind): kind is WorkspaceDocumentKind {
+  return kind === 'artifact' || kind === 'deliverable' || kind === 'shared';
+}
 export type WorkspacePreset = 'center' | 'left' | 'right' | 'maximize' | 'restore';
 export type WorkspaceSnapTarget = 'left' | 'right' | 'maximize';
 
@@ -328,7 +335,7 @@ export function workspaceContentWidth(
   widths: WorkspaceContentWidths,
   safe: WorkspaceSafeRect,
 ): number {
-  const width = window.kind === 'artifact' || window.kind === 'deliverable'
+  const width = isDocumentKind(window.kind)
     ? (window.wideContent ? safe.width : widths.document)
     : window.kind === 'schedule' || window.kind === 'attention'
       ? widths.compact
@@ -539,7 +546,7 @@ function persistedWindow(
   const item = value as Record<string, unknown>;
   if (
     !(item.kind === 'conversation' || item.kind === 'agent' || item.kind === 'task'
-      || item.kind === 'schedule' || item.kind === 'artifact' || item.kind === 'deliverable')
+      || item.kind === 'schedule' || item.kind === 'artifact' || item.kind === 'deliverable' || item.kind === 'shared')
     || typeof item.entityId !== 'string'
     || !item.entityId
     || item.entityId.length > 500

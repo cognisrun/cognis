@@ -12,6 +12,12 @@ the prompt at least a
 quarter of the way from the trigger down to that target, the session is
 **compacted** (summarized and rotated) instead. Nothing else shrinks context.
 
+**Claude Code and Codex providers** are the exception: the program manages its own
+context, cache and compaction, and Cognis neither projects nor compacts because of
+size. When the program compacts, the chat shows the usual compaction card, and
+`/compact` and the daily renewal ask the program for the summary. A fallback model of
+another provider in the same chat follows the rules on this page.
+
 ## The prompt budget
 
 Every number on this page is a share of the **prompt budget** `B` of the model
@@ -76,10 +82,14 @@ output, no agent `max_tokens`) with the given limit:
 | Window | Prompt budget `B` | Projection trigger (85%) | Turn-start target (25%) / exhausted above | Within-turn target (35%) / exhausted above | Protected recent results (18%) | Ingestion cap per result |
 |---|---:|---:|---:|---:|---:|---:|
 | Local model, 64k window, 8k output | 53,760 | 45,696 | 13,440 / 37,632 | 18,816 / 38,976 | 9,676 | 10,752 chars |
-| 200k | 168,000 | 142,800 | 42,000 / 117,600 | 58,799 / 121,799 | 30,240 | 33,600 chars |
-| 272k | 229,663 | 195,213 | 57,415 / 160,763 | 80,382 / 166,505 | 41,339 | 45,932 chars |
-| 400k | 352,543 | 299,661 | 88,135 / 246,779 | 123,390 / 255,593 | 63,457 | 50,000 chars |
-| Model max (1M) | 839,232 | 713,347 | 209,808 / 587,462 | 293,731 / 608,443 | 151,061 | 50,000 chars |
+| 200k | 168,000 | 142,800 | 42,000 / 117,600 | 58,799 / 121,799 | 30,240 | 30,000 chars (33,600) |
+| 272k | 229,663 | 195,213 | 57,415 / 160,763 | 80,382 / 166,505 | 41,339 | 30,000 chars (45,932) |
+| 400k | 352,543 | 299,661 | 88,135 / 246,779 | 123,390 / 255,593 | 63,457 | 30,000 chars (50,000) |
+| Model max (1M) | 839,232 | 713,347 | 209,808 / 587,462 | 293,731 / 608,443 | 151,061 | 30,000 chars (50,000) |
+
+The ingestion cap is shown for a tool without its own output limit; the value
+in brackets applies to a tool that declares a larger one (see
+[Ingestion cap](#ingestion-cap)).
 
 A Codex model (400k window, 272k input, 8% margin) has `B` = 250,240, a
 212,704 trigger, targets of 62,560 and 87,584 and exhaustion points of 175,168
@@ -107,7 +117,7 @@ The policy constants live in one place, `cognis/core/context_projection.py`:
 | `PROTECTED_RECENT_TOOL_RESULTS_MIN` | 3 | The newest results that are always kept verbatim. |
 | `PROTECTED_RECENT_TOKENS_FRACTION` | 0.18 | Further newest results stay verbatim while they fit in 18% of `B`… |
 | `PROTECTED_RECENT_TOOL_RESULTS` | 10 | …up to 10 results in total. |
-| `TOOL_RESULT_INGESTION_FRACTION` | 0.05 | A new tool result above 5% of `B` (4 characters per token, 8,000–50,000 characters) is truncated when it enters the transcript. |
+| `TOOL_RESULT_INGESTION_FRACTION` | 0.05 | A new tool result above 5% of `B` (4 characters per token, at least 8,000 characters, at most the tool's output limit: 30,000 by default, never above `TOOL_RESULT_INGESTION_MAX_CHARS`, 50,000) is truncated when it enters the transcript. |
 | `_ARG_CLEAR_THRESHOLD` | 6,000 chars | Larger tool-call arguments of a projected call are cleared too. |
 
 They are code constants, not settings; the context window limit is the only
@@ -143,9 +153,12 @@ required savings are reached:
   windows this is normally all 10), explicitly protected outputs (including results the agent recovered twice in
   the turn), incomplete groups (a call without its result), user and assistant
   text, instructions and notices.
+- An explicitly protected output, such as a todo update or a loaded skill, keeps
+  only itself, its attachments and the call arguments of its batch. Once the batch
+  holds no protected recent result, its other results are cleared like any others.
 - A result above 50,000 characters that entered the transcript without the
   ingestion cap has no protected place: it is cleared even when it is recent. The
-  other results of its group stay verbatim.
+  other results of a recent group stay verbatim.
 - A textual result is replaced only when the placeholder is at most half its
   size; short results stay verbatim.
 
@@ -478,10 +491,22 @@ stays possibly warm: projecting a warm prefix would pay the rewrite this avoids.
 ### Ingestion cap
 
 A single new tool result larger than 5% of `B` (converted at 4 characters per
-token, at least 8,000 and at most 50,000 characters) is middle-truncated when it
-enters the transcript. The full output is stored and the truncated result names
-`read_tool_output` with an offset to read the rest. On 400k and 1M windows the
-cap stays at the 50,000 characters it always had; on small windows it keeps one
+token, at least 8,000 characters) or larger than its tool's output limit is
+middle-truncated when it enters the transcript. The full output is stored and the
+truncated result names `read_tool_output` with an offset to read the rest.
+
+The output limit is the tool's `max_result_size`: 30,000 characters
+(`DEFAULT_TOOL_RESULT_MAX_CHARS` in `cognis/models/tool.py`) for every tool that
+declares none, including shell, search, browser and MCP tools. A tool that
+declares a larger limit keeps it up to `TOOL_RESULT_INGESTION_MAX_CHARS` (50,000):
+whole documents (`artifact_get_content`, `read_task_deliverable`), the office and
+document readers, `skill_load`, and the recovery tools `read_tool_output` and
+`search_tool_output`, whose pages would otherwise be cut again. `read` keeps the
+beginning of a file and ends with a partial-view notice that says how to continue
+with `offset`, instead of dropping the middle; the executor's `read` itself stops
+below the limit at a line end. Executor tools take their limit from the
+executor's tool catalog, so an executor that has not been updated keeps the old
+50,000-character default for its tools. On small windows the 5% share keeps one
 result from filling the prompt. The cap also covers results the controller answers
 itself, such as tool search, credential lists, comments and delegation. Two
 results stay whole on a small window: a regular `describe_tool` outline, and the
@@ -578,7 +603,8 @@ it by its time limit, while `/compact` runs until it finishes or you cancel. Too
 calls in the answer are never executed; without visible text the summary fails,
 and the mechanical fallback applies when it is enabled. The
 `summarize_conversation` tool, which reads a conversation from outside it, still
-renders the events as text on the compaction route.
+renders the events as text on the `auxiliary_generation` route. Compaction always
+uses the conversation's own model; there is no separate compaction route.
 
 When the current turn alone is larger
 than the recent-history allowance (about 30% of `B`), it summarizes the older

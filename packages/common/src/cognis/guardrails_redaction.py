@@ -32,17 +32,25 @@ _SENSITIVE_KEYS = {
     "cookie",
     "set-cookie",
 }
+_CREDENTIAL_TOKEN = re.compile(
+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|gh[ps]_[A-Za-z0-9]{36,}|"
+    r"github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[bpras]-[A-Za-z0-9-]+|"
+    r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+)
 _CREDENTIAL_TEXT = re.compile(
     r"(?<!\S)(?:--user(?:=|\s+)|-u\s*)['\"]?[^:\s'\"]*:|"
     r"(?i:Bearer\s+\S+|Basic\s+\S+)|"
     r"(?i:(?:password|passwd|api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|secret[_-]?key)\s*[:=])|"
     r"(?:[a-z]+://)[^/\s]+:[^@\s]+@|"
-    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|gh[ps]_[A-Za-z0-9]{36,}|"
-    r"github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[bpras]-[A-Za-z0-9-]+|"
-    r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    rf"{_CREDENTIAL_TOKEN.pattern}|"
     r"-----BEGIN (?:RSA )?PRIVATE KEY-----"
 )
 _ASSIGNMENT = re.compile(r"""(?<![\w])([A-Za-z_][\w.-]*)['"]?\s*[:=]""")
+_CREDENTIAL_VALUE = re.compile(
+    r"""(?<![\w])([A-Za-z_][\w.-]*)(\\?['"]?\s*[:=]\s*\\?['"]?)((?:(?i:Bearer|Basic)\s+)?[^\s'",;&}\\]+)"""
+)
+_AUTHORIZATION = re.compile(r"(?i)\b((?:Bearer|Basic)\s+)(?=\S*\d)[^\s'\",;}\\]{8,}")
+_URL_PASSWORD = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 _AWS_SECRET = re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])")
 
 
@@ -67,6 +75,20 @@ def _credential_key(key: str) -> bool:
         or "key" in parts
         and parts & {"api", "access", "private"}
     )
+
+
+def redact_credential_text(text: str) -> str:
+    """Replace what looks like a credential in a message, and keep the rest readable."""
+
+    def assigned(match: re.Match[str]) -> str:
+        if not _credential_key(match[1]):
+            return match[0]
+        return f"{match[1]}{match[2]}{SECRET_VALUE_PLACEHOLDER}"
+
+    text = _CREDENTIAL_TOKEN.sub(SECRET_VALUE_PLACEHOLDER, text)
+    text = _CREDENTIAL_VALUE.sub(assigned, text)
+    text = _AUTHORIZATION.sub(rf"\1{SECRET_VALUE_PLACEHOLDER}", text)
+    return _URL_PASSWORD.sub(rf"\1{SECRET_VALUE_PLACEHOLDER}@", text)
 
 
 def _credential_scalar(value: str) -> bool:

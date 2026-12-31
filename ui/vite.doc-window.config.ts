@@ -13,6 +13,7 @@ export default defineConfig({
       '$app/environment': shim,
       '$app/navigation': shim,
       '$app/paths': shim,
+      '$app/state': shim,
       '$env/dynamic/public': shim,
       '$env/static/public': shim,
     },

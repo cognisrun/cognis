@@ -31,6 +31,11 @@ router = APIRouter(prefix="/api/v1/library", tags=["library"])
 Kind = Literal["artifact", "deliverable"]
 
 
+def _people(request: Request) -> document_people.DocumentPeople:
+    people: document_people.DocumentPeople = request.app.state.document_people
+    return people
+
+
 @router.get("/items/{kind}/{ref}/people", response_model=document_people.PeoplePage)
 async def document_people_list(
     request: Request, kind: Kind, ref: str
@@ -38,8 +43,7 @@ async def document_people_list(
     """List direct human grants, independently of agent and public-link access."""
     owner = _author(request)
     try:
-        async with request.app.state.session_factory() as session:
-            return await document_people.people(session, owner, kind, ref)
+        return await _people(request).list(owner, kind, ref)
     except LookupError as exc:
         raise _error(exc) from exc
 
@@ -48,11 +52,13 @@ async def document_people_list(
 async def document_people_set(
     request: Request, kind: Kind, ref: str, body: document_people.PersonGrantRequest
 ) -> document_people.PeoplePage:
-    """Change explicit lineage access without publishing or sharing a producing conversation."""
+    """Change explicit lineage access without publishing or sharing a producing conversation.
+
+    The person can have their account here or on another Cognis instance.
+    """
     owner = _author(request)
     try:
-        async with request.app.state.session_factory() as session:
-            return await document_people.set_person(session, owner, kind, ref, body)
+        return await _people(request).change(owner, kind, ref, body)
     except FeedbackError as exc:
         raise api_exception(exc.status, exc.code, str(exc)) from exc
     except LookupError as exc:

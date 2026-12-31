@@ -4,11 +4,11 @@ import { get } from 'svelte/store';
 import { documentCoordination } from '$lib/document-coordination';
 import { FeedbackController } from './state';
 import { CommentWorkspace } from './comment-workspace';
+import { presentationAuthority } from './presentation';
 import type { FeedbackEntryVersion, FeedbackThread, ResolvedFeedbackSource } from './types';
 
 const calls = vi.hoisted(() => ({ resolve: vi.fn(), threads: vi.fn(), draft: vi.fn(), create: vi.fn(), reply: vi.fn(), edit: vi.fn(), saveDraft: vi.fn(), text: vi.fn(), owner: vi.fn() }));
 vi.mock('./api', () => ({ feedbackApi: { resolve: calls.resolve, threads: calls.threads, draft: calls.draft,
-  replyTo: (thread: { thread_id: string }, body: string, context: unknown) => calls.reply(thread.thread_id, { body, context }),
   createThread: calls.create, reply: calls.reply, edit: calls.edit, saveDraft: calls.saveDraft, text: calls.text, owner: calls.owner } }));
 const source: ResolvedFeedbackSource = {
   subject_id: 'document-feedback-subject', source_token: 'account-bound-source-proof',
@@ -93,6 +93,49 @@ describe('source feedback lifecycle', () => {
     expect(value.binding(get(value.state))).toBeNull();
     expect(get(value.state)).toMatchObject({ source: null, draft: 'Retain local work', error: 'Source access expired' });
     await value.discardDraft();
+  });
+  it('keeps lists and marks open while the same source is read again, and sends the newest proof', async () => {
+    const value = controller(); await value.load();
+    const port = value.presentation();
+    const before = presentationAuthority(port, get(value.state));
+    calls.resolve.mockResolvedValue({ ...source, source_token: 'renewed-proof' });
+    await value.load();
+    expect(presentationAuthority(port, get(value.state))).toBe(before);
+    value.setDraft('With the newest proof'); await value.save();
+    expect(calls.create.mock.calls[0][0].anchor.source_token).toBe('renewed-proof');
+    calls.resolve.mockResolvedValue({ ...source, source_token: 'other-proof', capabilities: { ...source.capabilities, comment: false } });
+    await value.load();
+    expect(presentationAuthority(port, get(value.state))).not.toBe(before);
+  });
+  it('reads as many discussions again as were shown when others write', async () => {
+    const value = controller();
+    const found = (id: string, body: string) => ({ thread_id: id, entries: [{ body }] }) as unknown as FeedbackThread;
+    calls.threads.mockImplementation(async (_subject: string, cursor?: string) => cursor
+      ? { items: [found('b', 'Second')], next_cursor: null } : { items: [found('a', 'First')], next_cursor: 'more' });
+    await value.load(); await value.more();
+    calls.threads.mockImplementation(async (_subject: string, cursor?: string) => cursor
+      ? { items: [found('b', 'Second, answered')], next_cursor: null } : { items: [found('a', 'First')], next_cursor: 'more' });
+    await value.refresh();
+    expect(get(value.state).threads.map(thread => thread.entries[0].body)).toEqual(['First', 'Second, answered']);
+    calls.threads.mockRejectedValueOnce(new Error('No connection'));
+    await value.refresh();
+    expect(get(value.state)).toMatchObject({ error: '', source });
+    expect(get(value.state).threads).toHaveLength(2);
+  });
+  it('repeats a reply unchanged after a lost answer, and keeps its draft until then', async () => {
+    const thread = { thread_id: 'fth_1', version: 1, state: 'open', entries: [{ entry_id: 'fbe_1' }] } as unknown as FeedbackThread;
+    calls.threads.mockResolvedValue({ items: [thread], next_cursor: null });
+    const value = controller(); await value.load();
+    const port = value.presentation();
+    expect(port.offersReply).toBe(true);
+    port.setReplyDraft!('fth_1', 'In May.');
+    calls.reply.mockRejectedValueOnce(new TypeError('Response lost'));
+    await expect(port.reply(thread, 'In May.')).rejects.toThrow('Response lost');
+    expect(get(value.state).reply_drafts).toEqual({ fth_1: 'In May.' });
+    await port.reply({ ...thread, version: 2, entries: [...thread.entries, { entry_id: 'fbe_2' }] } as FeedbackThread, 'In May.');
+    expect(calls.reply.mock.calls[1]).toEqual(calls.reply.mock.calls[0]);
+    expect(calls.reply.mock.calls[0]).toEqual(['fth_1', expect.objectContaining({ expected_thread_version: 1, reply_to_entry_id: 'fbe_1', body: 'In May.' })]);
+    expect(get(value.state).reply_drafts).toEqual({});
   });
   it('retains one presentation port and session when the owning store republishes its controller', async () => {
     const value = controller(); await value.load(); value.patch({ mode: 'comment' });

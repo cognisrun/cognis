@@ -24,6 +24,7 @@ BACKGROUND_LEASES = frozenset(
         "maintenance:content-lifecycle-rules",
         "maintenance:tool-outputs",
         "deliverable-audio-jobs",
+        "harness-sessions",
         "recording-transcriptions",
         "video-provider-jobs",
         "binary-transfer-cleanup",

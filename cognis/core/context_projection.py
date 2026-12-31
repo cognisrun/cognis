@@ -62,6 +62,7 @@ from cognis.core.tool_output_recovery import (
     no_copy_recovery_kind,
 )
 from cognis.core.tool_result_context import COMPACT_ATTACHMENT_RENDERING_POLICY_VERSION
+from cognis.models.tool import DEFAULT_TOOL_RESULT_MAX_CHARS
 from cognis.providers.llm.anthropic.thinking_replay import THINKING_TYPES
 from cognis.providers.llm.per_message_effort import REASONING_EFFORT_SETTING
 
@@ -88,12 +89,22 @@ PROTECTED_RECENT_TOOL_RESULTS = 10
 PROTECTED_RECENT_TOOL_RESULTS_MIN = 3
 PROTECTED_RECENT_TOKENS_FRACTION = 0.18
 # A single new tool result is truncated at ingestion (stored in full, with a
-# recovery reference) above this share of the budget, within the bounds below.
+# recovery reference) above this share of the budget, within the bounds below
+# and never above its tool's own limit (DEFAULT_TOOL_RESULT_MAX_CHARS unless
+# the tool declares one). The maximum bounds an explicit larger tool limit.
 # Characters per token is a deliberately conservative conversion.
 TOOL_RESULT_INGESTION_FRACTION = 0.05
 _TOOL_RESULT_CHARS_PER_TOKEN = 4
 TOOL_RESULT_INGESTION_MIN_CHARS = 8_000
 TOOL_RESULT_INGESTION_MAX_CHARS = 50_000
+
+
+def tool_result_ceiling_chars(tool_limit: int = DEFAULT_TOOL_RESULT_MAX_CHARS) -> int:
+    """Return the most of one new result of a tool with *tool_limit* that is ingested."""
+
+    return min(tool_limit, TOOL_RESULT_INGESTION_MAX_CHARS)
+
+
 # Tool-call arguments longer than this (characters) are cleared by a projection.
 _ARG_CLEAR_THRESHOLD = 6_000
 _ARG_STRUCTURED_PREVIEW_CHARS = 500
@@ -959,7 +970,7 @@ class _ToolGroup:
     message_indices: tuple[int, ...]
     call_ids: frozenset[str]
     completed: bool
-    protected: bool
+    protected_call_ids: frozenset[str]
 
 
 def _collect_tool_groups(messages: list[dict[str, Any]]) -> list[_ToolGroup]:
@@ -976,14 +987,14 @@ def _collect_tool_groups(messages: list[dict[str, Any]]) -> list[_ToolGroup]:
             continue
         message_indices = [index]
         seen_results: set[str] = set()
-        protected = False
+        protected_call_ids: set[str] = set()
         for follow_index in range(index + 1, len(messages)):
             follow = messages[follow_index]
             if follow.get("role") == "tool" and follow.get("tool_call_id") in call_ids:
                 message_indices.append(follow_index)
                 seen_results.add(str(follow.get("tool_call_id")))
                 if follow.get(PROTECTED_TOOL_OUTPUT):
-                    protected = True
+                    protected_call_ids.add(str(follow.get("tool_call_id")))
                 continue
             if follow.get(TOOL_ATTACHMENT_CONTEXT) and (
                 follow.get(TOOL_CALL_ID) in call_ids or follow.get("tool_call_id") in call_ids
@@ -997,7 +1008,7 @@ def _collect_tool_groups(messages: list[dict[str, Any]]) -> list[_ToolGroup]:
                 message_indices=tuple(message_indices),
                 call_ids=frozenset(call_ids),
                 completed=seen_results == call_ids,
-                protected=protected,
+                protected_call_ids=frozenset(protected_call_ids),
             )
         )
     return groups
@@ -1204,16 +1215,18 @@ class ContextProjectionPolicy:
 
         return int(self.available_prompt_tokens * PROTECTED_RECENT_TOKENS_FRACTION)
 
-    @property
-    def tool_result_cap_chars(self) -> int:
-        """Return the size above which a new tool result is truncated at ingestion."""
+    def tool_result_cap_chars(self, tool_limit: int = DEFAULT_TOOL_RESULT_MAX_CHARS) -> int:
+        """Return the size above which a new result of a tool with *tool_limit* is cut."""
 
         scaled = int(
             self.available_prompt_tokens
             * TOOL_RESULT_INGESTION_FRACTION
             * _TOOL_RESULT_CHARS_PER_TOKEN
         )
-        return min(TOOL_RESULT_INGESTION_MAX_CHARS, max(TOOL_RESULT_INGESTION_MIN_CHARS, scaled))
+        return min(
+            tool_result_ceiling_chars(tool_limit),
+            max(TOOL_RESULT_INGESTION_MIN_CHARS, scaled),
+        )
 
     def as_metadata(self) -> dict[str, int]:
         """Return the content-free sizing reported in usage metadata."""
@@ -1329,15 +1342,17 @@ def project_tool_history(
     recoverable result gets a placeholder that names its recovery path
     (results without a saved output stay verbatim), call arguments above ``arg_clear_threshold`` characters are
     replaced by a bounded preview, and attachment context is compacted. The
-    newest ``protected_recent_results`` results, protected outputs, incomplete
-    groups and images not yet seen by the model stay verbatim. Recent results
+    newest ``protected_recent_results`` results with their whole groups,
+    protected outputs, incomplete groups and images not yet seen by the model
+    stay verbatim. An older group with a protected output keeps that output and
+    its call arguments; its other results are cleared. Recent results
     are protected newest first: always ``PROTECTED_RECENT_TOOL_RESULTS_MIN``,
     then more while they fit in ``protected_recent_tokens``, up to
     ``protected_recent_results`` in total. A result above
     ``max_protected_result_chars`` (the ingestion limit, which some controller
-    results do not pass) is cleared even when recent or in a group with
-    protected results; such a group keeps everything else. Savings are
-    estimated in ``token_counter`` units; the caller recounts the result.
+    results do not pass) is cleared even when its group is recent; such a group
+    keeps everything else. Savings are estimated in ``token_counter`` units; the
+    caller recounts the result.
     """
 
     required = max(0, int(required_savings_tokens))
@@ -1381,8 +1396,21 @@ def project_tool_history(
         if not group.completed:
             continue
         indices = group.message_indices
-        if group.protected or protected_indices.intersection(indices):
-            indices = tuple(index for index in indices if index in oversized_indices)
+        recent = not protected_indices.isdisjoint(indices)
+        if recent or group.protected_call_ids:
+            # The model may not have read a recent batch yet, so it stays whole. An
+            # explicitly protected result keeps itself, not its older siblings.
+            indices = tuple(
+                index
+                for index in indices
+                if index in oversized_indices
+                or (
+                    not recent
+                    and index != group.assistant_index
+                    and (result[index].get(TOOL_CALL_ID) or result[index].get("tool_call_id"))
+                    not in group.protected_call_ids
+                )
+            )
             if not indices:
                 continue
         # A placeholder must name a recovery path; unrecoverable evidence is
@@ -1486,7 +1514,11 @@ def project_tool_history(
             call_ids = (
                 candidate.group.call_ids
                 if whole_group
-                else {str(result[index]["tool_call_id"]) for index in candidate.message_indices}
+                else {
+                    str(result[index]["tool_call_id"])
+                    for index in candidate.message_indices
+                    if result[index].get("role") == "tool"
+                }
             )
             cleared_call_ids.update(call_ids)
             for call in messages[candidate.group.assistant_index].get("tool_calls") or []:

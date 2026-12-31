@@ -3,7 +3,7 @@ import { documentRevisionRef } from '$lib/document-links';
 import { ACTION_LINK } from '$lib/share-links';
 
 export interface DashboardLaunchInput {
-  kind: 'conversation' | 'task' | 'schedule' | 'artifact' | 'deliverable';
+  kind: 'conversation' | 'task' | 'schedule' | 'artifact' | 'deliverable' | 'shared';
   id: string;
   title: string;
   project_id: string | null;
@@ -109,6 +109,8 @@ export function workspaceLinkTarget(url: URL): { kind: DashboardLaunchInput['kin
   }
   const exact = /^\/library\/(artifact|deliverable)\/([^/]+)$/.exec(url.pathname);
   if (exact) return { kind: exact[1] as 'artifact' | 'deliverable', id: decodeURIComponent(exact[2]), rev: null, exact: true };
+  const foreign = /^\/library\/shared\/([^/]+)$/.exec(url.pathname);
+  if (foreign) return { kind: 'shared', id: decodeURIComponent(foreign[1]), rev: null, exact: true };
   return null;
 }
 

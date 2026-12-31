@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -18,14 +19,28 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import and_, exists, func, not_, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
+from cognis.core.a2a_policy import A2A_CONTEXT_TYPE
+from cognis.core.a2a_remote import is_remote_agent_conversation
 from cognis.core.canonical_history import read_complete_history
 from cognis.core.document_chat_policy import DOCUMENT_CHAT_KIND
 from cognis.core.events import Event, EventType
+from cognis.core.hook_composition import (
+    COMBINED_HOOK_ID,
+    COMBINED_PROMPT_BUDGET,
+    HookPart,
+    compose,
+    group_idle,
+    pinned_definition,
+    run_coverage,
+    run_parts,
+    unit_idle_seconds,
+)
 from cognis.core.hook_evidence import hook_envelope, turn_evidence, uses_turn_evidence
 from cognis.core.hook_handoff import (
     HOOK_CHILD_PREFIX,
@@ -39,9 +54,16 @@ from cognis.core.hook_subsessions import (
     HookSubsessions,
     internal_execution,
 )
-from cognis.core.hooks import BUNDLED_HOOKS, HookError, require_hook, validate_learning_tools
+from cognis.core.hooks import (
+    APP_HOOK_PREFIX,
+    BUNDLED_HOOKS,
+    HookError,
+    resolve_hook,
+    validate_learning_tools,
+)
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.core.session import _to_conversation_model, _to_session_model
+from cognis.core.session_cache import INTARIS_EVENT_DATA_MAX_CHARS
 from cognis.core.workflow_rendering import WorkflowRenderer, WorkflowRenderError
 from cognis.logging import get_logger
 from cognis.models.hooks import HookDefinition
@@ -64,6 +86,8 @@ logger = get_logger(__name__)
 RECOVERY_SECONDS = 600
 MAX_EVIDENCE_READS = 4
 MAX_IDLE_EVIDENCE = 1024
+# Fields of a hook child's first user-message event besides its two prompt copies.
+CHILD_EVENT_OVERHEAD = 16_000
 MAX_HOOK_JOBS = 16
 IDLE_PAGE_SIZE = 100
 
@@ -72,10 +96,137 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
-def _hooks_apply(context_data: dict[str, Any] | None) -> bool:
-    """Owner hooks never run in hook runs or document chats (reader turns)."""
+async def _apps_still_set_up(db: Any, run: Any, *, lock: bool = False) -> bool:
+    """A pinned run of an app's hook stops once the owner removes the app's setup.
+
+    With ``lock`` the setup rows stay locked until the caller's claim commits, so a
+    removal either commits first and is seen, or waits for the claim.
+    """
+    for hook_id in run_parts(run):
+        if (
+            hook_id.startswith(APP_HOOK_PREFIX)
+            and await resolve_hook(db, run.owner_email, hook_id, lock=lock) is None
+        ):
+            return False
+    return True
+
+
+def _uses_evidence(parts: list[HookPart]) -> bool:
+    return any(uses_turn_evidence(part.definition.model_dump(mode="json")) for part in parts)
+
+
+def _render_unit(
+    unit_id: str,
+    parts: list[HookPart],
+    context: dict[str, Any],
+    evidence: dict[str, dict[str, Any]],
+) -> tuple[HookDefinition, dict[str, Any], int, dict[str, Any], bool] | None:
+    """Evaluate conditions and render the input one run pins.
+
+    Returns the configured definition (unrendered, stored as run configuration), the
+    rendered input (pinned in Intaris), the revision, run metadata and whether
+    rendering failed; None when no condition holds. A combined unit evaluates each
+    part on its own, with the idle evidence of its own window (``evidence`` by hook
+    ID): a false or broken part is left out, the others still run.
+    """
+    renderer = WorkflowRenderer()
+
+    def part_context(part: HookPart) -> dict[str, Any]:
+        return {
+            **context,
+            **evidence.get(part.hook_id, {}),
+            "parameters": {**part.definition.parameters, **part.assignment.parameters},
+        }
+
+    if unit_id != COMBINED_HOOK_ID:
+        part = parts[0]
+        definition = part.definition
+        config = definition.model_dump(mode="json")
+        try:
+            if definition.condition and not renderer.render_expression(
+                definition.condition, part_context(part)
+            ):
+                return None
+            config["prompt"] = renderer.render_text(definition.prompt, part_context(part))
+            if definition.tool_call:
+                config["tool_call"]["args"] = renderer.render_native(
+                    definition.tool_call.args, part_context(part)
+                )
+        except WorkflowRenderError:
+            # Invalid optional automation cannot break a foreground user turn.
+            return definition, config, part.revision, {}, True
+        return definition, config, part.revision, {}, False
+    idle_seconds = unit_idle_seconds(parts)
+    included: list[HookPart] = []
+    prompts: list[str] = []
+    failed = False
+    for part in parts:
+        try:
+            if part.definition.condition and not renderer.render_expression(
+                part.definition.condition, part_context(part)
+            ):
+                continue
+            prompt = renderer.render_text(part.definition.prompt, part_context(part))
+            if not prompt.strip():
+                # A blank rendering fails a single hook's validation; same here.
+                raise WorkflowRenderError("hook prompt rendered empty")
+            prompts.append(prompt)
+            included.append(part)
+        except WorkflowRenderError:
+            failed = True
+            logger.warning("Combined hook part not rendered", extra={"hook_id": part.hook_id})
+    if not included and not failed:
+        return None
+
+    def fits() -> bool:
+        # The templates are only stored as the run's configuration; what the child
+        # records is the rendered prompt in its envelope (HTML-escaped), as JSON.
+        try:
+            compose(included, [part.definition.prompt for part in included], idle_seconds)
+            rendered = compose(included, prompts, idle_seconds)
+        except ValidationError:
+            return False
+        enveloped = hook_envelope(
+            name=rendered.name,
+            hook_id=COMBINED_HOOK_ID,
+            run_id="hrun_" + "0" * 64,
+            prompt=rendered.prompt,
+        )
+        return len(json.dumps(enveloped)) <= COMBINED_PROMPT_BUDGET
+
+    # Parts beyond the combined prompt's budget are left out of this pass, uncovered,
+    # and run alone in a later one.
+    left_out: set[str] = set()
+    while len(included) > 1 and not fits():
+        left_out.add(included.pop().hook_id)
+        prompts.pop()
+    if left_out:
+        logger.warning("Combined hook parts deferred for size", extra={"count": len(left_out)})
+    joined = {part.hook_id for part in included}
+    metadata = {
+        "_parts": [
+            {"hook_id": part.hook_id, "revision": part.revision, "included": part.hook_id in joined}
+            for part in parts
+            if part.hook_id not in left_out
+        ]
+    }
+    if included:
+        definition = compose(included, [part.definition.prompt for part in included], idle_seconds)
+        rendered = compose(included, prompts, idle_seconds)
+        return definition, rendered.model_dump(mode="json"), 1, metadata, False
+    # No part rendered: the card shows the failed pass.
+    definition = compose(parts, ["" for _ in parts], idle_seconds)
+    return definition, definition.model_dump(mode="json"), 1, metadata, True
+
+
+def _hooks_apply(conversation: Any, context_data: dict[str, Any] | None) -> bool:
+    """Owner hooks never run in hook runs, for outside people, or on agents elsewhere."""
     data = context_data or {}
-    return not data.get("hook_run_id") and data.get("kind") != DOCUMENT_CHAT_KIND
+    return (
+        not data.get("hook_run_id")
+        and data.get("kind") not in {DOCUMENT_CHAT_KIND, A2A_CONTEXT_TYPE}
+        and not is_remote_agent_conversation(conversation)
+    )
 
 
 class HookRuntime:
@@ -326,7 +477,7 @@ class HookRuntime:
         if (
             ctx.system_initiated
             or ctx.task_id
-            or not _hooks_apply(conversation.context.platform_data)
+            or not _hooks_apply(conversation, conversation.context.platform_data)
             or ctx.agent.owner_email != ctx.session.user_email
         ):
             return []
@@ -432,7 +583,7 @@ class HookRuntime:
                 or source.agent_id != conversation.agent_id
                 or source.status != "active"
                 or source.context_type != "web"
-                or not _hooks_apply(source.context_data)
+                or not _hooks_apply(source, source.context_data)
             ):
                 raise HookError("Manual hooks require an owned, active web conversation.")
             assignments = (
@@ -444,9 +595,12 @@ class HookRuntime:
             ).all()
             result = []
             for assignment in assignments:
-                definition, _ = await require_hook(db, user_email, assignment.hook_id)
-                if definition.trigger in {"conversation_idle", "turn_completed"}:
-                    result.append((assignment.hook_id, definition, assignment.enabled))
+                found = await resolve_hook(db, user_email, assignment.hook_id)
+                if found is not None and found[0].trigger in {
+                    "conversation_idle",
+                    "turn_completed",
+                }:
+                    result.append((assignment.hook_id, found[0], assignment.enabled))
             return sorted(result, key=lambda item: (item[1].name.casefold(), item[0]))
 
     async def run_manual(
@@ -499,6 +653,18 @@ class HookRuntime:
                     occurrence = "manual:" + occurrence
                 elif existing.status in {"pending", "preparing"}:
                     existing.configuration = {**existing.configuration, "_manual": True}
+            elif definition.trigger == "conversation_idle":
+                combined = await db.get(
+                    AgentHookRunRow,
+                    self._run_id(COMBINED_HOOK_ID, source.conversation_id, occurrence),
+                )
+                # A combined pass that never ran this hook: run it alone, as a retry.
+                if (
+                    combined is not None
+                    and hook_id in run_parts(combined)
+                    and combined.status in {"invalid_condition", "skipped"}
+                ):
+                    occurrence = "manual:" + occurrence
             await db.commit()
         await self.match(
             conversation=_to_conversation_model(source),
@@ -518,6 +684,15 @@ class HookRuntime:
             run = await db.get(
                 AgentHookRunRow, self._run_id(hook_id, source.conversation_id, occurrence)
             )
+            if run is None and definition.trigger == "conversation_idle":
+                # The hook ran in, or waits for, the combined pass of this quiet period:
+                # report that pass instead of a repeat. It keeps its own schedule.
+                combined = await db.get(
+                    AgentHookRunRow,
+                    self._run_id(COMBINED_HOOK_ID, source.conversation_id, occurrence),
+                )
+                if combined is not None and hook_id in run_parts(combined):
+                    return combined
         if run is None:
             raise HookError("Hook input could not be prepared; no execution was admitted.")
         if run.status in {"invalid_condition", "skipped"} and not run.configuration.get("_manual"):
@@ -590,16 +765,20 @@ class HookRuntime:
                     )
                 )
             ).all()
-            configured = []
+            # Each unit runs once: one hook, or the agent's idle hooks combined.
+            configured: list[tuple[str, list[HookPart]]] = []
+            idle_parts: list[HookPart] = []
             idle_origin = (
                 await self._idle_origin(db, conversation)
                 if "conversation_idle" in triggers
                 else None
             )
             for assignment in sorted(assignments, key=lambda assignment: assignment.hook_id):
-                definition, revision = await require_hook(
-                    db, conversation.user_email, assignment.hook_id
-                )
+                found = await resolve_hook(db, conversation.user_email, assignment.hook_id)
+                if found is None:
+                    # The app that brought this hook was removed after it was enabled.
+                    continue
+                definition, revision, _ = found
                 if definition.trigger not in triggers:
                     continue
                 if manual_hook_id is not None:
@@ -617,11 +796,9 @@ class HookRuntime:
                     )
                 ):
                     continue
-                if (
-                    manual_hook_id is None
-                    and definition.trigger == "conversation_idle"
-                    and (context.get("idle", {}).get("seconds", 0) < definition.idle_seconds)
-                ):
+                part = HookPart(assignment.hook_id, definition, revision, assignment)
+                if manual_hook_id is None and definition.trigger == "conversation_idle":
+                    idle_parts.append(part)
                     continue
                 if definition.mode != "inject":
                     existing = await db.get(
@@ -642,38 +819,33 @@ class HookRuntime:
                         if existing.status == "pending":
                             ready.append(existing.run_id)
                         continue
-                configured.append((assignment, definition, revision))
+                configured.append((assignment.hook_id, [part]))
+            if idle_parts:
+                units, existing_runs = await self._idle_units(
+                    db, conversation.conversation_id, occurrence, idle_parts
+                )
+                ready.extend(run.run_id for run in existing_runs if run.status == "pending")
+                configured.extend(
+                    (unit_id, parts)
+                    for unit_id, parts in units
+                    if context.get("idle", {}).get("seconds", 0) >= unit_idle_seconds(parts)
+                )
         # Static reminders must not read history on every cycle.
         evidence_failed = False
         idle_contexts: dict[str, dict[str, Any]] = {}
         idle_failures: set[str] = set()
         if triggers == ["conversation_idle"]:
-            for assignment, definition, _ in configured:
-                if not uses_turn_evidence(definition.model_dump(mode="json")):
-                    continue
+            # Each part reads the work since its own last run, alone or combined; parts
+            # with the same boundary share one read.
+            reads = [part for _, parts in configured for part in parts if _uses_evidence([part])]
+            for part in reads:
                 try:
                     async with self.session_factory() as db:
-                        previous = await db.scalar(
-                            select(AgentHookRunRow)
-                            .where(
-                                AgentHookRunRow.hook_id == assignment.hook_id,
-                                AgentHookRunRow.owner_email == conversation.user_email,
-                                AgentHookRunRow.agent_id == conversation.agent_id,
-                                AgentHookRunRow.conversation_id == conversation.conversation_id,
-                                AgentHookRunRow.status == "completed",
-                                # Injected guidance has no processed-history snapshot.
-                                # A later detached revision must not treat it as coverage.
-                                AgentHookRunRow.configuration["mode"].as_string() != "inject",
-                            )
-                            .order_by(
-                                AgentHookRunRow.created_at.desc(), AgentHookRunRow.run_id.desc()
-                            )
-                            .limit(1)
-                        )
+                        previous = await self._coverage_run(db, conversation, part.hook_id)
                     key = (
                         conversation.conversation_id,
                         session.session_id,
-                        f"{occurrence}:{assignment.hook_id}:{previous.run_id if previous else ''}",
+                        f"{occurrence}:{previous.run_id if previous else ''}",
                     )
                     async with self._evidence_slots:
                         evidence = self._idle_evidence.get(key)
@@ -707,16 +879,14 @@ class HookRuntime:
                         self._idle_evidence.move_to_end(key)
                         while len(self._idle_evidence) > MAX_IDLE_EVIDENCE:
                             self._idle_evidence.popitem(last=False)
-                    idle_contexts[assignment.hook_id] = evidence
+                    idle_contexts[part.hook_id] = evidence
                 except Exception as exc:
                     logger.warning(
                         "Hook evidence unavailable", extra={"error_type": type(exc).__name__}
                     )
-                    idle_failures.add(assignment.hook_id)
+                    idle_failures.add(part.hook_id)
         if triggers != ["conversation_idle"] and any(
-            definition.trigger in triggers
-            and uses_turn_evidence(definition.model_dump(mode="json"))
-            for _, definition, _ in configured
+            _uses_evidence(parts) for _, parts in configured
         ):
             try:
                 # No DB connection is held while waiting or reading Intaris. Idle
@@ -744,21 +914,40 @@ class HookRuntime:
                     "Hook evidence unavailable", extra={"error_type": type(exc).__name__}
                 )
                 evidence_failed = True
+        # A part whose history could not be read waits for a later pass, uncovered; the
+        # other parts run now. Coverage is per part, so their pass does not move its window.
+        configured = [
+            (unit_id, kept)
+            for unit_id, parts in configured
+            if (kept := [part for part in parts if part.hook_id not in idle_failures])
+        ]
         async with self.session_factory() as db:
-            for assignment, definition, revision in configured:
-                if definition.mode in {"fork", "fresh"}:
-                    await db.execute(
-                        update(AgentHookAssignmentRow)
-                        .where(
-                            AgentHookAssignmentRow.agent_id == assignment.agent_id,
-                            AgentHookAssignmentRow.hook_id == assignment.hook_id,
-                        )
-                        .values(enabled=AgentHookAssignmentRow.enabled)
+            # Lock every detached assignment of this pass in one order. Concurrent passes
+            # that group the same hooks differently then serialize here, and the
+            # coverage recheck below sees the other pass's committed runs.
+            for hook_id in sorted(
+                {
+                    part.hook_id
+                    for _, parts in configured
+                    for part in parts
+                    if part.definition.mode in {"fork", "fresh"}
+                }
+            ):
+                await db.execute(
+                    update(AgentHookAssignmentRow)
+                    .where(
+                        AgentHookAssignmentRow.agent_id == conversation.agent_id,
+                        AgentHookAssignmentRow.hook_id == hook_id,
                     )
+                    .values(enabled=AgentHookAssignmentRow.enabled)
+                )
+            for unit_id, parts in configured:
+                lead = parts[0].definition
+                if lead.mode in {"fork", "fresh"}:
                     unfinished = await db.scalar(
                         select(AgentHookRunRow)
                         .where(
-                            AgentHookRunRow.hook_id == assignment.hook_id,
+                            AgentHookRunRow.hook_id == unit_id,
                             AgentHookRunRow.agent_id == conversation.agent_id,
                             AgentHookRunRow.owner_email == conversation.user_email,
                             AgentHookRunRow.conversation_id == conversation.conversation_id,
@@ -766,58 +955,49 @@ class HookRuntime:
                                 ["preparing", "pending", "dispatching", "running"]
                             ),
                             AgentHookRunRow.run_id
-                            != self._run_id(
-                                assignment.hook_id, conversation.conversation_id, occurrence
-                            ),
+                            != self._run_id(unit_id, conversation.conversation_id, occurrence),
                         )
                         .order_by(AgentHookRunRow.created_at)
                         .limit(1)
                     )
                     if unfinished is not None:
                         self._wake_run(unfinished.run_id)
-                if definition.trigger not in triggers:
+                if lead.trigger not in triggers:
                     continue
-                if assignment.hook_id in idle_failures:
-                    continue
-                if evidence_failed and uses_turn_evidence(definition.model_dump(mode="json")):
-                    continue
+                run_id = self._run_id(unit_id, conversation.conversation_id, occurrence)
+                if lead.trigger == "conversation_idle":
+                    # A hook runs at most once per quiet period, alone or combined; a
+                    # manual run repeats only a part an earlier pass left out.
+                    covered: set[str] = set()
+                    for run in await self._occurrence_runs(
+                        db, conversation.conversation_id, occurrence, parts
+                    ):
+                        if run.run_id != run_id:
+                            covered |= (
+                                set(run_parts(run))
+                                if manual_hook_id is not None
+                                else run_coverage(run)
+                            )
+                    if covered & {part.hook_id for part in parts}:
+                        continue
                 if (
                     manual_hook_id is None
-                    and definition.trigger == "conversation_idle"
-                    and (context.get("idle", {}).get("seconds", 0) < definition.idle_seconds)
+                    and lead.trigger == "conversation_idle"
+                    and (context.get("idle", {}).get("seconds", 0) < unit_idle_seconds(parts))
                 ):
                     continue
-                renderer = WorkflowRenderer()
-                render_context = {
-                    **context,
-                    **idle_contexts.get(assignment.hook_id, {}),
-                    "parameters": {
-                        **definition.parameters,
-                        **assignment.parameters,
-                    },
-                }
-                config = definition.model_dump(mode="json")
-                render_failed = False
-                try:
-                    if definition.condition and not renderer.render_expression(
-                        definition.condition, render_context
-                    ):
-                        continue
-                    config["prompt"] = renderer.render_text(definition.prompt, render_context)
-                    if definition.tool_call:
-                        config["tool_call"]["args"] = renderer.render_native(
-                            definition.tool_call.args, render_context
-                        )
-                except WorkflowRenderError:
-                    # Invalid optional automation cannot break a foreground user turn.
-                    render_failed = True
-                run_id = self._run_id(assignment.hook_id, conversation.conversation_id, occurrence)
+                if evidence_failed and _uses_evidence(parts):
+                    continue
+                rendered = _render_unit(unit_id, parts, context, idle_contexts)
+                if rendered is None:
+                    continue
+                definition, config, revision, metadata, render_failed = rendered
                 row = await db.get(AgentHookRunRow, run_id)
                 created_here = False
                 if row is None:
                     row = AgentHookRunRow(
                         run_id=run_id,
-                        hook_id=assignment.hook_id,
+                        hook_id=unit_id,
                         hook_revision=revision,
                         owner_email=conversation.user_email,
                         agent_id=conversation.agent_id,
@@ -827,6 +1007,7 @@ class HookRuntime:
                         configuration={
                             **definition.model_dump(mode="json"),
                             "_input_event": True,
+                            **metadata,
                             **({"_manual": True} if manual_hook_id is not None else {}),
                         },
                         lifecycle_pending=definition.mode != "inject",
@@ -860,7 +1041,7 @@ class HookRuntime:
                             "role": "system",
                             "content": hook_envelope(
                                 name=definition.name,
-                                hook_id=assignment.hook_id,
+                                hook_id=unit_id,
                                 run_id=row.run_id,
                                 prompt=config["prompt"],
                             ),
@@ -1074,7 +1255,7 @@ class HookRuntime:
             return
         async with self.session_factory() as db:
             row = await get_conversation(db, str(data.get("conversation_id") or ""))
-            if row is None or not _hooks_apply(row.context_data):
+            if row is None or not _hooks_apply(row, row.context_data):
                 return
             session_row = await get_session_row(db, str(data.get("session_id") or ""))
             agent = await get_agent(db, row.agent_id)
@@ -1295,26 +1476,27 @@ class HookRuntime:
             elif run.status == "preparing":
                 async with self.session_factory() as db:
                     source_session = await get_session_row(db, run.source_session_id)
+                    # A combined run needs every part it pinned still enabled.
+                    assignments = [
+                        await db.get(AgentHookAssignmentRow, (run.agent_id, hook_id))
+                        for hook_id in run_parts(run)
+                    ]
                     if run.configuration.get("_manual") is True:
-                        assignment = await db.get(
-                            AgentHookAssignmentRow, (run.agent_id, run.hook_id)
-                        )
-                        eligible = assignment is not None
+                        eligible = all(assignment is not None for assignment in assignments)
                     elif run.occurrence.startswith("idle:"):
-                        assignment = await db.get(
-                            AgentHookAssignmentRow, (run.agent_id, run.hook_id)
-                        )
                         source = await get_conversation(db, run.conversation_id)
                         origin = await self._idle_origin(db, source) if source else None
-                        eligible = (
+                        eligible = bool(assignments) and all(
                             assignment is not None
                             and assignment.enabled
                             and assignment.activated_at is not None
                             and origin is not None
                             and origin[2] > _aware(assignment.activated_at)
+                            for assignment in assignments
                         )
                     else:
                         eligible = True
+                    eligible = eligible and await _apps_still_set_up(db, run)
                 if not eligible:
                     await self._finish(run, "skipped")
                     return
@@ -1510,12 +1692,82 @@ class HookRuntime:
                         ]
                     ),
                     AgentHookRow.definition["trigger"].as_string() == "conversation_idle",
+                    # App hooks live in release manifests; matching filters by trigger.
+                    AgentHookAssignmentRow.hook_id.startswith(APP_HOOK_PREFIX),
                 ),
             )
             .correlate(Conversation)
             .exists()
         )
         return select(Conversation).where(Conversation.status == "active", assignments)
+
+    @staticmethod
+    async def _coverage_run(db: Any, conversation: Any, hook_id: str) -> Any | None:
+        """The latest completed run that included ``hook_id``, alone or combined.
+
+        The hook's idle evidence covers the work since that run; without one it reads
+        all available history.
+        """
+        query = (
+            select(AgentHookRunRow)
+            .where(
+                AgentHookRunRow.hook_id.in_([COMBINED_HOOK_ID, hook_id]),
+                AgentHookRunRow.owner_email == conversation.user_email,
+                AgentHookRunRow.agent_id == conversation.agent_id,
+                AgentHookRunRow.conversation_id == conversation.conversation_id,
+                AgentHookRunRow.status == "completed",
+                # Injected guidance has no processed-history snapshot.
+                # A later detached revision must not treat it as coverage.
+                AgentHookRunRow.configuration["mode"].as_string() != "inject",
+            )
+            .order_by(AgentHookRunRow.created_at.desc(), AgentHookRunRow.run_id.desc())
+        )
+        page_query = query
+        while True:
+            page = (await db.scalars(page_query.limit(200))).all()
+            found = next((row for row in page if hook_id in run_parts(row)), None)
+            if found is not None or len(page) < 200:
+                return found
+            last = page[-1]
+            page_query = query.where(
+                or_(
+                    AgentHookRunRow.created_at < last.created_at,
+                    and_(
+                        AgentHookRunRow.created_at == last.created_at,
+                        AgentHookRunRow.run_id < last.run_id,
+                    ),
+                )
+            )
+
+    @staticmethod
+    async def _occurrence_runs(
+        db: Any, conversation_id: str, occurrence: str, parts: list[HookPart]
+    ) -> list[Any]:
+        """Runs of one idle occurrence that can cover ``parts``: their own or combined."""
+        return list(
+            (
+                await db.scalars(
+                    select(AgentHookRunRow).where(
+                        # Leading hook_id keeps the unique occurrence index usable.
+                        AgentHookRunRow.hook_id.in_(
+                            [COMBINED_HOOK_ID, *(part.hook_id for part in parts)]
+                        ),
+                        AgentHookRunRow.conversation_id == conversation_id,
+                        AgentHookRunRow.occurrence == occurrence,
+                    )
+                )
+            ).all()
+        )
+
+    async def _idle_units(
+        self, db: Any, conversation_id: str, occurrence: str, parts: list[HookPart]
+    ) -> tuple[list[tuple[str, list[HookPart]]], list[Any]]:
+        """Group eligible idle parts the occurrence has not run yet; return its runs too."""
+        runs = await self._occurrence_runs(db, conversation_id, occurrence, parts)
+        covered: set[str] = set()
+        for run in runs:
+            covered |= run_coverage(run)
+        return group_idle(parts, covered), runs
 
     async def _match_idle(
         self,
@@ -1558,7 +1810,7 @@ class HookRuntime:
                 query = query.where(Conversation.conversation_id == conversation_id)
             candidates = (await db.scalars(query)).all()
         for row in candidates:
-            if not _hooks_apply(row.context_data) or row.context_type == "task":
+            if not _hooks_apply(row, row.context_data) or row.context_type == "task":
                 continue
             if not await self._track_idle_readiness(row):
                 continue
@@ -1581,18 +1833,21 @@ class HookRuntime:
                 occurrence, activity, admitted_at = origin
                 if finishing_turn_id and occurrence == "idle:" + finishing_turn_id and finished_at:
                     activity = finished_at
-                deadlines = []
+                parts = []
                 for assignment in assignments:
-                    definition, _ = await require_hook(db, row.user_email, assignment.hook_id)
-                    if definition.trigger != "conversation_idle":
+                    found = await resolve_hook(db, row.user_email, assignment.hook_id)
+                    if found is None or found[0].trigger != "conversation_idle":
                         continue
                     if assignment.activated_at is None or admitted_at <= _aware(
                         assignment.activated_at
                     ):
                         continue
-                    run_id = self._run_id(assignment.hook_id, row.conversation_id, occurrence)
-                    if await db.get(AgentHookRunRow, run_id) is None:
-                        deadlines.append(activity + timedelta(seconds=definition.idle_seconds))
+                    parts.append(HookPart(assignment.hook_id, found[0], found[1], assignment))
+                units, _ = await self._idle_units(db, row.conversation_id, occurrence, parts)
+                deadlines = [
+                    activity + timedelta(seconds=unit_idle_seconds(unit_parts))
+                    for _, unit_parts in units
+                ]
             future = [deadline for deadline in deadlines if deadline > now]
             if future:
                 cid = row.conversation_id
@@ -1646,11 +1901,11 @@ class HookRuntime:
         ):
             raise HookError("Hook source ownership changed")
         snapshot = await self._source_snapshot(run, source_session)
-        definition = HookDefinition.model_validate(snapshot["data"]["input"])
+        definition = pinned_definition(run.hook_id, snapshot["data"]["input"])
         agent = await self.agent_registry.get(run.agent_id)
         if agent is None:
             raise HookError("Hook agent is unavailable")
-        if run.hook_id == "system:self-improvement":
+        if "system:self-improvement" in run_parts(run):
             validate_learning_tools(agent)
         return _to_session_model(source_session), _to_conversation_model(source), agent, definition
 
@@ -1662,6 +1917,21 @@ class HookRuntime:
             name=definition.name,
             prompt=prompt,
         )
+
+    async def _child_prompt(
+        self, run: Any, definition: HookDefinition, prompt: str, source: Any, *, fork: bool
+    ) -> str:
+        """The enveloped prompt a hook child receives, with a fork's earlier outcome.
+
+        The child's first user message records this prompt twice in one Intaris event;
+        the earlier outcome gets the room the hook's own prompt leaves.
+        """
+        if fork:
+            room = (INTARIS_EVENT_DATA_MAX_CHARS - CHILD_EVENT_OVERHEAD) // 2 - len(
+                json.dumps(self._prompt_envelope(run, definition, prompt))
+            )
+            prompt += await self.handoffs.input(run, source, max_chars=max(room, 0))
+        return self._prompt_envelope(run, definition, prompt)
 
     async def _dispatch_scoped(self, run: Any, *, recovering: bool = False) -> None:
         async with self.session_factory() as db:
@@ -1680,15 +1950,20 @@ class HookRuntime:
             # A write lock works on both SQLite and PostgreSQL. Activation changes
             # and the claim are ordered by this same assignment row; no external
             # I/O is held under the lock. A successful claim owns dispatch thereafter.
-            assignment = await db.scalar(
-                update(AgentHookAssignmentRow)
-                .where(
-                    AgentHookAssignmentRow.agent_id == run.agent_id,
-                    AgentHookAssignmentRow.hook_id == run.hook_id,
+            # A combined run locks each part it pinned (immutable once created), in
+            # hook ID order, and needs every one of them still eligible.
+            assignments = [
+                await db.scalar(
+                    update(AgentHookAssignmentRow)
+                    .where(
+                        AgentHookAssignmentRow.agent_id == run.agent_id,
+                        AgentHookAssignmentRow.hook_id == hook_id,
+                    )
+                    .values(enabled=AgentHookAssignmentRow.enabled)
+                    .returning(AgentHookAssignmentRow)
                 )
-                .values(enabled=AgentHookAssignmentRow.enabled)
-                .returning(AgentHookAssignmentRow)
-            )
+                for hook_id in sorted(run_parts(run))
+            ]
             # The run is the owner of manual intent. Read it under a write lock
             # in the claim transaction, never from the caller's stale snapshot.
             run = await db.scalar(
@@ -1705,7 +1980,14 @@ class HookRuntime:
             idle_origin = (
                 await self._idle_origin(db, source) if source is not None and idle else None
             )
-            eligible = assignment is not None and (assignment.enabled or manual)
+            eligible = (
+                bool(assignments)
+                and all(
+                    assignment is not None and (assignment.enabled or manual)
+                    for assignment in assignments
+                )
+                and await _apps_still_set_up(db, run, lock=True)
+            )
             if idle and idle_origin is not None and source is not None:
                 boundary = (source.context_data or {}).get("hook_idle_boundary", {})
                 if boundary.get("ready_at") and (
@@ -1720,9 +2002,12 @@ class HookRuntime:
                     eligible
                     and not busy
                     and idle_origin is not None
-                    and assignment is not None
-                    and assignment.activated_at is not None
-                    and idle_origin[2] > _aware(assignment.activated_at)
+                    and all(
+                        assignment is not None
+                        and assignment.activated_at is not None
+                        and idle_origin[2] > _aware(assignment.activated_at)
+                        for assignment in assignments
+                    )
                 )
             values: dict[str, Any] = {
                 "status": "dispatching" if eligible else "skipped",
@@ -1816,11 +2101,11 @@ class HookRuntime:
             config = snapshot["data"].get("input")
             if not isinstance(config, dict):
                 raise HookError("Hook rendered input is unavailable")
-        definition = HookDefinition.model_validate(config)
+        definition = pinned_definition(run.hook_id, config)
         agent = await self.agent_registry.get(run.agent_id)
         if agent is None:
             raise HookError("Hook agent is unavailable")
-        if run.hook_id == "system:self-improvement":
+        if "system:self-improvement" in run_parts(run):
             validate_learning_tools(agent)
         context = ConversationContext(
             type="web",
@@ -1951,16 +2236,10 @@ class HookRuntime:
                 OtherFollowUp,
             )
 
-            prompt = definition.prompt
-            if is_fork(run):
-                prompt += await self.handoffs.input(run, source_session)
             error = await self.scheduler.submit_turn(
                 conversation.conversation_id,
-                hook_envelope(
-                    name=definition.name,
-                    hook_id=run.hook_id,
-                    run_id=run.run_id,
-                    prompt=prompt,
+                await self._child_prompt(
+                    run, definition, definition.prompt, source_session, fork=is_fork(run)
                 ),
                 user_email=run.owner_email,
                 system_initiated=True,

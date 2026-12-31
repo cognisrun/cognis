@@ -1,12 +1,16 @@
-"""Recipient-only native channel surfaces, separate from execution sessions."""
+"""Recipient-only native channel surfaces, separate from execution sessions.
+
+A contact is a chat of this instance or, when its ID names an incoming item, one that an
+agent of another instance holds (docs/specs/08-federation.md, section 9.3).
+"""
 
 from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 from starlette.responses import Response
 
@@ -16,9 +20,15 @@ from cognis.api.chat_v2.participant_activity import (
     participant_tool_activity,
 )
 from cognis.api.common import api_exception, require_current_user
+from cognis.api.foreign_files import FILE_RESPONSES, ForeignFileResponse
 from cognis.artifacts import preview as artifact_preview
-from cognis.channels.app_contact import AppContactService, AppContactView
+from cognis.channels.app_contact import AppContactService
+from cognis.channels.contact_views import AppContactView
 from cognis.core.app_contact_access import get_app_contact_attachment
+from cognis.core.federation.channel_api import ChannelActivity
+from cognis.core.federation.shared_channels import SharedChannels, is_foreign_contact
+from cognis.core.federation.sharing import FederationSharing
+from cognis.core.federation.text import MAX_TITLE_LENGTH
 from cognis.store.models import ArtifactRecordRow
 
 router = APIRouter(prefix="/api/v1/app-contacts", tags=["app-contacts"])
@@ -135,10 +145,62 @@ async def _attachment(request: Request, delivery_id: str, artifact_id: str) -> A
     return artifact
 
 
+def _foreign(request: Request) -> SharedChannels:
+    sharing: FederationSharing = request.app.state.federation_sharing
+    return sharing.chats
+
+
+def _foreign_activity(activity: list[ChannelActivity]) -> list[ParticipantToolCall]:
+    """Give the calls of another instance's turn the shape and order of local ones."""
+    return [
+        ParticipantToolCall(
+            id=f"call-{index}",
+            sort_key=f"{index:06}",
+            call_id=f"call-{index}",
+            tool_name=call.name,
+            turn_id="turn",
+            status=call.status,
+            is_error=call.status == "failed",
+            duration_ms=call.duration_ms,
+            created_at=call.started_at.isoformat() if call.started_at else None,
+        )
+        for index, call in enumerate(activity)
+    ]
+
+
+@router.get(
+    "/{contact_id}/messages/{message_id}/files/{file_id}",
+    response_class=Response,
+    responses=FILE_RESPONSES,
+)
+async def foreign_contact_file(
+    request: Request,
+    contact_id: str,
+    message_id: str,
+    file_id: str,
+    filename: Annotated[str, Query(max_length=MAX_TITLE_LENGTH)] = "file",
+) -> Response:
+    """Return a file from a chat with an agent of another instance."""
+    email = require_current_user(request).email
+    return ForeignFileResponse(
+        await _foreign(request).file(email, contact_id, message_id, file_id, filename)
+    )
+
+
+@router.get("/{contact_id}/avatar", response_class=Response, responses=FILE_RESPONSES)
+async def foreign_contact_avatar(request: Request, contact_id: str) -> Response:
+    """Return the picture of an agent of another instance."""
+    email = require_current_user(request).email
+    return ForeignFileResponse(await _foreign(request).avatar(email, contact_id), inline=True)
+
+
 @router.get("/{contact_id}", response_model=AppContactViewResponse)
 async def get_app_contact(request: Request, contact_id: str) -> AppContactViewResponse:
     """Read delivered contact traffic and which tools the answering turn uses."""
     user = require_current_user(request)
+    if is_foreign_contact(contact_id):
+        foreign, calls = await _foreign(request).view(user.email, contact_id)
+        return AppContactViewResponse(**dict(foreign), activity=_foreign_activity(calls))
     service: AppContactService = request.app.state.app_contact_service
     try:
         view = await service.view(contact_id, user.email)
@@ -171,6 +233,9 @@ async def delete_queued_app_contact_reply(
     user = require_current_user(request)
     if user.role == "viewer":
         raise api_exception(403, "forbidden", "Read-only users cannot change messages")
+    if is_foreign_contact(contact_id):
+        await _foreign(request).withdraw_queued(user.email, contact_id, message_id)
+        return AppContactQueuedDeleteResponse()
     try:
         await request.app.state.app_contact_service.withdraw_queued(
             contact_id, user.email, message_id
@@ -192,6 +257,9 @@ async def reply_app_contact(
         raise api_exception(403, "forbidden", "Read-only users cannot send messages")
     if not body.content.strip():
         raise api_exception(422, "validation_error", "Reply must not be blank")
+    if is_foreign_contact(contact_id):
+        await _foreign(request).reply(user.email, contact_id, body.content, body.client_message_id)
+        return AppContactReplyResponse(status="accepted")
     try:
         await request.app.state.app_contact_service.reply(
             contact_id, user.email, body.content, body.client_message_id
@@ -209,6 +277,11 @@ async def end_app_contact(
 ) -> AppContactEndResponse:
     """End or block contact, without granting controller authority."""
     user = require_current_user(request)
+    if is_foreign_contact(contact_id):
+        await _foreign(request).end(
+            user.email, contact_id, block="person" if body.block_sender else None
+        )
+        return AppContactEndResponse()
     try:
         await request.app.state.app_contact_service.end(
             contact_id, user.email, block=body.block_sender

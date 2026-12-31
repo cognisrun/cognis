@@ -444,3 +444,14 @@ def merge_content_and_attachment_note(content: str, attachments: list[dict[str, 
     if not content.strip():
         return note
     return f"{content}\n\n{note}"
+
+
+def without_attachment_note(content: str, attachments: list[dict[str, Any]]) -> str:
+    """Undo :func:`merge_content_and_attachment_note`, also when the note was cut at its end."""
+    if not attachments:
+        return content
+    text, note = f"\n\n{content}", f"\n\n{attachment_note(attachments)}"
+    for end in range(len(note), len("\n\n"), -1):
+        if text.endswith(note[:end]):
+            return text[:-end].strip()
+    return content

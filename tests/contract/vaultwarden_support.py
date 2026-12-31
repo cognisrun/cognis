@@ -304,10 +304,12 @@ class VaultwardenAdmin:
         collection_names: list[str],
         *,
         hide_passwords_in: tuple[str, ...] = (),
+        editable_in: tuple[str, ...] = (),
     ) -> None:
         """Invite ``member`` with "Can view" on the named collections and confirm.
 
-        Collections in ``hide_passwords_in`` are granted as "Can view, except passwords".
+        Collections in ``hide_passwords_in`` are granted "except passwords", those in
+        ``editable_in`` as "Can edit".
         """
         self.request(
             "POST",
@@ -320,7 +322,7 @@ class VaultwardenAdmin:
                 "collections": [
                     {
                         "id": org.collections[name],
-                        "readOnly": True,
+                        "readOnly": name not in editable_in,
                         "hidePasswords": name in hide_passwords_in,
                         "manage": False,
                     }

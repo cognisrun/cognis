@@ -4,6 +4,8 @@
  * unit tested without mounting Svelte components or hitting the network.
  */
 
+import { isWebContextType } from '$lib/chat/remote-agents';
+import { isRemotePersonChat } from '$lib/managed-channel';
 import type {
   Agent,
   AgentDirectChat,
@@ -172,7 +174,7 @@ export function isDashboardConversationWaiting(conversation: Pick<Conversation, 
 /** Ordinary web topic conversations only; mirrors backend orchestration surface classification. */
 export function isDashboardTopicConversation(conversation: Conversation): boolean {
   const context = conversation.context;
-  if ((context?.type ?? '').trim().toLowerCase() !== 'web') return false;
+  if (!isWebContextType(context?.type)) return false;
   if (conversation.managed_agent) return false;
   if (conversation.root_controller_conversation_id) return false;
   if (conversation.conversation_state?.task) return false;
@@ -184,12 +186,17 @@ export function isDashboardTopicConversation(conversation: Conversation): boolea
   return true;
 }
 
+/** What a project lists: topics, and the chats that members on other instances have with agents here. */
+export function isProjectConversation(conversation: Conversation): boolean {
+  return isDashboardTopicConversation(conversation) || isRemotePersonChat(conversation);
+}
+
 function conversationActivityValue(conversation: Pick<Conversation, 'last_message_at'>): string {
   return recencyKey(conversation.last_message_at);
 }
 
 /**
- * Partition conversations into disjoint "active now" and "recent idle"
+ * Partition the conversations of a project into disjoint "active now" and "recent idle"
  * lanes. Active status is computed over the *full* input set before either
  * lane is capped, so a conversation that is active never leaks into the
  * recent lane merely because the active lane display limit was reached.
@@ -202,7 +209,7 @@ export function partitionConversationLanes(
   const activeLimit = limits.active ?? DEFAULT_ACTIVE_CONVERSATION_LIMIT;
   const recentLimit = limits.recent ?? DEFAULT_RECENT_CONVERSATION_LIMIT;
 
-  const sorted = (conversations ?? []).filter(isDashboardTopicConversation).sort((left, right) =>
+  const sorted = (conversations ?? []).filter(isProjectConversation).sort((left, right) =>
     conversationActivityValue(right).localeCompare(conversationActivityValue(left))
   );
 

@@ -54,11 +54,15 @@
     task_step_chats: ['task step chat', 'task step chats'],
     system_agent_overrides: ['system agent override', 'system agent overrides'],
     deliverables: ['document chat declaration', 'document chat declarations'],
-    document_chats: ['document chat', 'document chats']
+    document_chats: ['document chat', 'document chats'],
+    agent_federation: ['agent shared with other instances', 'agents shared with other instances'],
+    agent_access_keys: ['access key', 'access keys']
   };
   // Uses a replacement cannot take over: the owner changes or finishes them.
   const BLOCKING_KINDS = new Set([
-    'workflows', 'system_workflow_overrides', 'task_workflows', 'task_step_chats', 'deliverables', 'document_chats'
+    'workflows', 'system_workflow_overrides', 'task_workflows', 'task_step_chats', 'deliverables', 'document_chats',
+    'agent_federation',
+    'agent_access_keys'
   ]);
   const SOURCE_LABELS: Record<string, string> = {
     builtin: 'Builtin',

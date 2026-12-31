@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from cognis.models.config import ModelInfo
-from cognis.providers.llm.anthropic.transport import _compat_usage
+from cognis.providers.llm.anthropic.transport import compat_usage
 from cognis.providers.llm.fast_mode import ANTHROPIC_FAST_BETA, enrich_fast_mode, prepare_fast_mode
 
 
@@ -109,4 +109,4 @@ def test_rate_limits_do_not_poison_fast_capability():
 
 @pytest.mark.parametrize("speed", ["standard", "fast"])
 def test_actual_provider_speed_is_retained_independently_of_request(speed):
-    assert _compat_usage({"input_tokens": 2, "output_tokens": 3, "speed": speed})["speed"] == speed
+    assert compat_usage({"input_tokens": 2, "output_tokens": 3, "speed": speed})["speed"] == speed

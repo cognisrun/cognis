@@ -40,6 +40,8 @@ CONTENT_PREFIXES = (
     "/api/v1/library",
     "/api/v1/feedback",
     "/api/v1/public/feedback",
+    "/federation/v1/documents",
+    "/api/v1/federation/items/{item_id}/document",
 )
 
 # GET routes that serve document content to a person, an agent or a link holder.
@@ -92,6 +94,19 @@ RECORDING_ROUTES = {
     # Issue a signed URL for an action input; issuing counts.
     "/api/v1/deliverables/{deliverable_id}/action-runs/{run_id}/files/{artifact_id}",
     "/api/v1/public/feedback/action-runs/{run_id}/files/{artifact_id}",
+    # A person on another instance reads through these.
+    "/federation/v1/documents/{grant_id}/source",
+    "/federation/v1/documents/{grant_id}/definition",
+    "/federation/v1/documents/{grant_id}/details",
+    "/federation/v1/documents/{grant_id}/data",
+    "/federation/v1/documents/{grant_id}/events",
+    "/federation/v1/documents/{grant_id}/custom-sources/{artifact_id}",
+    "/federation/v1/documents/{grant_id}/custom-assets/{artifact_id}",
+    "/federation/v1/documents/{grant_id}/media/{media_key}",
+    "/federation/v1/documents/{grant_id}/map-tiles/{z}/{x}/{y}.png",
+    "/federation/v1/documents/{grant_id}/source/bytes",
+    "/federation/v1/documents/{grant_id}/source/download",
+    "/federation/v1/documents/{grant_id}/action-runs/{run_id}/files/{artifact_id}",
 }
 
 # GET routes that never count: lists, metadata, comments, chats, action audits,
@@ -157,6 +172,43 @@ NOT_RECORDING_ROUTES = {
     "/api/v1/public/feedback/outcomes",
     "/api/v1/public/feedback/captures/{capture_id}",
     "/api/v1/public/feedback/captures/{capture_id}/pixels",
+    "/federation/v1/documents/{grant_id}/sources/text",
+    "/federation/v1/documents/{grant_id}/sources/resolve",
+    "/federation/v1/documents/{grant_id}/threads",
+    "/federation/v1/documents/{grant_id}/threads/{thread_id}",
+    "/federation/v1/documents/{grant_id}/action-runs",
+    "/federation/v1/documents/{grant_id}/action-runs/{run_id}",
+    "/federation/v1/documents/{grant_id}/action-runs/{run_id}/fix",
+    "/federation/v1/documents/{grant_id}/chat",
+    "/federation/v1/documents/{grant_id}/revisions",
+    "/federation/v1/documents/{grant_id}/audio",
+    "/federation/v1/documents/{grant_id}/audio/estimates",
+    "/federation/v1/documents/{grant_id}/audio/{job_id}",
+    "/federation/v1/documents/{grant_id}/audio/{job_id}/parts/{artifact_id}",
+    # Documents of other instances: their owner's instance records who reads them.
+    "/api/v1/federation/items/{item_id}/document/source",
+    "/api/v1/federation/items/{item_id}/document/definition",
+    "/api/v1/federation/items/{item_id}/document/details",
+    "/api/v1/federation/items/{item_id}/document/data",
+    "/api/v1/federation/items/{item_id}/document/custom-sources/{artifact_id}",
+    "/api/v1/federation/items/{item_id}/document/custom-assets/{artifact_id}",
+    "/api/v1/federation/items/{item_id}/document/media/{media_key}",
+    "/api/v1/federation/items/{item_id}/document/map-tiles/{z}/{x}/{y}.png",
+    "/api/v1/federation/items/{item_id}/document/source/bytes",
+    "/api/v1/federation/items/{item_id}/document/source/download",
+    "/api/v1/federation/items/{item_id}/document/action-runs/{run_id}/files/{artifact_id}",
+    "/api/v1/federation/items/{item_id}/document/sources/resolve",
+    "/api/v1/federation/items/{item_id}/document/threads",
+    "/api/v1/federation/items/{item_id}/document/threads/{thread_id}",
+    "/api/v1/federation/items/{item_id}/document/action-runs",
+    "/api/v1/federation/items/{item_id}/document/action-runs/{run_id}",
+    "/api/v1/federation/items/{item_id}/document/action-runs/{run_id}/fix",
+    "/api/v1/federation/items/{item_id}/document/chat",
+    "/api/v1/federation/items/{item_id}/document/revisions",
+    "/api/v1/federation/items/{item_id}/document/audio",
+    "/api/v1/federation/items/{item_id}/document/audio/estimates",
+    "/api/v1/federation/items/{item_id}/document/audio/{job_id}",
+    "/api/v1/federation/items/{item_id}/document/audio/{job_id}/parts/{artifact_id}",
 }
 
 # Non-GET routes under the same prefixes. Only document chat hands content to
@@ -165,6 +217,7 @@ NOT_RECORDING_ROUTES = {
 RECORDING_WRITE_ROUTES = {
     "POST /api/v1/deliverables/{deliverable_id}/chat/messages",
     "POST /api/v1/public/feedback/chat/messages",
+    "POST /federation/v1/documents/{grant_id}/chat/messages",
 }
 NOT_RECORDING_WRITE_ROUTES = {
     "POST /api/v1/artifacts/{artifact_id}/share",
@@ -225,6 +278,27 @@ NOT_RECORDING_WRITE_ROUTES = {
     "POST /api/v1/deliverables/{deliverable_id}/work",
     "POST /api/v1/deliverables/{deliverable_id}/defaults",
     "POST /api/v1/deliverables/{deliverable_id}/share-link",
+    "POST /federation/v1/documents/{grant_id}/threads",
+    "POST /federation/v1/documents/{grant_id}/threads/{thread_id}/entries",
+    "PUT /federation/v1/documents/{grant_id}/entries/{entry_id}",
+    "POST /federation/v1/documents/{grant_id}/actions/{name}/runs",
+    "POST /federation/v1/documents/{grant_id}/actions/{name}/uploads/{input_name}",
+    "POST /federation/v1/documents/{grant_id}/threads/{thread_id}/resolution",
+    "POST /federation/v1/documents/{grant_id}/threads/{thread_id}/moderation",
+    "POST /federation/v1/documents/{grant_id}/action-runs/{run_id}/fix",
+    "POST /federation/v1/documents/{grant_id}/audio",
+    # As above, the owner's instance records what the agent of a document chat reads.
+    "POST /api/v1/federation/items/{item_id}/document/chat/messages",
+    "POST /api/v1/federation/items/{item_id}/document/threads/{thread_id}/resolution",
+    "POST /api/v1/federation/items/{item_id}/document/threads/{thread_id}/moderation",
+    "POST /api/v1/federation/items/{item_id}/document/action-runs/{run_id}/fix",
+    "POST /api/v1/federation/items/{item_id}/document/audio",
+    "POST /api/v1/federation/items/{item_id}/document/threads",
+    "POST /api/v1/federation/items/{item_id}/document/threads/{thread_id}/entries",
+    "PUT /api/v1/federation/items/{item_id}/document/entries/{entry_id}",
+    "POST /api/v1/federation/items/{item_id}/document/actions/{name}/runs",
+    "POST /api/v1/federation/items/{item_id}/document/actions/{name}/uploads/{input_name}",
+    "POST /api/v1/federation/items/{item_id}/document/sources/text",
 }
 
 # Tools that take a document reference and hand its content to the agent.

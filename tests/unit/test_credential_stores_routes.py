@@ -194,6 +194,53 @@ def test_connection_lifecycle_over_rest(client: TestClient) -> None:
     )
 
 
+def test_only_the_owner_opens_a_connection_for_changes(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.vaultwarden_fake import COLLECTION_ID, COLLECTION_NAME
+
+    server = _fake_vault(client, monkeypatch)
+    _vault_account(client)
+    assert _account(client).status_code == 200
+    created = _create(
+        client, credential_id="fake", server="custom", base_url="https://vault.example.org"
+    ).json()
+    url = f"/api/v1/credential-stores/{created['connection_id']}"
+    assert (created["read_only"], created["new_items_collection_id"]) == (True, None)
+
+    def listed() -> list[dict[str, Any]]:
+        return client.get(f"{url}/items", headers=_headers(client)).json()["collections"]
+
+    def patch(email: str = ALICE, **values: Any) -> Any:
+        return client.patch(url, headers=_headers(client, email), json=values)
+
+    collection = {"collection_id": COLLECTION_ID, "name": COLLECTION_NAME, "writable": True}
+    assert listed() == [collection]
+    assert patch(BOB, read_only=False).status_code == 404
+
+    opened = patch(read_only=False, new_items_collection_id=COLLECTION_ID).json()
+    assert (opened["read_only"], opened["new_items_collection_id"]) == (False, COLLECTION_ID)
+    assert opened["revision"] == 2
+    # A change of something else keeps both settings, and repeating it changes nothing.
+    for _ in range(2):
+        renamed = patch(name="Team vault", read_only=False).json()
+        assert (renamed["read_only"], renamed["new_items_collection_id"], renamed["revision"]) == (
+            False,
+            COLLECTION_ID,
+            3,
+        )
+    # The collections of another vault are others.
+    assert patch(credential_id="vault").json()["new_items_collection_id"] is None
+    kept = patch(credential_id="fake", new_items_collection_id=COLLECTION_ID).json()
+    assert kept["new_items_collection_id"] == COLLECTION_ID
+    assert patch(new_items_collection_id=None).json()["new_items_collection_id"] is None
+    invalid = patch(new_items_collection_id="a\nb")
+    assert (invalid.status_code, invalid.json()["error"]["code"]) == (400, "validation_error")
+    closed = patch(read_only=True).json()
+    assert closed["read_only"] is True
+    assert server.writes == []
+
+
 def test_errors_are_typed_400_404_409(client: TestClient) -> None:
     assert _account(client).status_code == 200
     first = _create(client)

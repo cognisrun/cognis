@@ -1,10 +1,12 @@
 <script lang="ts">
   import { renderInlineMarkdown } from '$lib/markdown';
   import {
-    blockChildren, blockText, blockTitle, richMediaDisplayUrl, safeImageUrl, safeUrl, type RichBlock, type RichMediaUrlFor,
+    blockChildren, blockText, blockTitle, richMediaDisplayUrl, safeUrl, type RichBlock, type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
+  import { pictureAddress } from '../viewer-context';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner, type LightboxImage } from '../lightbox';
   import type { Component } from 'svelte';
+  const imageUrl = pictureAddress();
   const openLightbox = lightboxOwner();
 
   const text = (value: unknown): string => typeof value === 'string' ? value : '';
@@ -15,7 +17,7 @@
       ? figure.media as Record<string, unknown> : {};
     const key = text(media.key);
     const source = figure.src ?? figure.url ?? media.src ?? (key ? mediaUrlFor(key) : undefined);
-    const src = typeof source === 'string' && source ? safeImageUrl(source) : '';
+    const src = typeof source === 'string' && source ? imageUrl(source) : '';
     if (!src) return null;
     return {
       src,

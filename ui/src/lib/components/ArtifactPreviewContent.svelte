@@ -14,13 +14,15 @@
   import { getFeedbackSurface } from '$lib/feedback/context';
   const feedback = getFeedbackSurface();
 
-  let { kind, filename, mime = '', content = '', richPayload = null, truncated = false, mediaUrl = null, htmlSource = null, appearanceSurface = null, publicationThemeFamily = null, accountAppearance = null }: {
+  let { kind, filename, mime = '', content = '', richPayload = null, truncated = false, mediaUrl = null, htmlSource = null, appearanceSurface = null, publicationThemeFamily = null, accountAppearance = null, foreignInstance = '' }: {
     kind: AttachmentPreviewKind | 'image' | null; filename: string; mime?: string;
     content?: string; richPayload?: unknown; truncated?: boolean; mediaUrl?: string | null;
     htmlSource?: HtmlPreviewSource | null;
     appearanceSurface?: 'embedded' | 'standalone' | null;
     publicationThemeFamily?: ViewerAppearance['theme_family'] | null;
     accountAppearance?: ViewerAppearance | null;
+    /** The host of the instance the content comes from, when it is not this one. */
+    foreignInstance?: string;
   } = $props();
   let hljs = $state<Awaited<ReturnType<typeof loadHighlighter>> | null>(null);
   $effect(() => {
@@ -65,7 +67,7 @@
   <p class="p-4 text-sm text-danger">The document preview could not be loaded.</p>
 {:else if payload}
   {#if truncated}<p class="p-3 text-xs text-warning">Preview is truncated to safe display limits. Download the complete file.</p>{/if}
-  <RichDeliverable {content} {payload} surface="embedded" {appearanceSurface} {publicationThemeFamily} {accountAppearance} hosted title={filename} />
+  <RichDeliverable {content} {payload} {foreignInstance} surface="embedded" {appearanceSurface} {publicationThemeFamily} {accountAppearance} hosted title={filename} />
 {:else if kind}
   {#if truncated}<p class="p-3 text-xs text-warning">Preview limited to the first 512 KB. Download the complete file.</p>{/if}
   <DocumentFind identity={content}>

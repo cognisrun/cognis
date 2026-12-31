@@ -232,6 +232,7 @@ async def resolve_skills_for_agent(
         access_context=access_context,
         agent_owner_email=agent.owner_email,
         project_id=project_id,
+        own_skill_ids=auto_load_instruction_ids,
     )
     all_skills = {
         row.skill_id: row

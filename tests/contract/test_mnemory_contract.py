@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+
+from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.memory.mnemory import MnemoryProvider
+from cognis.runtime_context import scoped_runtime_context
 
 
 @pytest.fixture
@@ -123,6 +131,70 @@ def test_whoami_accepts_cognis_jwt(
         "timezone": None,
         "can_switch_user": False,
     }
+
+
+def test_a_remote_person_has_memories_apart_from_the_agents_owner(
+    mnemory_url: str,
+    jwt_private_key: str,
+    contract_user_email: str,
+    contract_agent_id: str,
+    unique_label: str,
+    tmp_path: Path,
+) -> None:
+    """A turn runs as the owner, and the service sees only the person it remembers for."""
+    private, public = tmp_path / "private.pem", tmp_path / "public.pem"
+    private.write_text(jwt_private_key)
+    key = serialization.load_pem_private_key(jwt_private_key.encode(), password=None)
+    public.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    provider = MnemoryProvider(mnemory_url, JWTAuthProvider(private, public))
+    subjects = {
+        "owner": None,
+        "person": "fpr_" + "ab" * 16 + "@federated.invalid",
+        "other": "fpr_" + "cd" * 16 + "@federated.invalid",
+    }
+
+    async def exchange() -> dict[str, str]:
+        seen = {}
+        try:
+            for step in ("add", "list", "delete"):
+                for name, subject in subjects.items():
+                    with scoped_runtime_context(
+                        user_email=contract_user_email,
+                        agent_id=contract_agent_id,
+                        agent_owner_email=contract_user_email,
+                        memory_subject=subject,
+                    ):
+                        if step == "add":
+                            added = await provider.add_memory_tool(
+                                {
+                                    "content": f"{name} likes ferns {unique_label}",
+                                    "role": "user",
+                                    "pinned": True,
+                                    "infer": False,
+                                }
+                            )
+                            created[name] = added.get("memory_id") or added["results"][0]["id"]
+                        elif step == "list":
+                            listed = await provider.list_memories_tool(
+                                params={"role": "user", "limit": 100}
+                            )
+                            recalled = await provider.recall(f"Who likes ferns {unique_label}?")
+                            seen[name] = json.dumps([listed, recalled])
+                        else:
+                            await provider.delete_memory(created[name])
+        finally:
+            await provider.client.aclose()
+        return seen
+
+    created: dict[str, str] = {}
+    seen = asyncio.run(exchange())
+    for name in subjects:
+        for whose in subjects:
+            assert (f"{whose} likes ferns {unique_label}" in seen[name]) == (whose == name)
 
 
 def test_whoami_rejects_wrong_jwt_audience(

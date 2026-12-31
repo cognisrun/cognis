@@ -215,6 +215,21 @@ describe('SystemSettingsEditor', () => {
     expect(mocks.update).toHaveBeenCalledWith('packages.official_store.enabled', false);
   });
 
+  it('leaves federation settings to their own section', () => {
+    const mode = setting({
+      key: 'federation.mode', category: 'federation', section: 'mode', label: 'Mode', value: 'open',
+      default_value: 'open', options: ['open', 'allowlist', 'off']
+    });
+    render(SystemSettingsEditor, {
+      settings: [...categories(setting()), { category: 'federation', items: [mode] }],
+      onsettingschange: vi.fn()
+    });
+
+    expect(screen.getByRole('textbox', { name: 'Session name' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'federation' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Mode')).not.toBeInTheDocument();
+  });
+
   it('confirms reset and emits the returned default row without a full reload', async () => {
     const reset = setting({ value: 'default', is_overridden: false });
     mocks.confirmAction.mockResolvedValueOnce(true);

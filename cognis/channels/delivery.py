@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
+from cognis.channels.constants import app_like_channel
 from cognis.channels.formatting import split_message
 from cognis.channels.protocol import (
     CHANNEL_DELIVERY_ERRORS,
@@ -46,6 +47,7 @@ from cognis.core.artifact_inputs import (
     validate_outbound_attachment_batch,
 )
 from cognis.core.cluster_signals import ClusterSignalKind, ClusterSignalScope, ClusterSignalService
+from cognis.core.credential_request import bound_sites
 from cognis.core.deliverable_links import (
     DeliverableShareUnavailable,
     DeliverableViewLink,
@@ -653,7 +655,7 @@ class ChannelDeliveryService:
         are written with the app's name and the document's title.
         """
 
-        if channel_type == "web":
+        if app_like_channel(channel_type):
             if self._app_contact_service is None or not delivery_idempotency_key:
                 return ChannelDeliveryStatus.UNAVAILABLE
             digest = hashlib.sha256(f"app-contact-v1:{content}".encode()).hexdigest()
@@ -663,7 +665,7 @@ class ChannelDeliveryService:
                 return ChannelDeliveryStatus.SENT
             if on_chunk_start is not None and not await on_chunk_start(0, 1, digest, True):
                 return ChannelDeliveryStatus.FAILED
-            from cognis.channels.app_contact import RecipientAccessRevoked
+            from cognis.channels.app_contact import RecipientAccessRevoked, RemoteChatEnded
 
             try:
                 publication = await self._app_contact_service.deliver(delivery_idempotency_key)
@@ -671,6 +673,10 @@ class ChannelDeliveryService:
                 # Nothing was published; retrying cannot reopen revoked access.
                 if failure_metadata is not None:
                     failure_metadata["kind"] = "recipient_access_revoked"
+                return ChannelDeliveryStatus.PERMANENT
+            except RemoteChatEnded:
+                if failure_metadata is not None:
+                    failure_metadata["kind"] = "recipient_access_ended"
                 return ChannelDeliveryStatus.PERMANENT
             withheld = set(publication.withheld_refs)
             app_receipt: dict[str, Any] = {
@@ -1726,6 +1732,11 @@ class ChannelDeliveryService:
             else "Open Cognis to provide the credential."
         )
         lines = [f"*[credential]* {label}", message]
+        # Agents can read what was delivered here, so a site that is stored already is only on
+        # the card in Cognis.
+        sites = bound_sites(payload.get("metadata")) if "link" not in payload else []
+        if sites:
+            lines.append(f"Site: {', '.join(f'`{site}`' for site in sites)}")
         required = payload.get("required_fields")
         if isinstance(required, list) and required:
             fields = ", ".join(str(field) for field in required if isinstance(field, str))
@@ -2035,7 +2046,7 @@ class ChannelDeliveryService:
                 manager = self._channel_manager_ref()
                 owns_account = getattr(manager, "owns_account", None)
                 if (
-                    pending_row.channel_type != "web"
+                    not app_like_channel(pending_row.channel_type)
                     and callable(owns_account)
                     and not owns_account(pending_row.account_id)
                 ):

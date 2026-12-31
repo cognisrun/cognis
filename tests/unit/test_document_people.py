@@ -32,8 +32,10 @@ from cognis.store.queries import (
     create_deliverable,
     create_user,
     lock_artifact_revision_target,
+    update_user,
 )
 from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+from tests.unit.federation_sharing_env import document_people
 from tests.unit.test_deliverable_exports import offline_bundle as offline_bundle
 from tests.unit.test_feedback_runtime import OTHER, OWNER, Harness
 from tests.unit.test_feedback_runtime import harness as harness
@@ -165,6 +167,7 @@ async def test_people_follow_future_revisions_without_context_agent_or_reshare_a
     app = h.app()
     app.state.session_factory = h.factory
     app.state.artifact_store = h.store
+    app.state.document_people = document_people(h.factory, h.store)
     app.include_router(artifact_documents.router)
     app.include_router(artifacts.router)
     app.include_router(deliverables.router)
@@ -284,6 +287,50 @@ async def test_people_validate_recipient_and_preserve_cas(
                 PersonGrantRequest(principal_email=email, expected_version=0),
             )
         assert list(await db.scalars(select(DocumentUserGrant))) == []
+
+
+async def test_a_username_that_moved_does_not_carry_the_reviewed_access_along(
+    harness: Harness,
+) -> None:
+    h = harness
+    ref = await document(h, "artifact")
+    third = "third@example.com"
+    async with h.factory() as db:
+        await create_user(db, third, None, "!")
+        await update_user(db, OTHER, username="reader")
+        await db.commit()
+        for email in ("@reader", third):
+            page = await set_person(
+                db,
+                OWNER,
+                "artifact",
+                ref,
+                PersonGrantRequest(principal_email=email, expected_version=0),
+            )
+        assert {item.principal_email: item.version for item in page.items} == {OTHER: 1, third: 1}
+        await update_user(db, OTHER, username="former.reader")
+        await update_user(db, third, username="reader")
+        await db.commit()
+
+        async def change(typed: str, reviewed: str | None) -> dict[str, tuple[int, bool]]:
+            request = PersonGrantRequest(
+                principal_email=typed,
+                expected_version=1,
+                reviewed_email=reviewed,
+                allow_comments=True,
+            )
+            page = await set_person(db, OWNER, "artifact", ref, request)
+            return {
+                item.principal_email: (item.version, item.allow_comments) for item in page.items
+            }
+
+        # Also refused when the caller does not say whose version it read.
+        for reviewed in (OTHER, None):
+            with pytest.raises(FeedbackError) as refused:
+                await change("@reader", reviewed)
+            assert (refused.value.status, refused.value.code) == (409, "version_conflict")
+        assert await change("@reader", third) == {OTHER: (1, False), third: (2, True)}
+        assert await change(OTHER, None) == {OTHER: (2, True), third: (2, True)}
 
 
 @pytest.mark.parametrize(
@@ -524,6 +571,7 @@ async def test_disabled_people_cannot_be_granted_document_or_feedback_access(
         await db.commit()
     app = h.app()
     app.state.artifact_store = h.store
+    app.state.document_people = document_people(h.factory, h.store)
     app.include_router(artifact_documents.router)
     owner = {"x-test-user": OWNER}
     async with httpx.AsyncClient(

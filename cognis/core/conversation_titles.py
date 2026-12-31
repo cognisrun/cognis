@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
+from cognis.core.a2a_remote import is_remote_agent_conversation
 from cognis.core.agent_direct import is_agent_direct_context
 from cognis.core.conversation_icons import (
     ICON_LINE_LABEL,
@@ -200,6 +201,8 @@ class ConversationTitleService:
                 or row.icon is not None
                 or not (row.title or "").strip()
                 or is_agent_direct_context(row.context_type, row.context_data)
+                # No model here works for an agent of another instance.
+                or is_remote_agent_conversation(row)
             ):
                 return False
             title = (row.title or "").strip()[:200]

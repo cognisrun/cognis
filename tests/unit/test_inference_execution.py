@@ -1059,7 +1059,7 @@ async def test_media_service_keeps_adapter_signature_and_selected_target(
 
     calls = []
 
-    async def credentials(provider):
+    async def credentials(provider, *, sign_in=False):
         return {"api_base": f"https://{provider.provider_id}.test", "api_key": "test-key"}
 
     async def post(client, url, **kwargs):
@@ -1117,7 +1117,7 @@ async def test_image_fallback_uses_selected_provider_credentials(service, monkey
     calls = []
     monkeypatch.setattr("cognis.providers.llm.recovery.compute_delay", lambda *args: 0)
 
-    async def credentials(provider):
+    async def credentials(provider, *, sign_in=False):
         return {"api_base": f"https://{provider.provider_id}.test", "api_key": "test-key"}
 
     async def generate(**kwargs):
@@ -1309,3 +1309,175 @@ async def test_fallback_candidate_with_an_exhausted_cut_compacts_before_dispatch
     # backup model answers from the compacted history.
     assert ("backup", True) not in calls
     assert calls[-1] == ("backup", False)
+
+
+@pytest.mark.asyncio
+async def test_leaving_an_answer_ends_the_provider_request(service, monkeypatch):
+    """A stopped answer must not go on until the garbage collector finds it."""
+    ended = False
+
+    async def physical(*_args, **_kwargs):
+        nonlocal ended
+        try:
+            while True:
+                yield {"choices": [{"delta": {"content": "more"}}]}
+        finally:
+            await asyncio.sleep(0)
+            ended = True
+
+    monkeypatch.setattr(LiteLLMProvider, "stream_generate", physical)
+    stream = service.stream_generate(
+        [{"role": "user", "content": "hi"}], model="gpt-4o-mini", provider_id="primary"
+    )
+    await anext(stream)
+    await stream.aclose()
+    assert ended
+
+
+@pytest.mark.asyncio
+async def test_a_paused_native_turn_does_not_move_to_another_account(service, monkeypatch):
+    """A paused provider turn continues only on the account that paused it.
+
+    Ordinary native history may move to another account of the same model; the
+    continuation of a pause_turn may not, so recovery refuses the backup account.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import update
+
+    from cognis.providers.llm.anthropic.contracts import AnthropicNativeEnvelope
+    from cognis.providers.llm.anthropic.integration import (
+        NATIVE_REQUEST_CONTEXT_KWARG,
+        NATIVE_TOOL_BUNDLE_KWARG,
+    )
+    from cognis.providers.llm.recovery_policy import RecoveryPolicy, RouteTarget
+    from cognis.store.models import LLMProvider
+    from tests.unit.test_agent_loop import (
+        CHAT_POLICY,
+        AgentDefinition,
+        AgentLoop,
+        PauseWaiter,
+        SessionLock,
+        StepContext,
+        StepDefinition,
+        _FakeContextAssembler,
+        _NoopEventBus,
+        _NoopGuardrails,
+        _NoopRememberQueue,
+        _NoopSessionCache,
+        _NoopSessionManager,
+        _SessionStub,
+    )
+
+    monkeypatch.setattr("cognis.providers.llm.recovery.compute_delay", lambda *args: 0)
+    async with service.session_factory() as session:
+        await session.execute(
+            update(LLMProvider).values(
+                config={
+                    "preset": "anthropic",
+                    "auth_config": {"mode": "oauth"},
+                    "models": [{"model_id": "claude-opus-4-6", "supports_pause_turn": True}],
+                }
+            )
+        )
+        await session.commit()
+    store = InferenceRouteStore(service.session_factory)
+    route = await store.get("cognis/chat", "alice@cognis.local")
+    await store.save(
+        NamedRouteConfig(
+            name="chat",
+            targets=[
+                RouteTarget(provider_id="primary", model="claude-opus-4-6"),
+                RouteTarget(provider_id="backup", model="claude-opus-4-6", priority=1),
+            ],
+            recovery=RecoveryPolicy(max_retries_per_target=0),
+        ),
+        route_id=route.route_id,
+        expected_revision=route.revision,
+        owner=SYSTEM_USER_EMAIL,
+    )
+    calls = []
+
+    async def stream(self, messages, model=None, **kwargs):
+        calls.append(kwargs["provider_id"])
+        if len(calls) > 1:
+            if kwargs["provider_id"] == "primary":
+                raise LLMStreamProviderError(
+                    "rate limited", payload={"category": "rate_limit", "retry_after_seconds": 3600}
+                )
+            yield {"choices": [{"delta": {"content": "Found it."}, "finish_reason": "stop"}]}
+            return
+        context = kwargs[NATIVE_REQUEST_CONTEXT_KWARG]
+        envelope = AnthropicNativeEnvelope(
+            native_blocks=({"type": "text", "text": "Searching."},),
+            stop_reason="pause_turn",
+            stop_details={},
+            usage={},
+            pending_client_message_id=None,
+            pending_server_message_id=None,
+            bundle_fingerprint=kwargs[NATIVE_TOOL_BUNDLE_KWARG]["fingerprint"],
+            provider_fingerprint=context["chain_id"],
+            model_fingerprint=context["model"],
+            thinking_fingerprint=context["thinking_fingerprint"],
+        ).to_dict()
+        yield {
+            "choices": [{"delta": {"content": "Searching."}, "finish_reason": "stop"}],
+            "anthropic_native_envelope": envelope,
+        }
+
+    monkeypatch.setattr(LiteLLMProvider, "stream_generate", stream)
+    cache = _NoopSessionCache()
+    cache.persist_runtime_metadata = AsyncMock()
+    loop = AgentLoop(
+        providers=SimpleNamespace(llm=service, guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=cache,
+        context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    agent = AgentDefinition(
+        agent_id="routing-agent",
+        owner_email="alice@cognis.local",
+        name="Routing",
+        llm_config={"model": "cognis/chat"},
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="paused-session",
+            intaris_session_id="paused-session",
+            mnemory_session_id=None,
+            user_email="alice@cognis.local",
+            agent_id=agent.agent_id,
+        ),
+        conversation=SimpleNamespace(conversation_id="paused-conversation"),
+        agent=agent,
+        todos=[],
+        policy=CHAT_POLICY,
+        user_message="Search the web.",
+        user_attachments=[],
+        attachment_notice=None,
+        prior_context=None,
+        system_initiated=True,
+        is_retry=False,
+        workflow_state=None,
+        step_run_id=None,
+        executor_environment=None,
+        cancel_event=None,
+        bootstrap_wait_for_intention=False,
+        tool_registry=None,
+        executor_connection=None,
+    )
+
+    output = await loop.run_step(ctx)
+
+    assert "backup" not in calls
+    assert calls[:2] == ["primary", "primary"]
+    assert output.error is not None
+    assert "Found it." not in (output.content or "")

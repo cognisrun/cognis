@@ -11,7 +11,9 @@
   <span class="shrink-0" aria-hidden="true"><AgentAvatar name={entry.author.label} avatarUrl={entry.author.avatar_url} class="h-7 w-7 rounded-lg text-xs" /></span>
   <span class="min-w-0 flex-1">
     <span class="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-      <UserIdentity class="truncate font-medium text-foreground" label={entry.author.label} disabled={entry.author.disabled} />
+      <UserIdentity class={`truncate font-medium text-foreground ${entry.author.handle ? 'max-w-[60%] shrink-0' : ''}`} label={entry.author.label} disabled={entry.author.disabled} />
+      <!-- A person on another instance writes their own name, so where they are is always next to it. -->
+      {#if entry.author.handle}<bdi class="min-w-0 truncate" title={entry.author.handle}>{entry.author.handle}</bdi>{/if}
       {#if entry.author.kind === 'agent'}<span class="text-accent">Agent</span>{/if}
       {#if entry.author.kind === 'guest_unverified'}<span>Guest</span>{/if}
       <span aria-hidden="true">·</span>

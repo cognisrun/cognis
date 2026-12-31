@@ -1,7 +1,7 @@
 """Shared stream liveness watchdog for agents and proxy inference."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -131,7 +131,7 @@ async def iterate_stream(
     stats: LLMStreamIdleStats | None = None,
     cancel_event: asyncio.Event | None = None,
     monitor_idle: bool = True,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """Heartbeats maintain raw liveness, not the meaningful-output deadline."""
     timeout = max(1, idle_timeout_seconds)
     reasoning_timeout = max(timeout, min(timeout * 3, 900))

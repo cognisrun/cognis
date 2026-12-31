@@ -13,6 +13,7 @@ from cognis.core.agent_management import (
     result_to_json,
 )
 from cognis.core.agent_registry import SYSTEM_AGENTS
+from cognis.core.executor_rules import AUDIENCES
 from cognis.models.agent import (
     MIN_CONTEXT_WINDOW_LIMIT,
     AgentCapabilities,
@@ -50,6 +51,15 @@ _CONTEXT_WINDOW_LIMIT_SCHEMA: dict[str, Any] = {
     ),
 }
 
+_EXECUTOR_BINDING_PROPERTIES: dict[str, Any] = {
+    "executor_id": {"type": "string", "minLength": 1},
+    "executor_selector": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": {"type": "string", "minLength": 1},
+    },
+}
+
 _SETTINGS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "minProperties": 1,
@@ -83,6 +93,50 @@ _SETTINGS_SCHEMA: dict[str, Any] = {
                 "Non-empty label selector matching an owner-visible or shared executor. "
                 "Setting a selector clears the ID; null clears only this binding. "
                 "Do not set both executor fields to non-null values."
+            ),
+        },
+        "executor_rules": {
+            "type": ["array", "null"],
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["when"],
+                "properties": {
+                    "when": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["audience"],
+                        "properties": {
+                            "audience": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"type": "string", "enum": list(AUDIENCES)},
+                            }
+                        },
+                    },
+                    **_EXECUTOR_BINDING_PROPERTIES,
+                    "additional_executors": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                **_EXECUTOR_BINDING_PROPERTIES,
+                                "description": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+            },
+            "description": (
+                "Other executors for work the agent does for somebody else. The first rule for "
+                "the audience replaces the whole binding, additional executors included, and "
+                "never falls back to it. Audiences: shared = a person on this instance who "
+                "uses the agent on the owner's executors; federated = a person on another "
+                "instance; contacts = the other side of a managed channel. Each rule and each "
+                "additional executor sets exactly one of executor_id and executor_selector. "
+                "The list replaces all rules; [] or null removes them. settings_get returns the "
+                "rules and executor_rule_states, the executors each rule matches now."
             ),
         },
         "provider_id": {"type": ["string", "null"]},
@@ -340,6 +394,11 @@ _BASE_SCHEMA: dict[str, Any] = {
                 "share_create",
                 "share_update",
                 "share_revoke",
+                "federation_get",
+                "federation_update",
+                "access_keys_list",
+                "access_key_issue",
+                "access_key_revoke",
                 "system_overrides_get",
                 "system_overrides_update",
                 "system_overrides_reset",
@@ -437,7 +496,41 @@ _BASE_SCHEMA: dict[str, Any] = {
         "avatar_size": {"type": "string"},
         "avatar_quality": {"type": "string"},
         "secondary_agent_ids": {"type": "array", "items": {"type": "string"}},
-        "grantee_email": {"type": "string"},
+        "grantee_email": {
+            "type": "string",
+            "description": (
+                "Email or exact username of the person to share with. For a person on another "
+                "Cognis instance: their complete handle @user@host, or a target_ref. They "
+                "write to the agent from there; it runs on the owner's executor."
+            ),
+        },
+        "step_profile_id": {
+            "type": "string",
+            "description": (
+                "Hard step profile that bounds the agent's work for people on other instances, or "
+                "for the program with the access key. "
+                "system:federation, the default, allows only reading the web and the clock. "
+                "These people are not trusted: whatever the profile admits, they can ask for."
+            ),
+        },
+        "returns_documents": {
+            "type": "boolean",
+            "description": (
+                "Whether results for people on other instances, or for the program with the access "
+                "key, may contain documents and files that the agent makes in their conversation."
+            ),
+        },
+        "access_key_id": {"type": "string", "description": "access_key_id from access_keys_list."},
+        "expires_at": {
+            "type": "string",
+            "description": "ISO-8601 time with a time zone. Omitted means that the key never expires.",
+        },
+        "origin": {
+            "type": "string",
+            "description": (
+                "Where the program runs, as https://host. A2A push notifications go only there."
+            ),
+        },
         "grant_id": {"type": "string"},
         "executor_scope": {
             "type": "string",
@@ -1001,6 +1094,72 @@ MANAGE_AGENTS_TOOL = ToolDefinition(
                 "action": "share_revoke",
                 "agent_id": "current-agent",
                 "grant_id": "grant-id",
+            },
+        ),
+        _operation(
+            "federation_get",
+            kind=ToolMutationKind.READ,
+            fields=_AGENT_ID,
+            required=_AGENT_ID,
+            example={"action": "federation_get", "agent_id": "current-agent"},
+        ),
+        _operation(
+            "federation_update",
+            kind=ToolMutationKind.UPDATE,
+            fields=("agent_id", "step_profile_id", "returns_documents"),
+            required=_AGENT_ID,
+            example={
+                "action": "federation_update",
+                "agent_id": "current-agent",
+                "returns_documents": True,
+            },
+            semantics=_PATCH_SEMANTICS,
+        ),
+        _operation(
+            "access_keys_list",
+            kind=ToolMutationKind.READ,
+            fields=_AGENT_ID,
+            required=_AGENT_ID,
+            example={"action": "access_keys_list", "agent_id": "current-agent"},
+        ),
+        _operation(
+            "access_key_issue",
+            kind=ToolMutationKind.CREATE,
+            fields=(
+                "agent_id",
+                "name",
+                "expires_at",
+                "step_profile_id",
+                "returns_documents",
+                "origin",
+            ),
+            required=("agent_id", "name"),
+            example={
+                "action": "access_key_issue",
+                "agent_id": "current-agent",
+                "name": "Trip planner",
+            },
+            field_schemas={
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": (
+                        "The program outside Cognis that gets the key and then uses this agent "
+                        "over A2A 1.0. Only the owner sees the key itself."
+                    ),
+                }
+            },
+        ),
+        _operation(
+            "access_key_revoke",
+            kind=ToolMutationKind.DELETE,
+            fields=("agent_id", "access_key_id"),
+            required=("agent_id", "access_key_id"),
+            example={
+                "action": "access_key_revoke",
+                "agent_id": "current-agent",
+                "access_key_id": "fak_0123",
             },
         ),
         _operation(

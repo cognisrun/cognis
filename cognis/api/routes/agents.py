@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Collection, Mapping
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,13 +26,15 @@ from cognis.api.common import (
 )
 from cognis.api.error_sanitizer import sanitize_client_error_detail
 from cognis.api.models import (
-    AgentCardResponse,
     AgentCreateRequest,
+    AgentFederationResponse,
+    AgentFederationUpdateRequest,
     AgentGrantCreateRequest,
     AgentGrantOverrideUpdateRequest,
     AgentGrantResponse,
     AgentGrantUpdateRequest,
     AgentProjectAssignmentResponse,
+    AgentProjectConsentRequest,
     AgentResponse,
     AgentSkillUsageResponse,
     AgentUpdateRequest,
@@ -39,8 +42,10 @@ from cognis.api.models import (
     ContextWindowPreviewRequest,
     ContextWindowPreviewResponse,
     CursorPage,
+    ProjectAgentResponse,
 )
-from cognis.api.serializers import agent_to_response
+from cognis.api.serializers import agent_to_response, project_agent_to_response
+from cognis.core.a2a.agents import is_remote_grant
 from cognis.core.agent_management import live_agent_profile_references
 from cognis.core.agent_profiles import resolve_agent_profile, validate_agent_profile_configuration
 from cognis.core.agent_registry import SYSTEM_AGENTS, validate_agent_id
@@ -52,9 +57,19 @@ from cognis.core.context_window_preview import (
     context_window_options,
     no_effect_from_limit,
 )
+from cognis.core.executor_rules import (
+    ExecutorRulesError,
+    executor_rules_of,
+    keep_executor_rules,
+    validate_executor_rules,
+    without_executor_rules,
+)
+from cognis.core.federation.errors import FederationSharingError
+from cognis.core.federation.grants import FederationGrant
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.json_utils import extract_text_from_response
 from cognis.core.project_access import resolve_project_role
+from cognis.core.project_management import ProjectManagementError
 from cognis.core.step_profile_management import require_agent_tools_step_profile
 from cognis.core.system_agent_overrides import (
     SystemAgentOverrideError,
@@ -96,6 +111,12 @@ from cognis.store.queries import (
     set_secondary_bindings,
     update_agent,
     update_agent_grant,
+)
+from cognis.store.usernames import (
+    RemotePersonError,
+    names_remote_person,
+    person_email,
+    usernames_by_email,
 )
 from cognis.tools.skills import agent_skill_usage_report
 
@@ -154,14 +175,20 @@ def _validate_agent_definition_payload(
 
 
 def _grant_to_response(
-    row: object, *, include_overrides: bool = False, disabled: Collection[str] = ()
+    row: object,
+    *,
+    include_overrides: bool = False,
+    disabled: Collection[str] = (),
+    usernames: Mapping[str, str] | None = None,
 ) -> AgentGrantResponse:
+    grantee = getattr(row, "grantee_user_email", None)
     return AgentGrantResponse(
-        grantee_disabled=getattr(row, "grantee_user_email", None) in disabled,
+        grantee_disabled=grantee in disabled,
         grant_id=row.grant_id,  # type: ignore[attr-defined]
         agent_id=row.agent_id,  # type: ignore[attr-defined]
         grantee_type=row.grantee_type,  # type: ignore[attr-defined]
-        grantee_user_email=getattr(row, "grantee_user_email", None),
+        grantee_user_email=grantee,
+        grantee_username=(usernames or {}).get(grantee or ""),
         grantee_group_id=getattr(row, "grantee_group_id", None),
         permission=row.permission,  # type: ignore[attr-defined]
         executor_scope=normalize_executor_scope(str(row.executor_scope)),  # type: ignore[attr-defined]
@@ -171,6 +198,29 @@ def _grant_to_response(
         note=getattr(row, "note", None),
         grantee_overrides=getattr(row, "grantee_overrides", None) if include_overrides else None,
     )
+
+
+def _remote_grant_to_response(
+    grant: FederationGrant, agent_id: str, owner: str
+) -> AgentGrantResponse:
+    return AgentGrantResponse(
+        grant_id=grant.grant_id,
+        agent_id=agent_id,
+        grantee_type="remote_person",
+        grantee_handle=grant.person.handle,
+        grantee_name=grant.person.display_name,
+        permission="use",
+        executor_scope="owner_executor",
+        granted_by=owner,
+        granted_at=grant.created_at,
+    )
+
+
+async def _remote[T](operation: Awaitable[T]) -> T:
+    try:
+        return await operation
+    except FederationSharingError as exc:
+        raise api_exception(exc.status, exc.code, str(exc)) from exc
 
 
 def _validate_agent_execution(execution: object) -> None:
@@ -200,6 +250,13 @@ def _validate_agent_execution(execution: object) -> None:
             "validation_error",
             "execution.executor_selector must be a non-empty object",
         )
+
+    rules = executor_rules_of(execution)
+    if rules is not None:
+        try:
+            validate_executor_rules(rules)
+        except ExecutorRulesError as exc:
+            raise api_exception(400, "validation_error", f"execution.{exc}") from exc
 
     raw_additional = execution.get("additional_executors")
     if raw_additional is None:
@@ -307,7 +364,7 @@ async def agent_list(
         include_disabled=include_disabled,
         include_project_shared=True,
     )
-    items = [agent_to_response(agent) for agent in agents]
+    items = [agent_to_response(agent, viewer_email=user.email) for agent in agents]
     from cognis.api.app_contact_presentation import contact_agent_response
     from cognis.core.app_contact_access import list_app_contact_agents
 
@@ -437,7 +494,7 @@ async def create_agent_route(request: Request, payload: AgentCreateRequest) -> A
         )
         await _persist_sync_metadata(request, agent_id, False, safe_detail)
         row.sync_metadata = _sync_metadata(False, safe_detail)
-    return agent_to_response(row)
+    return agent_to_response(row, viewer_email=user.email)
 
 
 @router.get("/{agent_id}", response_model=AgentResponse)
@@ -466,7 +523,7 @@ async def agent_detail(request: Request, agent_id: str) -> AgentResponse:
             for agent, _assignment, project in shared
             if agent.agent_id == row.agent_id
         ]
-    return agent_to_response(row)
+    return agent_to_response(row, viewer_email=user.email)
 
 
 @router.get("/{agent_id}/projects", response_model=list[AgentProjectAssignmentResponse])
@@ -505,9 +562,30 @@ async def agent_projects(request: Request, agent_id: str) -> list[AgentProjectAs
                     is_default=bool(assignment.is_default),
                     executor_scope=normalize_executor_scope(str(assignment.executor_scope)),
                     caller_role=resolution.role,
+                    shared_with_members=bool(assignment.shared_with_members),
+                    shared_with_remote_members=bool(assignment.shared_with_remote_members),
                 )
             )
     return items
+
+
+@router.patch("/{agent_id}/projects/{project_id}", response_model=ProjectAgentResponse)
+async def update_agent_project_consent(
+    request: Request, agent_id: str, project_id: str, payload: AgentProjectConsentRequest
+) -> ProjectAgentResponse:
+    """Let members of a project on other Cognis instances use the caller's agent, or stop it.
+
+    Only for the agent's owner, whatever their role in the project is.
+    """
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    try:
+        assignment, agent = await request.app.state.project_management_service.allow_remote_members(
+            project_id, agent_id, user.email, allowed=payload.shared_with_remote_members
+        )
+    except ProjectManagementError as exc:
+        raise api_exception(exc.status, exc.code, str(exc)) from exc
+    return project_agent_to_response(assignment, agent, viewer_email=user.email)
 
 
 @router.get("/{agent_id}/skill-usage", response_model=list[AgentSkillUsageResponse])
@@ -548,6 +626,8 @@ async def update_agent_route(
         await check_agent_access(request, row, required="edit")
         previous_definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
         updates = payload.model_dump(exclude_unset=True)
+        if "execution" in updates:
+            updates["execution"] = keep_executor_rules(updates["execution"], row.execution)
         if isinstance(updates.get("capabilities"), dict):
             updates["capabilities"].setdefault(
                 "intaris_evaluation", previous_definition.capabilities.intaris_evaluation
@@ -669,7 +749,7 @@ async def update_agent_route(
                 )
             )
 
-    return agent_to_response(row)
+    return agent_to_response(row, viewer_email=require_current_user(request).email)
 
 
 async def _update_system_agent_route(
@@ -774,7 +854,7 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
             )
             await session.commit()
             await session.refresh(row)
-        return agent_to_response(row)
+        return agent_to_response(row, viewer_email=user.email)
 
     async with request.app.state.session_factory() as session:
         source_row = await get_agent(session, agent_id)
@@ -806,14 +886,16 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
                 for profile_id, profile in source_definition.agent_profiles.items()
             },
             default_agent_profile_id=source_definition.default_agent_profile_id,
-            execution=source_row.execution,
+            execution=source_row.execution
+            if source_row.owner_email == user.email
+            else without_executor_rules(source_row.execution),
             avatar_image_id=source_row.avatar_image_id,
             agent_type=source_row.agent_type,
             status="draft",
         )
         await session.commit()
         await session.refresh(new_row)
-    return agent_to_response(new_row)
+    return agent_to_response(new_row, viewer_email=user.email)
 
 
 @router.post("/{agent_id}/reset-overrides", response_model=dict)
@@ -892,7 +974,7 @@ async def activate_agent(request: Request, agent_id: str) -> AgentResponse:
         )
         await _persist_sync_metadata(request, agent_id, False, safe_detail)
         row.sync_metadata = _sync_metadata(False, safe_detail)
-    return agent_to_response(row)
+    return agent_to_response(row, viewer_email=require_current_user(request).email)
 
 
 @router.post("/{agent_id}/suspend", response_model=AgentResponse)
@@ -906,7 +988,7 @@ async def suspend_agent(request: Request, agent_id: str) -> AgentResponse:
         await set_agent_status(session, agent_id, "suspended")
         await session.commit()
         await session.refresh(row)
-    return agent_to_response(row)
+    return agent_to_response(row, viewer_email=require_current_user(request).email)
 
 
 @router.post("/{agent_id}/sync-personality", response_model=dict)
@@ -1203,20 +1285,6 @@ async def remove_agent_binding(
     return {"ok": ok}
 
 
-@router.get("/{agent_id}/card", response_model=AgentCardResponse)
-async def agent_card(request: Request, agent_id: str) -> AgentCardResponse:
-    async with request.app.state.session_factory() as session:
-        row = await get_agent(session, agent_id)
-    if row is None:
-        raise api_exception(404, "not_found", "Agent not found")
-    await check_agent_access(request, row, required="view")
-    raise api_exception(
-        501,
-        "not_implemented",
-        "Agent cards require additional public discovery metadata and are deferred in MVP.",
-    )
-
-
 @router.get("/{agent_id}/shares", response_model=list[AgentGrantResponse])
 async def list_agent_shares(request: Request, agent_id: str) -> list[AgentGrantResponse]:
     async with request.app.state.session_factory() as session:
@@ -1228,7 +1296,40 @@ async def list_agent_shares(request: Request, agent_id: str) -> list[AgentGrantR
         disabled = await disabled_user_emails(
             session, (grant.grantee_user_email for grant in grants)
         )
-    return [_grant_to_response(grant, disabled=disabled) for grant in grants]
+        usernames = await usernames_by_email(
+            session, (grant.grantee_user_email for grant in grants)
+        )
+    remote = await request.app.state.remote_agents.shares(row.owner_email, agent_id)
+    return [
+        *(_grant_to_response(grant, disabled=disabled, usernames=usernames) for grant in grants),
+        *(_remote_grant_to_response(grant, agent_id, row.owner_email) for grant in remote),
+    ]
+
+
+@router.get("/{agent_id}/federation", response_model=AgentFederationResponse)
+async def get_agent_federation(request: Request, agent_id: str) -> AgentFederationResponse:
+    """Return what people on other instances who have the agent get."""
+    owner = require_current_user(request).email
+    exposure = await _remote(request.app.state.remote_agents.exposure(owner, agent_id))
+    return AgentFederationResponse(**asdict(exposure))
+
+
+@router.patch("/{agent_id}/federation", response_model=AgentFederationResponse)
+async def update_agent_federation(
+    request: Request, agent_id: str, payload: AgentFederationUpdateRequest
+) -> AgentFederationResponse:
+    """Change it. Turns that run already keep what they started with."""
+    forbid_mutation_for_viewer(request)
+    owner = require_current_user(request).email
+    exposure = await _remote(
+        request.app.state.remote_agents.set_exposure(
+            owner,
+            agent_id,
+            step_profile_id=payload.step_profile_id,
+            returns_documents=payload.returns_documents,
+        )
+    )
+    return AgentFederationResponse(**asdict(exposure))
 
 
 @router.get("/{agent_id}/my-share", response_model=AgentGrantResponse)
@@ -1298,6 +1399,17 @@ async def create_agent_share(
 
     from cognis.core.inbox import stage_share_notification
 
+    if names_remote_person(payload.grantee_email):
+        grant = await _remote(
+            request.app.state.remote_agents.share(
+                user.email,
+                agent_id,
+                payload.grantee_email,
+                executor_scope=payload.executor_scope,
+                note=payload.note,
+            )
+        )
+        return _remote_grant_to_response(grant, agent_id, user.email)
     async with request.app.state.session_factory() as session:
         from cognis.store.queries import lock_resource_share_transition
 
@@ -1313,14 +1425,18 @@ async def create_agent_share(
                 require_explicit_executor(agent.execution)
             except ExecutorConfigurationError as exc:
                 raise api_exception(400, "executor_configuration_invalid", str(exc)) from exc
-        if payload.grantee_email == agent.owner_email:
+        try:
+            grantee_email = await person_email(session, payload.grantee_email)
+        except RemotePersonError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
+        if grantee_email == agent.owner_email:
             raise api_exception(
                 400, "validation_error", "Agent owner cannot be granted their own agent"
             )
-        grantee = await get_active_user(session, str(payload.grantee_email))
+        grantee = await get_active_user(session, grantee_email)
         if grantee is None:
             raise api_exception(404, "not_found", "Grantee user not found")
-        existing = await get_agent_grant_for_user(session, agent_id, str(payload.grantee_email))
+        existing = await get_agent_grant_for_user(session, agent_id, grantee_email)
         change: Literal["shared", "updated"] | None = (
             "shared"
             if existing is None or existing.revoked_at is not None
@@ -1346,7 +1462,7 @@ async def create_agent_share(
             row = await create_agent_grant(
                 session,
                 agent_id=agent_id,
-                grantee_user_email=str(payload.grantee_email),
+                grantee_user_email=grantee_email,
                 executor_scope=payload.executor_scope,
                 granted_by=user.email,
                 note=payload.note,
@@ -1354,7 +1470,7 @@ async def create_agent_share(
         notice = (
             stage_share_notification(
                 session,
-                recipient=str(payload.grantee_email),
+                recipient=grantee_email,
                 actor=user.email,
                 resource_type="agent",
                 resource_id=agent_id,
@@ -1364,9 +1480,10 @@ async def create_agent_share(
             if change
             else None
         )
+        usernames = await usernames_by_email(session, [grantee_email])
         await session.commit()
     await request.app.state.inbox_service.publish(notice)
-    return _grant_to_response(row)
+    return _grant_to_response(row, usernames=usernames)
 
 
 @router.patch("/{agent_id}/shares/{grant_id}", response_model=AgentGrantResponse)
@@ -1420,14 +1537,19 @@ async def update_agent_share(
             if changed
             else None
         )
+        usernames = await usernames_by_email(session, [row.grantee_user_email])
         await session.commit()
     await request.app.state.inbox_service.publish(notice)
-    return _grant_to_response(updated)
+    return _grant_to_response(updated, usernames=usernames)
 
 
 @router.delete("/{agent_id}/shares/{grant_id}", response_model=dict)
 async def revoke_agent_share(request: Request, agent_id: str, grant_id: str) -> dict[str, bool]:
     forbid_mutation_for_viewer(request)
+    if is_remote_grant(grant_id):
+        owner = require_current_user(request).email
+        await _remote(request.app.state.remote_agents.revoke(owner, agent_id, grant_id))
+        return {"ok": True}
     from cognis.core.inbox import stage_share_notification
 
     async with request.app.state.session_factory() as session:

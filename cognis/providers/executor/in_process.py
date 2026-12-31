@@ -43,6 +43,7 @@ from cognis.models.tool import (
 from cognis.providers.base import ToolOutputChunkCallback
 from cognis.providers.circuit_breaker import CircuitBreaker
 from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_key_from_params
+from cognis.tool_result_masking import masked_error_text
 from cognis.tools.builtin.conversations import build_conversation_tool_handlers
 from cognis.tools.builtin.system import StatusProvider, build_system_tool_handlers
 from cognis.tools.builtin.task_continuation import build_task_continuation_tool_handlers
@@ -179,10 +180,17 @@ class InProcessExecutorConnection:
         )
 
     async def rpc_call(
-        self, method: str, params: dict[str, Any], timeout: float | None = None
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        before_send: Any | None = None,
     ) -> dict[str, Any]:
-        """Handle an in-memory JSON-RPC request."""
+        """Handle an in-memory JSON-RPC request. ``before_send`` can refuse it by raising."""
 
+        if before_send is not None:
+            await before_send(self.executor_id, None)
         if method == "tool.list":
             return {"tools": self.registry.export()}
         if method == "skill.assets.prepare":
@@ -295,9 +303,13 @@ class InProcessExecutorConnection:
         before_send: Any | None = None,
         on_sent: Any | None = None,
     ) -> ToolResult:
-        """Execute a tool call through the runtime registry."""
+        """Execute a tool call through the runtime registry.
 
-        del before_send, on_sent
+        ``before_send`` can refuse the call by raising, directly before its handler starts.
+        Nothing is sent here, so ``on_sent`` has no meaning.
+        """
+
+        del on_sent
         if self._closed:
             return ToolResult(output="Executor connection is closed.", is_error=True)
         registered_tool = self.registry.get(tool_call.name)
@@ -339,8 +351,14 @@ class InProcessExecutorConnection:
         dispatched = await self._captcha_bindings.bind(
             self._captcha_solver, tool_call, call_id=call_id
         )
+        if before_send is not None:
+            try:
+                await before_send(self.executor_id, None)
+            except BaseException:
+                self._captcha_bindings.release(call_id)
+                raise
         if self._closed:
-            # close() ran while the binding read the setting; it found no task to stop.
+            # close() ran during one of the waits above; it found no task to stop.
             self._captcha_bindings.release(call_id)
             return ToolResult(output="Executor connection is closed.", is_error=True)
         captcha_binding = dispatched.runtime_metadata.get(CAPTCHA_BINDING_KEY)
@@ -411,7 +429,7 @@ class InProcessExecutorConnection:
         except Exception as exc:
             # Include the actual error message so the LLM knows WHY
             # the tool failed and can adjust its approach.
-            error_detail = str(exc)[:1000]
+            error_detail = masked_error_text(exc, tool_call.runtime_metadata, limit=1000)
             return ToolResult(output=f"Tool execution failed: {error_detail}", is_error=True)
         finally:
             self._captcha_bindings.release(call_id)
@@ -487,10 +505,7 @@ class InProcessExecutorProvider:
             capabilities=ExecutorCapabilities(),
             metadata=dict(config.metadata),
         )
-        system_handlers = dict(config.tool_handlers)
-        system_handlers.update(
-            build_system_tool_handlers(self.session_factory, self.status_provider)
-        )
+        system_handlers: dict[str, Any] = {}
         if self.guardrails_provider is not None:
             system_handlers.update(
                 build_conversation_tool_handlers(
@@ -499,6 +514,11 @@ class InProcessExecutorProvider:
                     self.compaction_strategy,
                 )
             )
+        # The runtime builds the same handlers with everything that they can use.
+        system_handlers.update(config.tool_handlers)
+        system_handlers.update(
+            build_system_tool_handlers(self.session_factory, self.status_provider)
+        )
         task_continuation_handlers = build_task_continuation_tool_handlers(self.session_factory)
         system_handlers.update(task_continuation_handlers)
         native_handlers = executor_tool_handlers()
@@ -512,6 +532,7 @@ class InProcessExecutorProvider:
                 binary_transfers=True,
                 background_shell_stop=True,
                 credential_masking=True,
+                credential_sites=True,
             )
             registry = ToolRegistry()
             for tool in runtime_tools:

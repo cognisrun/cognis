@@ -50,6 +50,7 @@ async def test_nonstreaming_embeddings_cross_router_runner_and_backend(monkeypat
         model="text-embedding-3-small",
         provider_id="private-provider",
         owner_email="owner@cognis.local",
+        preferred_executor_id=None,
     )
     assert upstream.await_count == 1
     assert upstream.call_args.kwargs["num_retries"] == 0

@@ -31,6 +31,10 @@ crypto:
   jwtPrivateKeyKey: jwt-private.pem
   jwtPublicKeyKey: jwt-public.pem
   secretsKeyKey: secrets.key
+  # Key in existingSecret that holds the key set for federation with other Cognis
+  # instances. Empty: with requireExternal federation stays unavailable, otherwise
+  # the controller creates a key set in its data directory.
+  federationKeysKey: ""
 
 artifacts:
   backend: filesystem
@@ -148,6 +152,25 @@ probes:
     periodSeconds: 10
     timeoutSeconds: 3
     failureThreshold: 3
+
+# Single sign-on next to password login. Needs config.publicBaseUrl. Register
+# <config.publicBaseUrl>/api/auth/sso/<id>/callback as the redirect URI at each provider.
+# Each entry: id (lower-case letters, digits, hyphens), type (oidc, gitlab, google,
+# microsoft, github; defaults to the id when it is one of them, otherwise oidc), clientId,
+# existingSecret (Secret with the client secret under clientSecretKey, default
+# client-secret; required for google, microsoft, github), and as the type needs: name,
+# issuer, tenant, hostedDomain, url, scopes, trustEmail.
+sso:
+  providers: []
+  # - id: google
+  #   clientId: "1234.apps.googleusercontent.com"
+  #   existingSecret: cognis-sso-google
+  # - id: company
+  #   type: oidc
+  #   name: Company account
+  #   issuer: https://id.example.com/realms/main
+  #   clientId: cognis
+  #   existingSecret: cognis-sso-company
 
 config:
   dataDir: /data

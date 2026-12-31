@@ -8,6 +8,9 @@ from enum import StrEnum
 
 from pydantic import BaseModel
 
+# The IDs of everything that people share: documents, files that agents write, uploads, and
+# generated PDFs and pictures.
+SHARED_CONTENT_ID_PATTERN = r"(?:dlv|art|att|doc|img)_[0-9a-f]{32}"
 # An artifact purpose an agent may choose, such as a Rich table's image_purpose.
 ARTIFACT_PURPOSE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 PUBLISHED_ARTIFACT_PURPOSE = "artifact_publish"

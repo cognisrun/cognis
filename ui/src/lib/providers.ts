@@ -1,8 +1,9 @@
 import { slugify } from '$lib/agents';
 import type { LLMProvider, ModelEntry, ProviderMonitoringOptions } from '$lib/types/api';
 import { defaultModelEntry } from '$lib/types/api';
+import { harnessForPreset, type HarnessCredentialKind } from '$lib/harness-providers';
 
-export type ProviderPreset = 'openai' | 'openai_compatible' | 'anthropic' | 'ollama' | 'litellm_proxy' | 'chatgpt' | 'groq' | 'openrouter' | 'gemini' | 'systemone' | 'bedrock' | 'elevenlabs';
+export type ProviderPreset = 'openai' | 'openai_compatible' | 'anthropic' | 'ollama' | 'litellm_proxy' | 'chatgpt' | 'groq' | 'openrouter' | 'gemini' | 'systemone' | 'bedrock' | 'elevenlabs' | 'claude_code' | 'codex_cli';
 export type AuthMode = 'env' | 'secret' | 'oauth' | 'none';
 export type ProviderOwnerScope = 'user' | 'system';
 export type CodexTransport = 'litellm' | 'direct';
@@ -29,6 +30,8 @@ export interface ProviderFormState {
   default_model: string;
   models: ModelEntry[];
   auth_mode: AuthMode;
+  /** How Claude Code or Codex signs in; other presets ignore it. */
+  credential_kind: HarnessCredentialKind;
   auth_env_var: string;
   auth_secret_name: string;
   auth_secret_value: string;
@@ -82,14 +85,16 @@ export const PRESET_LABELS: Record<ProviderPreset, string> = {
   openrouter: 'OpenRouter',
   gemini: 'Google Gemini',
   systemone: 'System One (TypeSafe Jev)',
-  bedrock: 'AWS Bedrock (IAM)'
+  bedrock: 'AWS Bedrock (IAM)',
+  claude_code: 'Claude Code',
+  codex_cli: 'Codex'
 };
 export const PROVIDER_PRESETS = Object.keys(PRESET_LABELS) as ProviderPreset[];
 
 /** Config keys that are handled by structured form fields. */
 const KNOWN_CONFIG_KEYS = new Set([
   'preset', 'default_model', 'models', 'auth_config', 'codex_transport', 'use_responses_api',
-  'base_url', 'api_base', 'executor_id', 'executor_labels', 'executor_backend', 'scope', 'owner_scope', 'monitoring', 'aws_region_name', 'aws_profile_name'
+  'base_url', 'api_base', 'credential_kind', 'executor_id', 'executor_labels', 'executor_backend', 'scope', 'owner_scope', 'monitoring', 'aws_region_name', 'aws_profile_name'
 ]);
 
 const DEFAULT_CODEX_TRANSPORT: CodexTransport = 'direct';
@@ -213,6 +218,21 @@ function readAuthConfig(config: Record<string, unknown>): {
   };
 }
 
+/** Presets whose endpoint may work without a key. */
+export function presetAllowsNoKey(preset: ProviderPreset): boolean {
+  return preset === 'openai_compatible' || preset === 'litellm_proxy';
+}
+
+/** The controller's environment belongs to the instance, so only shared providers may use it. */
+export function allowsEnvironmentAuth(form: Pick<ProviderFormState, 'owner_scope'>): boolean {
+  return form.owner_scope === 'system';
+}
+
+/** Leave the environment mode when a provider becomes personal. */
+export function applyProviderOwnerScope(form: ProviderFormState): void {
+  if (form.auth_mode === 'env' && !allowsEnvironmentAuth(form)) form.auth_mode = 'secret';
+}
+
 /** Extract unknown config keys into advanced settings KV pairs. */
 function extractAdvancedSettings(config: Record<string, unknown>): AdvancedSetting[] {
   const settings: AdvancedSetting[] = [];
@@ -239,6 +259,13 @@ export function createProviderForm(provider: LLMProvider | null = null): Provide
 
   const authInfo = readAuthConfig(config);
   const defaultEnvVar = PRESET_ENV_VARS[preset] ?? '';
+  const ownerScope: ProviderOwnerScope = provider && (provider.owner_email === 'system@cognis.local' || !provider.owner_email)
+    ? 'system'
+    : 'user';
+  // A stored personal provider keeps showing 'env', so that the form can say why it is refused.
+  const authMode: AuthMode = ownerScope === 'user' && !config.auth_config
+    ? (provider && presetAllowsNoKey(preset) ? 'none' : 'secret')
+    : authInfo.auth_mode;
 
   return {
     provider_id: provider?.provider_id ?? '',
@@ -260,11 +287,7 @@ export function createProviderForm(provider: LLMProvider | null = null): Provide
       ...(typeof config.monitoring === 'object' && config.monitoring !== null ? config.monitoring : {})
     },
     preset,
-    owner_scope: !provider
-      ? 'user'
-      : provider.owner_email === 'system@cognis.local' || !provider.owner_email
-        ? 'system'
-        : 'user',
+    owner_scope: ownerScope,
     base_url:
       typeof config.base_url === 'string'
         ? config.base_url
@@ -275,9 +298,10 @@ export function createProviderForm(provider: LLMProvider | null = null): Provide
     aws_region_name: typeof config.aws_region_name === 'string' ? config.aws_region_name : '',
     aws_profile_name: typeof config.aws_profile_name === 'string' ? config.aws_profile_name : '',
     models,
-    auth_mode: preset === 'ollama' || preset === 'bedrock' ? 'none' : preset === 'chatgpt' ? 'oauth' : authInfo.auth_mode,
+    auth_mode: preset === 'ollama' || preset === 'bedrock' ? 'none' : preset === 'chatgpt' ? 'oauth' : authMode,
+    credential_kind: config.credential_kind === 'api_key' ? 'api_key' : 'subscription_token',
     auth_env_var: authInfo.auth_env_var || defaultEnvVar,
-    auth_secret_name: authInfo.auth_secret_name || `${preset}_api_key`,
+    auth_secret_name: authInfo.auth_secret_name || (harnessForPreset(preset) ? '' : `${preset}_api_key`),
     auth_secret_value: '',
     codex_transport:
       config.codex_transport === 'litellm' || config.codex_transport === 'direct'
@@ -298,8 +322,20 @@ export function applyProviderPresetDefaults(form: ProviderFormState): void {
   form.auth_env_var = PRESET_ENV_VARS[form.preset] ?? '';
   form.auth_secret_name = `${form.preset}_api_key`;
   form.auth_secret_value = '';
+  if (harnessForPreset(form.preset)) {
+    form.auth_secret_name = '';
+    form.credential_kind = 'subscription_token';
+    form.location = 'executor';
+    applyHarnessCredentialKind(form);
+    return;
+  }
   if (form.preset === 'ollama' || form.preset === 'bedrock') form.auth_mode = 'none';
-  else if (form.auth_mode === 'none') form.auth_mode = 'env';
+  else if (form.auth_mode === 'none') form.auth_mode = allowsEnvironmentAuth(form) ? 'env' : 'secret';
+}
+
+/** Codex uses the ChatGPT sign-in Cognis keeps; every other harness credential is a stored one. */
+export function applyHarnessCredentialKind(form: ProviderFormState): void {
+  form.auth_mode = form.preset === 'codex_cli' && form.credential_kind === 'subscription_token' ? 'oauth' : 'secret';
 }
 
 export function isDecisionModel(model: Pick<ModelEntry, 'model_id' | 'model_mode'>): boolean {
@@ -313,8 +349,8 @@ export function isChatModel(model: Pick<ModelEntry, 'model_id' | 'model_mode'> &
     (!model.model_mode || ['chat', 'completion', 'responses'].includes(model.model_mode));
 }
 
-export function providerRequiresExecutorLocation(_preset: ProviderPreset): boolean {
-  return false;
+export function providerRequiresExecutorLocation(preset: ProviderPreset): boolean {
+  return harnessForPreset(preset) !== null;
 }
 
 export function providerExecutorTargetError(form: ProviderFormState): string | null {
@@ -355,7 +391,8 @@ export function providerFormToPayload(form: ProviderFormState): Record<string, u
   // Serialize models with full properties (only non-default values)
   const serializedModels = form.models.map(serializeModelEntry);
 
-  const oauthProvider = form.preset === 'anthropic' ? 'anthropic_subscription' : form.preset;
+  const oauthProvider = form.preset === 'anthropic' ? 'anthropic_subscription'
+    : form.preset === 'codex_cli' ? 'chatgpt' : form.preset;
   const authConfig: Record<string, unknown> =
     form.auth_mode === 'secret'
       ? { mode: 'secret', secret_name: form.auth_secret_name }
@@ -393,7 +430,9 @@ export function providerFormToPayload(form: ProviderFormState): Record<string, u
       ...(form.preset === 'bedrock' && form.aws_region_name.trim() ? { aws_region_name: form.aws_region_name.trim() } : {}),
       ...(form.preset === 'bedrock' && form.aws_profile_name.trim() ? { aws_profile_name: form.aws_profile_name.trim() } : {}),
       ...(form.preset === 'chatgpt' ? { codex_transport: form.codex_transport } : {}),
-      use_responses_api: form.use_responses_api,
+      ...(harnessForPreset(form.preset)
+        ? { credential_kind: form.credential_kind }
+        : { use_responses_api: form.use_responses_api }),
       ...(form.location === 'executor' && executorId ? { executor_id: executorId } : {}),
       ...(form.location === 'executor' && !executorId && executorLabels
         ? { executor_labels: executorLabels }
@@ -494,7 +533,7 @@ export function presetNeedsAuth(preset: ProviderPreset): boolean {
 
 /** Whether the preset allows configuring base URL. */
 export function presetHasBaseUrl(preset: ProviderPreset): boolean {
-  return preset !== 'openai' && preset !== 'chatgpt' && preset !== 'bedrock';
+  return preset !== 'openai' && preset !== 'chatgpt' && preset !== 'bedrock' && !harnessForPreset(preset);
 }
 
 /** Format a token count for display (e.g. 1048576 → "~1M", 128000 → "128k"). */

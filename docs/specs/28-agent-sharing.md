@@ -279,7 +279,10 @@ Branches:
   behavior).
 - Caller is a grantee, `executor_scope == "owner_executor"` →
   `filter_owner = agent_owner_email`. The agent runs on the owner's
-  executor pool even though it was triggered by the grantee.
+  executor pool even though it was triggered by the grantee. An executor rule
+  of the owner for the audience `shared` replaces the binding for this work
+  ([02-agent-model.md](02-agent-model.md), "Conditional bindings"). It names
+  executors of the owner, so secrets and credentials do not change.
 - Caller is a grantee, `executor_scope == "grantee_executor"` →
   `filter_owner = caller_email`. The agent runs on the grantee's
   executor pool.
@@ -460,6 +463,16 @@ None of this is built in MVP. The shape of `agent_grants.grantee_type`
 and the `Principal` naming is chosen to make Phase 3 a purely additive
 change.
 
+## People on other instances
+
+Sharing with a handle (`@user@host`) creates no `agent_grants` row but a grant of the
+federation grant service, and the agent then answers through A2A
+([Federation](08-federation.md), section 11). Such a person never runs a chat here, so
+nothing above about grantee executors, overrides and visibility applies. Memory works
+as for a local grantee, with `<principal_id>@federated.invalid` in the place of the
+grantee's email: `cognis/core/memory_subject.py` is the one place that names it, and
+the agent's owner stays the acting user for everything else.
+
 ## Out-of-band channels and delivery
 
 Channel adapter delivery is per-conversation. Sharing does not change
@@ -484,7 +497,7 @@ would for a private agent.
 | Grant does not exist | 403 from `check_agent_access(required="view"\|"use")` |
 | Grant exists but `revoked_at` set | 403; same shape |
 | Agent deleted while grant active | grants cascade-deleted; grantees lose access, 403 on next call |
-| `executor_scope=owner_executor` and owner's executor is offline | runtime raises the same `executor_unavailable` error as for the owner; surface the owner's email in the error to help the grantee contact them |
+| `executor_scope=owner_executor` and owner's executor is offline | runtime raises the same `executor_unavailable` error as for the owner; surface the owner's email in the error to help the grantee contact them. If the owner has executor rules, the error names no executor |
 | `executor_scope=grantee_executor` and grantee's executor lacks a tool the agent needs | tool call returns `is_error=true` with a clear message; agent can decide how to proceed |
 | Grantee tries to access a non-system bound secondary that is not shared | delegation tool returns `is_error=true` with instructions to ask the owner to share the secondary |
 | Mnemory cold-start on grantee's first recall | same 1–2s latency as today; no functional difference |

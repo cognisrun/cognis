@@ -116,6 +116,85 @@ JSON is pretty-printed and highlighted in the shared source and code readers,
 including artifact previews, chat attachments, knowledge documents, and rich
 JSON code blocks. Formatting does not modify stored bytes or downloads.
 
+### Share with people on other Cognis instances
+
+While [federation](deployment.md#federation) is active, **Share document** → **Share
+with people** also takes the handle of a person on another Cognis instance, such as
+`@bob@cognis.example.org`. It has the same permissions as for people here: view, view
+and comment, and **Allow actions**. The person gets every future revision too, and can
+open the older ones, as everybody can with whom you share a document. So what you took out
+of a document stays readable in its older revisions, until you delete those. A revision
+that somebody has already opened with its comments goes only with the whole document.
+
+They find the document in their own Cognis, accept it, and open it there. They use it as
+people here do, without an account on your instance: they see changes while it is open,
+take part in the same discussions, run its actions, use its chat, listen to it, and
+upload and download files. Your instance keeps the only copy and is asked for every
+request, so a change of the permissions, **Remove access** and moving the document to
+Trash apply at once, also for somebody who has it open. What somebody has already read or
+downloaded cannot be recalled.
+
+To share an app with your family, open **Share with people**, add everybody by their
+handle, and choose **Allow actions**. Everybody works with the same data.
+
+- Everybody who may comment sees all discussions, with the name of each author, and with
+  the handle of authors from other instances. Nobody there sees an email address.
+  Everybody answers with **Reply** on the page of the document, and sees new comments
+  while it is open.
+  Comment links stay separate: guests see only the discussions of their link.
+- Actions run on your authority, as they do for people here and for comment links. Each
+  person sees only their own runs. You see all of them.
+- Whoever may run the actions may also use the chat of a document that has one. Each
+  person has their own conversation with your agent, which has only the tools of the
+  document's step profile and no memories of you or of them. You find these
+  conversations with your other chats.
+- Somebody who declined a document is listed as **Declined**. You can share it again.
+- Recordings and documents of a personal app cannot be shared with other instances.
+
+These things are different for people on other instances:
+
+- Changes that follow each other within a few seconds arrive together.
+- An uploaded file can have 20 MB.
+- When they let a document be read out, your instance makes the recording on your
+  account, with the standard voice. Everybody from outside hears the same one.
+- HTML files are shown without scripts, videos of other sites become links, and links to
+  your other documents are removed.
+- In Safari and Firefox a custom view starts only after they press **Show** once.
+- They find the document by its title, not by its content.
+- Its details do not show who else has access, labels, the project or the conversation it
+  comes from.
+
+Your own agent can do this with `document_people`: `list`, `share` and `stop`. It works
+for people here as well.
+
+**What somebody shared with you** opens at `/library/shared/{item}`. The page names the
+person and their instance. It says *Not available right now* while their instance does
+not answer or sharing with it is paused, and *No longer shared* when it is over.
+
+It has a place in your Cognis like your own documents. It opens in a dashboard window and
+stays in the dock. **Add to favorites** puts it under **Starred**, and the Library search
+and Spotlight find it by its title. Its owner does not learn about any of this. They can
+see when you have it open, because it is read from their instance.
+
+Your Cognis treats such a document as untrusted. It checks and cleans it, and your
+browser loads nothing from the other instance or from anybody else:
+
+- pictures and links that lead elsewhere become links that open only when you follow them;
+- videos of other sites become links;
+- HTML files are shown without scripts. Download the file to open it in full;
+- diagrams with pictures, links or their own settings are shown as text;
+- code of a custom view runs in a sealed frame. Safari and Firefox cannot seal it
+  completely, so there it starts only when you press **Show**. You are asked once for each
+  document, not again for a new revision or on another device.
+
+If the other instance does not answer after you started an action, start it again on the
+open page: the action runs only once. If you closed or reloaded the page, look at the runs
+of the document first, because a new start is a new run.
+
+Your agent reads an accepted document with `artifact_read` or `artifact_get_content` and
+the reference `fed_<item_id>`; `incoming_shares` lists the item IDs. What it has read
+stays in its chat, also after the owner stops sharing.
+
 ### Browse documents
 
 Open **Library** in the main navigation to find work without knowing which
@@ -155,6 +234,35 @@ same browser, scoped to that project.
   separately for Library and each project. Explicit URL filters take precedence.
   Closing a modal preserves loaded pages and folder state. Resource links work
   independently of recent activity and can still open as standalone pages.
+
+### Shared from other instances
+
+While [federation](deployment.md#federation) is active, the filter **Ownership →
+Shared with me** shows **From other instances** above what people here shared with
+you. When something waits for your answer, the Library says so and **Review**
+takes you there; notifications about such shares open the same place.
+
+An accepted [project](projects.md#people-on-other-cognis-instances) is in your list of
+projects.
+
+Each share shows its sender's name, their instance and handle, and what it is.
+The sender chose the name and the title, so check the instance. An accepted
+conversation opens from here and is also in your chat list; see
+[People on other Cognis instances](channels.md#people-on-other-cognis-instances).
+
+- **Accept** or **Decline** what waits. Declining is immediate; afterwards you can
+  also block the person or their whole instance.
+- Star an accepted document to keep it on the dashboard and among the favorites.
+- **Start a chat** opens a new chat with an accepted agent. See
+  [Chatting with an agent of another instance](using-chat.md#chatting-with-an-agent-of-another-instance).
+- **Remove** an accepted share to take it off your list. The sender sees that you
+  declined it, and only they can share it again.
+- **Unavailable** means that this Cognis does not exchange with that instance at
+  the moment. The share comes back when it does.
+- **No longer shared** lists what the sender stopped sharing, for 30 days.
+
+The sender learns that you exist only when you open, accept or decline something
+from them, never because it is listed.
 
 ### Storage analysis
 

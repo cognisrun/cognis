@@ -6,32 +6,10 @@ Cognis integrates with external services through provider interfaces. This
 document specifies exact API contracts **verified against the current Mnemory
 and Intaris implementations**.
 
-Important: the controller is the sole client for Mnemory and Intaris by
-default. Executors never call these services directly unless a specific runtime
-integration is explicitly declared as an approved exception with a documented
-trust boundary.
-
-Initial exception policy for agent runtimes:
-
-- `native` runtime: controller-only access to Mnemory and Intaris
-- `claude_code` runtime: may use approved native Claude Code integrations for
-  Intaris and Mnemory when configured as a Cognis-managed runtime host
-- any such exception must preserve Cognis audit linkage, notification flow,
-  and workflow ownership
-
-Approved-exception baseline for `claude_code`:
-
-- every native runtime-side Intaris or Mnemory interaction must carry a stable
-  Cognis `runtime_run_id`
-- every approval, question, memory session, and audit artifact created through
-  the native integration must be attributable to the Cognis user, agent, and
-  runtime run
-- runtime-side integrations must be replay-safe: reconnecting or retrying the
-  same runtime event must not duplicate approvals, audit records, or durable
-  memory writes
-- if a native integration cannot surface enough metadata for Cognis to restore
-  lineage and idempotency, it is out of scope for Claude v1 and must be routed
-  through the controller instead
+Important: the controller is the sole client for Mnemory and Intaris. Executors
+never call these services. This also holds for
+[harness providers](17-harness-providers.md): the harness only offers the tools
+Cognis sends, and Cognis runs every call.
 
 ## Memory Provider (Mnemory)
 
@@ -511,9 +489,9 @@ Intaris event types for session recording. These must be in
 | `evaluation` | `{call_id, decision, risk, reasoning}` | Intaris (auto) |
 | `delegation` | `{mode, child_session_id, task, status, result_summary}` | Cognis |
 | `compaction_summary` | `{summary, tokens_before, tokens_after, turns_compacted}` | Cognis |
-| `browser_session` | `{browser_session_id, event, url, title, profile_mode, profile_id, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, runtime_run_id, executor_id, artifact_refs, integrity}` | Cognis |
-| `desktop_session` | `{desktop_session_id, event, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, runtime_run_id, executor_id, artifact_refs, integrity}` | Cognis |
-| `takeover` | `{session_type, session_id, event, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, runtime_run_id, executor_id}` | Cognis |
+| `browser_session` | `{browser_session_id, event, url, title, profile_mode, profile_id, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, executor_id, artifact_refs, integrity}` | Cognis |
+| `desktop_session` | `{desktop_session_id, event, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, executor_id, artifact_refs, integrity}` | Cognis |
+| `takeover` | `{session_type, session_id, event, actor, actor_id, control_mode, conversation_id, task_id, step_run_id, executor_id}` | Cognis |
 | `message` | Generic message (existing) | Any |
 | `reasoning` | Intention tracking (existing) | Intaris (auto) |
 | `checkpoint` | State checkpoint (existing) | Cognis |
@@ -1170,9 +1148,9 @@ llm_providers:
   # - PostgreSQL deployments use a transaction-scoped advisory lock around
   #   token hydration/refresh/write-back for multi-replica safety
 
-  # Claude Code is a first-class agent runtime, not only an LLM provider.
-  # Native Claude subscription auth and config live on the selected executor.
-  # Cognis still orchestrates workflows, notifications, Intaris, and Mnemory.
+  # Claude Code is an LLM provider whose harness owns the model conversation.
+  # Its location is always `executor`, and Cognis runs every tool. See
+  # 17-harness-providers.md.
 
 model_routing:
   classifier:

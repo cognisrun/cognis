@@ -40,9 +40,12 @@ function setCurrent(value: DocumentReturn | null): void {
   current.set(value);
 }
 
-/** The full-page document routes: the share link `/d/<id>` and the exact revision `/library/<kind>/<ref>`. */
+/**
+ * The full-page document routes: the share link `/d/<id>`, the exact revision `/library/<kind>/<ref>`, and a
+ * document of another instance, `/library/shared/<item>`.
+ */
 export function isDocumentPath(pathname: string): boolean {
-  return /^\/d\/[^/]+$/.test(pathname) || /^\/library\/(?:artifact|deliverable)\/[^/]+$/.test(pathname);
+  return /^\/d\/[^/]+$/.test(pathname) || /^\/library\/(?:artifact|deliverable|shared)\/[^/]+$/.test(pathname);
 }
 
 // SvelteKit rewrites `history.state` when a page loads, which drops the origin on a reload; the entry's own index survives, so the

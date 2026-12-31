@@ -165,7 +165,8 @@
   <ModalBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'markdown'}
   <MarkdownBlock {block} cs={viewer?.language() === 'cs'} />
-{:else if type === 'raw_html'}
+{:else if type === 'raw_html' && !viewer?.foreignInstance?.()}
+  <!-- Never HTML of another instance: it would be part of this page. -->
   <RawHtmlBlock {block} />
 {:else if type === 'callout'}
   <CalloutBlock {block} />

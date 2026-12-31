@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from collections.abc import Sequence
+from typing import Any
 
-from cognis.api.common import api_exception, require_admin
+from fastapi import APIRouter, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from cognis.api.common import api_exception, require_admin, require_session_user
 from cognis.api.models import (
     CursorPage,
+    SsoIdentityResponse,
     UserCreateRequest,
     UserDataDeleteResponse,
     UserResponse,
@@ -14,8 +19,11 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import user_avatar_url
 from cognis.core.avatar_images import AvatarImageError, snapshot_avatar_image
+from cognis.core.federation.home_links import home_identities, unlink_home
+from cognis.core.sso_login import LinkedIdentity, SsoLogins
 from cognis.core.user_deletion import UserDeletionError, delete_user_data
 from cognis.mfa import revoke_user_auth_sessions
+from cognis.store.models import User
 from cognis.store.queries import (
     count_admins,
     create_user,
@@ -25,6 +33,7 @@ from cognis.store.queries import (
     list_users,
     update_user,
 )
+from cognis.store.usernames import UsernameError
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -32,7 +41,22 @@ VALID_ROLES = {"admin", "user", "viewer", "service"}
 _SYSTEM_ROLE = "system"
 
 
-def _user_response(user: object) -> UserResponse:
+async def _user_responses(
+    request: Request, session: AsyncSession, users: Sequence[User]
+) -> list[UserResponse]:
+    emails = [user.email for user in users]
+    identities = await home_identities(session, emails)
+    sso: SsoLogins = request.app.state.sso_logins
+    linked = await sso.identities(session, emails)
+    return [
+        _user_response(user, identities.get(user.email), linked.get(user.email, []))
+        for user in users
+    ]
+
+
+def _user_response(
+    user: object, home_identity: str | None, sso_identities: list[LinkedIdentity]
+) -> UserResponse:
     return UserResponse(
         email=user.email,  # type: ignore[attr-defined]
         name=user.name,  # type: ignore[attr-defined]
@@ -45,6 +69,21 @@ def _user_response(user: object) -> UserResponse:
         disabled_by=getattr(user, "disabled_by", None),
         avatar_image_id=getattr(user, "avatar_image_id", None),
         avatar_url=user_avatar_url(user),
+        username=user.username,  # type: ignore[attr-defined]
+        username_locked_at=user.username_locked_at,  # type: ignore[attr-defined]
+        home_identity=home_identity,
+        has_password=user.password_hash is not None,  # type: ignore[attr-defined]
+        sso_identities=[
+            SsoIdentityResponse(
+                provider=item.provider,
+                provider_name=item.provider_name,
+                available=item.available,
+                provider_email=item.provider_email,
+                linked_at=item.linked_at,
+                last_login_at=item.last_login_at,
+            )
+            for item in sso_identities
+        ],
     )
 
 
@@ -72,8 +111,9 @@ async def admin_list_users(
     require_admin(request)
     async with request.app.state.session_factory() as session:
         users = await list_users(session, include_disabled=include_disabled, limit=limit)
+        items = await _user_responses(request, session, users)
     return CursorPage(
-        items=[_user_response(u) for u in users],
+        items=items,
         cursor=None,
         has_more=False,
     )
@@ -84,8 +124,13 @@ async def admin_create_user(request: Request, payload: UserCreateRequest) -> Use
     admin = require_admin(request)
     if payload.role not in VALID_ROLES:
         raise api_exception(400, "validation_error", f"Invalid role: {payload.role}")
-
     app_state = request.app.state
+    if payload.password is None and not app_state.sso_logins.providers:
+        # Without single sign-on nobody could ever sign in to the account.
+        raise api_exception(
+            400, "validation_error", "A password is required unless single sign-on is configured"
+        )
+
     async with app_state.session_factory() as session:
         existing = await get_user(session, payload.email)
     if existing is not None:
@@ -100,7 +145,11 @@ async def admin_create_user(request: Request, payload: UserCreateRequest) -> Use
     async with app_state.session_factory() as session:
         if await get_user(session, payload.email) is not None:
             raise api_exception(409, "conflict", f"User {payload.email} already exists")
-        password_hash = app_state.password_hasher.hash(payload.password)
+        password_hash = (
+            app_state.password_hasher.hash(payload.password)
+            if payload.password is not None
+            else None
+        )
         user = await create_user(
             session,
             email=payload.email,
@@ -111,7 +160,7 @@ async def admin_create_user(request: Request, payload: UserCreateRequest) -> Use
         )
         await session.commit()
         await session.refresh(user)
-    return _user_response(user)
+    return _user_response(user, None, [])
 
 
 @router.get("/users/{email}", response_model=UserResponse)
@@ -119,9 +168,37 @@ async def admin_get_user(request: Request, email: str) -> UserResponse:
     require_admin(request)
     async with request.app.state.session_factory() as session:
         user = await get_user(session, email)
-    if user is None or user.role == _SYSTEM_ROLE:
-        raise api_exception(404, "not_found", f"User {email} not found")
-    return _user_response(user)
+        if user is None or user.role == _SYSTEM_ROLE:
+            raise api_exception(404, "not_found", f"User {email} not found")
+        [response] = await _user_responses(request, session, [user])
+    return response
+
+
+@router.delete("/users/{email}/sso/{provider}", response_model=UserResponse)
+async def admin_unlink_sso(request: Request, email: str, provider: str) -> UserResponse:
+    """Remove a user's identity at a provider and sign the user out everywhere.
+
+    An account without a password links again at its next sign-in by verified email.
+    """
+    require_admin(request)
+    # As in somebody's own settings, this is not for API keys.
+    require_session_user(request)
+    sso: SsoLogins = request.app.state.sso_logins
+    async with request.app.state.session_factory() as session:
+        target = await get_user(session, email)
+        if target is None or target.role == _SYSTEM_ROLE:
+            raise api_exception(404, "not_found", f"User {email} not found")
+        removed = await sso.unlink(session, email, provider, by_owner=False)
+        if not removed:
+            raise api_exception(404, "not_found", f"User {email} is not linked to {provider}")
+        await session.commit()
+        user = await get_user(session, email)
+        assert user is not None
+        [response] = await _user_responses(request, session, [user])
+    ws_manager = getattr(request.app.state, "ws_manager", None)
+    if ws_manager is not None:
+        await ws_manager.disconnect_user(email)
+    return response
 
 
 @router.patch("/users/{email}", response_model=UserResponse)
@@ -129,6 +206,10 @@ async def admin_update_user(
     request: Request, email: str, payload: UserUpdateRequest
 ) -> UserResponse:
     admin = require_admin(request)
+    unlink = "home_identity" in payload.model_fields_set
+    if unlink:
+        # As in somebody's own profile, this is not for API keys.
+        require_session_user(request)
     if payload.role is not None and payload.role not in VALID_ROLES:
         raise api_exception(400, "validation_error", f"Invalid role: {payload.role}")
 
@@ -136,7 +217,7 @@ async def admin_update_user(
     if payload.password is not None:
         password_hash = request.app.state.password_hasher.hash(payload.password)
 
-    avatar_change: dict[str, str | None] = {}
+    avatar_change: dict[str, Any] = {}
     if "avatar_image_id" in payload.model_fields_set:
         async with request.app.state.session_factory() as session:
             target = await get_user(session, email)
@@ -161,27 +242,33 @@ async def admin_update_user(
                         400, "validation_error", "Cannot demote the last admin user"
                     )
 
-        user = await update_user(
-            session,
-            email,
-            name=payload.name,
-            role=payload.role,
-            password_hash=password_hash,
-            **avatar_change,
-        )
+        try:
+            user = await update_user(
+                session,
+                email,
+                name=payload.name,
+                role=payload.role,
+                password_hash=password_hash,
+                username=payload.username,
+                **avatar_change,
+            )
+        except UsernameError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
         if user is None:
             raise api_exception(404, "not_found", f"User {email} not found")
         if user.role == _SYSTEM_ROLE:
             raise api_exception(403, "forbidden", "Cannot modify system user")
+        unlinked = unlink and await unlink_home(session, email)
         if password_hash is not None:
             await revoke_user_auth_sessions(session, user_email=email)
         await session.commit()
         await session.refresh(user)
-    if password_hash is not None:
+        [response] = await _user_responses(request, session, [user])
+    if password_hash is not None or unlinked:
         ws_manager = getattr(request.app.state, "ws_manager", None)
         if ws_manager is not None:
             await ws_manager.disconnect_user(email)
-    return _user_response(user)
+    return response
 
 
 @router.post("/users/{email}/disable", response_model=UserResponse)
@@ -202,8 +289,12 @@ async def admin_disable_user(request: Request, email: str) -> UserResponse:
             if admin_count <= 1:
                 raise api_exception(400, "validation_error", "Cannot disable the last admin user")
         user = await disable_user(session, email, disabled_by=admin.email)
+        if user is None:
+            # Its data was deleted since the check above.
+            raise api_exception(404, "not_found", f"User {email} not found")
         await session.commit()
         await session.refresh(user)
+        [response] = await _user_responses(request, session, [user])
     ws_manager = getattr(request.app.state, "ws_manager", None)
     if ws_manager is not None:
         await ws_manager.disconnect_user(
@@ -211,7 +302,7 @@ async def admin_disable_user(request: Request, email: str) -> UserResponse:
             code=4403,
             reason="Account disabled",
         )
-    return _user_response(user)
+    return response
 
 
 @router.post("/users/{email}/enable", response_model=UserResponse)
@@ -229,7 +320,8 @@ async def admin_enable_user(request: Request, email: str) -> UserResponse:
             raise api_exception(404, "not_found", f"User {email} not found")
         await session.commit()
         await session.refresh(user)
-    return _user_response(user)
+        [response] = await _user_responses(request, session, [user])
+    return response
 
 
 @router.delete("/users/{email}", response_model=UserDataDeleteResponse)

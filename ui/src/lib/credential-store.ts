@@ -38,7 +38,7 @@ const CONNECTION_ERROR_MESSAGES: Record<string, string> = {
 const REQUEST_ERROR_MESSAGES: Record<string, string> = {
   credential_store_has_links: 'Credentials were linked to this vault just now. Open it again to review them.',
   credential_store_operator_not_allowed: 'Only your own agents can link vault items.',
-  credential_store_mode_not_supported: 'Agents can only read from a vault.',
+  credential_store_mode_not_supported: 'Operators can only link vault items.',
   name_conflict: 'A connection with this name already exists.',
   credential_inactive: 'The vault account is revoked or expired. Choose another account.',
   invalid_credential: 'Choose a vault account for this connection.',
@@ -88,11 +88,12 @@ function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-/** "12 linked · 2 operators"; empty when there is nothing to count. */
+/** "12 linked · 2 operators · changes allowed"; empty for a read-only vault nothing uses. */
 export function connectionSummary(connection: CredentialStoreConnection): string {
   const parts: string[] = [];
   if (connection.link_count > 0) parts.push(`${connection.link_count} linked`);
   if (connection.operators.length > 0) parts.push(plural(connection.operators.length, 'operator', 'operators'));
+  if (!connection.read_only) parts.push('changes allowed');
   return parts.join(' · ');
 }
 

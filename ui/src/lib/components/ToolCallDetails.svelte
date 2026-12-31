@@ -6,6 +6,7 @@
   import Copy from 'lucide-svelte/icons/copy';
   import { onMount, untrack, type Snippet } from 'svelte';
   import ToolCallHeader from './ToolCallHeader.svelte';
+  import { withDescription } from '$lib/command-descriptions.svelte';
   import DeliverableReferenceActions from './DeliverableReferenceActions.svelte';
   import {
     toolCallSubtitle as headerSubtitle, toolDetailsStartExpanded,
@@ -295,7 +296,8 @@
   );
 
   function descriptionText(target: ToolCallTimelineItem = item): string {
-    return typeof target.arguments?.description === 'string' ? target.arguments.description.trim() : '';
+    const description = withDescription(target, scope).arguments?.description;
+    return typeof description === 'string' ? description.trim() : '';
   }
 
   function patchFiles(target: ToolCallTimelineItem = item): string[] {
@@ -900,7 +902,7 @@
 </script>
 
 <article class={toolFrameClass(item, density)}>
-  <ToolCallHeader {item} {density} {summaryMode} {compactLabelMode} {expanded}
+  <ToolCallHeader {item} {scope} {density} {summaryMode} {compactLabelMode} {expanded}
     controlsId={expandedContentId} onclick={toggle} now={timingNowMs} focusOnMount={focusHeader} />
 
   <!-- Expanded content -->

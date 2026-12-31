@@ -1,4 +1,4 @@
-"""Read-only Vaultwarden (Bitwarden-compatible) protocol client.
+"""Vaultwarden (Bitwarden-compatible) protocol client.
 
 The client signs in as a service account with its personal API key and the master
 password, keeps the user key, the organization keys and an *encrypted* snapshot of
@@ -20,6 +20,12 @@ The client talks to three services (identity, api, events) whose base URLs come 
 three services under ``/identity``, ``/api`` and ``/events`` of one host, the Bitwarden cloud
 gives each its own host.
 
+Writes (:meth:`VaultwardenClient.create_item`, ``update_item``, ``trash_item``) belong to one
+request of a person and may be repeated with the same ``request_id``. The server knows no
+idempotency key, so the first half of every IV a write uses is derived from the item's parent
+key and that ID: after a lost answer or on a repeated call the client recognizes its own write
+in what the vault holds instead of creating a second item. Nobody without the key can tell.
+
 Diagnostics are redacted: transport, parse and crypto failures are translated into typed
 errors without chaining the original exception, and messages carry only the operation, the
 HTTP status or the exception class name, never a URL, a response body or a value.
@@ -33,6 +39,7 @@ import binascii
 import contextlib
 import hashlib
 import hmac
+import os
 import re
 import ssl
 import time
@@ -101,6 +108,34 @@ _VALUE_FIELD_TYPES = {0, 1, 2}
 _CUSTOM_FIELD_PREFIX = "fields."
 # Fields hidden from members whose collection permission is "Can view, except passwords".
 _PASSWORD_PROTECTED_FIELDS = frozenset({"password", "otp"})
+# The login fields a write may set. A one-time code seed is not one of them: a person asked for
+# it would type a code.
+_LOGIN_FIELDS = ("username", "password")
+
+# What a cipher response carries on top of the data a client owns. Everything else goes back
+# unchanged with an update, so nothing another client stored in the item is lost.
+_RESPONSE_ONLY_FIELDS = frozenset(
+    {
+        "id",
+        "object",
+        "attachments",
+        "collectionIds",
+        "creationDate",
+        "data",
+        "deletedDate",
+        "edit",
+        "organizationUseTotp",
+        "permissions",
+        "revisionDate",
+        "viewPassword",
+    }
+)
+_PASSWORD_HISTORY_LENGTH = 5
+_REQUEST_MARK_SIZE = 8
+# How often, how long apart and for how long at most the vault is asked what became of a write
+# without an answer. A person waits for it.
+_WRITE_CHECK_DELAYS = (0.5, 2.0, 5.0)
+_WRITE_CHECK_TIMEOUT = 20.0
 
 
 class VaultwardenError(Exception):
@@ -167,6 +202,25 @@ class VaultwardenFieldNotPermittedError(VaultwardenError):
     """The account may not read this field ("Can view, except passwords")."""
 
 
+class VaultwardenNotWritableError(VaultwardenError):
+    """The account may not change this item, or may not add items to this collection."""
+
+
+class VaultwardenItemChangedError(VaultwardenError):
+    """The item is no longer the one the caller saw; nothing was written."""
+
+
+class VaultwardenItemExistsError(VaultwardenError):
+    """An item with this name was added since the request was made; nothing was written."""
+
+
+class VaultwardenWriteUncertainError(VaultwardenUnavailableError):
+    """The vault stopped answering during a write, so its outcome is unknown.
+
+    Repeating the call with the same ``request_id`` is safe.
+    """
+
+
 class VaultwardenAmbiguousFieldError(VaultwardenError):
     """Several custom fields of the item share the requested name."""
 
@@ -188,6 +242,8 @@ class VaultwardenItem:
     # Only the origin (scheme, host, port) of each URI; paths and queries can hold secrets.
     uri_origins: tuple[str, ...]
     revision_date: datetime | None
+    # Lists a URI without a readable host, which ``uri_origins`` leaves out.
+    unreadable_uri: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +253,19 @@ class VaultwardenCollection:
     collection_id: str
     name: str
     organization_id: str
+    # Whether the account may add items here and read their passwords back.
+    writable: bool = False
+
+
+@dataclass(frozen=True)
+class VaultwardenNewItem:
+    """An item to create. ``fields`` are named like the ones :meth:`resolve` reads."""
+
+    name: str
+    # "login" or "secure_note"
+    item_type: str
+    fields: Mapping[str, str] = field(repr=False)
+    uri: str | None = None
 
 
 @dataclass(frozen=True)
@@ -317,6 +386,31 @@ def decrypt_enc_string(value: str, key: bytes) -> bytes:
     except ValueError:
         pass
     raise VaultwardenCryptoError("EncString padding is invalid")
+
+
+def encrypt_enc_string(plaintext: bytes, key: bytes, *, mark: bytes = b"") -> str:
+    """Encrypt as an EncString type 2; ``mark`` becomes the start of the IV."""
+
+    if len(key) != 64 or len(mark) > _REQUEST_MARK_SIZE:
+        raise VaultwardenCryptoError("Symmetric key must be 64 bytes")
+    iv = mark + os.urandom(16 - len(mark))
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key[:32]), modes.CBC(iv)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    mac = hmac.new(key[32:], iv + ciphertext, hashlib.sha256).digest()
+    return "2." + "|".join(base64.b64encode(part).decode() for part in (iv, ciphertext, mac))
+
+
+def _request_mark(key: bytes, request_id: str) -> bytes:
+    message = b"cognis-vault-write:" + request_id.encode()
+    return hmac.new(key[32:], message, hashlib.sha256).digest()[:_REQUEST_MARK_SIZE]
+
+
+def _has_mark(value: Any, mark: bytes) -> bool:
+    if not isinstance(value, str) or not _is_symmetric_enc_string(value):
+        return False
+    return _split_enc_string(value)[1][0].startswith(mark)
 
 
 def _decrypt_rsa(value: str, private_key: rsa.RSAPrivateKey) -> bytes:
@@ -557,6 +651,11 @@ def _may_view_passwords(cipher: Mapping[str, Any]) -> bool:
     return cipher.get("viewPassword") is True
 
 
+def _may_add_items(collection: Mapping[str, Any]) -> bool:
+    # Fail closed as above. An item whose password the account cannot read back is no use.
+    return collection.get("readOnly") is False and collection.get("hidePasswords") is False
+
+
 def _field_sources(cipher: Mapping[str, Any], key: bytes) -> dict[str, list[str | None]]:
     """Map field name to its encrypted value(s); only custom field names are decrypted."""
 
@@ -616,11 +715,125 @@ def _item_metadata(snapshot: _Snapshot, cipher: Mapping[str, Any]) -> Vaultwarde
         field_names=tuple(sorted(_field_sources(cipher, key))),
         uri_origins=tuple(dict.fromkeys(origin for origin in origins if origin)),
         revision_date=_parse_datetime(_opt_str(cipher, "revisionDate")),
+        unreadable_uri=None in origins,
     )
 
 
+# ---------------------------------------------------------------------------
+# Cipher writing. Pure: builds request bodies, never talks to the server.
+# ---------------------------------------------------------------------------
+
+
+def _parent_key(snapshot: _Snapshot, organization_id: str | None) -> bytes:
+    if not organization_id:
+        return snapshot.user_key
+    key = snapshot.org_keys.get(organization_id)
+    if key is None:
+        raise VaultwardenCryptoError("Organization key unavailable")
+    return key
+
+
+def _utc_now_text() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _new_cipher(
+    item: VaultwardenNewItem, *, organization_id: str | None, key: bytes, mark: bytes
+) -> dict[str, Any]:
+    """The request body of a new item, encrypted directly with the user or organization key."""
+
+    def enc(value: str | None) -> str | None:
+        return encrypt_enc_string(value.encode(), key, mark=mark) if value else None
+
+    allowed = {"notes"} | (set(_LOGIN_FIELDS) if item.item_type == "login" else set())
+    if item.item_type not in {"login", "secure_note"} or not set(item.fields) <= allowed:
+        raise VaultwardenFieldNotFoundError("The new item has a field its type does not have")
+    cipher: dict[str, Any] = {
+        "type": _CIPHER_LOGIN if item.item_type == "login" else _CIPHER_SECURE_NOTE,
+        "organizationId": organization_id,
+        "folderId": None,
+        "name": enc(item.name),
+        "notes": enc(item.fields.get("notes")),
+        "favorite": False,
+        "reprompt": 0,
+        "fields": [],
+    }
+    if item.item_type == "secure_note":
+        return {**cipher, "secureNote": {"type": 0}}
+    uris = []
+    if item.uri:
+        checksum = base64.b64encode(hashlib.sha256(item.uri.encode()).digest()).decode()
+        uris = [{"uri": enc(item.uri), "uriChecksum": enc(checksum), "match": None}]
+    login = {name: enc(item.fields.get(name)) for name in _LOGIN_FIELDS}
+    return {**cipher, "login": {**login, "totp": None, "uris": uris}}
+
+
+def _stored_values(cipher: Mapping[str, Any], names: Sequence[str], key: bytes) -> dict[str, str]:
+    """The current encrypted value of each named field; a field must exist exactly once."""
+
+    sources = _field_sources(cipher, key)
+    stored: dict[str, str] = {}
+    for name in names:
+        if name in _PASSWORD_PROTECTED_FIELDS and not _may_view_passwords(cipher):
+            raise VaultwardenFieldNotPermittedError(f"Field {name!r} is not permitted")
+        # A login without a user name, password or note yet can still get one.
+        optional = name == "notes" or (
+            cipher.get("type") == _CIPHER_LOGIN and name in _LOGIN_FIELDS
+        )
+        found: list[str | None] = []
+        if optional or name.startswith(_CUSTOM_FIELD_PREFIX):
+            found = sources.get(name, [None] if optional else [])
+        if not found:
+            raise VaultwardenFieldNotFoundError(f"The item has no field {name!r}")
+        if len(found) > 1:
+            raise VaultwardenAmbiguousFieldError(f"The item has several fields named {name!r}")
+        stored[name] = found[0] or ""
+    return stored
+
+
+def _changed_cipher(
+    cipher: Mapping[str, Any], changes: Mapping[str, str], *, key: bytes, mark: bytes
+) -> dict[str, Any]:
+    """The request body that sets ``changes`` and sends everything else back as it is."""
+
+    stored = _stored_values(cipher, list(changes), key)
+    body = {name: value for name, value in cipher.items() if name not in _RESPONSE_ONLY_FIELDS}
+    body["lastKnownRevisionDate"] = _require(cipher, "revisionDate", str)
+    login = dict(_opt_dict(cipher, "login"))
+    custom_fields = [dict(entry) for entry in _opt_list(cipher, "fields", dict)]
+    for name, value in changes.items():
+        encrypted = encrypt_enc_string(value.encode(), key, mark=mark)
+        if name == "notes":
+            body["notes"] = encrypted
+        elif name in _LOGIN_FIELDS:
+            login[name] = encrypted
+        else:
+            wanted = name.removeprefix(_CUSTOM_FIELD_PREFIX)
+            for entry in custom_fields:
+                entry_name = _opt_str(entry, "name")
+                if (
+                    entry.get("type") in _VALUE_FIELD_TYPES
+                    and entry_name
+                    and _decrypt_text(entry_name, key) == wanted
+                ):
+                    entry["value"] = encrypted
+    if stored.get("password"):
+        now = _utc_now_text()
+        # Like the official clients: the item keeps its last passwords.
+        history = [{"password": stored["password"], "lastUsedDate": now}]
+        body["passwordHistory"] = (history + _opt_list(cipher, "passwordHistory", dict))[
+            :_PASSWORD_HISTORY_LENGTH
+        ]
+        login["passwordRevisionDate"] = now
+    if login:
+        body["login"] = login
+    if custom_fields:
+        body["fields"] = custom_fields
+    return body
+
+
 class VaultwardenClient:
-    """Async, read-only Vaultwarden client. Create, ``await unlock()``, then read."""
+    """Async Vaultwarden client. Create, ``await unlock()``, then read or write."""
 
     def __init__(
         self,
@@ -803,7 +1016,11 @@ class VaultwardenClient:
                 name = _decrypt_text(encrypted_name, key)
             except VaultwardenCryptoError:
                 continue
-            collections.append(VaultwardenCollection(collection_id, name, organization_id))
+            collections.append(
+                VaultwardenCollection(
+                    collection_id, name, organization_id, writable=_may_add_items(entry)
+                )
+            )
         return sorted(collections, key=lambda item: (item.name.casefold(), item.collection_id))
 
     async def get_item(self, item_id: str) -> VaultwardenItem:
@@ -922,58 +1139,301 @@ class VaultwardenClient:
         """
 
         async with self._lock:
-            if self._snapshot is None:
-                raise VaultwardenLockedError("Vaultwarden client is not unlocked")
-            snapshot = self._snapshot
-            self._rejected_in_attempt = False
-            failure: str | None = None
-            try:
-                revision = await self._fetch_revision()
-                if self._closed:
-                    raise VaultwardenLockedError("Vaultwarden client was closed while refreshing")
-                if revision == snapshot.revision:
-                    refreshed = replace(
-                        snapshot,
-                        verified_at=datetime.now(UTC),
-                        verified_monotonic=time.monotonic(),
-                    )
-                else:
-                    await self._renew_token()
-                    refreshed = await self._load_snapshot(
-                        snapshot.user_key, self._private_key(snapshot), revision=revision
-                    )
-                    logger.info("vaultwarden: snapshot refreshed")
-            except (
-                VaultwardenUnavailableError,
-                VaultwardenProtocolError,
-                VaultwardenCryptoError,
-            ) as exc:
-                failure = type(exc).__name__
-            except VaultwardenKeysChangedError:
-                self._reset_session()
-                raise
-            except VaultwardenAuthError as exc:
-                self._blocked = (type(exc), str(exc))
-                raise
-            except BaseException:
-                # Cancellation or an unexpected error ends the attempt. Once the server has
-                # rejected the token (401) the outcome is unknown, so the snapshot must not
-                # be served as if nothing happened; this is the single owner of that rule.
-                if self._rejected_in_attempt:
-                    denied = VaultwardenAuthError(
-                        "Refresh was interrupted after the server rejected the access token (401)"
-                    )
-                    self._blocked = (type(denied), str(denied))
-                raise
-            if failure is not None:
-                # Handled outside the except block so no error is kept as __context__.
-                return self._failed_refresh(snapshot, max_stale, failure)
+            return await self._refresh(max_stale)
+
+    async def _refresh(self, max_stale: timedelta) -> SnapshotStatus:
+        """:meth:`ensure_fresh` for a caller that holds the lock."""
+
+        if self._snapshot is None:
+            raise VaultwardenLockedError("Vaultwarden client is not unlocked")
+        snapshot = self._snapshot
+        self._rejected_in_attempt = False
+        failure: str | None = None
+        try:
+            revision = await self._fetch_revision()
             if self._closed:
                 raise VaultwardenLockedError("Vaultwarden client was closed while refreshing")
-            self._snapshot = refreshed
-            self._blocked = None
-            self._stale = False
-            return self._status(refreshed, stale=False)
+            if revision == snapshot.revision:
+                refreshed = replace(
+                    snapshot,
+                    verified_at=datetime.now(UTC),
+                    verified_monotonic=time.monotonic(),
+                )
+            else:
+                await self._renew_token()
+                refreshed = await self._load_snapshot(
+                    snapshot.user_key, self._private_key(snapshot), revision=revision
+                )
+                logger.info("vaultwarden: snapshot refreshed")
+        except (
+            VaultwardenUnavailableError,
+            VaultwardenProtocolError,
+            VaultwardenCryptoError,
+        ) as exc:
+            failure = type(exc).__name__
+        except VaultwardenKeysChangedError:
+            self._reset_session()
+            raise
+        except VaultwardenAuthError as exc:
+            self._blocked = (type(exc), str(exc))
+            raise
+        except BaseException:
+            # Cancellation or an unexpected error ends the attempt. Once the server has
+            # rejected the token (401) the outcome is unknown, so the snapshot must not
+            # be served as if nothing happened; this is the single owner of that rule.
+            if self._rejected_in_attempt:
+                denied = VaultwardenAuthError(
+                    "Refresh was interrupted after the server rejected the access token (401)"
+                )
+                self._blocked = (type(denied), str(denied))
+            raise
+        if failure is not None:
+            # Handled outside the except block so no error is kept as __context__.
+            return self._failed_refresh(snapshot, max_stale, failure)
+        if self._closed:
+            raise VaultwardenLockedError("Vaultwarden client was closed while refreshing")
+        self._snapshot = refreshed
+        self._blocked = None
+        self._stale = False
+        return self._status(refreshed, stale=False)
+
+    # -- writing ------------------------------------------------------------
+
+    async def create_item(
+        self,
+        item: VaultwardenNewItem,
+        *,
+        request_id: str,
+        requested_at: datetime,
+        collection_id: str | None = None,
+    ) -> VaultwardenItem:
+        """Create ``item`` in a collection, or among the account's own items.
+
+        A repeated call finds the item of the first one and sets the values it was given. Once
+        an official client saved that item, nothing in it tells whose it was, so an item of
+        the same name that was added after ``requested_at`` refuses the call.
+        """
+
+        async with self._lock:
+            snapshot = await self._current_snapshot()
+            organization_id = self._require_writable_collection(snapshot, collection_id)
+            key = _parent_key(snapshot, organization_id)
+            mark = _request_mark(key, request_id)
+
+            def created(current: _Snapshot) -> str | None:
+                return next(
+                    (
+                        item_id
+                        for item_id, cipher in current.ciphers.items()
+                        if _opt_str(cipher, "organizationId") == organization_id
+                        and _has_mark(cipher.get("name"), mark)
+                    ),
+                    None,
+                )
+
+            earlier = created(snapshot)
+            if earlier is not None:
+                return await self._change(earlier, item.fields, request_id, expected=None)
+            self._refuse_added_since(snapshot, item.name, organization_id, requested_at)
+            cipher = _new_cipher(item, organization_id=organization_id, key=key, mark=mark)
+            path, body = "/ciphers", cipher
+            if collection_id is not None:
+                path = "/ciphers/create"
+                body = {"cipher": cipher, "collectionIds": [collection_id]}
+            entry = await self._send("POST", path, body)
+            if entry is None:
+                item_id = await self._after_lost_answer(created)
+                if item_id is None:
+                    raise VaultwardenWriteUncertainError("The vault does not show the new item")
+                assert self._snapshot is not None
+                entry = self._snapshot.ciphers[item_id]
+            return self._publish(entry)
+
+    async def update_item(
+        self,
+        item_id: str,
+        changes: Mapping[str, str],
+        *,
+        request_id: str,
+        expected_revision: datetime | None,
+    ) -> VaultwardenItem:
+        """Set fields of an item, unless it changed since the caller saw ``expected_revision``.
+
+        Without a revision nothing is replaced but what this request wrote itself.
+        """
+
+        async with self._lock:
+            await self._current_snapshot()
+            return await self._change(item_id, changes, request_id, expected=expected_revision)
+
+    async def trash_item(self, item_id: str, *, expected_revision: datetime | None) -> None:
+        """Move an item to the vault's trash; one that is already there stays there."""
+
+        async with self._lock:
+            await self._current_snapshot()
+            entry = await self._read_item(item_id)
+            if not entry.get("deletedDate"):
+                self._require_revision(entry, expected_revision)
+                permissions = _opt_dict(entry, "permissions")
+                if permissions.get("delete", entry.get("edit")) is not True:
+                    raise VaultwardenNotWritableError("The account may not delete this item")
+                await self._send("PUT", f"/ciphers/{item_id}/delete", None)
+                entry = await self._read_item_after_write(item_id)
+                if not entry.get("deletedDate"):
+                    raise VaultwardenWriteUncertainError("The vault does not show the change")
+            snapshot = self._require_readable()
+            remaining = {key: value for key, value in snapshot.ciphers.items() if key != item_id}
+            self._snapshot = replace(
+                snapshot,
+                ciphers=remaining,
+                unreadable=snapshot.unreadable - {item_id},
+                revision="",
+            )
+
+    async def _change(
+        self,
+        item_id: str,
+        changes: Mapping[str, str],
+        request_id: str,
+        *,
+        expected: datetime | None,
+    ) -> VaultwardenItem:
+        entry = await self._read_item(item_id)
+        if entry.get("deletedDate"):
+            raise VaultwardenItemNotFoundError("The item is in the trash")
+        snapshot = self._require_readable()
+        mark = _request_mark(_parent_key(snapshot, _opt_str(entry, "organizationId")), request_id)
+
+        def pending(cipher: Mapping[str, Any]) -> dict[str, str]:
+            key = _cipher_key(snapshot, cipher)
+            stored = _stored_values(cipher, list(changes), key)
+            return {
+                name: value
+                for name, value in changes.items()
+                if not stored[name] or _decrypt_text(stored[name], key) != value
+            }
+
+        remaining = pending(entry)
+        stored = _stored_values(entry, list(changes), _cipher_key(snapshot, entry))
+        if any(not _has_mark(stored[name], mark) for name in remaining):
+            # Something this request did not write itself would be replaced.
+            self._require_revision(entry, expected)
+        # The whole item goes back to the server, so the account has to see all of it.
+        if entry.get("edit") is not True or not _may_view_passwords(entry):
+            raise VaultwardenNotWritableError("The account may not change this item")
+        if remaining:
+            body = _changed_cipher(entry, remaining, key=_cipher_key(snapshot, entry), mark=mark)
+            answer = await self._send("PUT", f"/ciphers/{item_id}", body, item=entry)
+            entry = answer or await self._read_item_after_write(item_id)
+            if pending(entry):
+                raise VaultwardenWriteUncertainError("The vault does not show the change")
+        return self._publish(entry)
+
+    async def _current_snapshot(self) -> _Snapshot:
+        """The snapshot, verified with the vault just now: a write never starts from a stale one."""
+
+        if (await self._refresh(self._max_stale)).stale:
+            raise VaultwardenUnavailableError("The vault does not answer, so nothing was written")
+        return self._require_readable()
+
+    @staticmethod
+    def _require_writable_collection(snapshot: _Snapshot, collection_id: str | None) -> str | None:
+        """The organization of ``collection_id``; ``None`` for the account's own items."""
+
+        if collection_id is None:
+            return None
+        for entry in snapshot.collections:
+            if entry.get("id") == collection_id and _may_add_items(entry):
+                return str(_require(entry, "organizationId", str))
+        raise VaultwardenNotWritableError("The account may not add items to this collection")
+
+    @staticmethod
+    def _refuse_added_since(
+        snapshot: _Snapshot, name: str, organization_id: str | None, since: datetime
+    ) -> None:
+        for item_id, cipher in snapshot.ciphers.items():
+            added = _parse_datetime(_opt_str(cipher, "creationDate"))
+            if (
+                item_id not in snapshot.unreadable
+                and added is not None
+                and added >= since
+                and _opt_str(cipher, "organizationId") == organization_id
+                and _item_metadata(snapshot, cipher).name == name
+            ):
+                raise VaultwardenItemExistsError("An item of this name was added meanwhile")
+
+    @staticmethod
+    def _require_revision(entry: Mapping[str, Any], expected: datetime | None) -> None:
+        if expected is None or _parse_datetime(_opt_str(entry, "revisionDate")) != expected:
+            raise VaultwardenItemChangedError("The item changed in the vault")
+
+    async def _read_item(self, item_id: str) -> dict[str, Any]:
+        """One item as the vault holds it now, also when it is in the trash."""
+
+        def parse(response: httpx.Response) -> dict[str, Any]:
+            if response.status_code in (400, 404):
+                raise VaultwardenItemNotFoundError(f"Item not found: {item_id}")
+            return self._json(response, "GET /api/ciphers")
+
+        return await self._authed("GET", f"/ciphers/{item_id}/details", parse)
+
+    async def _read_item_after_write(self, item_id: str) -> dict[str, Any]:
+        """The item after a write that may not have been answered."""
+
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_WRITE_CHECK_TIMEOUT):
+                for delay in (0.0, *_WRITE_CHECK_DELAYS):
+                    await asyncio.sleep(delay)
+                    with contextlib.suppress(VaultwardenUnavailableError, VaultwardenProtocolError):
+                        return await self._read_item(item_id)
+        raise VaultwardenWriteUncertainError("The vault stopped answering during the write")
+
+    async def _after_lost_answer(self, find: Callable[[_Snapshot], str | None]) -> str | None:
+        """What ``find`` sees in the vault after a write whose answer was lost."""
+
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_WRITE_CHECK_TIMEOUT):
+                for delay in _WRITE_CHECK_DELAYS:
+                    await asyncio.sleep(delay)
+                    with contextlib.suppress(VaultwardenUnavailableError):
+                        return find(await self._current_snapshot())
+        raise VaultwardenWriteUncertainError("The vault stopped answering during the write")
+
+    async def _send(
+        self, method: str, path: str, body: Any, *, item: Mapping[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Send one write. ``None`` means that nobody knows yet whether the vault carried it out."""
+
+        operation = f"{method} /api/ciphers"
+
+        def parse(response: httpx.Response) -> tuple[int, dict[str, Any] | None]:
+            if response.status_code != 200 or not response.content:
+                return response.status_code, None
+            return 200, self._json(response, operation)
+
+        with contextlib.suppress(VaultwardenUnavailableError, VaultwardenProtocolError):
+            status, entry = await self._authed(method, path, parse, json=body)
+            if status not in (200, 204):
+                # The vault answers a stale copy and a missing right with the same status.
+                if item is not None:
+                    current = await self._read_item(_require(item, "id", str))
+                    self._require_revision(current, _parse_datetime(_opt_str(item, "revisionDate")))
+                raise VaultwardenNotWritableError(f"{operation} was refused ({status})")
+            return entry
+        return None
+
+    def _publish(self, entry: dict[str, Any]) -> VaultwardenItem:
+        """Make a written item readable at once; the next check loads the vault again."""
+
+        snapshot = self._require_readable()
+        item = _item_metadata(snapshot, entry)
+        self._snapshot = replace(
+            snapshot,
+            ciphers={**snapshot.ciphers, item.item_id: entry},
+            unreadable=snapshot.unreadable - {item.item_id},
+            revision="",
+        )
+        return item
 
     def _failed_refresh(
         self, snapshot: _Snapshot, max_stale: timedelta, failure: str
@@ -1175,23 +1635,30 @@ class VaultwardenClient:
             )
 
     async def _authed_get(self, path: str, parse: Callable[[httpx.Response], _T]) -> _T:
-        """GET with the bearer token and parse the response.
+        return await self._authed("GET", path, parse)
+
+    async def _authed(
+        self, method: str, path: str, parse: Callable[[httpx.Response], _T], *, json: Any = None
+    ) -> _T:
+        """Send a request with the bearer token and parse the response.
 
         A 403 is terminal. After a 401 the request is repeated once with a new token and
         ``_rejected_in_attempt`` is set, which makes every later failure of the surrounding
         refresh attempt an authentication failure (see :meth:`ensure_fresh`).
         """
 
-        operation = f"GET /api{path.split('?', 1)[0]}"
+        operation = f"{method} /api{path.split('?', 1)[0]}"
         if self._access_token is None or time.monotonic() >= self._token_expires_monotonic:
             await self._renew_token()
         assert self._access_token is not None
-        response = await self._request("GET", "api", path, bearer=self._access_token)
+        response = await self._request(method, "api", path, json=json, bearer=self._access_token)
         if response.status_code == 401:
             self._rejected_in_attempt = True
             await self._renew_token()
             assert self._access_token is not None
-            response = await self._request("GET", "api", path, bearer=self._access_token)
+            response = await self._request(
+                method, "api", path, json=json, bearer=self._access_token
+            )
         if response.status_code in (401, 403):
             raise VaultwardenAuthError(f"{operation} was rejected ({response.status_code})")
         return parse(response)

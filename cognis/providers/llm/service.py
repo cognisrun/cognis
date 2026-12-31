@@ -11,7 +11,9 @@ from contextlib import aclosing
 from typing import Any, cast
 
 from cognis import json_codec as json
+from cognis.core.harness_context import HARNESS_REQUEST_KWARGS, harness_owns_context
 from cognis.core.json_utils import extract_json_object, extract_text_from_response
+from cognis.core.prompt_cache_keepalive import PROMPT_CACHE_KEEPALIVE_KWARG
 from cognis.core.redis_service import RedisService
 from cognis.models.config import (
     ImageGenerationResult,
@@ -20,7 +22,11 @@ from cognis.models.config import (
     TextToSpeechResult,
 )
 from cognis.providers.llm.activity import InferenceActivity, cache_lifetime_seconds
-from cognis.providers.llm.anthropic.integration import NATIVE_REQUEST_CONTEXT_KWARG
+from cognis.providers.llm.anthropic.integration import (
+    NATIVE_CONTINUATION_REQUIRED_KWARG,
+    NATIVE_REQUEST_CONTEXT_KWARG,
+    NATIVE_TOOL_BUNDLE_KWARG,
+)
 from cognis.providers.llm.availability import InferenceAvailability
 from cognis.providers.llm.bindings import InferenceBindings
 from cognis.providers.llm.execution import (
@@ -30,6 +36,8 @@ from cognis.providers.llm.execution import (
     provider_account_fingerprint,
     validate_request_compatibility,
 )
+from cognis.providers.llm.harness_check import harness_connectivity
+from cognis.providers.llm.harness_presets import harness_kind_for_preset
 from cognis.providers.llm.hosted import is_systemone_model
 from cognis.providers.llm.litellm import LiteLLMProvider
 from cognis.providers.llm.monitoring import probe_connectivity
@@ -109,17 +117,6 @@ class LLMService(LiteLLMProvider):
         explicit_provider_id: str | None = None,
         acting_user_email: str | None = None,
     ) -> tuple[str, LLMProvider | None]:
-        if task_type == "compaction" and explicit_model is None:
-            from cognis.ownership import SYSTEM_USER_EMAIL
-            from cognis.providers.llm.route_store import InferenceRouteStore
-
-            role = await InferenceRouteStore(self.session_factory).role(
-                task_type, acting_user_email or SYSTEM_USER_EMAIL
-            )
-            if role is None or not role.model.startswith("cognis/"):
-                return await super()._resolve_model_target(
-                    explicit_model, task_type, explicit_provider_id, acting_user_email
-                )
         if (
             explicit_provider_id == "cognis"
             or (explicit_model and explicit_model.startswith(("cognis/", "routes/")))
@@ -273,6 +270,19 @@ class LLMService(LiteLLMProvider):
                     prepared: PreparedInference | None = await prepare(candidate)
                     assert prepared is not None
                     attempt_args = (prepared.messages, *copy.deepcopy(args[1:]))
+                    # The base options are the primary's; a harness's own ones must
+                    # not reach a fallback that was prepared without them.
+                    # And nothing of the primary's native chain is for a harness.
+                    foreign: tuple[str, ...] = HARNESS_REQUEST_KWARGS
+                    if harness_owns_context(info):
+                        foreign += (
+                            NATIVE_REQUEST_CONTEXT_KWARG,
+                            NATIVE_TOOL_BUNDLE_KWARG,
+                            NATIVE_CONTINUATION_REQUIRED_KWARG,
+                            PROMPT_CACHE_KEEPALIVE_KWARG,
+                        )
+                    for key in foreign:
+                        call_kwargs.pop(key, None)
                     call_kwargs.update(prepared.kwargs)
                 else:
                     prepared = None
@@ -351,10 +361,12 @@ class LLMService(LiteLLMProvider):
                                     return
                                 yield chunk
 
-                    async for chunk in iterate_stream(
-                        transport(), idle_timeout_seconds=idle_timeout
-                    ):
-                        yield chunk
+                    # Closed here, not by the garbage collector: a stop must reach the provider.
+                    async with aclosing(
+                        iterate_stream(transport(), idle_timeout_seconds=idle_timeout)
+                    ) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
                 else:
                     response = await scoped(result)
                     if isinstance(response, dict):
@@ -778,5 +790,11 @@ class LLMService(LiteLLMProvider):
 
     async def check_provider_connectivity(self, provider: LLMProvider) -> dict[str, Any]:
         """Probe metadata using the same credential owner as inference."""
+        config = provider.config or {}
+        harness = harness_kind_for_preset(config.get("preset"))
+        if harness is not None:
+            return await harness_connectivity(
+                self.session_factory, harness, config, provider_owner=provider.owner_email
+            )
         kwargs = await self._resolve_provider_kwargs(provider)
         return await probe_connectivity(provider, kwargs)

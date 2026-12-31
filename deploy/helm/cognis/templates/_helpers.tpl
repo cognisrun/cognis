@@ -37,9 +37,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (gt (int .Values.replicaCount) 1) (ne .Values.mode "ha") -}}
 {{- fail "replicaCount > 1 requires mode=ha" -}}
 {{- end -}}
+{{- if and .Values.crypto.federationKeysKey (not .Values.crypto.existingSecret) -}}
+{{- fail "crypto.federationKeysKey requires crypto.existingSecret" -}}
+{{- end -}}
 {{- if .Values.migration.enabled -}}
 {{- if ne .Values.database.type "postgresql" }}{{ fail "migration.enabled=true requires database.type=postgresql" }}{{ end -}}
 {{- if not .Values.database.existingSecret }}{{ fail "migration.enabled=true requires database.existingSecret" }}{{ end -}}
+{{- end -}}
+{{- if and .Values.sso.providers (not .Values.config.publicBaseUrl) -}}
+{{- fail "sso.providers requires config.publicBaseUrl" -}}
+{{- end -}}
+{{- range .Values.sso.providers -}}
+{{- if not .existingSecret }}{{ if has (default .id .type) (list "google" "microsoft" "github") }}{{ fail (printf "sso provider %s requires existingSecret" .id) }}{{ end }}{{ end -}}
 {{- end -}}
 {{- if eq .Values.mode "ha" -}}
 {{- if lt (int .Values.replicaCount) 2 }}{{ fail "mode=ha requires replicaCount >= 2" }}{{ end -}}
@@ -77,6 +86,33 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   value: {{ .Values.config.intarisUrl | quote }}
 - name: COGNIS_PUBLIC_BASE_URL
   value: {{ .Values.config.publicBaseUrl | quote }}
+{{- with .Values.sso.providers }}
+{{- $ids := list }}
+{{- range . }}{{ $ids = append $ids .id }}{{ end }}
+- name: COGNIS_SSO_PROVIDERS
+  value: {{ join "," $ids | quote }}
+{{- range . }}
+{{- $provider := . }}
+{{- $prefix := printf "COGNIS_SSO_%s_" (.id | upper | replace "-" "_") }}
+{{- range $key, $name := dict "type" "TYPE" "name" "NAME" "clientId" "CLIENT_ID" "issuer" "ISSUER" "tenant" "TENANT" "hostedDomain" "HOSTED_DOMAIN" "url" "URL" "scopes" "SCOPES" }}
+{{- with index $provider $key }}
+- name: {{ printf "%s%s" $prefix $name }}
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- if .trustEmail }}
+- name: {{ printf "%sTRUST_EMAIL" $prefix }}
+  value: "true"
+{{- end }}
+{{- if .existingSecret }}
+- name: {{ printf "%sCLIENT_SECRET" $prefix }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ .existingSecret | quote }}
+      key: {{ default "client-secret" .clientSecretKey | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
 - name: COGNIS_LOG_LEVEL
   value: {{ .Values.config.logLevel | quote }}
 - name: COGNIS_LOG_FORMAT

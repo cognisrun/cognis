@@ -15,6 +15,7 @@
   } from '$lib/credential-store';
   import type {
     CredentialMetadata,
+    CredentialStoreCollection,
     CredentialStoreConnection,
     CredentialStoreOperator,
     CredentialStoreServer,
@@ -50,6 +51,12 @@
   /** The account written by this form: later attempts reuse it instead of writing another. */
   let writtenAccount = $state<{ credential_id: string; label: string } | null>(null);
   let operatorIds = $state<string[]>([]);
+  let readOnly = $state(true);
+  /** Where new items go; empty keeps them among the account's own items. */
+  let newItemsCollection = $state('');
+  /** What the vault lists; none while it is not known. */
+  let collections = $state<CredentialStoreCollection[] | null>(null);
+  let collectionsError = $state('');
   let error = $state('');
   let busy = $state(false);
   let testing = $state(false);
@@ -67,6 +74,24 @@
     }
     return options;
   });
+  /** The saved connection still points at the vault whose collections are shown. */
+  const sameVault = $derived(
+    connection !== null
+    && server === connection.server
+    && (needsBaseUrl ? baseUrl.trim() : null) === connection.base_url
+    && accountChoice === connection.credential_id
+  );
+  // Replaced details can sign in to another account, whose collections nobody has listed yet.
+  const choosesCollection = $derived(open && !readOnly && sameVault && !replaceAccount);
+  const collectionOptions = $derived.by(() => {
+    const options = (collections ?? [])
+      .filter((collection: CredentialStoreCollection) => collection.writable)
+      .map((collection: CredentialStoreCollection) => ({ id: collection.collection_id, label: collection.name ?? 'Unnamed collection' }));
+    if (newItemsCollection && !options.some((option: { id: string }) => option.id === newItemsCollection)) {
+      options.push({ id: newItemsCollection, label: collections ? 'Collection not available' : 'Current collection' });
+    }
+    return options;
+  });
   const writingAccount = $derived(accountChoice === NEW_ACCOUNT || (editing && replaceAccount));
   /** New details would overwrite the account the live connection signs in with; only Save may do that. */
   const replacingLiveAccount = $derived(editing && replaceAccount);
@@ -77,6 +102,21 @@
     if (!open && wasOpen) clearAccount();
     wasOpen = open;
   });
+
+  $effect(() => {
+    if (choosesCollection && connection && collections === null && !collectionsError) void loadCollections(connection.connection_id);
+  });
+
+  async function loadCollections(connectionId: string): Promise<void> {
+    try {
+      const listing = await api.credentialStores.items(connectionId);
+      if (connection?.connection_id !== connectionId) return;
+      if (listing.state === 'ok') collections = listing.collections;
+      else collectionsError = 'The vault is not answering. Open this form again to list its collections.';
+    } catch (caught) {
+      collectionsError = requestErrorMessage(caught, 'list the collections');
+    }
+  }
 
   /** Drop typed account details the person no longer uses (another account was chosen, the form closed). */
   function clearAccount(): void {
@@ -92,6 +132,10 @@
     account = { email: '', client_id: '', client_secret: '', master_password: '' };
     writtenAccount = null;
     operatorIds = connection ? connection.operators.map((operator: CredentialStoreOperator) => operator.agent_id) : [];
+    readOnly = connection?.read_only ?? true;
+    newItemsCollection = connection?.new_items_collection_id ?? '';
+    collections = null;
+    collectionsError = '';
     error = '';
     busy = false;
     testing = false;
@@ -113,6 +157,9 @@
     writing: boolean;
     replacing: boolean;
     operatorIds: string[];
+    readOnly: boolean;
+    /** Absent when the vault changes: its collections are not known yet. */
+    newItemsCollection?: string | null;
   }
 
   function snapshot(needsName: boolean): { draft: Draft; secrets: AccountSecrets } {
@@ -124,7 +171,9 @@
       accountChoice,
       writing: writingAccount,
       replacing: editing && replaceAccount,
-      operatorIds: [...operatorIds]
+      operatorIds: [...operatorIds],
+      readOnly,
+      ...(choosesCollection ? { newItemsCollection: newItemsCollection || null } : {})
     };
     // Only a submit that writes the account carries its details.
     const secrets = writingAccount
@@ -223,7 +272,9 @@
           name: draft.name,
           credential_id: credentialId,
           server: draft.server,
-          base_url: draft.baseUrl
+          base_url: draft.baseUrl,
+          read_only: draft.readOnly,
+          ...(draft.newItemsCollection === undefined ? {} : { new_items_collection_id: draft.newItemsCollection })
         })
         : await api.credentialStores.create({
           name: draft.name,
@@ -231,6 +282,7 @@
           server: draft.server,
           base_url: draft.baseUrl,
           enabled: true,
+          read_only: draft.readOnly,
           operators: draft.operatorIds.map((agent_id) => ({ agent_id, mode: 'read' as const }))
         });
       await onSaved(saved);
@@ -353,23 +405,56 @@
     {/if}
   </div>
 
+  <div class="space-y-2 text-sm">
+    <label class="flex min-h-[44px] items-center justify-between gap-3 md:min-h-0">
+      <span class="font-medium text-strong">Read-only</span>
+      <input type="checkbox" role="switch" bind:checked={readOnly} disabled={busy} aria-describedby="vault-read-only-hint" />
+    </label>
+    <p id="vault-read-only-hint" class="text-xs text-muted">
+      {readOnly
+        ? 'Cognis never changes this vault.'
+        : 'Values you enter for your agents can be saved here, and agents can move linked items to the trash. The vault account decides what it may change.'}
+    </p>
+    {#if choosesCollection}
+      <label class="block space-y-1">
+        <span class="font-medium text-strong">New items go to</span>
+        <select bind:value={newItemsCollection} class={fieldClass} disabled={busy}>
+          <option value="">The account's own items</option>
+          {#each collectionOptions as option (option.id)}
+            <option value={option.id}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
+      {#if collectionsError}
+        <p class="text-xs text-danger" role="alert">{collectionsError}</p>
+      {:else if collections === null}
+        <p class="text-xs text-muted" role="status">Loading collections…</p>
+      {:else if newItemsCollection === ''}
+        <p class="text-xs text-muted">Only the vault account sees them.</p>
+      {/if}
+    {:else if !readOnly}
+      <p class="text-xs text-muted">
+        {sameVault && newItemsCollection
+          ? 'New items keep going to the current collection. Check it after saving.'
+          : "New items go among the account's own items. After saving you can choose a collection."}
+      </p>
+    {/if}
+  </div>
+
   {#if agents.length > 0}
     <fieldset class="space-y-2 text-sm">
       <legend class="font-medium text-strong">Agents that can link items</legend>
-      <p class="text-xs text-muted">These agents link vault items without asking you first. Read only.</p>
+      <p class="text-xs text-muted">These agents link vault items without asking you first.</p>
       {#each agents as agent (agent.agent_id)}
-        <div class="flex min-h-[44px] items-center gap-2 md:min-h-0">
-          <label class="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={operatorIds.includes(agent.agent_id)}
-              disabled={busy}
-              onchange={(event) => toggleOperator(agent.agent_id, event.currentTarget)}
-            />
-            <span>{agent.name}</span>
-          </label>
-          {#if operatorIds.includes(agent.agent_id)}<span class="text-xs text-muted">Read only</span>{/if}
-        </div>
+        <label class="flex min-h-[44px] items-center gap-2 md:min-h-0">
+          <input
+            type="checkbox"
+            checked={operatorIds.includes(agent.agent_id)}
+            disabled={busy}
+            onchange={(event) => toggleOperator(agent.agent_id, event.currentTarget)}
+          />
+          <span>{agent.name}</span>
+        </label>
       {/each}
     </fieldset>
   {/if}

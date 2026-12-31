@@ -6,7 +6,7 @@
       "POST",
       "/sources/resolve",
       "ResolveSourceRequest",
-      "ResolvedFeedbackSource",
+      "OwnResolvedFeedbackSource",
       200
     ],
     [

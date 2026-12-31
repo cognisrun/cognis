@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from cognis.guardrails_redaction import (
     SecretStreamRedactor,
     contains_secret_value,
+    redact_credential_text,
     redact_secret_text,
     redact_secret_values,
 )
@@ -46,3 +49,25 @@ def test_a_credential_equal_to_the_placeholder_is_still_detected() -> None:
     assert contains_secret_value({"note": "[REDACTED:secret]"}, ["[REDACTED:secret]"])
     assert contains_secret_value([84213977], ["84213977"])
     assert not contains_secret_value({"note": "nothing"}, ["84213977"])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Incorrect API key provided: sk-proj-synthetic0000000001.",
+            "Incorrect API key provided: *.",
+        ),
+        ('{"x-api-key": "synthetic", "model": "m"}', '{"x-api-key": "*", "model": "m"}'),
+        ('{\\"api_key\\": \\"synthetic\\"}', '{\\"api_key\\": \\"*\\"}'),
+        ("Authorization: Bearer synthetic, rejected", "Authorization: *, rejected"),
+        ("got Bearer synthetic-0001 here", "got Bearer * here"),
+        ("see https://alice:pw@example.org/v1", "see https://*@example.org/v1"),
+        ("max_tokens: 300000 > 200000, basic information", None),
+    ],
+)
+def test_only_what_looks_like_a_credential_leaves_a_message(
+    text: str, expected: str | None
+) -> None:
+    shown = text if expected is None else expected.replace("*", "[REDACTED:secret]")
+    assert redact_credential_text(text) == shown

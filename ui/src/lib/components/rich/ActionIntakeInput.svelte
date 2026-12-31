@@ -16,7 +16,10 @@
   import {
     emptyIntakeDraft, intakeLinks, takeSharedDraft, INTAKE_MAX_LINKS, INTAKE_MAX_RECORDINGS, INTAKE_TEXT_MAX_LENGTH,
   } from './intake';
+  import { getRichViewerContext } from './viewer-context';
 
+  // An ID of a recording here names nothing on the instance that a foreign document comes from.
+  const offersRecordings = !getRichViewerContext()?.foreignInstance?.();
   const RECORDING_FORMAT = 'application/vnd.cognis.recording+json';
 
   let { action, label, description = '', input, value: given, disabled = false, onchange, onsubmit, onbusy }: {
@@ -183,10 +186,12 @@
     onRemoveAttachment={removeAttachment}
   >
     {#snippet settings()}
-      <Button variant="ghost" size="glyph" aria-label="Add a recording from Library" aria-expanded={pickerOpen}
-        disabled={disabled || value.recordings.length >= INTAKE_MAX_RECORDINGS} onclick={() => void openPicker()}>
-        <AudioLines size={17} aria-hidden="true" />
-      </Button>
+      {#if offersRecordings}
+        <Button variant="ghost" size="glyph" aria-label="Add a recording from Library" aria-expanded={pickerOpen}
+          disabled={disabled || value.recordings.length >= INTAKE_MAX_RECORDINGS} onclick={() => void openPicker()}>
+          <AudioLines size={17} aria-hidden="true" />
+        </Button>
+      {/if}
     {/snippet}
   </ChatV2Composer>
   {#if pickerOpen}

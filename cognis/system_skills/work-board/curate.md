@@ -30,4 +30,4 @@ INSERT INTO w.curation_stage (sweep_id, item_id, verdict, reason, why, next_step
 ('{{ steps.plan.outputs.sweep_id }}', '<item id>', '<verdict>', '<reason or NULL>', '<why>', '<next step or NULL>', <rank>, <top or NULL>, '<priority>', <'<item id>' or NULL>, <'YYYY-MM-DD' or NULL>, <'<where>' or NULL>), ...;
 ```
 
-The board's next step keeps only valid rows; it never creates items and the person's own priority and order always win. A judgement of an item that changed after you read it (its fingerprint: kind, status, owner, waiting on, link; a new comment alone does not count) is not applied; the next full sweep judges it again.
+When it answers `conflict`, another save came first and nothing was written: send the same call again, up to 10 times, with a few seconds between. The board's next step keeps only valid rows; it never creates items and the person's own priority and order always win. A judgement of an item that changed after you read it (its fingerprint: kind, status, owner, waiting on, link; a new comment alone does not count) is not applied; the next full sweep judges it again.

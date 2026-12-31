@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { collectModelOptions, createProviderForm, deriveProviderId, detectProviderPreset, formatTokenCount, isSpeechModelForRoute, modelEntryFromMetadata, presetHasBaseUrl, providerExecutorTargetError, providerFormToPayload, providerRequiresExecutorLocation } from '$lib/providers';
+import { collectModelOptions, createProviderForm, deriveProviderId, detectProviderPreset, formatTokenCount, isSpeechModelForRoute, modelEntryFromMetadata, presetHasBaseUrl, providerExecutorTargetError, providerFormToPayload, providerFormToUpdatePayload, providerRequiresExecutorLocation } from '$lib/providers';
 import { defaultModelEntry, type LLMProvider } from '$lib/types/api';
-import { applyProviderPresetDefaults, isDecisionModel, presetNeedsAuth, PROVIDER_PRESETS } from '$lib/providers';
+import { allowsEnvironmentAuth, applyProviderOwnerScope, applyProviderPresetDefaults, isDecisionModel, presetNeedsAuth, PROVIDER_PRESETS } from '$lib/providers';
 
 describe('provider presets', () => {
   const provider: LLMProvider = {
@@ -179,6 +179,33 @@ describe('provider presets', () => {
     const config = payload.config as Record<string, unknown>;
     expect(form.owner_scope).toBe('user');
     expect(config.scope).toBe('user');
+  });
+
+  it('never gives a new or reassigned personal provider the environment mode', () => {
+    const form = createProviderForm();
+    expect(form.auth_mode).toBe('secret');
+    form.preset = 'ollama';
+    applyProviderPresetDefaults(form);
+    form.preset = 'openai';
+    applyProviderPresetDefaults(form);
+    expect(form.auth_mode).toBe('secret');
+
+    const shared = createProviderForm(provider);
+    expect(shared.auth_mode).toBe('env');
+    expect(allowsEnvironmentAuth(shared)).toBe(true);
+    shared.owner_scope = 'user';
+    applyProviderOwnerScope(shared);
+    expect(shared.auth_mode).toBe('secret');
+    expect(allowsEnvironmentAuth(shared)).toBe(false);
+  });
+
+  it('keeps showing the refused environment mode of a stored personal provider', () => {
+    const form = createProviderForm({
+      ...provider, owner_email: 'alice@example.com',
+      config: { ...provider.config, auth_config: { mode: 'env', env_var: 'OPENAI_API_KEY' } }
+    });
+    expect(form.auth_mode).toBe('env');
+    expect(allowsEnvironmentAuth(form)).toBe(false);
   });
 
   it('preserves shared system provider scope for existing shared providers', () => {
@@ -439,6 +466,23 @@ describe('provider presets', () => {
     form.executor_id = 'sample-desktop';
     expect(providerExecutorTargetError(form)).toContain('either one executor');
     expect(providerRequiresExecutorLocation('anthropic')).toBe(false);
+    expect(providerRequiresExecutorLocation('claude_code')).toBe(true);
+    expect(providerRequiresExecutorLocation('codex_cli')).toBe(true);
+  });
+
+  it('sends a Codex subscription as the ChatGPT sign-in and reads it back', () => {
+    const form = createProviderForm();
+    form.preset = 'codex_cli';
+    applyProviderPresetDefaults(form);
+    form.executor_id = 'exec-1';
+    const payload = providerFormToPayload(form) as { location: string; config: Record<string, unknown> };
+    expect(payload.location).toBe('executor');
+    expect(payload.config).toMatchObject({
+      credential_kind: 'subscription_token', auth_config: { mode: 'oauth', provider: 'chatgpt' }
+    });
+    const reopened = createProviderForm({ ...provider, location: 'executor', config: payload.config });
+    expect(reopened).toMatchObject({ preset: 'codex_cli', credential_kind: 'subscription_token', auth_mode: 'oauth', location: 'executor' });
+    expect(reopened.advanced_settings).toEqual([]);
   });
 
   it('defaults base_url for new litellm_proxy preset', () => {
@@ -612,6 +656,35 @@ describe('provider presets', () => {
     const config = payload.config as Record<string, unknown>;
     expect(config.api_version).toBe('2024-02-01');
     expect(config.max_retries).toBe(3); // parsed as JSON number
+  });
+
+  it('sends masked header values and endpoint credentials back unchanged, so the server keeps them', () => {
+    const maskedUrl = 'https://REDACTED:REDACTED@gateway.example.org/v1?key=REDACTED';
+    const provider: LLMProvider = {
+      provider_id: 'gateway',
+      display_name: 'Gateway',
+      location: 'controller',
+      backend: 'litellm',
+      config: {
+        preset: 'openai_compatible',
+        base_url: maskedUrl,
+        api_base: maskedUrl,
+        extra_headers: { 'X-Gateway-Token': '[REDACTED]' }
+      },
+      masked_config: ['extra_headers.X-Gateway-Token', 'base_url', 'api_base'],
+      is_default: false,
+      status: 'active',
+      created_at: null,
+      updated_at: null,
+      models: [],
+      last_test: null
+    };
+
+    const config = providerFormToUpdatePayload(createProviderForm(provider)).config as Record<string, unknown>;
+
+    expect(config.base_url).toBe(maskedUrl);
+    expect(config.api_base).toBe(maskedUrl);
+    expect(config.extra_headers).toEqual({ 'X-Gateway-Token': '[REDACTED]' });
   });
 });
 

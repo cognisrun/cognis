@@ -1,3 +1,4 @@
+import { isWebContextType } from '$lib/chat/remote-agents';
 import { get } from 'svelte/store';
 import { api } from '$lib/api/client';
 import { auth } from '$lib/stores/auth';
@@ -42,7 +43,7 @@ export function installResidentNotifications(navigate: (path: string) => Promise
     if (intent.kind === 'chat') {
       try {
         const conversation = await api.conversations.detail(intent.target, { includeState: false, includeAttentionActions: !intent.terminal });
-        if (intent.terminal && conversation.context?.type !== 'web') return;
+        if (intent.terminal && !isWebContextType(conversation.context?.type)) return;
         if (intent.terminal && conversation.has_unread === false) return;
         if (!actionId && !intent.terminal) {
           actionId = conversation.attention_actions?.find(

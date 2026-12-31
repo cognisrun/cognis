@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from '$lib/api/client';
+  import { ApiError, api } from '$lib/api/client';
   import {
     contactActivityGroups,
     contactQueueMessages,
@@ -16,6 +16,8 @@
   import { userPreferences } from '$lib/stores/userPreferences';
   import { wsClient } from '$lib/ws/client';
   import UserIdentity from '$lib/components/UserIdentity.svelte';
+  import ForeignFiles from '$lib/components/federation/ForeignFiles.svelte';
+  import RemoteIdentity from '$lib/components/federation/RemoteIdentity.svelte';
   import Menu from 'lucide-svelte/icons/menu';
   import ArrowLeft from 'lucide-svelte/icons/arrow-left';
   import ChatHeaderMenu from '$lib/components/chat/ChatHeaderMenu.svelte';
@@ -23,6 +25,7 @@
   import { requestOpenMobileNav } from '$lib/stores/mobileNav';
   import Button from '$lib/components/ui/Button.svelte';
   import { renderMarkdown } from '$lib/markdown';
+  import { formatAbsoluteTime } from '$lib/time';
   import { confirmAction } from '$lib/stores/confirm';
   import { tick } from 'svelte';
 
@@ -35,6 +38,8 @@
   let contact = $state<AppContactView | null>(null);
   let error = $state('');
   let loadError = $state('');
+  // The chat of another instance was here and cannot be read at the moment.
+  let withheld = $state(false);
   let draft = $state('');
   let busy = $state(false);
   let editingTitle = $state(false);
@@ -49,6 +54,19 @@
     contact?.working ? contactActivityGroups(contact.activity, $userPreferences) : [],
   );
   const queuedMessages = $derived(contactQueueMessages(contact?.queued));
+  // The person on another instance whose agent this is; null for one here.
+  const remote = $derived(contact?.sender ?? null);
+  // For an agent elsewhere the conversation only has a stand-in. Its name comes with the contact.
+  const speaker = $derived(contact?.sender ? null : agent);
+  const closedNote = $derived.by(() => {
+    if (!contact || contact.can_reply) return '';
+    if (remote && contact.state === 'completed') return `This conversation is finished. You can read it until ${formatAbsoluteTime(contact.expires_at, { dateStyle: 'medium', timeStyle: 'short' })}.`;
+    if (remote && contact.state === 'ended') return `This conversation ended. Its messages were kept on ${remote.instance} and can no longer be read here.`;
+    if (remote) return 'This conversation takes no replies at the moment.';
+    return contact.expires_at
+      ? `This exchange is ${contact.blocked ? 'blocked' : 'not accepting replies'}.`
+      : 'One-way message. This message has no return route.';
+  });
 
   $effect(() => {
     const id = contactId;
@@ -62,6 +80,7 @@
     lastAttempt = null;
     error = '';
     loadError = '';
+    withheld = false;
     editingTitle = false;
     infoOpen = false;
     busy = false;
@@ -75,6 +94,7 @@
           contact = next;
           conversationId = next.conversation_id ?? null;
           loadError = '';
+          withheld = false;
           if (!initialLoaded) {
             initialLoaded = true;
             onInitialLoaded?.();
@@ -83,7 +103,17 @@
           if (!abort.signal.aborted && following && changed && viewport) viewport.scrollTop = viewport.scrollHeight;
         }
       } catch (cause) {
-        if (!abort.signal.aborted && sequence === readSequence) loadError = cause instanceof Error ? cause.message : 'Could not load this conversation. Try refreshing.';
+        // Status 0 is a request that this instance did not answer, so nobody refused it.
+        const refused = Boolean(contact?.sender) && cause instanceof ApiError && cause.status > 0;
+        // Only renaming overtakes a read, and a refusal holds all the same.
+        if (abort.signal.aborted || (sequence !== readSequence && !refused)) return;
+        loadError = cause instanceof Error ? cause.message : 'Could not load this conversation. Try refreshing.';
+        // Whoever lost access there must not keep reading here. The draft stays.
+        if (refused) {
+          contact = null;
+          withheld = true;
+          editingTitle = false;
+        }
       }
     }
     // One read at a time; changes during a read cause exactly one more.
@@ -169,14 +199,24 @@
     }
   }
 
+  function endConsequence(block: boolean): string {
+    if (remote) {
+      const lost = `Its messages are kept on ${remote.instance} and can no longer be read here.`;
+      return block
+        ? `This ends the conversation and declines everything you have from ${remote.handle}. Nothing new from them reaches you. ${lost}`
+        : `${remote.display_name} (${remote.handle}) sees that you ended it. ${lost}`;
+    }
+    return block
+      ? 'Stop this exchange and future contact from this sender across their agents. Your visible history is kept.'
+      : 'Stop replies and agent activity for this exchange. Your visible history is kept.';
+  }
+
   async function end(block: boolean): Promise<void> {
     if (busy) return;
     const id = contactId;
     if (!await confirmAction({
       title: block ? 'Block sender?' : 'End conversation?',
-      message: block
-        ? 'Stop this exchange and future contact from this sender across their agents. Your visible history is kept.'
-        : 'Stop replies and agent activity for this exchange. Your visible history is kept.',
+      message: endConsequence(block),
       confirmLabel: block ? 'Block sender' : 'End conversation',
     }) || id !== contactId) return;
     busy = true;
@@ -232,7 +272,7 @@
       {#if contact}
         <div class="flex min-w-0 items-center gap-1.5">
           <ActivityAvatar name={contact.agent_name} avatarUrl={contact.agent_avatar_url} turnInProgress={working} class="h-4 w-4 shrink-0" />
-          <span class="truncate">{contact.agent_name}<span class="hidden sm:inline"> · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></span></span>
+          <span class="truncate">{contact.agent_name}{#if contact.sender_email}<span class="hidden sm:inline"> · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></span>{/if}</span>
         </div>
       {/if}
     {/snippet}
@@ -240,16 +280,23 @@
       {#if contact}
         <ChatHeaderMenu items={[
           ...(contact.conversation_id ? [{ label: 'Rename conversation', icon: 'rename' as const, disabled: busy, run: () => { titleDraft = contact?.title ?? ''; editingTitle = true; } }] : []),
-          ...(contact.can_reply ? [{ label: 'End conversation', icon: 'end' as const, disabled: busy, run: () => void end(false) }] : []),
+          ...(contact.can_reply || (remote && contact.state === 'completed') ? [{ label: 'End conversation', icon: 'end' as const, disabled: busy, run: () => void end(false) }] : []),
           ...(!contact.blocked ? [{ label: 'Block sender', icon: 'block' as const, disabled: busy, run: () => void end(true) }] : []),
         ]} />
         <SessionDetailsButton open={infoOpen} ariaControls={infoId} testId="app-contact-info-toggle" onclick={() => infoOpen = !infoOpen} />
       {/if}
     {/snippet}
   </SessionLogHeader>
+  {#if remote}
+    <!-- Always in view: the names are the other side's own words, the instance is not. -->
+    <section aria-label="Who you are talking to" class="shrink-0 border-b border-separator px-4 py-2" data-testid="app-contact-remote">
+      <p class="mb-1 text-xs text-muted">Agent of a person on another Cognis</p>
+      <RemoteIdentity person={remote} />
+    </section>
+  {/if}
   {#if infoOpen && contact}
     <section id={infoId} aria-label="Conversation details" class="shrink-0 border-b border-separator px-4 py-3 text-sm text-muted">
-      <p>{contact.agent_name} · On behalf of <UserIdentity label={contact.sender_email} disabled={contact.sender_disabled} /></p>
+      <p>{contact.agent_name} · On behalf of {#if remote}<bdi>{remote.display_name}</bdi> ({remote.handle}){:else}<UserIdentity label={contact.sender_email ?? ''} disabled={contact.sender_disabled} />{/if}</p>
       <p>{contact.blocked ? 'Sender blocked' : contact.can_reply ? 'Accepting replies' : 'Not accepting replies'}</p>
     </section>
   {/if}
@@ -262,20 +309,23 @@
     </form>
   {/if}
   {#if error || loadError}<p class="shrink-0 px-4 py-2 text-sm text-danger" role="alert">{error || loadError}</p>{/if}
-  <div bind:this={viewport} class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-4" data-testid="app-contact-transcript">
+  {#if withheld}<div class="px-4 py-2"><Button variant="secondary" onclick={() => void refreshContact()}>Try again</Button></div>{/if}
+  <div bind:this={viewport} class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-4" data-testid="app-contact-transcript" data-foreign-instance={remote?.instance}>
   {#if contact}
+    {#if contact.shortened}<p class="mx-auto mb-4 max-w-4xl text-center text-xs text-muted">Older messages are not shown.</p>{/if}
     <ol class="mx-auto w-full max-w-4xl space-y-5" aria-label="Conversation messages">
       {#each contact.messages as message (message.id)}
         <li>
-          <TimelineItemRenderer {agent} avatarUrl={contact.agent_avatar_url} item={{
+          <TimelineItemRenderer agent={speaker} avatarUrl={contact.agent_avatar_url} item={{
             id: message.id, kind: 'message', role: message.direction === 'outgoing' ? 'user' : 'assistant',
             content: message.content, html: renderMarkdown(message.content), seq: null,
             timestamp: message.occurred_at, runtime: { agent_name: contact.agent_name },
             attachments: message.attachments,
           }} />
+          {#if message.files?.length}<ForeignFiles files={message.files} />{/if}
           {#each message.deliverables as sent (sent.deliverable_id)}
             <div class="mt-3">
-              <TimelineItemRenderer {agent} avatarUrl={contact.agent_avatar_url} item={{
+              <TimelineItemRenderer agent={speaker} avatarUrl={contact.agent_avatar_url} item={{
                 id: `assistant-deliverable:${message.id}:${sent.deliverable_id}`, kind: 'assistant_deliverable',
                 deliverableId: sent.deliverable_id, lineageId: sent.lineage_id,
                 revision: sent.revision, format: sent.format, title: sent.title,
@@ -286,7 +336,7 @@
       {/each}
       {#each activityGroups as row (row.id)}
         <li data-testid="app-contact-activity">
-          <ToolCallGroupBlock {row} {agent} expandable={false} />
+          <ToolCallGroupBlock {row} agent={speaker} expandable={false} />
         </li>
       {/each}
     </ol>
@@ -308,9 +358,9 @@
             <!-- The reply is still on its way: keep the normal working indicator. -->
             <ChatV2Composer value="" disabled active placeholder={`${contact.agent_name} is finishing a reply`} ariaLabel="Message" showMic={false} allowSlashCommands={false} onSend={() => {}} />
           {/if}
-          <p class="py-2 text-sm text-muted" role="status">{contact.expires_at ? `This exchange is ${contact.blocked ? 'blocked' : 'not accepting replies'}.` : 'One-way message. This message has no return route.'}</p>
+          <p class="py-2 text-center text-sm text-muted [overflow-wrap:anywhere]" role="status">{closedNote}</p>
         {/if}
-        <p class="mt-2 text-center text-xs text-muted">Sender’s workspace · Only messages sent here are shared.</p>
+        <p class="mt-2 text-center text-xs text-muted [overflow-wrap:anywhere]">{remote ? `Runs on ${remote.instance}` : 'Sender’s workspace'} · Only messages sent here are shared.</p>
       </div>
     </footer>
   {/if}

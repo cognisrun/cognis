@@ -1,8 +1,12 @@
 # Agent Hooks
 
 Hooks customize the built-in Cognis harness without changing its implementation.
-Create a reusable hook in **Tools → Hooks**, then enable it in the **Hooks** section of an
-owned agent's settings. Creating a hook does not enable it automatically.
+Turn hooks on with their switches in the **Hooks** section of an owned agent's
+settings. The section lists every hook you can use (bundled, brought by an app you set
+up, or your own) grouped by when they run. Create your own in **Tools → Hooks**;
+creating a hook does not enable it automatically. Most main agents should have a few
+hooks on, typically the idle ones that keep memories, skills and open loops from their
+chats.
 
 Hooks use the same registry cards as Skills. Select a card to inspect its trigger,
 execution mode, instructions, and conditions. Bundled hooks are readable previews;
@@ -44,16 +48,68 @@ keeps the session action available.
   prior decisions or preferences matter.
 - **Periodic working reminder:** recheck scope and verification every ten model
   cycles.
-- **Consolidate useful memories:** after 15 idle minutes, fork the session and
-  use Cognis memory tools to preserve durable knowledge without duplicating it.
-- **Learn reusable skills:** after 25 idle minutes, fork the session and create or
-  improve Cognis skills from verified discoveries, successful recovery, and
-  explicit user corrections. This preset writes versioned skills, not just advice.
+- **Consolidate useful memories:** when the chat goes quiet, use Cognis memory tools
+  to preserve durable knowledge without duplicating it.
+- **Learn reusable skills:** when the chat goes quiet after work, create or improve
+  Cognis skills from verified discoveries, successful recovery, and explicit user
+  corrections. This preset writes versioned skills, not just advice.
+- **Capture open loops** (brought by the Journal app): when the chat goes quiet,
+  write its commitments, replies you wait for, reminders, deadlines and decisions
+  into your Journal and update the items it moved on.
 
-Bundled hooks are read-only. Use **Create editable copy** to customize one.
-Memory presets require an enabled memory backend; assignment never grants tools
-or permissions. Obsidian, Todoist, and other external integrations are custom
-recipes, not bundled dependencies.
+Every bundled idle hook waits 25 minutes of quiet, the default for new hooks too.
+Bundled hooks and hooks an app brings are read-only. Use **Customize** to create an
+editable copy. Memory presets require an enabled memory backend; assignment never
+grants tools or permissions. Obsidian, Todoist, and other external integrations are
+custom recipes, not bundled dependencies.
+
+## Idle hooks run together
+
+An agent's enabled hooks that fork the chat when it goes quiet (trigger
+`conversation_idle`, action prompt, mode fork) run together: one fork of the chat, one
+model pass, one card. Its instructions have a section per hook, so turning on memory,
+skills and journal hooks gives one "debrief" of the chat rather than three forks that
+read the same history three times. Your own idle fork hooks join the same pass, for
+example a hook that writes what was learned to an Obsidian vault.
+
+- Each hook keeps its own condition. A hook whose condition does not hold (Learn
+  reusable skills after a chat without work) is left out of that pass; the others
+  still run. A hook that is left out counts as handled for that quiet period.
+- The pass starts when its slowest hook would start, and its timeout is the sum of its
+  hooks' timeouts, at most one hour.
+- The combined pass has its own stable ID, `system:idle-hooks`. Its previous-outcome
+  handoff, work coverage and card belong to the combination, so turning a hook on or
+  off changes what the next pass does without losing the earlier handoff. A single
+  enabled idle hook still runs as itself.
+- To give a hook its own pass, open its **Options** in the agent's settings and turn on
+  **Run on its own** (`run_separately: true` in the assignment). Fresh, follow-up and
+  tool-call hooks always run on their own.
+- Turning a hook off before a pinned pass starts skips that pass; the next quiet period
+  runs the hooks that are still on.
+- `/hook <name>` runs one hook on its own at once. A hook that already ran that way
+  is not repeated in the combined pass of the same quiet period. Asking for a hook
+  that the combined pass of this quiet period already holds reports that pass; it keeps
+  its own timing and does not override other hooks that were turned off. A hook the pass
+  left out (its condition did not hold, or the pass was skipped) runs alone.
+- Each hook that reads work evidence gets the work since its own last run, alone or in
+  a pass. When a hook's history cannot be read, the other hooks run without it and it
+  runs alone in a later pass.
+- The joined instructions are never larger than one hook's instructions can be. Hooks
+  beyond that are left out of the pass and run alone in a later one; ordinary hooks of
+  a few thousand characters fit dozens to a pass.
+- `hook_runs_list` with a hook's ID also lists the combined passes it took part in;
+  their `parts` name the hooks that ran.
+
+## Hooks from apps
+
+An app can bring hooks (see `docs/specs/packages.md`). They appear as
+`app:<package id>:<name>` for the person who set the app up, from the app's newest
+set-up release, and change with app updates. They are read-only prompts that run with
+the agent's own tools and authorization; an app cannot ship tool-call hooks. Setting
+up an app does not turn its hooks on: its setup guide asks the agent to turn them on
+for the person's agents, or the person ticks them in the agent's settings. When the
+app's setup is removed, its hooks stop running; their assignments stay listed under
+**No longer available** until removed.
 
 ### Self-improvement
 
@@ -155,8 +211,10 @@ source history pinned when the hook matched. The child sends its source chat's
 request unchanged, on the model and provider account that answered the source's
 last message, with the same system prompt and tools, and appends the hook
 instruction after it. It therefore reads the source chat's prompt cache while
-that is still warm, and on Anthropic never caches its own turns. ChatGPT/Codex
-providers cache automatically, so a fork there shares the cache route only.
+that is still warm. A fork usually makes several model requests, each repeating
+what it added before, so on Anthropic it caches its own part for five minutes.
+ChatGPT/Codex providers cache automatically, so a fork there shares the cache
+route only.
 It can see tools such as `delegate` or `write_deliverable`, but calling one is
 rejected; it may use the same tools as any internal child.
 
@@ -445,12 +503,15 @@ limited to actor-owned primary agents. Editing a hook assigned to the calling
 agent is an indirect self-mutation and follows the same approval rules as editing
 that agent. Definitions use optimistic revision checks.
 
+An assignment is `{"hook_id": ..., "enabled": true, "parameters": {}, "run_separately":
+false}`; `run_separately` defaults to false, so a new idle fork hook joins the agent's
+combined pass. `hooks_list` returns bundled hooks, the hooks of the apps you set up
+(with `package_id` and `package_version`) and your own; `combinable` marks hooks that
+join the combined pass.
+
 HTTP clients use `/api/v1/hooks`, `/api/v1/hooks/runs`, and
 `/api/v1/agents/{agent_id}/hooks`. UI and tool management share validation and
 ownership logic.
-
-Hooks currently execute in the built-in Cognis loop, not external runtimes such
-as executor-hosted Claude Code.
 
 ## Custom integration recipes
 

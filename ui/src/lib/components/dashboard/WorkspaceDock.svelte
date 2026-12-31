@@ -61,6 +61,7 @@
   import { hscroll } from '$lib/dashboard/hscroll';
   import HScrollFrame from '$lib/components/ui/HScrollFrame.svelte';
   import { bounceTile, dockTileOf } from '$lib/dashboard/window-motion';
+  import { projectLabel } from '$lib/projects/shared';
   import WorkspaceDockItem, { type DockTileShape } from './WorkspaceDockItem.svelte';
   import type { SwitcherTile } from './WindowSwitcher.svelte';
 
@@ -144,6 +145,7 @@
     attention: 'Needs you',
     artifact: 'Document',
     deliverable: 'Document',
+    shared: 'Shared document',
   };
 
   let publishedTop: number | null | undefined;
@@ -487,7 +489,7 @@
       ? { key: entry.key, name: agentName(entry.agent), agent: entry, app: null, project: null }
       : 'app' in entry
         ? { key: entry.key, name: entry.app.title, agent: null, app: entry, project: null }
-        : { key: entry.key, name: entry.project.name, agent: null, app: null, project: entry });
+        : { key: entry.key, name: projectLabel(entry.project), agent: null, app: null, project: entry });
     const hidden = new Set((stackOpen === 'agent' ? hiddenAgents : stackOpen === 'app' ? hiddenApps : hiddenProjects).map((entry) => entry.key));
     const all = stackOpen === 'agent' ? launcher?.agents : stackOpen === 'app' ? launcher?.apps : launcher?.projects;
     return ((all ?? []) as Array<DockAgentEntry | DockAppEntry | DockProjectEntry>).filter(left(hidden)).map(of);
@@ -571,7 +573,7 @@
     const app = appEntries.get(key);
     if (app) return app.app.title;
     const projectEntry = projectEntries.get(key);
-    if (projectEntry) return `${projectEntry.project.name} · project`;
+    if (projectEntry) return `${projectLabel(projectEntry.project)} · project`;
     const chat = chatEntries.get(key);
     if (chat) return chatTitle(chat);
     const window = windowForKey(key);
@@ -1530,7 +1532,7 @@
               data-drop={dropSide(entry.key)}
               {...leftDnd(entry.key)}
               data-testid={`workspace-dock-project-${entry.project.project_id}`}
-              aria-label={entry.project.name}
+              aria-label={projectLabel(entry.project)}
               tabindex={tabIndexOf(entry.key)}
               onclick={() => activateProject(entry)}
               onpointerenter={() => hoverItem(entry.key)}
@@ -1538,7 +1540,7 @@
               oncontextmenu={(event) => contextMenu(event, entry.key)}
             >
               <span class="dock-face"><ProjectAvatar name={entry.project.name} avatarUrl={entry.project.avatar_url} icon={entry.project.metadata?.icon} color={entry.project.color ?? null} class="h-10 w-10" /></span>
-              {#if variant !== 'desktop'}<span class="dock-cap">{entry.project.name}</span>{/if}
+              {#if variant !== 'desktop'}<span class="dock-cap">{projectLabel(entry.project)}</span>{/if}
             </Button>
       {/snippet}
       {#snippet chatTile(entry: DockChatEntry)}

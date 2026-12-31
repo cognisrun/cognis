@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -1859,6 +1861,82 @@ async def test_a_program_source_turns_a_raw_tool_result_into_rows(
             {"data_sql": data_sql, "mcp:mcp_example:list_alerts": list_alerts},
         )
         assert "error" in leak.emitted["sources"][0], leak.emitted
+
+
+async def test_a_program_source_keeps_its_read_while_a_quick_sweep_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with package_env(tmp_path) as env:
+        await seed_project(env)
+        _, resources = await set_up(env, cfg=alert_config(TRANSFORM))
+        ledger = resources["ledger"]
+        planned = (await sql(env, agent(), ledger, PLAN, mode="full"))["rows"][0]
+        await sql(
+            env,
+            agent(),
+            ledger,
+            OPEN,
+            sweep=planned["sweep_id"],
+            mode="full",
+            sources=planned["sources"],
+            key=None,
+            request=None,
+            run="full",
+            reads="[]",
+        )
+        clock = 0.0
+        busy_until = 75.0
+        reads: list[datetime] = []
+        data_sql = board_data_sql(env)
+        real_clock = time.monotonic
+
+        async def sleep(seconds: float) -> None:
+            nonlocal clock
+            clock += seconds
+
+        async def list_alerts(**_: Any) -> Any:
+            reads.append(datetime.now(UTC))
+            return journal_skill_support.tool_value(ALERTS)
+
+        async def contended_sql(**arguments: Any) -> Any:
+            nonlocal clock
+            if arguments.get("commit") and clock < busy_until:
+                clock += 18.0
+                raise journal_skill_support.tool_error("conflict")
+            return await data_sql(**arguments)
+
+        monkeypatch.setattr("asyncio.sleep", sleep)
+        monkeypatch.setattr("time.monotonic", lambda: real_clock() + clock)
+        monkeypatch.setattr(journal_skill_support, "SKILL_DIR", ASSETS)
+        inputs = {
+            "ledger": ledger,
+            "sweep_id": planned["sweep_id"],
+            "mode": "full",
+            "key": None,
+            "programs": planned["programs"],
+            "feeds": "[]",
+        }
+        tools = {"data_sql": contended_sql, "mcp:mcp_example:list_alerts": list_alerts}
+        run = await journal_skill_support.run_program("collect.py", inputs, tools)
+        assert run.emitted == {"sources": [{"source": "alerts", "rows": 2}]}
+        assert len(reads) == 1
+        # The rows are as old as the read, not as the save that landed.
+        (seen,) = (
+            await sql(
+                env,
+                agent(),
+                ledger,
+                "SELECT max(epoch_ms(last_verified_at)) AS at FROM w.stage_items",
+            )
+        )["rows"]
+        assert seen["at"] <= reads[0].timestamp() * 1000
+
+        # A ledger that never frees up uses only the time the step has on top of the reads.
+        clock, busy_until = 0.0, float("inf")
+        with pytest.raises(journal_skill_support.ToolExecutionError):
+            await journal_skill_support.run_program("collect.py", inputs, tools)
+        collector = next(s for s in SWEEP["steps"] if s["name"] == "collect")
+        assert clock <= collector["program"]["limits"]["wall_seconds"] - 240
 
 
 # A tool whose input schema refuses properties it does not declare, as a strict MCP server's does.

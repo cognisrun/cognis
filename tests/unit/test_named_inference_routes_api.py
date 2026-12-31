@@ -56,6 +56,47 @@ def test_private_provider_route_save_and_ownership(monkeypatch, tmp_path):
         assert client.delete(f"{path}?expected_revision=2", headers=admin).status_code == 200
 
 
+def test_route_mixes_text_protocols_but_not_operations(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'modes.db'}")
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+        modes = {"talker": "chat", "responder": "responses", "embedder": "embedding"}
+
+        async def seed():
+            await _seed_user(app, "admin@example.com", "admin")
+            async with app.state.session_factory() as session:
+                await create_llm_provider(
+                    session,
+                    provider_id="sample",
+                    display_name="Sample",
+                    owner_email="admin@example.com",
+                    location="controller",
+                    backend="litellm",
+                    config={
+                        "preset": "openai",
+                        "models": [
+                            {"model_id": m, "model_mode": mode} for m, mode in modes.items()
+                        ],
+                    },
+                )
+                await session.commit()
+
+        client.portal.call(seed)
+        admin = _auth_headers(app, email="admin@example.com", role="admin")
+
+        def create(*models):
+            targets = [
+                {"provider_id": "sample", "model": model, "priority": place}
+                for place, model in enumerate(models)
+            ]
+            body = {"name": "-".join(models), "targets": targets}
+            return client.post("/api/v1/inference-routes", headers=admin, json=body)
+
+        accepted = create("talker", "responder")
+        assert accepted.status_code == 200, accepted.text
+        assert create("talker", "embedder").status_code == 422
+
+
 def test_private_route_does_not_inherit_global_reference_guards(monkeypatch, tmp_path):
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'scope.db'}")
     with _create_test_client(monkeypatch, tmp_path) as client:

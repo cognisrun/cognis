@@ -105,6 +105,7 @@ async def test_runtime_overlay_keeps_remote_durable_turn_active() -> None:
         "chat_mode_source": None,
         "started_at": "2026-07-28T08:00:00+00:00",
         "updated_at": "2026-07-28T08:00:01+00:00",
+        "remote_activity": None,
     }
     assert runtime.authority is not None
     assert runtime.authority.fencing_token == 11

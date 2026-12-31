@@ -1,7 +1,9 @@
 <script lang="ts">
   import { renderInlineMarkdown } from '$lib/markdown';
-  import { richMediaDisplayUrl, safeImageUrl, safeUrl, type RichMediaUrlFor, type RichMediaWidth } from '$lib/rich-deliverable';
+  import { richMediaDisplayUrl, safeUrl, type RichMediaUrlFor, type RichMediaWidth } from '$lib/rich-deliverable';
+  import { pictureAddress } from './viewer-context';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from './lightbox';
+  const imageUrl = pictureAddress();
   const openLightbox = lightboxOwner();
 
   export let media: unknown;
@@ -26,7 +28,7 @@
   $: record = media && typeof media === 'object' && !Array.isArray(media) ? media as Record<string, unknown> : {};
   $: mediaKey = typeof record.key === 'string' ? record.key : '';
   $: mediaSource = mediaKey ? mediaUrlFor(mediaKey) : record.src ?? record.url ?? record.href;
-  $: src = typeof mediaSource === 'string' && mediaSource ? safeImageUrl(mediaSource) : '';
+  $: src = typeof mediaSource === 'string' && mediaSource ? imageUrl(mediaSource) : '';
   $: displaySrc = richMediaDisplayUrl(src, displayWidth);
   $: href = safeUrl(record.link ?? record.source_url ?? record.href);
   $: alt = typeof record.alt === 'string' ? record.alt : fallbackAlt;

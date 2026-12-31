@@ -31,6 +31,7 @@ from cognis.executor_transport import (
     JSONMessageSender,
 )
 from cognis.logging import get_logger
+from cognis.login_binding import carries_site_rule
 from cognis.models.captcha import CAPTCHA_CANCEL_METHOD, CAPTCHA_SOLVE_METHOD
 from cognis.models.config import ProviderHealth
 from cognis.models.executor_calls import normalize_executor_call_snapshot
@@ -50,11 +51,12 @@ from cognis.models.tool import (
 )
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.base import ToolOutputChunkCallback
-from cognis.providers.circuit_breaker import CircuitBreaker, CircuitBreakerError
+from cognis.providers.circuit_breaker import CircuitBreaker, CircuitBreakerError, CircuitState
 from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryError
 from cognis.providers.executor.forwarding import ForwardedExecutorConnection
 from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_key_from_params
 from cognis.providers.executor.shell_status import ShellStatusReads
+from cognis.providers.llm.harness_contracts import HARNESS_RUNTIMES_KEY
 from cognis.store.coordination import DatabaseLeaseStore, Lease, database_now_expression
 from cognis.store.models import CoordinationLeaseRow, ExecutorRow, executor_observed_tools_deferred
 from cognis.tool_result_masking import SECRET_VALUES_KEY
@@ -72,6 +74,11 @@ from cognis.tools.registry import (
 _logger = get_logger(__name__)
 
 SELF_OWNED_MISSING_CONNECTION_GRACE_SECONDS = 5.0
+
+
+# An executor that works for many chats may acknowledge a request late. Giving up earlier
+# would repeat a model request that is already running.
+_INFERENCE_ACCEPT_TIMEOUT_SECONDS = 60.0
 
 
 def _inference_chunk_timeout_seconds() -> float:
@@ -401,6 +408,9 @@ class WebSocketExecutorConnection:
         self._oauth_loopback_callback: Any | None = None
         self._resource_snapshot_callback: Any | None = None
         self._call_snapshot_callback: Any | None = None
+        self._harness_runtimes_callback: Any | None = None
+        # Event-loop time of the last stored harness statuses; the runtime owner sets it.
+        self.harness_runtimes_stored_at = float("-inf")
         self._resource_snapshot_task: asyncio.Task[None] | None = None
         self._pending_resource_snapshot: dict[str, Any] | None = None
         self._resource_snapshot_last_dispatched_at: float | None = None
@@ -1062,6 +1072,23 @@ class WebSocketExecutorConnection:
                     "delivery_state": DeliveryState.NOT_SENT.value,
                 },
             )
+        if carries_site_rule(tool_call.runtime_metadata) and not self.capabilities.credential_sites:
+            # Also decided on the live connection: an executor that does not know the rule
+            # would type the value into whatever page it shows.
+            return ToolResult(
+                output=(
+                    "This executor is too old to check the page a stored value is entered on, "
+                    "so nothing was sent to it. Update and restart the executor, or use "
+                    "another one."
+                ),
+                is_error=True,
+                metadata={
+                    "code": "credential_site_check_unavailable",
+                    "outcome_certainty": "known",
+                    "execution_state": "not_dispatched",
+                    "delivery_state": DeliveryState.NOT_SENT.value,
+                },
+            )
         tracked = False
         if self._tool_call_started is not None:
             tracked = self._tool_call_started()
@@ -1297,7 +1324,12 @@ class WebSocketExecutorConnection:
                 "stream": True,
                 **kwargs,
             }
-            await self.rpc_call("llm.complete", params, timeout=10.0, on_sent=on_sent)
+            await self.rpc_call(
+                "llm.complete",
+                params,
+                timeout=_INFERENCE_ACCEPT_TIMEOUT_SECONDS,
+                on_sent=on_sent,
+            )
 
             # Yield chunks from the queue until llm.done arrives
             chunk_timeout = _inference_chunk_timeout_seconds()
@@ -1308,9 +1340,18 @@ class WebSocketExecutorConnection:
                         "error": chunk["error"],
                         "mid_stream_failure": True,
                     }
+                    if chunk.get("done"):
+                        # Only the executor's own last message (llm.done) has this mark:
+                        # nothing runs there any more. After a failure made here, such as
+                        # a timeout or a lost connection, it may still be answering.
+                        error_chunk["done"] = True
                     response_error = chunk.get("response_error")
                     if isinstance(response_error, dict):
                         error_chunk["response_error"] = response_error
+                    # It carries the usage of the failed attempt.
+                    backend_metadata = chunk.get("backend_metadata")
+                    if isinstance(backend_metadata, dict):
+                        error_chunk["backend_metadata"] = backend_metadata
                     yield error_chunk
                     break
                 if chunk.get("done"):
@@ -1359,7 +1400,6 @@ class WebSocketExecutorConnection:
                     "delivery_state": "accepted_unknown",
                     "code": "inference_event_queue_overflow",
                     "mid_stream_failure": True,
-                    "done": True,
                 }
             )
             self._track_notification_task(
@@ -1407,8 +1447,13 @@ class WebSocketExecutorConnection:
         provider_id: str | None = None,
         owner_email: str | None = None,
         aws_config: dict[str, str] | None = None,
+        connection_options: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Discover provider models from the executor host perspective."""
+        """Discover provider models from the executor host perspective.
+
+        ``connection_options``: further request options for the executor, such as its marker of
+        environment references.
+        """
 
         result = await self.rpc_call(
             "llm.discover_models",
@@ -1419,6 +1464,7 @@ class WebSocketExecutorConnection:
                 "provider_id": provider_id,
                 "owner_email": owner_email,
                 **({"aws_config": aws_config} if aws_config else {}),
+                **(connection_options or {}),
             },
             timeout=30.0,
         )
@@ -1625,7 +1671,9 @@ class WebSocketExecutorConnection:
                 # A valid frame on this owned physical socket proves that the
                 # transport recovered. Do not leave outbound dispatch blocked by
                 # stale breaker state while the same duplex connection is active.
-                if not await self._apply_owned_effect(
+                # A closed one needs no reset, which would cost a transaction for each frame.
+                stale = self.breaker.state is not CircuitState.CLOSED or self.breaker.failures > 0
+                if stale and not await self._apply_owned_effect(
                     lambda: self.breaker.reset_nowait(
                         reason="owned_inbound_frame",
                         operation="receive",
@@ -1696,6 +1744,23 @@ class WebSocketExecutorConnection:
                                 fence_callback=False,
                             ),
                             name=f"executor-call-snapshot-{self.executor_id}",
+                        )
+                    harness_runtimes = (
+                        params.get(HARNESS_RUNTIMES_KEY) if isinstance(params, dict) else None
+                    )
+                    if (
+                        isinstance(harness_runtimes, dict)
+                        and self._harness_runtimes_callback is not None
+                    ):
+                        self._track_notification_task(
+                            self._dispatch_callback(
+                                self._harness_runtimes_callback,
+                                self.executor_id,
+                                harness_runtimes,
+                                include_owner=True,
+                                fence_callback=False,
+                            ),
+                            name=f"executor-harness-runtimes-{self.executor_id}",
                         )
                     snapshot = params.get("resource_snapshot") if isinstance(params, dict) else None
                     if (
@@ -1970,6 +2035,11 @@ class WebSocketExecutorConnection:
 
         self._call_snapshot_callback = callback
 
+    def register_harness_runtimes_callback(self, callback: Any | None) -> None:
+        """Register a callback for the harness statuses of every heartbeat."""
+
+        self._harness_runtimes_callback = callback
+
     def register_heartbeat_callback(self, callback: Any | None) -> None:
         """Register the DB ownership renewal callback for executor heartbeats."""
 
@@ -2157,7 +2227,8 @@ class WebSocketExecutorConnection:
                     queue.get_nowait()
                     continue
                 break
-            queue.put_nowait({"error": reason, "done": True})
+            # Not the executor's end ("done"): it may still be answering.
+            queue.put_nowait({"error": reason})
         self._inference_queues.clear()
         self._inference_overflowed.clear()
 

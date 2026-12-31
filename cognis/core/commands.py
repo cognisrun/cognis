@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from cognis.core.a2a_remote import is_remote_agent_conversation
 from cognis.core.agent_direct import is_agent_direct_context
 from cognis.core.agent_loop import PauseResolution, PendingPause
 from cognis.core.agent_profiles import (
@@ -32,6 +33,7 @@ from cognis.core.chat_renewal import is_renewing_chat_context
 from cognis.core.compaction import live_compaction_instruction
 from cognis.core.detached_inference import detached_summary_request, prepare_detached_inference
 from cognis.core.events import Event, EventType
+from cognis.core.harness_context import rebind_harness_session, summary_anchor_data
 from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.legacy_approvals import escalation_call_id, resolve_legacy_approval
 from cognis.core.long_lived_chat import is_channel_context_type
@@ -1136,8 +1138,8 @@ class CommandDispatcher:
         *,
         limit: int,
     ) -> list[SlashCommandSuggestion]:
-        pool = await self._resolve_executor_pool_for_command(agent, user_email)
-        if pool is None:
+        pool = await self._resolve_executor_pool_for_command(agent, user_email, conversation)
+        if pool is None or (pool.rule_bound and pool.hides_names):
             return []
         active_id = getattr(conversation, "active_executor_id", None)
         targets = [
@@ -1227,7 +1229,8 @@ class CommandDispatcher:
         thread cards (web and app chat through the Chat v2 command route).
         """
         stripped = normalize_slash_command_message(command)
-        if not stripped.startswith("/"):
+        if not stripped.startswith("/") or is_remote_agent_conversation(conversation):
+            # Nothing here can act on an agent of another instance, which gets the text.
             return None
         has_busy_turn = has_active_turn if has_busy_turn is None else has_busy_turn
         if stripped.split(maxsplit=1)[0] in _RENEWAL_EXCLUSIVE_COMMANDS:
@@ -1631,6 +1634,7 @@ class CommandDispatcher:
                             agent=agent,
                             snapshot=await self._session_cache.acquire_context_snapshot(session),
                             instruction=instruction,
+                            compact=True,
                         )
 
                     compaction_result = await self._compaction_strategy.compact(
@@ -1728,9 +1732,14 @@ class CommandDispatcher:
                             "tokens_after": getattr(compaction_result, "tokens_after", None),
                             "reason": getattr(compaction_result, "reason", None),
                             "compaction_id": compaction_id,
+                            **summary_anchor_data(compaction_result),
                         },
                         tail_events=getattr(compaction_result, "preserved_tail_events", None),
                     )
+                    if getattr(compaction_result, "harness_response_id", None) is not None:
+                        await rebind_harness_session(
+                            self._providers.llm, session.session_id, new_session.session_id
+                        )
                     if compaction_result.summary:
                         await self._session_cache.refresh(new_session)
                 except Exception:
@@ -3732,7 +3741,7 @@ class CommandDispatcher:
         """
 
         # Resolve the agent's executor pool.
-        pool = await self._resolve_executor_pool_for_command(agent, user_email)
+        pool = await self._resolve_executor_pool_for_command(agent, user_email, conversation)
         if pool is None:
             return CommandResult(
                 type="error",
@@ -3741,6 +3750,12 @@ class CommandDispatcher:
                     "This usually means executor policy is unavailable."
                 ),
                 data={"code": "pool_unavailable"},
+            )
+        if pool.rule_bound and pool.hides_names:
+            return CommandResult(
+                type="error",
+                text="This agent's owner chooses where it runs when it works for others.",
+                data={"code": "executor_chosen_by_owner"},
             )
 
         if executor_id:
@@ -3788,11 +3803,14 @@ class CommandDispatcher:
         self,
         agent: AgentDefinition,
         user_email: str,
+        conversation: ConversationModel,
     ) -> Any:
         """Resolve the agent's executor pool for /executor display/switch."""
 
+        from cognis.api.runtime_support import _resolve_executor_scope, _scoped_executor_pool
         from cognis.core.executor_policy import load_executor_policy
         from cognis.core.executor_pool import resolve_executor_pool
+        from cognis.core.executor_rules import load_executor_rules
 
         if self._session_factory is None:
             return None
@@ -3802,6 +3820,19 @@ class CommandDispatcher:
             logger.debug("/executor: failed to load executor policy", exc_info=True)
             return None
         try:
+            async with self._session_factory() as db_session:
+                if await load_executor_rules(db_session, agent, user_email) is not None:
+                    scope = await _resolve_executor_scope(
+                        db_session,
+                        agent,
+                        user_email,
+                        conversation_id=conversation.conversation_id,
+                        task_id=None,
+                    )
+                    if scope.rule_bound:
+                        return await _scoped_executor_pool(
+                            self._session_factory, scope, user_email, policy
+                        )
             return await resolve_executor_pool(
                 session_factory=self._session_factory,
                 agent_execution=(agent.execution if isinstance(agent.execution, dict) else {}),

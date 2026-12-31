@@ -1,11 +1,15 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppContactView } from '$lib/app-contacts';
+import type { Agent } from '$lib/types/api';
 import AppContactChat from './AppContactChat.svelte';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), reply: vi.fn(), end: vi.fn(), update: vi.fn(), confirm: vi.fn(),
   attachment: vi.fn(), textPreview: vi.fn(), deliverable: vi.fn(), deleteQueued: vi.fn(),
+  ApiError: class extends Error {
+    constructor(message: string, readonly status: number) { super(message); }
+  },
 }));
 const ws = vi.hoisted(() => {
   const listeners = new Set<(event: unknown) => void>();
@@ -34,6 +38,7 @@ const ws = vi.hoisted(() => {
 });
 vi.mock('$lib/ws/client', () => ({ wsClient: ws.client }));
 vi.mock('$lib/api/client', () => ({
+  ApiError: mocks.ApiError,
   api: {
     appContacts: {
       get: mocks.get, reply: mocks.reply, end: mocks.end, attachment: mocks.attachment,
@@ -311,5 +316,119 @@ describe('recipient chat', () => {
     expect(screen.queryByRole('menuitem', { name: 'Search conversation' })).not.toBeInTheDocument();
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  describe('with an agent of another instance', () => {
+    const sender = {
+      target_ref: 'fpr_1', handle: '@alice@a.example.org', display_name: 'Alice', instance: 'a.example.org',
+      short_handle: null, bio: null, avatar_url: null,
+    };
+    function foreign(more: Partial<AppContactView> = {}): AppContactView {
+      return { ...contact(), id: 'fit_1', sender_email: null, sender, state: 'active', ...more };
+    }
+
+    it('always shows whose agent it is and on which instance', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      render(AppContactChat, { contactId: 'fit_1' });
+      const who = await screen.findByRole('region', { name: 'Who you are talking to' });
+      for (const part of ['Alice', '@alice@a.example.org', 'a.example.org']) expect(within(who).getByText(part)).toBeVisible();
+      expect(screen.getByText(/Runs on a\.example\.org/)).toBeVisible();
+      expect(document.querySelector('[data-foreign-instance="a.example.org"]')).toHaveTextContent('Public assistant answer');
+    });
+
+    it('signs the messages with the name of the agent, not of the stand-in here', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      const agent = { agent_id: 'system:remote_contact', name: 'system:remote_contact' } as Agent;
+      render(AppContactChat, { contactId: 'fit_1', agent });
+      const messages = await screen.findByRole('list', { name: 'Conversation messages' });
+      expect(within(messages).getAllByText('Incoming agent')[0]).toBeVisible();
+      expect(screen.queryByText('system:remote_contact')).not.toBeInTheDocument();
+    });
+
+    it('opens documents as shared documents and loads files only from this instance', async () => {
+      const href = '/api/v1/app-contacts/fit_1/messages/m/files/';
+      mocks.get.mockResolvedValue(foreign({
+        messages: [{
+          ...foreign().messages[0],
+          files: [
+            { item_id: 'fit_2', title: 'Ideas', size_bytes: null, picture: false, href: null },
+            { item_id: null, title: 'photo.png', size_bytes: 2048, picture: true, href: `${href}a` },
+            { item_id: null, title: 'Withdrawn', size_bytes: null, picture: false, href: null },
+          ],
+        }],
+      }));
+      render(AppContactChat, { contactId: 'fit_1' });
+      const files = await screen.findByRole('list', { name: 'Attachments' });
+      expect(within(files).getByRole('link', { name: 'Ideas' })).toHaveAttribute('href', '/library/shared/fit_2');
+      expect(within(files).getByRole('img', { name: 'photo.png' })).toHaveAttribute('src', `${href}a`);
+      expect(within(files).getByRole('link', { name: 'Download photo.png' })).toHaveAttribute('href', `${href}a`);
+      expect(within(files).getByText('Not available at the moment')).toBeVisible();
+      expect(within(files).getAllByRole('link')).toHaveLength(2);
+    });
+
+    it('says what ending and blocking mean when the messages are kept elsewhere', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      mocks.end.mockResolvedValue({ status: 'ended' });
+      render(AppContactChat, { contactId: 'fit_1' });
+      await screen.findByRole('heading', { name: 'Friday evening' });
+      await fireEvent.click(screen.getByRole('button', { name: 'More conversation options' }));
+      await fireEvent.click(await screen.findByRole('menuitem', { name: 'Block sender' }));
+      await waitFor(() => expect(mocks.end).toHaveBeenCalledWith('fit_1', true));
+      const asked = mocks.confirm.mock.calls[0][0].message;
+      expect(asked).toContain('declines everything you have from @alice@a.example.org');
+      expect(asked).toContain('can no longer be read here');
+    });
+
+    it('shows nothing any more once a read is refused, until one works again', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      render(AppContactChat, { contactId: 'fit_1' });
+      expect(await screen.findByText('Public assistant answer')).toBeVisible();
+      mocks.get.mockRejectedValue(new mocks.ApiError('Not available now', 503));
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Not available now'));
+      expect(screen.queryByText('Public assistant answer')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('app-contact-message')).not.toBeInTheDocument();
+      mocks.get.mockResolvedValue(foreign());
+      await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await screen.findByText('Public assistant answer')).toBeVisible();
+    });
+
+    it('keeps the messages while this instance itself does not answer', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      render(AppContactChat, { contactId: 'fit_1' });
+      expect(await screen.findByText('Public assistant answer')).toBeVisible();
+      mocks.get.mockRejectedValue(new mocks.ApiError('No answer in time', 0));
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('No answer in time'));
+      expect(screen.getByText('Public assistant answer')).toBeVisible();
+    });
+
+    it('takes a refusal seriously that arrives while a new title is saved', async () => {
+      mocks.get.mockResolvedValue(foreign());
+      render(AppContactChat, { contactId: 'fit_1' });
+      expect(await screen.findByText('Public assistant answer')).toBeVisible();
+      let refuse: (cause: Error) => void = () => {};
+      mocks.get.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+      document.dispatchEvent(new Event('visibilitychange'));
+      mocks.update.mockResolvedValue({});
+      await fireEvent.click(screen.getByRole('button', { name: 'More conversation options' }));
+      await fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename conversation' }));
+      await fireEvent.submit(screen.getByRole('textbox', { name: 'Conversation title' }).closest('form')!);
+      refuse(new mocks.ApiError('Not available now', 503));
+      await waitFor(() => expect(screen.queryByText('Public assistant answer')).not.toBeInTheDocument());
+      expect(screen.getByRole('alert')).toHaveTextContent('Not available now');
+    });
+
+    it('tells a finished chat from one that ended', async () => {
+      mocks.get.mockResolvedValue(foreign({ state: 'completed', can_reply: false }));
+      const { unmount } = render(AppContactChat, { contactId: 'fit_1' });
+      expect(await screen.findByText(/^This conversation is finished\. You can read it until /)).toBeVisible();
+      await fireEvent.click(screen.getByRole('button', { name: 'More conversation options' }));
+      expect(await screen.findByRole('menuitem', { name: 'End conversation' })).toBeVisible();
+      unmount();
+      mocks.get.mockResolvedValue(foreign({ state: 'ended', can_reply: false, expires_at: null, messages: [] }));
+      render(AppContactChat, { contactId: 'fit_1' });
+      expect(await screen.findByText(/^This conversation ended\. Its messages were kept on a\.example\.org/)).toBeVisible();
+    });
   });
 });

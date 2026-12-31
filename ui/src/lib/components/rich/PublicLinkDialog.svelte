@@ -121,7 +121,7 @@
       {:catch}<p role="alert" class="text-sm text-danger">Could not load sharing. Close and reopen this dialog to retry.</p>{/await}
       {#if internalUrl}
         <div class="mt-4 space-y-2 border-t border-separator pt-4">
-          <p class="text-xs text-muted">The private document link works only for people with access.</p>
+          <p class="text-xs text-muted">The private document link works only for people with access here.</p>
           <Button class="gap-2" variant="secondary" disabled={busy} onclick={copyPrivate}><Copy size={16} />Copy private link</Button>
           {#if url}<input aria-label="Private link URL" readonly value={url} onfocus={event => event.currentTarget.select()} class="min-h-11 w-full rounded-lg border border-control-border bg-surface px-3 text-xs" />{/if}
           {#if copied}<p role="status" class="text-xs text-muted">Private link copied.</p>{/if}

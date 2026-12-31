@@ -121,6 +121,8 @@ from cognis.tools.builtin.lifecycle_rule_tool import (
 )
 
 if TYPE_CHECKING:
+    from cognis.core.federation.shared_documents import SharedDocuments
+    from cognis.core.federation.shared_projects import SharedProjects
     from cognis.core.rich_actions import RichActions
 
 _SOURCE = ToolSource(type="builtin")
@@ -184,8 +186,9 @@ ARTIFACT_READ_TOOL = ToolDefinition(
     description=(
         "Read an artifact-compatible content ref by artifact_id, including saved Cognis "
         "artifact IDs, authorized task or managed-descendant deliverable IDs (dlv_*), "
-        "and lazy tool artifact refs "
-        "(tool_artifact:<call_id>:<anchor>). Text content returns line-numbered content. "
+        "lazy tool artifact refs "
+        "(tool_artifact:<call_id>:<anchor>), and fed_<item_id> for a document that incoming_shares "
+        "lists as accepted. Text content returns line-numbered content. "
         "Images, PDFs, audio, video, and supported saved artifacts are analyzed with the current "
         "model when possible and fall back to the configured attachment_analysis route "
         "(video_analysis for videos). "
@@ -449,7 +452,8 @@ ARTIFACT_GET_CONTENT_TOOL = ToolDefinition(
         "stable ID (lineage_id) returns its newest revision; any other revision ID returns that "
         "exact revision unless latest=true. Use revision to read one numbered revision. Use "
         "this for configuration, state, and checkpoints, including deterministic workflow "
-        "steps. Binary content needs artifact_read."
+        "steps. fed_<item_id> returns the Markdown or text of an accepted document from "
+        "incoming_shares. Binary content needs artifact_read."
     ),
     parameters={
         "type": "object",
@@ -1179,6 +1183,45 @@ async def handle_artifact_tool(
             return ToolResult(output=str(exc), is_error=True)
         if "query" in arguments:
             return ToolResult(output="output_schema cannot be combined with query.", is_error=True)
+    if tool_name in {"artifact_list_recent", "artifact_search"} and str(
+        arguments.get("project_id") or ""
+    ).strip().startswith("fit_"):
+        from cognis.tools.builtin.foreign_projects import foreign_document_list
+
+        return await foreign_document_list(
+            arguments,
+            projects=content_tools.shared_projects if content_tools is not None else None,
+            session_factory=session_factory,
+            limit=_coerce_limit(arguments.get("limit"), default=10, maximum=50),
+        )
+    if str(arguments.get("artifact_id") or "").strip().startswith("fed_"):
+        from cognis.tools.builtin.foreign_documents import read_foreign_document
+
+        return await read_foreign_document(
+            tool_name,
+            arguments,
+            documents=content_tools.shared_documents if content_tools is not None else None,
+            session_factory=session_factory,
+            render=lambda text: _render_text_excerpt(
+                text,
+                max(1, int(arguments.get("offset", 1))),
+                int(arguments.get("limit", _MAX_READ_LINES)),
+                column=max(0, int(arguments["column"])) if "column" in arguments else None,
+                paginate_long_lines=True,
+            ),
+            analyze=lambda attachment, content: analyze_attachment_ref(
+                attachment=attachment,
+                content=content,
+                prompt=str(arguments.get("prompt") or "").strip() or None,
+                llm=llm,
+                artifact_store=artifact_store,
+                session_factory=session_factory,
+                current_model=current_model,
+                current_provider_id=current_provider_id,
+                owner_email=owner_email or user_email,
+                output_schema=arguments.get("output_schema"),
+            ),
+        )
     scope_task_id = continuation_scope_task_id(runtime_metadata)
     accessor_conversation_id, accessor_agent_id = _deliverable_accessor(runtime_metadata)
     if arguments.get("revision") is not None and not is_document_ref(
@@ -2213,13 +2256,15 @@ async def _handle_artifact_get_metadata(
 @dataclass(frozen=True, slots=True)
 class ContentTools:
     """Services behind artifact_delete, artifact_restore, artifact_trash_list,
-    artifact_storage_summary and artifact_lifecycle_rule, bound once by the
-    application."""
+    artifact_storage_summary and artifact_lifecycle_rule, and behind references to
+    documents of other instances, bound once by the application."""
 
     lifecycle: ContentLifecycleService
     storage: StorageStatsService
     rules: ContentLifecycleRuleService
     rule_previews: PreviewLedger = field(default_factory=PreviewLedger)
+    shared_documents: SharedDocuments | None = None
+    shared_projects: SharedProjects | None = None
 
 
 def _lifecycle_error(exc: ContentLifecycleError) -> ToolResult:

@@ -220,12 +220,12 @@ async def test_startup_sweep_keeps_sessions_another_live_replica_is_running(
     assert await gone.claim_existing("task-gone", statuses={"running"}, capacity=False)
     await asyncio.sleep(0.2)
 
-    # A chat between turns has no execution lease at all.
+    # A chat between turns has no execution lease at all; nothing was interrupted.
     await _seed_session(factory, "resting-chat", conversation_id="conv-resting")
 
     recovered = await _replica_b(factory).recover_stale_sessions(stale_after_seconds=300)
 
-    assert set(recovered) == {"gone-step", "gone-step-child", "resting-chat"}
+    assert set(recovered) == {"gone-step", "gone-step-child"}
     assert await _statuses(factory) == {
         "a-step": "active",
         "a-step-child": "active",
@@ -257,14 +257,14 @@ async def test_takeover_of_an_expired_lease_waits_for_the_sweep_to_commit(
 
     sweeping = asyncio.Event()
     finish_sweep = asyncio.Event()
-    set_session_idle = queries.set_session_idle
+    claim_idle = queries.claim_active_session_idle
 
-    async def paused_set_session_idle(*args: Any, **kwargs: Any) -> bool:
+    async def paused_claim_idle(*args: Any, **kwargs: Any) -> bool:
         sweeping.set()
         await finish_sweep.wait()
-        return await set_session_idle(*args, **kwargs)
+        return await claim_idle(*args, **kwargs)
 
-    monkeypatch.setattr(queries, "set_session_idle", paused_set_session_idle)
+    monkeypatch.setattr(queries, "claim_active_session_idle", paused_claim_idle)
     sweep = asyncio.create_task(_replica_b(factory).recover_stale_sessions(stale_after_seconds=300))
     await asyncio.wait_for(sweeping.wait(), 5)
 

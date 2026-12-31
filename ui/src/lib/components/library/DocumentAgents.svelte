@@ -2,7 +2,7 @@
   import { api } from '$lib/api/client';
   import { auth } from '$lib/stores/auth';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
-  import { userLabel } from '$lib/user-identity';
+  import { usernameHandle, userLabel } from '$lib/user-identity';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import AgentAccessPicker from './AgentAccessPicker.svelte';
@@ -115,7 +115,7 @@
       </span>
     {/each}
     {#each people as person (person.principal_email)}
-      {@const label = `${person.principal_email} · ${person.allow_comments ? 'Can view and comment' : 'Can view'}`}
+      {@const label = `${person.principal_email}${person.principal_username ? ` (${usernameHandle(person.principal_username)})` : ''} · ${person.allow_comments ? 'Can view and comment' : 'Can view'}`}
       <span title={label} aria-label={label} data-testid="document-access-person">
         <AgentAvatar name={person.principal_email} avatarUrl={userAvatarUrl(person.principal_email)} class="!h-9 !w-9" draggable={false} />
       </span>

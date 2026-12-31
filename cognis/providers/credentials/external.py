@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
 
+from cognis import json_codec as json
 from cognis.models.credential import SourceConfirmation
-from cognis.providers.credentials.vaultwarden import VaultwardenClient, VaultwardenItem
+from cognis.providers.credentials.vaultwarden import (
+    VaultwardenClient,
+    VaultwardenItem,
+    VaultwardenNewItem,
+)
 
 BUILTIN_SOURCE = "builtin"
 VAULTWARDEN_SOURCE = "vaultwarden"
@@ -34,6 +41,30 @@ class ExternalItem:
     field_names: tuple[str, ...]
     uri_origins: tuple[str, ...]
     collection_ids: tuple[str, ...] = ()
+    # When the item last changed in the source: a change of it is refused for any other state.
+    revision: datetime | None = None
+    # Lists an address without a readable host, which ``uri_origins`` leaves out.
+    unreadable_uri: bool = False
+
+    @property
+    def websites(self) -> tuple[str, ...]:
+        """Where a value of the item may go. An unreadable address counts, as ``""``.
+
+        Without it an item that lists nothing else would pass for one without a website.
+        """
+
+        return (*self.uri_origins, *([""] if self.unreadable_uri else []))
+
+
+@dataclass(frozen=True)
+class ExternalValue:
+    """One field of an item and the websites the item listed in the same snapshot.
+
+    The value may go only to those, so both are read together: an item can change at any time.
+    """
+
+    value: str = field(repr=False)
+    websites: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -43,6 +74,8 @@ class ExternalCollection:
     connection_id: str
     collection_id: str
     name: str
+    # Whether the vault lets the account add items here.
+    writable: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +84,35 @@ class ExternalStore:
 
     connection_id: str
     name: str
+    # Set by the owner. What a writable one accepts is up to the vault.
+    read_only: bool = True
+    # Where it keeps new items; ``None`` means among the account's own items.
+    new_items_collection_id: str | None = None
+    # See :func:`vault_identity`.
+    vault: str = ""
+
+
+def vault_identity(
+    server: str, base_url: str | None, account_row: str | None, account_version: int | None
+) -> str:
+    """Which vault a connection opens: another server or account is another vault.
+
+    Every write keeps the identity it was agreed for, so a value a person typed goes to the vault
+    their form named and not to one the connection was switched to since. An item ID does not
+    tell: a restored copy of a vault has the same ones.
+    """
+
+    parts = json.dumps([server, base_url, account_row, account_version])
+    return hashlib.sha256(parts.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class LinkedItem:
+    """The stored side of a linked credential: which item it stands for."""
+
+    label: str
+    kind: str
+    external_ref: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -107,12 +169,14 @@ class ExternalCredentialSource(Protocol):
         *,
         user_email: str,
         confirm: SourceConfirmation | None = None,
-    ) -> str:
+        known_revision: datetime | None = None,
+    ) -> ExternalValue:
         """Return the value of ``field``. Reading is not a use: it reports nothing.
 
         The value may come from a snapshot the source confirmed a moment ago or, while the
         source is unreachable, earlier. With ``confirm`` the source is asked, once per instance,
-        and ``ExternalSourceStaleError`` is raised when it cannot confirm.
+        and ``ExternalSourceStaleError`` is raised when it cannot confirm. The same error
+        refuses an unconfirmed copy of the item that is older than ``known_revision``.
         """
         ...
 
@@ -140,8 +204,56 @@ class ExternalCredentialSource(Protocol):
         """
         ...
 
-    async def get_item(self, external_ref: Mapping[str, Any], *, user_email: str) -> ExternalItem:
-        """Return the metadata of one item of the user's connection, from a current snapshot."""
+    async def get_item(
+        self, external_ref: Mapping[str, Any], *, user_email: str, allow_stale: bool = False
+    ) -> ExternalItem:
+        """Return the metadata of one item of the user's connection, from a current snapshot.
+
+        ``allow_stale`` also accepts the older snapshot ``resolve`` serves while the source is
+        unreachable, for metadata that belongs to a value read the same way.
+        """
+        ...
+
+    async def create_item(
+        self,
+        item: VaultwardenNewItem,
+        *,
+        user_email: str,
+        connection_id: str,
+        vault: str,
+        collection_id: str | None,
+        request_id: str,
+        requested_at: datetime,
+    ) -> ExternalItem:
+        """Create an item in a collection, or among the account's own items.
+
+        Every write raises ``ReadOnlyExternalConnectionError`` unless the owner opened the
+        connection for writing, and may be repeated with the same ``request_id``.
+        """
+        ...
+
+    async def update_item(
+        self,
+        external_ref: Mapping[str, Any],
+        changes: Mapping[str, str],
+        *,
+        user_email: str,
+        vault: str,
+        request_id: str,
+        expected_revision: datetime | None,
+    ) -> ExternalItem:
+        """Set fields of an item that did not change since ``expected_revision``."""
+        ...
+
+    async def trash_item(
+        self,
+        external_ref: Mapping[str, Any],
+        *,
+        user_email: str,
+        vault: str,
+        expected_revision: datetime | None,
+    ) -> None:
+        """Move an item that did not change since ``expected_revision`` to the vault's trash."""
         ...
 
     def health(self) -> list[ExternalConnectionHealth]:
@@ -154,6 +266,14 @@ class UnknownExternalConnectionError(Exception):
 
     The message never says which, so a caller learns nothing about other users' connections.
     """
+
+
+class ReadOnlyExternalConnectionError(Exception):
+    """The owner did not open this connection for writing."""
+
+
+class ExternalConnectionChangedError(Exception):
+    """The connection opens another vault than the one the caller means."""
 
 
 class ExternalSourceStaleError(Exception):
@@ -195,6 +315,8 @@ def _external_item(connection_id: str, item: VaultwardenItem) -> ExternalItem:
         field_names=item.field_names,
         uri_origins=item.uri_origins,
         collection_ids=item.collection_ids,
+        revision=item.revision_date,
+        unreadable_uri=item.unreadable_uri,
     )
 
 
@@ -219,6 +341,16 @@ class VaultwardenConnectionDirectory(Protocol):
 
         The check is throttled; each ``confirm`` instance gets one of its own.
         """
+        ...
+
+    async def acquire_writable(
+        self, connection_id: str, *, user_email: str, vault: str
+    ) -> ConnectionHandle:
+        """Like ``acquire``; refuses a read-only connection and one to another ``vault``."""
+        ...
+
+    async def note_write(self, connection_id: str) -> None:
+        """Tell every replica that the vault holds something new."""
         ...
 
     async def peek(self, connection_id: str, *, user_email: str) -> VaultwardenClient:
@@ -254,14 +386,25 @@ class VaultwardenCredentialSource:
         *,
         user_email: str,
         confirm: SourceConfirmation | None = None,
-    ) -> str:
+        known_revision: datetime | None = None,
+    ) -> ExternalValue:
         validated = validate_external_ref(VAULTWARDEN_SOURCE, external_ref)
         handle = await self._connections.acquire(
             validated["connection_id"], user_email=user_email, confirm=confirm
         )
-        if confirm is not None and handle.client.status().stale:
+        stale = handle.client.status().stale
+        if stale and confirm is not None:
             raise ExternalSourceStaleError("Vaultwarden snapshot could not be re-verified")
-        return await handle.client.resolve(validated["item_id"], field)
+        # The client reads its snapshot without waiting for anything, so no refresh can come
+        # between these two reads.
+        value = await handle.client.resolve(validated["item_id"], field)
+        item = await handle.client.get_item(validated["item_id"])
+        held = item.revision_date
+        if stale and known_revision is not None and (held is None or held < known_revision):
+            raise ExternalSourceStaleError("Vaultwarden snapshot is older than the last write")
+        return ExternalValue(
+            value=value, websites=_external_item(validated["connection_id"], item).websites
+        )
 
     def record_use(self, external_ref: Mapping[str, Any], *, user_email: str) -> None:
         validated = validate_external_ref(VAULTWARDEN_SOURCE, external_ref)
@@ -293,17 +436,96 @@ class VaultwardenCredentialSource:
         return (
             [_external_item(connection_id, item) for item in items],
             [
-                ExternalCollection(connection_id, collection.collection_id, collection.name)
+                ExternalCollection(
+                    connection_id,
+                    collection.collection_id,
+                    collection.name,
+                    writable=collection.writable,
+                )
                 for collection in collections
             ],
         )
 
-    async def get_item(self, external_ref: Mapping[str, Any], *, user_email: str) -> ExternalItem:
+    async def get_item(
+        self, external_ref: Mapping[str, Any], *, user_email: str, allow_stale: bool = False
+    ) -> ExternalItem:
         validated = validate_external_ref(VAULTWARDEN_SOURCE, external_ref)
-        client = await self._browsable_client(validated["connection_id"], user_email)
-        return _external_item(
-            validated["connection_id"], await client.get_item(validated["item_id"])
+        connection_id = validated["connection_id"]
+        client = (
+            (await self._connections.acquire(connection_id, user_email=user_email)).client
+            if allow_stale
+            else await self._browsable_client(connection_id, user_email)
         )
+        return _external_item(connection_id, await client.get_item(validated["item_id"]))
+
+    async def create_item(
+        self,
+        item: VaultwardenNewItem,
+        *,
+        user_email: str,
+        connection_id: str,
+        vault: str,
+        collection_id: str | None,
+        request_id: str,
+        requested_at: datetime,
+    ) -> ExternalItem:
+        handle = await self._connections.acquire_writable(
+            connection_id, user_email=user_email, vault=vault
+        )
+        try:
+            created = await handle.client.create_item(
+                item,
+                request_id=request_id,
+                requested_at=requested_at,
+                collection_id=collection_id,
+            )
+        finally:
+            await self._connections.note_write(connection_id)
+        return _external_item(connection_id, created)
+
+    async def update_item(
+        self,
+        external_ref: Mapping[str, Any],
+        changes: Mapping[str, str],
+        *,
+        user_email: str,
+        vault: str,
+        request_id: str,
+        expected_revision: datetime | None,
+    ) -> ExternalItem:
+        ref = validate_external_ref(VAULTWARDEN_SOURCE, external_ref)
+        connection_id = ref["connection_id"]
+        handle = await self._connections.acquire_writable(
+            connection_id, user_email=user_email, vault=vault
+        )
+        try:
+            updated = await handle.client.update_item(
+                ref["item_id"],
+                changes,
+                request_id=request_id,
+                expected_revision=expected_revision,
+            )
+        finally:
+            await self._connections.note_write(connection_id)
+        return _external_item(connection_id, updated)
+
+    async def trash_item(
+        self,
+        external_ref: Mapping[str, Any],
+        *,
+        user_email: str,
+        vault: str,
+        expected_revision: datetime | None,
+    ) -> None:
+        ref = validate_external_ref(VAULTWARDEN_SOURCE, external_ref)
+        connection_id = ref["connection_id"]
+        handle = await self._connections.acquire_writable(
+            connection_id, user_email=user_email, vault=vault
+        )
+        try:
+            await handle.client.trash_item(ref["item_id"], expected_revision=expected_revision)
+        finally:
+            await self._connections.note_write(connection_id)
 
     def health(self) -> list[ExternalConnectionHealth]:
         return self._connections.health()

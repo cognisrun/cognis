@@ -16,6 +16,7 @@ from cognis.api.package_models import ValidationIssue, ValidationReport
 from cognis.core.management import validate_workflow_definition
 from cognis.core.packages.catalog import derive_capabilities, static_workflow_definition
 from cognis.core.packages.expressions import Evaluator
+from cognis.core.packages.federated_release import FEDERATED_PUBLISHER
 from cognis.core.packages.files import MAX_ENTRY_BYTES, PackageFileError, ZipPackageFiles
 from cognis.core.packages.locales import catalog_findings, document_catalogs
 from cognis.core.packages.manifest import (
@@ -44,6 +45,7 @@ from cognis.core.packages.references import (
     purpose_namespace,
     purpose_values,
 )
+from cognis.core.packages.store_client import RESERVED_PUBLISHERS
 from cognis.models.deliverable import normalize_required_rich_payload
 from cognis.models.skill import SkillToolSpec
 from cognis.tools.skill_service import normalize_skill_asset_filename, parse_cognis_package
@@ -102,7 +104,7 @@ def _check_store(
     ):
         if actual != expected:
             report._error(MANIFEST_FILENAME, f"the manifest {field} differs from the store index")
-    if manifest.publisher in {"cognis", "local"} or manifest.publisher.startswith("local."):
+    if RESERVED_PUBLISHERS.fullmatch(manifest.publisher):
         report._error(MANIFEST_FILENAME, "store packages cannot use a reserved publisher")
 
 
@@ -116,6 +118,10 @@ def _check_manifest(
 ) -> None:
     if manifest.id.startswith("cognis."):
         report._error(MANIFEST_FILENAME, "the cognis. prefix is reserved for bundled packages")
+    if manifest.publisher == FEDERATED_PUBLISHER and publisher != FEDERATED_PUBLISHER:
+        report._error(
+            MANIFEST_FILENAME, "the fed. prefix is reserved for apps from other Cognis instances"
+        )
     if publisher is not None and manifest.publisher != publisher:
         report._error(MANIFEST_FILENAME, "the package publisher does not match your publisher ID")
     try:

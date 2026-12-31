@@ -34,6 +34,7 @@ from cognis.core.executor_policy import (
     is_executor_type_allowed,
 )
 from cognis.core.executor_resolution import labels_match
+from cognis.core.executor_rules import base_pin_source, chosen_by_rule
 from cognis.logging import get_logger
 
 logger = get_logger(__name__)
@@ -117,6 +118,10 @@ class ExecutorPool:
     # refresh decided it; the turn's credential owner follows it. ``None`` when
     # the pool was not produced by a refresh or its observation failed.
     executor_owner_email: str | None = None
+    # An executor rule of the agent's owner chose this pool.
+    rule_bound: bool = False
+    # The work serves somebody who must not learn these executors' names from an error.
+    hides_names: bool = False
 
     @property
     def all(self) -> list[ResolvedExecutorTarget]:
@@ -148,6 +153,25 @@ def unknown_executor_eligibility(pool: ExecutorPool) -> ExecutorPool:
         additional=[
             replace(target, state=ExecutorAvailability.UNKNOWN) for target in pool.additional
         ],
+        rule_bound=pool.rule_bound,
+        hides_names=pool.hides_names,
+    )
+
+
+def pin_belongs_to_binding(pool: ExecutorPool, executor_id: str, source: str | None) -> bool:
+    """Whether a stored executor choice was made under the binding that applies now.
+
+    Without a rule, now and when the executor was chosen, a stored choice always counts:
+    the caller then reports an executor that is no longer assigned.
+    """
+    ruled = chosen_by_rule(source)
+    if not pool.rule_bound and not ruled:
+        return True
+    target = pool.by_id(executor_id)
+    return (
+        pool.rule_bound == ruled
+        and target is not None
+        and (target.is_primary or base_pin_source(source) == "additional")
     )
 
 

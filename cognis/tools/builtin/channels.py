@@ -17,6 +17,10 @@ from cognis.channels.constants import (
     CHANNEL_RECIPIENT_MESSAGE_SOURCE,
     CHANNEL_TOOL_CONVERSATION_PREFIX,
     CHANNEL_TOOL_MESSAGE_SOURCE,
+    FEDERATED_CHANNEL,
+    ONE_SHOT_TO_REMOTE_PERSON,
+    account_channel_type,
+    app_like_channel,
 )
 from cognis.channels.delivery_state import managed_delivery_outcome_uncertain
 from cognis.channels.recipients import REVOKED_ACCESS_MESSAGE, RecipientResolutionService
@@ -32,6 +36,12 @@ from cognis.core.artifact_inputs import (
     safe_attachment_metadata,
 )
 from cognis.core.document_people import person_share_target, revoked_person_refs
+from cognis.core.federation.channels import (
+    document_grant_ids,
+    remote_person,
+    remote_person_can_read,
+)
+from cognis.core.federation.people import PeopleDirectory, RemotePerson
 from cognis.models.channel import ChannelRecipient
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
@@ -55,6 +65,7 @@ from cognis.store.queries import (
     list_channel_accounts,
     list_channel_observed_targets,
 )
+from cognis.store.usernames import usernames_by_email
 from cognis.tools.registry import ToolExecutionContext
 
 _SOURCE = ToolSource(type="builtin")
@@ -106,7 +117,11 @@ SEARCH_CHANNEL_TARGETS_TOOL = _tool(
     "search_channel_targets",
     (
         "Search direct chats and groups already observed or successfully contacted by Cognis. "
-        "On a built-in app account, an exact active Cognis user email is also supported. "
+        "On a built-in app account, an active Cognis user's exact email or @username is also "
+        "supported, and so are people on other Cognis instances: by exact handle @user@host, or "
+        "by a part of the name of those this instance knows (channel_type=federated; name and "
+        "bio are their own claim, instance is where they are). Talk to such a person with "
+        "agent_conversation_create_channel; send_channel_message does not reach them. "
         "Broad provider directory discovery is not available. Use read_channel_messages on a "
         "returned target_ref for the observed external transcript. "
         "Each target lists active_managed_conversations. On external channels "
@@ -119,7 +134,7 @@ SEARCH_CHANNEL_TARGETS_TOOL = _tool(
         "query": {
             "type": "string",
             "default": "",
-            "description": "Name or external-ID hint. For in-app contact, use an exact active Cognis user's email.",
+            "description": "Name or external-ID hint. For in-app contact, use an active Cognis user's exact email or @username, or @user@host for a person on another Cognis instance.",
         },
         "account_ref": {"type": "string"},
         "kinds": {
@@ -292,6 +307,7 @@ def build_channel_tool_handlers(
     binding_lookup: ManagedChannelBindingLookup | None = None,
     channel_manager_ref: Any | None = None,
     recipient_service: RecipientResolutionService | None = None,
+    remote_people: PeopleDirectory | None = None,
 ) -> dict[str, Any]:
     codec = ChannelTargetRefCodec(application_secret)
     bindings = binding_lookup or NoManagedChannelBindingLookup()
@@ -315,7 +331,10 @@ def build_channel_tool_handlers(
         arguments: dict[str, Any], context: ToolExecutionContext
     ) -> dict[str, Any]:
         user_email = _user(context)
-        query = _normalize_search(str(arguments.get("query") or ""))
+        typed = str(arguments.get("query") or "")
+        if remote_people is not None:
+            typed = await remote_people.local_query(typed)
+        query = _normalize_search(typed)
         kinds = _normalize_kinds(arguments.get("kinds"))
         limit = min(max(int(arguments.get("limit") or 25), 1), _MAX_SEARCH_LIMIT)
         account_filter: ChannelAccountRow | None = None
@@ -336,11 +355,9 @@ def build_channel_tool_handlers(
 
             requested_channel_type = arguments.get("channel_type")
             if requested_channel_type:
-                accounts = [
-                    account
-                    for account in accounts
-                    if account.channel_type == requested_channel_type
-                ]
+                # People on other instances are reached through the app account.
+                account_type = account_channel_type(str(requested_channel_type))
+                accounts = [account for account in accounts if account.channel_type == account_type]
             await observe_app_recipient(
                 session, accounts=accounts, user_email=user_email, query=query
             )
@@ -353,8 +370,9 @@ def build_channel_tool_handlers(
                 kinds=kinds,
                 limit=limit,
             )
-            observed_target_count = len(
-                await list_channel_observed_targets(
+            observed_target_count = sum(
+                row.channel_type != FEDERATED_CHANNEL
+                for row in await list_channel_observed_targets(
                     session,
                     user_email=user_email,
                     account_ids=[account.account_id for account in accounts],
@@ -366,51 +384,7 @@ def build_channel_tool_handlers(
                     user_email=user_email,
                     expected_kind="target",
                 )
-                managed_rows = (
-                    await session.execute(
-                        select(ManagedChannelBinding, ManagedConversationLink)
-                        .join(
-                            ManagedConversationLink,
-                            ManagedConversationLink.link_id == ManagedChannelBinding.link_id,
-                        )
-                        .where(
-                            ManagedChannelBinding.user_email == user_email,
-                            ManagedChannelBinding.account_id == decoded.account_id,
-                            ManagedChannelBinding.chat_id == decoded.chat_id,
-                            ManagedChannelBinding.thread_key == (decoded.thread_id or ""),
-                            ManagedChannelBinding.active_route_key.is_not(None),
-                        )
-                        .order_by(
-                            ManagedChannelBinding.updated_at.desc(),
-                            ManagedChannelBinding.binding_id.asc(),
-                        )
-                    )
-                ).all()
-                active_managed = []
-                for binding_row, link_row in managed_rows:
-                    now = datetime.now(UTC)
-                    active_managed.append(
-                        {
-                            "conversation_id": link_row.target_conversation_id,
-                            "title": link_row.title,
-                            "status": binding_row.state,
-                            "owner_epoch": link_row.owner_epoch,
-                            "expires_at": _as_utc(binding_row.expires_at).isoformat(),
-                            "outcome_uncertain": await managed_delivery_outcome_uncertain(
-                                session, binding_row
-                            ),
-                            "recovery_eligible": (
-                                binding_row.state == "delivery_failed"
-                                and _as_utc(binding_row.expires_at) <= now
-                                and not (
-                                    binding_row.delivery_lease_token
-                                    and binding_row.delivery_lease_expires_at
-                                    and _as_utc(binding_row.delivery_lease_expires_at) > now
-                                )
-                            ),
-                            "recovery_action": "agent_conversation_recover_channel",
-                        }
-                    )
+                active_managed = await _active_managed_conversations(session, decoded)
                 latest = (
                     await session.execute(
                         select(ChannelDeliveryOutboxRow)
@@ -463,8 +437,43 @@ def build_channel_tool_handlers(
                     result["signal_policy"] = await SignalDestinationPolicy(
                         session_factory
                     ).inspect(user_email, decoded.account_id, decoded.chat_id)
+        lookup = None
+        app_accounts = [
+            account for account in accounts if account.channel_type == "web" and account.enabled
+        ]
+        if requested_channel_type == FEDERATED_CHANNEL:
+            targets = []
+        if (
+            remote_people is not None
+            and app_accounts
+            and "direct" in kinds
+            and requested_channel_type in (None, "", FEDERATED_CHANNEL)
+            and len(targets) < limit
+        ):
+            # Asks another instance, so no database session is open here.
+            remote = await remote_people.search(typed, limit=limit - len(targets))
+            lookup = remote.lookup
+            reached = [(person, account) for person in remote.people for account in app_accounts]
+            async with session_factory() as session:
+                for person, account in reached[: limit - len(targets)]:
+                    target = _remote_target(user_email, account, person)
+                    targets.append(
+                        {
+                            "target_ref": codec.encode(target),
+                            "channel_type": FEDERATED_CHANNEL,
+                            "kind": "direct",
+                            **person.model_dump(exclude={"target_ref"}, exclude_none=True),
+                            "source": "federated_person",
+                            "transport_identity": _transport_identity(account),
+                            "active_managed_conversations": await _active_managed_conversations(
+                                session, target
+                            ),
+                        }
+                    )
         return {
             "targets": targets,
+            # How asking the instance of an exact handle went.
+            **({"remote_lookup": lookup} if lookup is not None else {}),
             "capabilities": {
                 "observed_chats": True,
                 "provider_directory": False,
@@ -544,6 +553,8 @@ def build_channel_tool_handlers(
             expected_kind="target",
         )
         assert target.chat_id is not None
+        if target.channel_type == FEDERATED_CHANNEL:
+            raise ValueError(ONE_SHOT_TO_REMOTE_PERSON)
         async with session_factory() as session:
             account = await _owned_account(session, target, user_email)
             delivery_id = _delivery_id(user_email, idempotency_key)
@@ -942,7 +953,7 @@ async def _owned_account(
     if (
         row is None
         or row.user_email != user_email
-        or row.channel_type != ref.channel_type
+        or row.channel_type != account_channel_type(ref.channel_type)
         or not row.enabled
     ):
         raise ValueError("Channel account not found")
@@ -965,15 +976,26 @@ async def _observed_targets(
     rows = await list_channel_observed_targets(
         session, user_email=user_email, account_ids=list(by_id)
     )
+    # An in-app chat is addressed by the person's account.
+    usernames = await usernames_by_email(
+        session, (row.chat_id for row in rows if row.channel_type == "web")
+    )
     targets: list[dict[str, Any]] = []
     for row in rows:
         account = by_id.get(row.account_id)
-        if account is None or row.chat_kind not in kinds:
+        # People on other instances come from the people search, which knows whom it may offer.
+        if account is None or row.chat_kind not in kinds or row.channel_type == FEDERATED_CHANNEL:
             continue
         display_name = row.display_name or "Observed chat"
-        if query and query not in _normalize_search(
-            f"{display_name} {account.display_name} {row.sender_id or ''}"
-        ):
+        username = usernames.get(row.chat_id) if row.channel_type == "web" else None
+        if row.channel_type == "web" and query.startswith("@"):
+            # A handle names one app user: "@ann" offers neither "@anna" nor "sam@ann.example.com".
+            matches = query[1:] == username
+        else:
+            matches = query == username or query in _normalize_search(
+                f"{display_name} {account.display_name} {row.sender_id or ''}"
+            )
+        if query and not matches:
             continue
         targets.append(
             {
@@ -1000,6 +1022,7 @@ async def _observed_targets(
                 "channel_type": account.channel_type,
                 "kind": row.chat_kind,
                 "display_name": display_name,
+                **({"username": username} if username else {}),
                 "source": "observed_chat",
                 "last_active_at": row.last_observed_at.isoformat(),
                 "transport_identity": _transport_identity(account),
@@ -1008,6 +1031,72 @@ async def _observed_targets(
         if len(targets) >= limit:
             break
     return targets
+
+
+async def _active_managed_conversations(
+    session: AsyncSession, target: ChannelTargetRef
+) -> list[dict[str, Any]]:
+    """Describe the open managed conversations with one target."""
+    managed_rows = (
+        await session.execute(
+            select(ManagedChannelBinding, ManagedConversationLink)
+            .join(
+                ManagedConversationLink,
+                ManagedConversationLink.link_id == ManagedChannelBinding.link_id,
+            )
+            .where(
+                ManagedChannelBinding.user_email == target.user_email,
+                ManagedChannelBinding.account_id == target.account_id,
+                ManagedChannelBinding.chat_id == target.chat_id,
+                ManagedChannelBinding.thread_key == (target.thread_id or ""),
+                ManagedChannelBinding.active_route_key.is_not(None),
+            )
+            .order_by(
+                ManagedChannelBinding.updated_at.desc(),
+                ManagedChannelBinding.binding_id.asc(),
+            )
+        )
+    ).all()
+    active_managed = []
+    for binding_row, link_row in managed_rows:
+        now = datetime.now(UTC)
+        active_managed.append(
+            {
+                "conversation_id": link_row.target_conversation_id,
+                "title": link_row.title,
+                "status": binding_row.state,
+                "owner_epoch": link_row.owner_epoch,
+                "expires_at": _as_utc(binding_row.expires_at).isoformat(),
+                "outcome_uncertain": await managed_delivery_outcome_uncertain(session, binding_row),
+                "recovery_eligible": (
+                    binding_row.state == "delivery_failed"
+                    and _as_utc(binding_row.expires_at) <= now
+                    and not (
+                        binding_row.delivery_lease_token
+                        and binding_row.delivery_lease_expires_at
+                        and _as_utc(binding_row.delivery_lease_expires_at) > now
+                    )
+                ),
+                "recovery_action": "agent_conversation_recover_channel",
+            }
+        )
+    return active_managed
+
+
+def _remote_target(
+    user_email: str, account: ChannelAccountRow, person: RemotePerson
+) -> ChannelTargetRef:
+    """Return a person on another instance as a target of an agent's app account."""
+    return ChannelTargetRef(
+        kind="target",
+        user_email=user_email,
+        account_id=account.account_id,
+        channel_type=FEDERATED_CHANNEL,
+        # Starts with "@", so it never equals the email of an app target.
+        chat_id=person.handle,
+        chat_kind="direct",
+        sender_id=person.handle,
+    )
 
 
 async def _target_is_observed(
@@ -1087,6 +1176,8 @@ def _validate_idempotent_reuse(
 def _app_delivery_destination(projection: AppChannelDeliveryRow | None) -> dict[str, Any]:
     if projection is None or projection.published_at is None:
         return {"destination_mode": "unpublished", "destination_conversation_id": None}
+    if projection.recipient_principal_id is not None:
+        return {"destination_mode": "other_instance", "destination_conversation_id": None}
     return {
         "destination_mode": (
             "main_chat"
@@ -1150,6 +1241,13 @@ async def _delivery_response(
                 "without it.",
             }
             public_last_error = "recipient_access_revoked"
+        elif isinstance(decoded, dict) and decoded.get("kind") == "recipient_access_ended":
+            structured_error = {
+                "code": "recipient_access_ended",
+                "next_step": "The person on the other Cognis instance could not read this chat "
+                "any more, so nothing was delivered. Start a new managed chat.",
+            }
+            public_last_error = "recipient_access_ended"
     response = {
         "delivery_id": row.delivery_id,
         "status": row.status,
@@ -1165,7 +1263,7 @@ async def _delivery_response(
         "attachments": safe_attachment_metadata(row.attachments_json),
         "attachment_delivery": await _attachment_delivery(session, row),
     }
-    if row.channel_type == "web":
+    if app_like_channel(row.channel_type):
         response.update(
             _app_delivery_destination(await session.get(AppChannelDeliveryRow, row.delivery_id))
         )
@@ -1189,6 +1287,8 @@ async def _attachment_delivery(session: Any, row: ChannelDeliveryOutboxRow) -> l
         if row.channel_type == "web" and row.chat_id != row.user_email
         else set()
     )
+    if row.channel_type == FEDERATED_CHANNEL:
+        return [await _remote_attachment_delivery(session, row, item) for item in items]
     result: list[dict[str, Any]] = []
     for item in items:
         deliverable = is_deliverable_attachment(item)
@@ -1229,6 +1329,33 @@ async def _attachment_delivery(session: Any, row: ChannelDeliveryOutboxRow) -> l
             access = "none_or_view_link" if deliverable else "none"
         result.append({"artifact_id": item["artifact_id"], "delivery_form": form, "access": access})
     return result
+
+
+async def _remote_attachment_delivery(
+    session: Any, row: ChannelDeliveryOutboxRow, item: dict[str, Any]
+) -> dict[str, Any]:
+    """Describe what a person on another instance can do with one attachment now."""
+    target = await person_share_target(session, row.user_email, item)
+    binding = await session.get(ManagedChannelBinding, row.managed_binding_id)
+    if target is None:
+        access = "delivery_only"
+    elif row.status in {"pending", "sending", "failed"} or (
+        # Documents are shared once the person's instance asked for the chat.
+        binding is not None
+        and binding.federation_notified_version == 0
+        and remote_person_can_read(binding)
+    ):
+        access = "lineage_share_pending"
+    else:
+        document = (target[0], target[2])
+        person = await remote_person(session, row.chat_id)
+        grants = (
+            {}
+            if person is None
+            else await document_grant_ids(session, person.principal_id, [document])
+        )
+        access = "lineage_share" if document in grants else "none"
+    return {"artifact_id": item["artifact_id"], "delivery_form": "native", "access": access}
 
 
 def _transport_identity(row: ChannelAccountRow) -> dict[str, Any]:

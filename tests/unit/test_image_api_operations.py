@@ -132,7 +132,9 @@ async def test_image_operation_http_boundary(monkeypatch, runtime, preset, model
         OpenAIChatCompletion, "get_cached_openai_client", lambda *args, **kwargs: None
     )
     provider = LiteLLMProvider(None)
-    target = SimpleNamespace(location=runtime, config={"preset": preset})
+    target = SimpleNamespace(
+        location=runtime, owner_email="system@cognis.local", config={"preset": preset}
+    )
     provider._resolve_model_target = AsyncMock(return_value=(model, target))
     connection_kwargs = {"api_key": "synthetic-image-key", "api_base": base}
     provider._resolve_provider_kwargs = AsyncMock(return_value=connection_kwargs)

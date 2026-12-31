@@ -104,7 +104,9 @@
       <Button size="sm" variant="danger" disabled={busy !== null || closed || !onTerminate} onclick={onTerminate}>{busy === 'close' ? 'Terminating…' : 'Terminate conversation'}</Button>
       {:else}
       <Button size="sm" variant="secondary" disabled={busy !== null || conversationState === 'closed' || active} onclick={() => onSend('Continue')}>Continue</Button>
+      {#if !conversation.remote_agent}
       <Button size="sm" variant="secondary" disabled={busy !== null || active || Boolean(conversation.managed_agent?.follow_up_conversation_id)} onclick={onTakeControl}>{busy === 'take-control' ? 'Forking…' : 'Take control'}</Button>
+      {/if}
       {/if}
     </div>
    {#if active}<p class="mt-2 text-xs text-secondary">{channel ? 'Wait for the current turn to finish before sending private instructions. Termination stops the conversation and its reply route.' : 'Stop the current turn before sending an instruction or taking control.'}</p>{/if}

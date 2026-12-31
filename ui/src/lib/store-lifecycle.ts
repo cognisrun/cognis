@@ -140,7 +140,7 @@ export function describeChanges(product: Pick<StoreProduct, 'audiences'>, change
     .join(' ');
 }
 
-export type LifecycleAction = 'get' | 'available' | 'update' | 'accept' | 'remove' | 'visibility' | 'withdraw';
+export type LifecycleAction = 'get' | 'available' | 'update' | 'accept' | 'remove' | 'visibility' | 'offer' | 'withdraw';
 
 export interface LifecycleFailure {
   message: string;
@@ -156,10 +156,19 @@ export function lifecycleFailure(error: unknown, action: LifecycleAction): Lifec
   if (!(error instanceof ApiError)) return { message: 'Could not reach Cognis. Check your connection and try again.', refetch: false };
   const { status, code, details } = error;
   if (code === 'consent_required') return { message: 'Only you can get this app for yourself. Your agent cannot do it for you.', refetch: false };
+  if (code === 'pending_changed' && action === 'available') {
+    return { message: 'This app changed while you were looking, so nothing was made available. The page now shows the new version. Look it over, then try again.', refetch: true };
+  }
   if (code === 'pending_changed' && action === 'get') {
     return { message: 'This app changed while you were looking, so nothing was added. The page now shows the new version. Look it over, then get it again.', refetch: true };
   }
-  if (code === 'not_offered') return { message: 'Cognis Store no longer offers this version. The page shows what is available now.', refetch: true };
+  // The host of another instance, when the app comes from one.
+  const instance = typeof details?.instance === 'string' ? details.instance : null;
+  if (code === 'not_offered') return { message: `${instance ?? 'Cognis Store'} no longer offers this version. The page shows what is available now.`, refetch: true };
+  if (code === 'instance_unavailable') return { message: `${instance ?? 'The other Cognis'} isn’t answering right now. Try again later.`, refetch: true };
+  if (code === 'import_limit') return { message: `Too much was added from ${instance ?? 'the other Cognis'} today. Try again tomorrow.`, refetch: false };
+  if (code === 'not_visible_to_everyone') return { message: 'Let everyone in this Cognis see the app first.', refetch: true };
+  if (code === 'federation_inactive') return { message: 'This Cognis isn’t connected to other Cognis instances.', refetch: true };
   if (code === 'store_unavailable') return { message: 'Cognis Store isn’t available right now. Try again later.', refetch: false };
   if (code === 'requires_newer_cognis') return { message: 'This version needs a newer Cognis than the one you have.', refetch: true };
   if (code === 'validation_failed' && (action === 'get' || action === 'update' || action === 'accept')) {
@@ -215,7 +224,7 @@ export function lifecycleFailure(error: unknown, action: LifecycleAction): Lifec
   if (status === 403) {
     const message = action === 'available' ? 'You cannot make this app available there.'
       : action === 'remove' ? 'You cannot remove this app there.'
-        : action === 'visibility' || action === 'withdraw' ? 'Only the person who published this app can change it.'
+        : action === 'visibility' || action === 'offer' || action === 'withdraw' ? 'Only the person who published this app can change it.'
           : 'You cannot do this.';
     return { message, refetch: true };
   }
@@ -226,6 +235,7 @@ export function lifecycleFailure(error: unknown, action: LifecycleAction): Lifec
     accept: 'The update could not be accepted. Try again.',
     remove: 'The app could not be removed. Try again.',
     visibility: 'Who can see this app could not be changed. Try again.',
+    offer: 'The offer could not be changed. Try again.',
     withdraw: 'This version could not be withdrawn. Try again.',
   };
   return { message: fallback[action], refetch: false };

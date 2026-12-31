@@ -304,7 +304,7 @@ async def test_start_creates_one_board_controlled_conversation_per_open_anchor(b
         target = await db.get(Conversation, link.target_conversation_id)
     # The owner's own document chat is the controller of record; nothing is notified.
     assert link.controller_conversation_id == conversation_id_for(
-        board.lineage_id, f"user:{OWNER}", board.h.agent_id
+        board.lineage_id, f"user:{OWNER}", board.h.agent_id, surface="owner"
     )
     assert (link.controller_session_id, link.notify_on_completion, link.depth) == (None, False, 1)
     assert (target.project_id, target.agent_id, target.context_type) == (

@@ -39,7 +39,7 @@
     onClose: () => void;
     onRefresh: () => Promise<void>;
     onContinueConversation?: (conversation: Conversation) => void;
-    onNavigate: (kind: DashboardLaunchInput['kind'], id: string) => void | Promise<void>;
+    onNavigate: (kind: Exclude<DashboardLaunchInput['kind'], 'shared'>, id: string) => void | Promise<void>;
     dock?: ProjectDockInput | null;
     /** Whether the dock shows, so the page can leave out what the dock already offers. */
     docked?: boolean;
@@ -176,7 +176,9 @@
           projectId !== scope || input.project_id !== scope) {
           throw new Error('Project workspace is no longer active.');
         }
-        await onNavigate(input.kind, input.id);
+        // What another instance shared belongs to the person, not to a project of this one.
+        if (input.kind === 'shared') await goto(input.href);
+        else await onNavigate(input.kind, input.id);
       },
     });
   });

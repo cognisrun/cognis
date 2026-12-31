@@ -189,13 +189,19 @@ async def test_real_redis_lua_orders_legacy_and_compressed_frames_atomically() -
         )
         assert await redis.command("GET", key) == newer_legacy
 
+        # What is kept can be less than what is told.
+        told, kept = _envelope(5).encoded(), _envelope(5, complete=True).encoded()
+        evaluated = redis.command("EVAL", ADMIT_AND_PUBLISH_LUA, 1, key, told, 60, channel, kept)
+        assert await evaluated == 1
+        assert await redis.command("GET", key) == kept
+
         messages: list[bytes] = []
-        for _ in range(3):
+        for _ in range(4):
             message = await asyncio.wait_for(subscriber.read(), timeout=1.0)
             assert isinstance(message, list)
             if len(message) == 3 and isinstance(message[2], bytes):
                 messages.append(message[2])
-        assert messages == [legacy, compressed, newer_legacy]
+        assert messages == [legacy, compressed, newer_legacy, told]
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(subscriber.read(), timeout=0.1)
     finally:

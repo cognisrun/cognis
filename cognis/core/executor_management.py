@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import or_, select, update
 
 from cognis.api.common import api_exception
@@ -29,6 +30,7 @@ from cognis.core.executor_policy import (
     validate_executor_mcp_scope,
 )
 from cognis.core.executor_token_locks import executor_token_lock
+from cognis.core.harness_executors import harness_host_report
 from cognis.core.management_access import ManagementActor, check_updated_at
 from cognis.core.mcp_reference_access import (
     JudgedServers,
@@ -46,6 +48,11 @@ from cognis.models.executor_resources import normalize_executor_resource_snapsho
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import MCP_SERVER_IDS_KEY
 from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
+from cognis.providers.llm.harness_contracts import (
+    HARNESS_RUNTIME_CONFIG_KEY,
+    HarnessKind,
+    HarnessRuntimeConfig,
+)
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import Agent, CredentialRow, ExecutorRow
 from cognis.store.queries import (
@@ -138,6 +145,11 @@ def _executor_to_response(row: Any) -> ExecutorConfigResponse:
         ollama_port=inference_config.ollama_runtime.port,
         ollama_endpoint=inference_config.ollama_runtime.endpoint,
         local_inference_config_status=executor_local_inference_config_status(row),
+        # As for the providers of the executor's own owner.
+        harnesses=[
+            harness_host_report(row, harness, provider_owner=row.owner_email)
+            for harness in HarnessKind
+        ],
         status=row.status,
         runtime_state=getattr(row, "runtime_state", "offline"),
         desired_config_version=getattr(row, "desired_config_version", 0),
@@ -180,6 +192,23 @@ async def _clear_executor_defaults(session: Any, owner_email: str) -> None:
     if owner_email == SYSTEM_USER_EMAIL:
         owner_filter = or_(owner_filter, ExecutorRow.owner_email.is_(None))
     await session.execute(update(ExecutorRow).where(owner_filter).values(is_default=False))
+
+
+def _validate_runtime_config(config: dict[str, Any]) -> None:
+    try:
+        resolve_executor_local_inference_config(config)
+    except ValueError as exc:
+        raise api_exception(400, "validation_error", str(exc)) from exc
+    try:
+        HarnessRuntimeConfig.model_validate(config.get(HARNESS_RUNTIME_CONFIG_KEY) or {})
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'value'}: {error['msg']}"
+            for error in exc.errors()
+        )
+        raise api_exception(
+            400, "validation_error", f"{HARNESS_RUNTIME_CONFIG_KEY}: {problems}"
+        ) from exc
 
 
 async def list_executors_route(
@@ -247,10 +276,7 @@ async def create_executor_route(
     caller_agent_id: str | None = None,
 ) -> ExecutorConfigResponse:
     actor.require_mutation()
-    try:
-        resolve_executor_local_inference_config(body.config)
-    except ValueError as exc:
-        raise api_exception(400, "validation_error", str(exc)) from exc
+    _validate_runtime_config(body.config)
     _enforce_executor_creation_rules(actor, executor_type=body.executor_type, shared=body.shared)
     policy = await load_executor_policy(deps.session_factory)
     try:
@@ -264,6 +290,8 @@ async def create_executor_route(
         await lock_local_model_dispatch_guard(session)
         await _require_judged_servers(session, judged)
         executor_owner = _resolve_executor_owner(actor, body.shared)
+        if body.executor_id and await session.get(ExecutorRow, body.executor_id) is not None:
+            raise api_exception(409, "conflict", "Executor already exists")
         try:
             await validate_executor_mcp_scope(
                 session,
@@ -527,10 +555,7 @@ async def update_executor_route(
                 "Executor configuration changed; reload it before saving",
             )
         previous_inference = resolve_executor_local_inference_config(existing.config or {})
-        try:
-            resolve_executor_local_inference_config(updates.get("config", existing.config or {}))
-        except ValueError as exc:
-            raise api_exception(400, "validation_error", str(exc)) from exc
+        _validate_runtime_config(updates.get("config", existing.config or {}))
         executor_type = str(updates.get("executor_type", existing.executor_type))
         next_shared = bool(updates.get("shared", _executor_is_shared(existing)))
         executor_owner = _resolve_executor_owner(actor, next_shared)

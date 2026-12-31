@@ -31,7 +31,7 @@ from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import Agent as AgentRow
-from cognis.store.models import Base
+from cognis.store.models import Base, LLMProvider
 from cognis.store.queries import create_agent, create_llm_provider, create_user, upsert_setting
 from cognis.tools.builtin.system_management import system_management_tools
 from cognis.tools.introspection import audit_tool_descriptors
@@ -140,7 +140,14 @@ async def call(deps, name, action, **kwargs):
 def test_native_contracts_and_corresponding_system_skills():
     definitions = system_management_tools()
     assert not audit_tool_descriptors(definitions)
-    assert len(definitions) == 5
+    assert [definition.name for definition in definitions] == [
+        "manage_providers",
+        "manage_routes",
+        "manage_settings",
+        "manage_executors",
+        "manage_federation",
+        "manage_credentials",
+    ]
     for definition in definitions:
         assert definition.non_bypassable
     for domain in ("provider", "route", "settings", "executor", "credential"):
@@ -297,16 +304,16 @@ async def test_binding_patch_preserves_omitted_bindings_and_conflicts(deps):
         "manage_routes",
         "bindings_update",
         expected_revision=original["revision"],
-        bindings={"compaction": {"model": "__same_session_model__"}},
+        bindings={"evaluator": {"model": "global-provider/chat-model"}},
     )
     assert not updated.is_error
     current = json.loads(updated.output)
-    assert current["bindings"]["compaction"]["model"] == "__same_session_model__"
+    assert current["bindings"]["evaluator"]["model"] == "global-provider/chat-model"
     stale = await call(
         deps,
         "manage_routes",
         "bindings_reset",
-        task_types=["compaction"],
+        task_types=["evaluator"],
         expected_revision=original["revision"],
     )
     assert stale.is_error
@@ -314,11 +321,11 @@ async def test_binding_patch_preserves_omitted_bindings_and_conflicts(deps):
         deps,
         "manage_routes",
         "bindings_reset",
-        task_types=["compaction"],
+        task_types=["evaluator"],
         expected_revision=current["revision"],
     )
     assert not reset.is_error
-    assert json.loads(reset.output)["bindings"]["compaction"]["model"] is None
+    assert json.loads(reset.output)["bindings"]["evaluator"]["model"] is None
 
 
 async def test_setting_preview_apply_and_stale_write(deps):
@@ -749,3 +756,113 @@ async def test_profile_invalid_mode_is_validation_error(deps):
             StepProfileCreateRequest(profile_id="invalid-mode", mode="not-a-mode", config={}),
         )
     assert caught.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_schema_names_the_credential_reference_that_providers_read(deps):
+    schema = json.loads((await call(deps, "manage_providers", "schema")).output)
+    assert '"secret_name"' in schema["secrets"]
+    assert "api_key_secret" not in json.dumps(schema)
+
+
+@pytest.mark.asyncio
+async def test_provider_output_keeps_the_credential_reference_an_update_needs(deps):
+    auth = {"mode": "secret", "secret_name": "openai-main"}
+    created = await call(
+        deps,
+        "manage_providers",
+        "create",
+        payload={
+            "provider_id": "openai",
+            "display_name": "OpenAI",
+            "location": "controller",
+            "config": {"preset": "openai", "auth_config": auth, "credential_kind": {"x": 1}},
+        },
+    )
+    read = await call(deps, "manage_providers", "get", provider_id="openai")
+    listed = json.loads((await call(deps, "manage_providers", "list")).output)
+    for provider in (json.loads(created.output), json.loads(read.output)):
+        assert provider["config"]["auth_config"] == auth
+    assert [p["config"]["auth_config"] for p in listed if p["provider_id"] == "openai"] == [auth]
+
+
+@pytest.mark.asyncio
+async def test_only_managers_install_a_harness_for_a_shared_provider(deps):
+    prepare = AsyncMock(return_value=["lab"])
+    result = await handle_system_management_tool(
+        name="manage_providers",
+        arguments={"action": "harness_prepare", "provider_id": "global-provider"},
+        deps=replace(deps, harness_preparation=SimpleNamespace(prepare_provider=prepare)),
+        access=RuntimeAccessContext(
+            user_email="other@example.com", agent_id="other", agent_owner_email="other@example.com"
+        ),
+    )
+    assert result.metadata["status_code"] == 403
+    prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_agents_configure_and_repair_claude_code(deps):
+    prepared = []
+
+    async def prepare(provider_id):
+        prepared.append(provider_id)
+        return ["lab"]
+
+    deps = replace(
+        deps,
+        harness_preparation=SimpleNamespace(
+            provider_saved=lambda provider_id: prepared.append(f"saved {provider_id}"),
+            prepare_provider=prepare,
+        ),
+    )
+    bad = {"max_sessions": 0, "unknown": True}
+    payload = {
+        "executor_id": "lab",
+        "name": "Lab",
+        "executor_type": "websocket",
+        "enabled_tools": [],
+        "config": {"harness_runtime": bad},
+    }
+    refused = await call(deps, "manage_executors", "create", payload=payload)
+    assert refused.is_error
+    assert "harness_runtime" in refused.output and "max_sessions" in refused.output
+    runtime = {"auto_install": False, "claude_code_path": "/opt/claude", "idle_seconds": 60}
+    payload["config"] = {"harness_runtime": runtime}
+    assert not (await call(deps, "manage_executors", "create", payload=payload)).is_error
+    executor = json.loads((await call(deps, "manage_executors", "get", executor_id="lab")).output)
+    assert executor["config"]["harness_runtime"] == runtime
+    report = executor["harnesses"][0]
+    assert (report["harness"], report["state"]) == ("claude_code", "unusable")
+    # Private: usable by its owner's providers once connected, never by a shared one.
+    assert (report["code"], report["supported"]) == ("executor_offline", False)
+    assert "private" in report["shared_provider_message"]
+
+    schema = json.loads((await call(deps, "manage_executors", "schema")).output)
+    assert "auto_install" in schema["config.harness_runtime"]["properties"]
+
+    created = await call(
+        deps,
+        "manage_providers",
+        "create",
+        payload={
+            "provider_id": "claude",
+            "display_name": "Claude Code",
+            "location": "executor",
+            "config": {
+                "preset": "claude_code",
+                "credential_kind": "subscription_token",
+                "auth_config": {"mode": "secret", "secret_name": "claude-token"},
+                "executor_id": "lab",
+            },
+        },
+    )
+    assert not created.is_error, created.output
+    async with deps.session_factory() as session:
+        config = (await session.get(LLMProvider, "claude")).config
+    # No models were given, so it starts with those of the catalog.
+    assert {"claude-sonnet-5-6", "claude-opus-5-6"} <= {m["model_id"] for m in config["models"]}
+    assert config["default_model"] == "claude-sonnet-5-6"
+    result = await call(deps, "manage_providers", "harness_prepare", provider_id="claude")
+    assert json.loads(result.output) == {"executor_ids": ["lab"]}
+    assert prepared == ["saved claude", "claude"]

@@ -2,11 +2,12 @@ import { writable, get } from 'svelte/store';
 import { FeedbackPresenterSession, registerPresenterAdapter } from './presenter-session';
 import type { FeedbackPresentationPort } from './presentation';
 import { surfaceIdentity } from './annotations/surface-identity';
+import { locateThread, NOT_LOCATED, readDiscussions, sameSource, threadHighlights } from './discussions';
+import { Replies, type ReplyDrafts } from './replies';
 import { documentCoordination, type DocumentLease } from '$lib/document-coordination';
 import { feedbackApi, type FeedbackHistoryItem } from './api';
 import { FeedbackDrafts, type FeedbackDraftRecord } from './persistence';
 import { createScopedTextResolver } from './scoped-text';
-import { feedbackSourceState, viewedAnchor } from './target-summary';
 import type {
   FeedbackContext, FeedbackSourceRef, ResolvedFeedbackSource, FeedbackThread, FeedbackAnchorCandidate,
   FeedbackMode, FeedbackAnnotationAdapter, FeedbackSurfaceBinding, FeedbackEntryVersion, FeedbackPreflight, FeedbackLocator,
@@ -28,7 +29,7 @@ export interface FeedbackState {
   candidate: FeedbackAnchorCandidate | null; draft: string; saving: boolean; interacting: boolean;
   next_cursor: string | null; review: FeedbackPreflight | null;
   view: 'threads' | 'review' | 'history' | 'access';
-  pending_body: string | null;
+  pending_body: string | null; reply_drafts: ReplyDrafts;
 }
 export class FeedbackController {
   readonly presenter = new FeedbackPresenterSession();
@@ -36,7 +37,7 @@ export class FeedbackController {
   private readonly presentationIdentity = crypto.randomUUID();
   private readonly stopPresentation = documentCoordination().onInvalidated(() => this.presenter.invalidate());
   readonly state = writable<FeedbackState>({ source: null, threads: [], history: [], loading: false, error: '', open: false,
-    mode: 'view', selected: null, candidate: null, draft: '', saving: false, interacting: false, next_cursor: null, review: null, view: 'threads', pending_body: null });
+    mode: 'view', selected: null, candidate: null, draft: '', saving: false, interacting: false, next_cursor: null, review: null, view: 'threads', pending_body: null, reply_drafts: {} });
   private lease: Pick<DocumentLease, 'assertCurrent'>;
   private drafts: FeedbackDrafts | null;
   private active = true;
@@ -51,6 +52,15 @@ export class FeedbackController {
   private textResolver: FeedbackSurfaceBinding['resolveTextScope'] | null = null;
   private pending: FeedbackDraftRecord['pending'] = null;
   private standaloneReady = false;
+  /** The newest proof of the source, for what is sent. The state keeps the one that its lists and marks began with. */
+  private proof = '';
+  private readonly replies = new Replies({
+    post: (thread, creation_key, body) => feedbackApi.reply(thread.thread_id, { creation_key,
+      expected_thread_version: thread.version, reply_to_entry_id: thread.entries.at(-1)?.entry_id ?? null, body, context: this.context }),
+    refresh: () => this.load(),
+    changed: reply_drafts => this.patch({ reply_drafts }),
+    fail: error => this.patch({ error }),
+  });
   constructor(readonly sourceRef: FeedbackSourceRef, readonly context: FeedbackContext, private standalone = false) {
     this.lease = standalone ? { assertCurrent: () => { if (!this.active) throw new Error('Feedback view changed.'); } } : documentCoordination().capture();
     this.drafts = standalone ? null : new FeedbackDrafts();
@@ -104,9 +114,11 @@ export class FeedbackController {
         } : null,
         feedbackApi.text, () => this.lease.assertCurrent(),
       );
-      const page = source.capabilities.read ? await feedbackApi.threads(source.subject_id) : { items: [], next_cursor: null };
+      const { threads, next } = source.capabilities.read ? await this.readThreads(source) : { threads: [], next: null };
       if (generation !== this.generation) return;
-      this.patch({ source, threads: page.items, next_cursor: page.next_cursor, loading: false });
+      this.proof = source.source_token;
+      const shown = get(this.state).source;
+      this.patch({ source: sameSource(shown, source) ? shown : source, threads, next_cursor: next, loading: false });
       if (!this.remoteKey) {
         const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(this.draftKey));
         this.remoteKey = `annotation-${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
@@ -123,6 +135,20 @@ export class FeedbackController {
       if (generation === this.generation) { this.patch({ source: null }); this.fail(caught); }
     }
   }
+  private readThreads(source: ResolvedFeedbackSource) {
+    return readDiscussions(cursor => feedbackApi.threads(source.subject_id, cursor), get(this.state).threads.length);
+  }
+  /** Show what others changed in the discussions. What is on the page stays when they cannot be read now. */
+  async refresh(): Promise<void> {
+    const { source } = get(this.state);
+    if (!source?.capabilities.read) return;
+    const generation = ++this.generation;
+    try {
+      const { threads, next } = await this.readThreads(source);
+      if (generation !== this.generation) return;
+      this.patch({ threads, next_cursor: next });
+    } catch { /* The next change, or the next action of the reader, reads them again. */ }
+  }
   dispose(): void { this.stopPresentation(); this.presenter.invalidate(); this.active = false; this.generation++; this.adapters.clear(); clearTimeout(this.saveTimer); }
   fail(caught: unknown): void {
     try { this.lease.assertCurrent(); } catch { return; }
@@ -133,8 +159,7 @@ export class FeedbackController {
     return {
       source: state.source, context: this.context, mode: state.mode,
       completeness: state.source.availability, supported_locator_kinds: state.source.permitted_locator_kinds,
-      highlights: state.threads.map(thread => ({ thread, anchor: viewedAnchor(thread) })).map(({ thread, anchor }) => ({ thread_id: thread.thread_id, anchor_id: anchor.anchor_id,
-        locator: anchor.locator, category: anchor.content_digest === state.source?.content_digest ? 'exact' : 'not_located', label: thread.entries[0]?.body ?? 'Comment' })),
+      highlights: threadHighlights(state.threads, state.source),
       selected_thread_id: state.selected, accepted_candidate: state.candidate, tool: get(this.presenter.state).tool,
       onTargetChange: target => {
         this.lease.assertCurrent();
@@ -217,6 +242,9 @@ export class FeedbackController {
         }
       },
       reload: () => this.load(),
+      // A chat has replies of its own in its comments. On the page of a document they are here.
+      offersReply: this.sourceRef.kind === 'document',
+      setReplyDraft: (threadId, body) => this.replies.setDraft(threadId, body),
       reply: (thread, body) => this.reply(thread, body), edit: (entry, body) => this.edit(entry, body),
       resolve: thread => this.resolve(thread), moderate: (thread, reason) => this.moderate(thread, reason),
       reattach: (thread, reason) => this.reattach(thread, reason), capturePixels: id => this.capturePixels(id),
@@ -253,7 +281,7 @@ export class FeedbackController {
       this.lease.assertCurrent();
       const locator = state.candidate?.locator;
       const anchor = locator && !(locator.kind === 'html' && locator.shapes.length && !locator.capture_id)
-        ? { schema_version: 1 as const, source_token: source.source_token, content_digest: source.content_digest, locator } : null;
+        ? { schema_version: 1 as const, source_token: this.proof, content_digest: source.content_digest, locator } : null;
       const result = await feedbackApi.saveDraft(this.remoteKey, { expected_version: this.remoteVersion,
         context: this.context, source: this.sourceRef, anchor, body: state.draft, selection: [], overall_message: null });
       this.lease.assertCurrent(); this.remoteVersion = result.version;
@@ -271,12 +299,12 @@ export class FeedbackController {
         if (locator.kind === 'html' && locator.shapes.length && !locator.capture_id) {
           const capture = state.candidate?.capture;
           if (!capture) throw new Error('Confirm a screenshot of the observed HTML view before saving visual feedback.');
-          locator = { ...locator, capture_id: await feedbackApi.adoptCapture(state.source, capture) };
+          locator = { ...locator, capture_id: await feedbackApi.adoptCapture({ ...state.source, source_token: this.proof }, capture) };
         }
         this.lease.assertCurrent();
         this.pending = { original_locator: state.candidate?.locator ?? null, request: {
           creation_key: this.creationKey, context: this.context,
-          anchor: { schema_version: 1, source_token: state.source.source_token, content_digest: state.source.content_digest, locator },
+          anchor: { schema_version: 1, source_token: this.proof, content_digest: state.source.content_digest, locator },
           body: state.draft, audience: 'internal' } };
         this.patch({ pending_body: state.draft });
       }
@@ -304,23 +332,15 @@ export class FeedbackController {
   }
   async locate(thread: FeedbackThread): Promise<boolean> {
     this.lease.assertCurrent();
-    const { source } = get(this.state);
-    const anchor = viewedAnchor(thread);
-    if (source?.capabilities.read && source.availability !== 'unavailable' && feedbackSourceState(anchor, source) === 'current') {
-      for (const adapter of this.adapters.values()) {
-        const result = await adapter.locate(anchor.locator);
-        this.lease.assertCurrent();
-        if (result.status === 'exact' || result.status === 'remapped') {
-          const threads = get(this.state).threads;
-          this.patch({ selected: thread.thread_id, error: '',
-            ...(!threads.some(value => value.thread_id === thread.thread_id) ? { threads: [...threads, thread] } : {}) });
-          this.presenter.open('thread');
-          return true;
-        }
-      }
+    if (!await locateThread(this.adapters.values(), thread, get(this.state).source, () => this.lease.assertCurrent())) {
+      this.patch({ error: NOT_LOCATED });
+      return false;
     }
-    this.patch({ error: 'This anchor is not located in this view. Open the original revision to inspect it.' });
-    return false;
+    const threads = get(this.state).threads;
+    this.patch({ selected: thread.thread_id, error: '',
+      ...(!threads.some(value => value.thread_id === thread.thread_id) ? { threads: [...threads, thread] } : {}) });
+    this.presenter.open('thread');
+    return true;
   }
   async resolve(thread: FeedbackThread): Promise<void> {
     try { await feedbackApi.changeThread(thread, { state: thread.state === 'open' ? 'resolved' : 'open' }); await this.load(); }
@@ -344,18 +364,17 @@ export class FeedbackController {
       let locator = state.candidate.locator;
       if (locator.kind === 'html' && locator.shapes.length && !locator.capture_id) {
         if (!state.candidate.capture) throw new Error('Confirm an observed screenshot before reattaching HTML geometry.');
-        locator = { ...locator, capture_id: await feedbackApi.adoptCapture(state.source, state.candidate.capture) };
+        locator = { ...locator, capture_id: await feedbackApi.adoptCapture({ ...state.source, source_token: this.proof }, state.candidate.capture) };
       }
       this.lease.assertCurrent();
-      await feedbackApi.reattach(thread.thread_id, thread.version, { schema_version: 1, source_token: state.source.source_token,
+      await feedbackApi.reattach(thread.thread_id, thread.version, { schema_version: 1, source_token: this.proof,
         content_digest: state.source.content_digest, locator }, reason);
       await this.load();
     } catch (caught) { this.fail(caught); }
   }
   async reply(thread: FeedbackThread, body: string): Promise<void> {
-    try { await feedbackApi.replyTo(thread, body, this.context); await this.load();
-      if (typeof window !== 'undefined') window.dispatchEvent(new Event('feedback-changed')); }
-    catch (caught) { this.fail(caught); throw caught; }
+    await this.replies.send(thread, body);
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('feedback-changed'));
   }
   async edit(entry: FeedbackEntryVersion, body: string): Promise<void> {
     try { await feedbackApi.edit(entry.entry_id, entry.version, body, this.context); await this.load();

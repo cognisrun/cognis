@@ -147,6 +147,10 @@ viewer-role callers, and preserve source provenance on new revisions.
   Recipients must be active existing users when granting access. This grants no
   conversation/task access, agent runtime access, moderation or resharing rights.
   Managed outputs remain subject to their explicit-context visibility fence.
+  A handle `@user@host` or the `target_ref` of a people search names a person on another
+  instance. They are returned in `remote`, with `status` `active` or `declined`. Looking
+  up a handle that is not known here asks its instance: 422 `person_not_found`, 503
+  `federation_unreachable`.
 - `POST /api/v1/library/items/{kind}/{ref}/public-link`: signed exact-revision
   `view` or `download` link; expiry uses the existing deliverable sharing contract.
   Omitted mode selects View only for eligible formats.
@@ -360,13 +364,46 @@ POST   /api/auth/login           → Authenticate, get JWT (email + password)
 POST   /api/auth/refresh         → Refresh JWT
 POST   /api/auth/logout          → Invalidate token
 POST   /api/auth/change-password → Change current user's password
-GET    /api/auth/me              → Current user info (email, name, role, avatar_url)
-PATCH  /api/auth/me              → Update current user's profile (name, avatar_image_id; null removes the avatar)
+GET    /api/auth/me              → Current user info (email, name, role, avatar_url, username, username_locked_at, bio, federation_discoverable, federation_listed, short_handle, home_identity, profile_version)
+PATCH  /api/auth/me              → Update current user's profile (name, username, bio, federation_discoverable, federation_listed, short_handle, avatar_image_id; null removes the avatar, bio or short handle; home_identity: null, not with an API key, unlinks it and signs the account out everywhere; 409 username_taken/username_locked/federation_inactive)
 GET    /api/v1/users/:email/avatar → Active user's current avatar image (any signed-in user; 404 when none)
 GET    /api/v1/auth/api-keys     → List current user's API keys
 POST   /api/v1/auth/api-keys     → Create current user's API key
 DELETE /api/v1/auth/api-keys/:id → Revoke current user's API key
 POST   /api/v1/auth/exchange-token → Issue short-lived token for Intaris/Mnemory UI access
+```
+
+Signing in with the home instance ([Federation](08-federation.md), section 16.2).
+These return 404 while federation is not active, and the first five also while no
+instance is trusted. What a browser needs for the next step is in an encrypted
+cookie. Every `POST` needs the `Origin` of the public base URL (403 `wrong_address`).
+
+```
+POST   /api/auth/home-login/start       → {home, return_to} → {authorization_url} on the home instance. Does not say whether it is trusted
+POST   /api/auth/home-login/link        → {home, current_password, code} → {authorization_url}, to link a home identity (session; 403 wrong_credentials, home_not_trusted)
+GET    /api/auth/home-login/callback    → The browser returns here (RFC 9207 response) and goes on in the web app
+POST   /api/auth/home-login/finish      → Session or MFA challenge, as for a password (401 home_login_failed for every reason, 409 home_login_expired, 429)
+POST   /api/auth/home-login/link/finish → {home_identity} (session; 409 home_identity_taken, home_identity_exists, home_identity_differs, home_login_expired)
+GET    /api/auth/home-login/authorize   → On the home instance: takes the request of another instance and opens /home-login
+GET    /api/auth/home-login/request     → {request_id, instance, account, handle}: who asks (session; 404 no_sign_in_request, 403 instance_not_allowed, 502 federation_unreachable)
+POST   /api/auth/home-login/request     → {request_id, account, handle, approved} → {redirect_to}: back to the instance that asked (session; 409 account_changed)
+```
+
+Single sign-on through the configured identity providers
+([Security and identity](07-security-identity.md), Single Sign-On). Errors are
+`{error: {code, message}}`; the codes are listed there. `finish` and the link
+routes need the `Origin` of the public base URL (403 `wrong_address`), except a
+native `finish` with `mode=native`.
+
+```
+GET    /api/auth/methods                → {sso: [{id, name, type}]}: providers people can sign in with (public)
+GET    /api/auth/sso/:id/start          → 303 to the provider (?return_to; native: ?client=native&handoff=<S256 challenge>). Not an API operation
+GET    /api/auth/sso/:id/callback       → The provider returns here; 303 to /login?sso=return|cancelled|failed, /settings?sso=…, or cognis-sso://done. Not an API operation
+POST   /api/auth/sso/finish             → {} from the browser, or {result, secret, mode}; session or native tokens (public; 403, 409 expired, 429)
+POST   /api/auth/sso/:id/link           → {current_password, code} → {authorization_url} (session; 403 wrong_credentials, 409 password_not_set)
+POST   /api/auth/sso/link/finish        → [identity] of the account (session; 409 identity_taken, already_linked, expired)
+GET    /api/auth/sso/links              → [{provider, provider_name, available, provider_email, linked_at, last_login_at}]
+DELETE /api/auth/sso/:id/link           → Unlink and sign the account out everywhere (session; 409 last_sign_in_method)
 ```
 
 ### Admin User Management
@@ -375,13 +412,17 @@ All endpoints require admin role.
 
 ```
 GET    /api/v1/admin/users              → List users (?include_disabled=true)
-POST   /api/v1/admin/users              → Create user (email, name, password, role, avatar_image_id)
+POST   /api/v1/admin/users              → Create user (email, name, password, role, avatar_image_id); without a password only while single sign-on is configured
 GET    /api/v1/admin/users/:email       → Get user details
-PATCH  /api/v1/admin/users/:email       → Update user (name, role, password, avatar_image_id)
+PATCH  /api/v1/admin/users/:email       → Update user (name, role, password, avatar_image_id, username; home_identity: null unlinks it and signs the user out everywhere)
 DELETE /api/v1/admin/users/:email       → Hard delete user + cascade (?confirm=true)
 POST   /api/v1/admin/users/:email/disable → Disable user (soft delete)
 POST   /api/v1/admin/users/:email/enable  → Re-enable user
+DELETE /api/v1/admin/users/:email/sso/:id → Unlink the user's identity at a provider and sign the user out everywhere (session, not an API key)
 ```
+
+User responses carry `has_password` and `sso_identities`; the profile
+(`GET /api/auth/me`) carries `has_password`.
 
 Safety guards:
 - Cannot delete/disable yourself
@@ -409,6 +450,9 @@ POST   /api/v1/conversations/:id/side-threads             → Start an Explain s
 GET    /api/v1/conversations/:id/side-threads             → Caller's own side threads
 GET    /api/v1/side-threads/:thread_id                    → One of the caller's side threads
 POST   /api/v1/side-threads/:thread_id/messages           → Follow-up (202; 409 side_thread_busy / side_thread_stale)
+POST   /api/v1/documents/:content_ref/side-threads        → Explain a document selection beside the caller's chat that produced it (202; 409 explain_unavailable)
+GET    /api/v1/command-descriptions?conversation_id=      → Generated descriptions of the conversation's shell calls (or session_id= / step_run_id=)
+POST   /api/v1/command-descriptions                       → Describe one shell call; a repeated request returns the stored text
 ```
 
 #### Side threads
@@ -469,8 +513,8 @@ POST /api/v1/conversations/route
 { "text": "Fix the failing parser test", "project_id": "proj_abc" }
 
 → 200 OK
-{ "agent_id": "coder", "confidence": 0.9, "reason": "classified",
-  "alternatives": [{ "agent_id": "main", "confidence": 0.07 }] }
+{ "agent_id": "coder", "confidence": 0.55, "reason": "classified",
+  "alternatives": [{ "agent_id": "main", "confidence": 0.45 }] }
 ```
 
 Read-only suggestion for the new-chat composer; it creates nothing and sending a
@@ -481,7 +525,9 @@ wins unless another agent reaches the startup auto-profile confidence threshold 
 unique top probability. `confidence` is the classifier probability for `agent_id` and
 null when no model decided. `reason` is `classified`, `default`, `low_confidence`,
 `ambiguous`, `single_candidate`, `empty_text`, `too_many_candidates` or
-`classifier_failure`. Only the first 2000 characters are classified; a single candidate
+`classifier_failure`. `alternatives` lists at most three other agents that scored close
+to `agent_id` (at least 0.25 and no more than 0.15 below it); it is empty unless the
+classifier itself made the choice (`classified` or `default`). Only the first 2000 characters are classified; a single candidate
 or empty text makes no model call. Calls are limited to 30 per minute per user (429
 `rate_limited`) and accounted under the usage purpose `agent_routing`. Agents use the
 same routing through the `route_conversation_agent` tool.
@@ -683,7 +729,6 @@ DELETE /api/v1/agents/:id                     → Archive (owner only; cascades 
 POST   /api/v1/agents/:id/activate           → Activate draft (owner only)
 POST   /api/v1/agents/:id/suspend            → Suspend (owner only)
 POST   /api/v1/agents/:id/sync-personality   → Sync to Mnemory (owner only)
-GET    /api/v1/agents/:id/card                → A2A Agent Card (deferred unless public discovery metadata is available)
 ```
 
 Agent responses also include read-only Mnemory bootstrap fields:
@@ -713,8 +758,20 @@ GET    /api/v1/agents/:id/shares                   → List active grants (owner
 POST   /api/v1/agents/:id/shares                   → Create grant (owner only)
 PATCH  /api/v1/agents/:id/shares/:grant_id         → Update grant (owner only)
 DELETE /api/v1/agents/:id/shares/:grant_id         → Revoke grant (owner only)
+GET    /api/v1/agents/:id/federation               → What people on other instances who have the agent get (owner only)
+PATCH  /api/v1/agents/:id/federation               → Change it: step_profile_id (a hard profile), returns_documents
+GET    /api/v1/agents/:id/access-keys              → Keys for programs outside Cognis, without their secrets, and card_url (owner only)
+POST   /api/v1/agents/:id/access-keys              → Issue a key {name, expires_at?, step_profile_id?, returns_documents?, origin?}. It has no secret yet (404 federation_inactive, 409 too_many)
+POST   /api/v1/agents/:id/access-keys/:key_id/secret → Make its secret and return it, once: {secret, card_url} (session only, no API key; 409 already_shown)
+DELETE /api/v1/agents/:id/access-keys/:key_id      → Revoke a key (repeatable)
+PATCH  /api/v1/agents/:id/projects/:project_id     → Let members on other instances use the agent in a project of somebody else: {shared_with_remote_members} (agent owner only; 404 for everybody else)
 GET    /api/v1/users/me/shared-with-me             → List agents shared with caller
 ```
+
+A `grantee_email` that is a handle (`@user@host`) or a `target_ref` of a people search
+shares the agent with a person on another instance. Such a grant has the
+`grantee_type` `remote_person`, `grantee_handle` and `grantee_name`, and no note,
+override or executor scope other than `owner_executor`.
 
 Grant create body:
 
@@ -854,7 +911,7 @@ GET    /api/v1/credential-stores                           → List the user's c
 GET    /api/v1/credential-stores/servers                   → Selectable servers (id, label, verified, requires_base_url)
 POST   /api/v1/credential-stores                           → Create a connection
 GET    /api/v1/credential-stores/:id                       → Get a connection
-PATCH  /api/v1/credential-stores/:id                       → Change name, credential_id, server or base_url
+PATCH  /api/v1/credential-stores/:id                       → Change name, credential_id, server, base_url, read_only or new_items_collection_id
 POST   /api/v1/credential-stores/:id/enabled               → Enable or disable ({enabled})
 DELETE /api/v1/credential-stores/:id?remove_links=bool     → Delete; with links, only with remove_links=true
 POST   /api/v1/credential-stores/test                      → Test an unsaved connection (server, base_url, credential_id)
@@ -869,8 +926,10 @@ Create takes `name` (1–80 printable characters, unique per user), `credential_
 (one of the user's active `bitwarden_account` credentials), `server`
 (`bitwarden_us`, `bitwarden_eu` or `custom`), `base_url` (required for `custom`,
 an `https` URL; refused otherwise), `provider` (default `bitwarden`, the only
-value), `enabled` (default `true`) and optional `operators` (`[{agent_id, mode}]`,
-written in the same transaction). The `bitwarden_us` and `bitwarden_eu` servers
+value), `enabled` (default `true`), `read_only` (default `true`; Cognis changes the vault
+only when it is `false`), `new_items_collection_id` (the collection of new items; `null`
+keeps them among the account's own items) and optional `operators`
+(`[{agent_id, mode}]`, written in the same transaction). The `bitwarden_us` and `bitwarden_eu` servers
 are `verified: false`.
 
 `PATCH` changes only the fields present, and `revision` grows only when a value
@@ -879,18 +938,21 @@ ignored (the field stays as it is). `base_url` is applied when present, `null`
 included, but a `custom` server always needs one: `null` clears it only when the
 resulting server is not `custom`, and otherwise answers `400 validation_error`.
 Switching away from `custom` without sending `base_url` drops the URL; switching
-to `custom` needs one. `enabled` is changed only through its own route.
+to `custom` needs one. Another server or account also clears `new_items_collection_id`,
+unless the same request sends one. `enabled` is changed only through its own route.
 
 A connection response has `connection_id`, `name`, `provider`, `server`,
 `base_url`, `credential_id`, `credential_label`, `enabled`, `revision`,
 `link_count`, `last_ok_at`, `last_error_code`, `last_error_at`, `created_at`,
-`updated_at`, `operators` (`[{agent_id, mode}]`) and `replica_state`
+`updated_at`, `read_only`, `new_items_collection_id`, `operators`
+(`[{agent_id, mode}]`) and `replica_state`
 (`idle`, `unlocking`, `ready`, `stale` or `error`: what the answering replica
 holds, not persisted). Operator routes return the full operator list.
 
 Items answer `{state, items, collections, truncated}`. Each item has `item_id`, `name`,
 `item_type`, `field_names`, `collection_ids` and `linked_credential_id` (the credential
-that already stands for it, or `null`). `state` is `ok`, `source_stale` or
+that already stands for it, or `null`). Each collection has `collection_id`, `name` and
+`writable` (whether the vault lets the account add items to it). `state` is `ok`, `source_stale` or
 `source_unavailable`; only `ok` lists items, so an unreachable vault is never shown as
 an empty one. `POST /api/v1/credentials/link` with `{connection_id, item_id}` returns
 the credential of an item and creates it on the first request, without granting it to
@@ -1056,12 +1118,48 @@ not exposed by these endpoints.
 
 ```
 GET    /api/v1/llm-providers                  → List configured providers
-POST   /api/v1/llm-providers                  → Add provider (admin only)
+POST   /api/v1/llm-providers                  → Add provider (`scope: system` in config: admin only)
 GET    /api/v1/llm-providers/:id              → Provider details + model catalog
 PUT    /api/v1/llm-providers/:id              → Update provider
 DELETE /api/v1/llm-providers/:id              → Remove provider
 POST   /api/v1/llm-providers/:id/test        → Test provider connectivity (resolved model, latency, sanitized errors)
+POST   /api/v1/llm-providers/:id/discover-models → List the models of a saved provider
+POST   /api/v1/llm-providers/discover-models-preview → List models before saving
+POST   /api/v1/llm-providers/enrich-models-preview   → Model metadata before saving (admin only)
+POST   /api/v1/llm-providers/:id/harness/prepare → Install Claude Code or Codex on the selected executors (also the retry)
 ```
+
+`config.auth_config` with `mode: env`, the vendor variable that applies without
+`auth_config`, and the AWS identity of the controller are only for providers owned by
+the instance. For any other provider, also one of an administrator:
+
+- create, and an update that sends `config` or changes the owner, return `400
+  provider_environment_forbidden` when the resulting provider has `mode: env`;
+- a stored provider with `mode: env`, or with preset `bedrock` on the controller, is
+  refused with the same code when its credential is resolved, before any request;
+- a missing credential is reported as `provider_credential_missing`, and
+  `mode: secret` reads only secrets of the provider's owner. The `system` scope is read only while
+  the owner is an active administrator;
+- a ChatGPT or Claude subscription sign-in serves only chat on its own transport; any other
+  request is refused with `provider_credential_missing`;
+- on the controller, a request without a configured endpoint uses the vendor's public endpoint
+  where Cognis knows one, and is otherwise refused with `provider_endpoint_required`; endpoint
+  settings in the controller's environment are never used.
+
+`config.preset` is stored and returned lower-case without surrounding spaces; stored rows with
+another spelling are read the same way.
+
+`GET` and list responses show a shared provider's whole `config` only to administrators. Other
+readers get it without `extra_headers` values, `auth_config.env_var`, `auth_config.secret_name`,
+values that name an environment variable (`os.environ/NAME`), and the user info and query of
+URLs. Owners see their personal providers whole. `manage_providers` follows the same rule.
+
+Error details of failed requests and connection tests redact the key that was sent, also when
+the upstream service echoes it in a format Cognis does not recognize.
+
+The preview endpoints accept `owner_scope` (`user` or `system`, the latter admin only)
+and apply the rules of that owner. Without it, discovery uses the owner of
+`provider_id`, and otherwise the caller, as creation does.
 
 ### Local Models
 
@@ -1158,14 +1256,174 @@ GET    /api/v1/step-runs/:id                  → Step run detail (output, evalu
 ### System
 
 ```
-GET    /api/health                            → Health check
+GET    /api/health                            → Health check; federation.home_login_origin is the address at which people can sign in with their home instance, or null
 GET    /api/health/providers                  → Provider status
 GET    /api/v1/system/diagnostics             → Admin diagnostics and readiness summary
+GET    /api/v1/system/federation              → Admin federation status, mode and instance lists
 GET    /api/metrics                           → Prometheus metrics
 GET    /.well-known/jwks.json                 → Public keys for JWT validation
 GET    /.well-known/cognis-client.json        → Public native-client discovery contract
-GET    /.well-known/agent.json                → Default agent card (A2A; deferred unless public discovery metadata is configured)
 ```
+
+### Federation
+
+For other Cognis instances, not for clients. Requests are signed, and every route
+returns 404 while federation is not active ([Federation](08-federation.md)).
+
+```
+GET    /.well-known/cognis-federation         → Discovery: origin, versions, public keys (unsigned)
+GET    /.well-known/webfinger                 → Which person here an address names (resource=acct:…; unsigned; 404 for everybody who may not be found)
+POST   /federation/v1/events                  → Content-free change notice (202, whoever the recipient is)
+GET    /federation/v1/resources/:type/:id     → Metadata of a resource for the signing person
+GET    /federation/v1/profiles/:username      → Profile of a person who may be found (404 for everybody else)
+GET    /federation/v1/profiles/:username/avatar → Their avatar as WebP
+GET    /federation/v1/directory               → People who chose to be listed, for trusted instances (after=; 404 for all others)
+POST   /federation/v1/grants/:id/decline      → The signing person declines a grant (repeatable)
+POST   /federation/v1/login/token             → ID token for a sign-in code (form with private_key_jwt instead of a signed request; 400 invalid_grant)
+GET    /federation/v1/packages                → Apps that people here offer, for trusted instances (an empty listing for all others)
+GET    /federation/v1/packages/:id/:version/archive     → Archive of an offered release (404 for everything else)
+GET    /federation/v1/packages/:id/:version/media/:name → A picture that the listing names
+```
+
+Agents for people who have a grant for them, as [A2A 1.0](https://a2a-protocol.org/) with the
+HTTP+JSON binding. Requests need `A2A-Version: 1.0`, except for the card and files:
+
+```
+GET    /a2a/v1/agents/:id/agent-card.json     → Agent card
+POST   /a2a/v1/agents/:id/message:send        → SendMessage; returns the task at once (text and raw file parts, never a URL). With taskId it answers the question of that task (text, or data {question_id, answers})
+POST   /a2a/v1/agents/:id/message:stream      → SendStreamingMessage; the same, and the answer is the event stream of the task
+GET    /a2a/v1/agents/:id/tasks               → ListTasks (contextId=&status=&statusTimestampAfter=&pageSize=&pageToken=&includeArtifacts=)
+GET    /a2a/v1/agents/:id/tasks/:task_id      → GetTask with the final answer
+GET    /a2a/v1/agents/:id/tasks/:task_id:subscribe → SubscribeToTask: the task, then status and draft updates until it ends (also POST; 429 too_many_streams)
+POST   /a2a/v1/agents/:id/tasks/:task_id:cancel → CancelTask
+GET    /a2a/v1/agents/:id/tasks/:task_id/files/:file_id → A file of the result
+POST   /a2a/v1/agents/:id/tasks/:task_id/pushNotificationConfigs → Set an address at the registered origin (access key only; 404 for signed requests)
+GET    /a2a/v1/agents/:id/tasks/:task_id/pushNotificationConfigs → The addresses of a task, without their secrets (also /:config_id)
+DELETE /a2a/v1/agents/:id/tasks/:task_id/pushNotificationConfigs/:config_id → Forget one
+```
+
+Two extensions, named in the card and neither required: `https://cognis.run/a2a/draft/v1`
+marks the artifact `draft` of a stream, which holds the text so far, and a caller that sends
+`https://cognis.run/a2a/questions/v1` in `A2A-Extensions` can be asked questions
+([Federation](08-federation.md), section 11.3).
+
+For signed-in people, about their own items, blocks and short handle:
+
+```
+GET    /api/v1/federation/items               → What people on other instances shared (status=…&kind=&query=&starred=&limit=&cursor=; default pending and accepted). query searches titles
+GET    /api/v1/federation/items/:id           → Open an item: asks its owner for the current state, who then knows that the person exists. Do not prefetch
+                                               An accepted agent has agent_id (fed_<item_id>), which POST /api/v1/conversations takes
+POST   /api/v1/federation/items/:id/accept    → Accept a pending item (409 item_ended, federation_inactive)
+POST   /api/v1/federation/items/:id/decline   → Decline an item (optional body {block: "person" | "instance"})
+PATCH  /api/v1/federation/items/:id           → Own choices about an accepted item: {starred, custom_views_allowed}. The owner does not learn about them
+GET    /api/v1/federation/items/:id/document/source      → The current revision of an accepted document, checked and cleaned
+GET    /api/v1/federation/items/:id/document/revisions   → Its revisions that the caller can open, the newest first. Every route below /document takes ?revision=<content_ref> for an older one
+GET    /api/v1/federation/items/:id/document/…           → definition, details, data, custom-sources/:id, custom-assets/:id, media/:key, map-tiles/:z/:x/:y.png, source/bytes, source/download, sources/resolve, threads, threads/:id, action-runs, action-runs/:id, action-runs/:id/files/:artifact, action-runs/:id/fix, chat, audio, audio/estimates, audio/:job, audio/:job/parts/:part
+POST   /api/v1/federation/items/:id/document/…           → sources/text, threads, threads/:id/entries, actions/:name/runs, actions/:name/uploads/:input, threads/:id/resolution, threads/:id/moderation, action-runs/:id/fix, chat/messages, audio
+PUT    /api/v1/federation/items/:id/document/entries/:id → Change an own comment
+GET    /api/v1/federation/blocks              → The person's blocks
+POST   /api/v1/federation/blocks              → Block {target: "@user@host" | "https://host"} and decline what came from there
+DELETE /api/v1/federation/blocks/:id          → Remove a block
+GET    /api/v1/federation/people              → Remote people for a share dialog (query=; an exact handle asks their instance, a short one also its domain; local_username when it belongs to somebody here)
+GET    /api/v1/external-agents                → The person's agents outside Cognis
+POST   /api/v1/external-agents/preview        → Read an Agent Card {url} and store nothing (422 not_an_agent_card, endpoint_elsewhere, …; 409 host_not_allowed; 503 agent_unreachable)
+POST   /api/v1/external-agents                → Add one {url, terms, name?, way_in?, credential?, client_id?}. terms are those of the preview (409 card_changed, already_added)
+GET    /api/v1/external-agents/:id            → One of them; status ready, review or unavailable
+PATCH  /api/v1/external-agents/:id            → Rename it {name}; an empty name brings back that of the card
+POST   /api/v1/external-agents/:id/refresh    → Read its card again
+PUT    /api/v1/external-agents/:id/way-in     → Agree to what the card asks for {terms, way_in?, credential?, client_id?} (409 card_changed)
+DELETE /api/v1/external-agents/:id            → Remove it; its conversations stay
+GET    /api/v1/federation/short-handle        → Whether the person's short handle works, and what its domain must serve (null without one)
+```
+
+Every document route asks the owner's instance and stores nothing. 409 `not_accepted`, 410
+`no_longer_shared`, 502 `unusable_answer` (the other instance sent something that cannot
+be shown) and 503 `temporarily_unavailable` say why there is no document. Other refusals of
+the owner's instance keep their status and code. An action whose answer was lost is sent
+again with the same `idempotency_key`; this instance never repeats one by itself.
+
+The file of a remote agent's answer opens through the same routes. Its reference
+(`remote_answer.files[].ref` of the message) takes the place of the item ID, and only
+`source`, `source/bytes` and `source/download` exist for it.
+
+A conversation with an agent of another instance has `remote_agent` (`agent_id`, `item_id`,
+`name`, `owner_name`, `owner_handle`, `instance`) and `context.type` `a2a_remote`, or
+`agent_work` when an agent manages it. Operations that need an agent here answer 409
+`remote_agent_unsupported`. Error codes of its turns start with `remote_agent_`. While a turn
+runs, its text is an ordinary running message with `remote_answer`, and `runtime.active_turn`
+can have `remote_activity` (`working_on`, `waits_for_owner`).
+
+Other instances read documents below `/federation/v1/documents/:grant_id/`
+([Federation](08-federation.md), section 10.1), and their people take part in managed chats
+below `/federation/v1/channels/:binding_id` (section 9.2). They read projects below
+`/federation/v1/projects/:grant_id` (section 12.1).
+
+Projects of other instances ([Federation](08-federation.md), section 12.4). The project ID
+is the ID of the accepted item:
+
+```
+GET    /api/v1/federation/projects                        → The person's projects on other instances, from what is known here; asks nobody (cursor=)
+GET    /api/v1/federation/projects/:id                    → One project with its people and agents, as its instance shows it now
+POST   /api/v1/federation/projects/:id/leave              → Leave it (make_private=true: make the own chats there private first)
+GET    /api/v1/federation/projects/:id/picture            → Its picture
+GET    /api/v1/federation/projects/:id/agents/:agent/picture → The picture of one of its agents
+GET    /api/v1/federation/projects/:id/documents          → Documents, newest first (cursor=)
+GET    /api/v1/federation/projects/:id/chats              → Shared chats and the person's own (cursor=)
+GET    /api/v1/federation/projects/:id/chats/:chat        → One chat with its newest messages (before=: older ones)
+POST   /api/v1/federation/projects/:id/chats/:chat/read   → Note how far the person read: {last_message_at}. The other instance does not learn about it
+GET    /api/v1/federation/projects/:id/tasks              → Shared tasks (cursor=)
+GET    /api/v1/federation/projects/:id/tasks/:task        → One task with its result and documents
+```
+
+They use the status codes of the document routes. A document of a project opens through
+`/api/v1/federation/items/:id-:document/document/…`, with the ID that the list returns. A
+chat with an agent of a project is a conversation here: `POST /api/v1/conversations` with the
+`agent_id` of the agent, and `PATCH /api/v1/conversations/:id` with `{visibility}`, which
+asks the other instance first (409 `message_on_its_way` while it is not known whether the
+first message arrived, and `being_deleted` once its deletion began). `DELETE` of such a chat
+hides it there first (409 `still_shared_elsewhere` without a confirmation; `only_here=true`
+deletes it here without asking). Its `remote_agent` also has `project_id` and `project_name`.
+`ConversationResponse.author` names the person on another instance who wrote a chat with an
+agent here.
+
+`POST /api/v1/projects/:id/grants` also takes a handle or `target_ref` of a person on another
+instance, with `viewer` or `member` (422 `remote_manager_unsupported`, 409 `federation_inactive`).
+The grant then has `person` instead of `grantee_user_email`, and its ID works in the other
+grant routes.
+
+Over the WebSocket, `watch_shared_project` and `unwatch_shared_project`
+(`{item_id, view_id}`) ask for `project_changed` (`{view_id, parts, chat_id, task_id,
+unavailable}`) while a project is open. The message says what to read again. `unavailable`
+is true when the access or the connection to the other instance ended.
+
+An accepted item of the kind `channel` is also an app contact:
+
+```
+GET    /api/v1/app-contacts/:item_id                         → The chat as its owner's instance shows it now; state active, completed or ended
+POST   /api/v1/app-contacts/:item_id/replies                 → Reply (repeat with the same client_message_id after a lost answer)
+DELETE /api/v1/app-contacts/:item_id/queued/:message_id      → Take back a reply that still waits
+POST   /api/v1/app-contacts/:item_id/end                     → End it, with block_sender also block the person
+GET    /api/v1/app-contacts/:item_id/messages/:id/files/:id  → A file of a message, passed on and sandboxed
+GET    /api/v1/app-contacts/:item_id/avatar                  → The agent's picture
+```
+
+These answer 409, 410, 502 and 503 like the document routes.
+
+Apps from other instances are part of the Store API ([Federation](08-federation.md),
+section 13.2). `GET /api/v1/store/catalog` lists the trusted instances (`instances`:
+`{instance, status: "ok" | "unreachable" | "loading", asking}`) and their apps with
+`source: "federated"` and `remote: {instance, publisher_handle, offered}`. A product with
+this source can have `install_blocked` `instance_unreachable` or `not_usable`. Get, update
+and remove use the routes of every other app and add 409 `instance_unavailable`
+and `import_limit`. The
+publisher sees `offered_to_instances` on their own product and changes it with:
+
+```
+PATCH  /api/v1/store/packages/:id/offer       → Offer the app to trusted instances or stop ({offered}; 409 not_visible_to_everyone, federation_inactive)
+```
+
+Routes that share anything but a document with a local person refuse the handle or `target_ref` of a remote
+one with 422 `remote_person_unsupported` (knowledge bases: 400 `validation_error`).
 
 ## WebSocket API
 

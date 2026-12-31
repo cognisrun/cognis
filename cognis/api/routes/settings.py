@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from cognis.api.common import (
     api_exception,
+    can_mutate,
     forbid_mutation_for_viewer,
     require_admin,
     require_current_user,
@@ -24,6 +25,7 @@ from cognis.api.models import (
     DockPinChangeRequest,
     EnrichModelsPreviewRequest,
     EnrichModelsRequest,
+    HarnessPrepareResponse,
     LLMProviderOAuthCompleteRequest,
     LLMProviderOAuthStatusResponse,
     LLMProviderRequest,
@@ -48,7 +50,11 @@ from cognis.api.models import (
     WebConfigStatusResponse,
     WebDefaultsUpdateRequest,
 )
-from cognis.api.serializers import llm_provider_to_response, setting_to_response
+from cognis.api.serializers import (
+    llm_provider_to_response,
+    may_see_provider_configuration,
+    setting_to_response,
+)
 from cognis.api.user_preferences import (
     USER_PREFERENCES_STATE_KEY,
     stored_preferences,
@@ -63,10 +69,19 @@ from cognis.api.web_reconfigure import (
 from cognis.api.web_reconfigure import (
     web_settings_distributed_lock as _web_settings_distributed_lock,
 )
+from cognis.core.management_access import ManagementActor
+from cognis.core.provider_management import credential_refusal
 from cognis.core.step_profile_management import StepProfileManagement
 from cognis.logging import get_logger
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.credential_policy import ProviderCredentialError
+from cognis.providers.llm.harness_presets import (
+    harness_default_model,
+    harness_kind_for_preset,
+    harness_model_entries,
+)
 from cognis.runtime_settings import apply_runtime_setting
+from cognis.sent_credentials import redact_sent_credentials
 from cognis.settings_schema import get_setting_spec, validate_setting_value
 from cognis.store.models import (
     LLMProvider,
@@ -86,15 +101,17 @@ from cognis.store.queries import (
 router = APIRouter(tags=["settings"])
 logger = get_logger(__name__)
 PROVIDER_TEST_COOLDOWN_SECONDS = 10.0
-SAME_SESSION_MODEL_SENTINEL = "__same_session_model__"
 
 
 def _apply_last_test_metadata(
-    request: Request, response: LLMProviderResponse
+    request: Request, response: LLMProviderResponse, reader: ManagementActor
 ) -> LLMProviderResponse:
     last_test = getattr(request.app.state, "provider_test_results", {}).get(response.provider_id)
     if last_test is None:
         return response
+    if not may_see_provider_configuration(reader, response.owner_email):
+        # Upstream error text can echo a credential that only managers may see.
+        last_test = {**last_test, "error_detail": None}
     return response.model_copy(update={"last_test": last_test})
 
 
@@ -789,12 +806,18 @@ async def web_backend_update(
 
 @router.get("/api/v1/llm-providers", response_model=CursorPage[LLMProviderResponse])
 async def llm_provider_list(request: Request) -> CursorPage[LLMProviderResponse]:
+    from cognis.core.management_access import ManagementActor
+
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         rows = await list_llm_providers(
             session, acting_user_email=user.email, include_inactive=True
         )
-    items = [_apply_last_test_metadata(request, llm_provider_to_response(row)) for row in rows]
+    reader = ManagementActor(user.email, user.role)
+    items = [
+        _apply_last_test_metadata(request, llm_provider_to_response(row, reader=reader), reader)
+        for row in rows
+    ]
     return CursorPage(items=items, cursor=None, has_more=False)
 
 
@@ -909,18 +932,23 @@ async def llm_provider_create(request: Request, payload: LLMProviderRequest) -> 
         request.app.state.session_factory,
         request.app.state.providers.llm,
         usage_price_publisher=getattr(request.app.state, "usage_price_publisher", None),
+        harness_preparation=getattr(request.app.state, "harness_preparation", None),
     ).create(ManagementActor(user.email, user.role), payload)
-    return _apply_last_test_metadata(request, llm_provider_to_response(row))
+    reader = ManagementActor(user.email, user.role)
+    return _apply_last_test_metadata(request, llm_provider_to_response(row, reader=reader), reader)
 
 
 @router.get("/api/v1/llm-providers/{provider_id}", response_model=LLMProviderResponse)
 async def llm_provider_detail(request: Request, provider_id: str) -> LLMProviderResponse:
+    from cognis.core.management_access import ManagementActor
+
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         row = await get_visible_llm_provider(session, provider_id, user.email)
     if row is None:
         raise api_exception(404, "not_found", "LLM provider not found")
-    return _apply_last_test_metadata(request, llm_provider_to_response(row))
+    reader = ManagementActor(user.email, user.role)
+    return _apply_last_test_metadata(request, llm_provider_to_response(row, reader=reader), reader)
 
 
 @router.put("/api/v1/llm-providers/{provider_id}", response_model=LLMProviderResponse)
@@ -937,10 +965,12 @@ async def llm_provider_update(
         request.app.state.session_factory,
         request.app.state.providers.llm,
         usage_price_publisher=getattr(request.app.state, "usage_price_publisher", None),
+        harness_preparation=getattr(request.app.state, "harness_preparation", None),
     ).update(ManagementActor(user.email, user.role), provider_id, payload)
     if row is None:
         raise api_exception(404, "not_found", "LLM provider not found")
-    return _apply_last_test_metadata(request, llm_provider_to_response(row))
+    reader = ManagementActor(user.email, user.role)
+    return _apply_last_test_metadata(request, llm_provider_to_response(row, reader=reader), reader)
 
 
 @router.delete("/api/v1/llm-providers/{provider_id}", response_model=dict)
@@ -997,12 +1027,26 @@ async def llm_provider_test(request: Request, provider_id: str) -> LLMProviderTe
 
 
 @router.post(
+    "/api/v1/llm-providers/{provider_id}/harness/prepare", response_model=HarnessPrepareResponse
+)
+async def llm_provider_harness_prepare(
+    request: Request, provider_id: str
+) -> HarnessPrepareResponse:
+    """Install Claude Code or Codex on the provider's executors, also after a failure."""
+    forbid_mutation_for_viewer(request)
+    await _require_visible_provider_manager(request, provider_id)
+    executor_ids = await request.app.state.harness_preparation.prepare_provider(provider_id)
+    return HarnessPrepareResponse(provider_id=provider_id, executor_ids=executor_ids)
+
+
+@router.post(
     "/api/v1/llm-providers/{provider_id}/oauth/chatgpt/start",
     response_model=LLMProviderOAuthStatusResponse,
 )
 async def llm_provider_chatgpt_oauth_start(
     request: Request, provider_id: str
 ) -> LLMProviderOAuthStatusResponse:
+    forbid_mutation_for_viewer(request)
     await _require_visible_provider_manager(request, provider_id)
     try:
         status = await request.app.state.providers.llm.start_chatgpt_oauth(provider_id)
@@ -1022,7 +1066,10 @@ async def llm_provider_chatgpt_oauth_status(
 ) -> LLMProviderOAuthStatusResponse:
     await _require_visible_provider_manager(request, provider_id)
     try:
-        status = await request.app.state.providers.llm.get_chatgpt_oauth_status(provider_id)
+        # Asking OpenAI completes a pending sign-in; a viewer only reads the stored state.
+        status = await request.app.state.providers.llm.get_chatgpt_oauth_status(
+            provider_id, complete_pending=can_mutate(request)
+        )
     except ValueError as exc:
         raise api_exception(400, "validation_error", str(exc)) from exc
     except Exception as exc:
@@ -1038,6 +1085,7 @@ async def llm_provider_chatgpt_oauth_status(
     response_model=dict,
 )
 async def llm_provider_chatgpt_oauth_clear(request: Request, provider_id: str) -> dict[str, bool]:
+    forbid_mutation_for_viewer(request)
     await _require_visible_provider_manager(request, provider_id)
     try:
         ok = await request.app.state.providers.llm.clear_chatgpt_oauth(provider_id)
@@ -1054,6 +1102,7 @@ async def llm_provider_chatgpt_oauth_clear(request: Request, provider_id: str) -
 async def llm_provider_anthropic_oauth_start(
     request: Request, provider_id: str
 ) -> LLMProviderOAuthStatusResponse:
+    forbid_mutation_for_viewer(request)
     await _require_visible_provider_manager(request, provider_id)
     try:
         status = await request.app.state.providers.llm.start_anthropic_oauth(provider_id)
@@ -1072,6 +1121,7 @@ async def llm_provider_anthropic_oauth_start(
 async def llm_provider_anthropic_oauth_complete(
     request: Request, provider_id: str, payload: LLMProviderOAuthCompleteRequest
 ) -> LLMProviderOAuthStatusResponse:
+    forbid_mutation_for_viewer(request)
     await _require_visible_provider_manager(request, provider_id)
     try:
         status = await request.app.state.providers.llm.complete_anthropic_oauth(
@@ -1111,6 +1161,7 @@ async def llm_provider_anthropic_oauth_status(
     response_model=dict,
 )
 async def llm_provider_anthropic_oauth_clear(request: Request, provider_id: str) -> dict[str, bool]:
+    forbid_mutation_for_viewer(request)
     await _require_visible_provider_manager(request, provider_id)
     try:
         ok = await request.app.state.providers.llm.clear_anthropic_oauth(provider_id)
@@ -1195,6 +1246,19 @@ async def provider_monitor_refresh(request: Request, provider_id: str) -> Provid
     return await _provider_monitor_result(request, provider_id, force=True)
 
 
+def _preview_owner(request: Request, owner_scope: Any, saved_owner: str | None) -> str:
+    """Return who will own the previewed provider; like on creation, the caller by default."""
+    scope = str(owner_scope or "").strip().lower()
+    if scope in {"system", "shared"}:
+        require_admin(request)
+        return SYSTEM_USER_EMAIL
+    if scope and scope != "user":
+        raise api_exception(422, "validation_error", f"Unsupported provider owner_scope {scope!r}")
+    if not scope and saved_owner is not None:
+        return saved_owner
+    return require_current_user(request).email
+
+
 @router.post("/api/v1/llm-providers/discover-models-preview")
 async def llm_provider_discover_models_preview(request: Request) -> dict[str, Any]:
     """Discover models without a saved provider (preview mode)."""
@@ -1209,11 +1273,19 @@ async def llm_provider_discover_models_preview(request: Request) -> dict[str, An
     has_auth_override = bool(api_key or secret_name or env_var)
     saved_provider_location: str | None = None
     saved_provider_preset: str | None = None
+    saved_owner: str | None = None
     if provider_id:
         saved_provider, _, _ = await _require_visible_provider_manager(request, provider_id)
+        saved_owner = saved_provider.owner_email or SYSTEM_USER_EMAIL
         saved_provider_location = saved_provider.location
         saved_provider_config = dict(saved_provider.config or {})
         saved_provider_preset = str(saved_provider_config.get("preset", ""))
+    if (harness := harness_kind_for_preset(preset)) is not None:
+        # The models are those of the catalog; asking for them would need the login.
+        return {
+            "models": harness_model_entries(harness),
+            "default_model": harness_default_model(harness),
+        }
     if _llm_provider_preview_requires_admin(
         saved_provider_location=saved_provider_location,
         saved_provider_preset=saved_provider_preset,
@@ -1222,6 +1294,7 @@ async def llm_provider_discover_models_preview(request: Request) -> dict[str, An
         has_auth_override=has_auth_override,
     ):
         require_admin(request)
+    owner_email = _preview_owner(request, body.get("owner_scope"), saved_owner)
     executor_id = body.get("executor_id") if isinstance(body.get("executor_id"), str) else None
     raw_executor_labels = body.get("executor_labels")
     if raw_executor_labels is not None and not isinstance(raw_executor_labels, dict):
@@ -1252,17 +1325,20 @@ async def llm_provider_discover_models_preview(request: Request) -> dict[str, An
             location=location,
             executor_id=executor_id,
             executor_labels=executor_labels,
+            owner_email=owner_email,
             **(
                 {"catalog_provider": body["catalog_provider"]}
                 if isinstance(body.get("catalog_provider"), str)
                 else {}
             ),
         )
+    except ProviderCredentialError as exc:
+        raise credential_refusal(exc) from exc
     except Exception as exc:
         raise api_exception(
             502,
             "provider_error",
-            f"Failed to discover models: {exc!s}"[:300],
+            f"Failed to discover models: {redact_sent_credentials(str(exc))}"[:300],
         ) from exc
     return {"models": models}
 
@@ -1278,11 +1354,13 @@ async def llm_provider_discover_models(request: Request, provider_id: str) -> di
     _require_provider_manager(request, row.owner_email or SYSTEM_USER_EMAIL)
     try:
         models = await request.app.state.providers.llm.discover_models(provider_id)
+    except ProviderCredentialError as exc:
+        raise credential_refusal(exc) from exc
     except Exception as exc:
         raise api_exception(
             502,
             "provider_error",
-            f"Failed to discover models: {exc!s}"[:300],
+            f"Failed to discover models: {redact_sent_credentials(str(exc))}"[:300],
         ) from exc
     return {"provider_id": provider_id, "models": models}
 
@@ -1319,19 +1397,16 @@ async def llm_provider_enrich_models_preview(
 ) -> dict[str, Any]:
     """Enrich model IDs without a saved provider (preview mode)."""
     require_admin(request)
-    import contextlib
-    import os
-
-    resolved_key = payload.api_key or ""
-    if not resolved_key and payload.env_var:
-        resolved_key = os.environ.get(payload.env_var, "")
-    if not resolved_key and payload.secret_name:
-        secrets = getattr(request.app.state.providers, "secrets", None)
-        if secrets:
-            with contextlib.suppress(Exception):
-                resolved_key = await secrets.get_secret(payload.secret_name, "system", None)
-
     llm = request.app.state.providers.llm
+    try:
+        resolved_key = await llm.resolve_preview_api_key(
+            owner_email=_preview_owner(request, payload.owner_scope, None),
+            api_key=payload.api_key,
+            secret_name=payload.secret_name,
+            env_var=payload.env_var,
+        )
+    except ProviderCredentialError as exc:
+        raise credential_refusal(exc) from exc
     models: list[dict[str, Any]] = []
     for mid in payload.model_ids:
         mid = mid.strip()

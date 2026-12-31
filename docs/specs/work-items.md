@@ -169,7 +169,9 @@ Waiting kinds: gate → `gate`; step_input, step_question, agent_question →
 state as the work has it (the turn's state for a conversation); the owner may
 still `answer` it. watch → `watch` (state `paused`: it waits on something outside the
 workflow, not on a person; `prompt` is the step's `until_text`, and the owner
-also gets `key`, `generation` and `deadline`).
+also gets `key`, `generation` and `deadline`). A managed conversation whose turn is
+parked for more than five minutes, for example on a rate limit, stays `running` and
+also has `watch`: `prompt` says why and until when, `deadline` is the resume time.
 
 ### Recent failures
 

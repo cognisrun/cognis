@@ -9,6 +9,7 @@
   import Plus from 'lucide-svelte/icons/plus';
 
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
+  import ExternalAgents from '$lib/components/federation/ExternalAgents.svelte';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -18,6 +19,7 @@
   import { CHAT_STORAGE_KEYS } from '$lib/chat-page';
   import { onTabReset } from '$lib/stores/tabReset';
   import { addToast } from '$lib/stores/toasts';
+  import { ensureFederationState, federationAvailable } from '$lib/federation';
   import type { Agent, Workflow } from '$lib/types/api';
 
   // Expanded-group state survives tab switches via sessionStorage.
@@ -143,6 +145,7 @@
 
   onMount(() => {
     void loadAgents();
+    ensureFederationState();
 
     // Same-tab tap resets the accordion and scrolls to the top.
     const unsubTabReset = onTabReset('/agents', () => {
@@ -236,6 +239,8 @@
         </div>
       {/if}
     </div>
+
+    {#if $federationAvailable}<ExternalAgents />{/if}
   </section>
 {/if}
 

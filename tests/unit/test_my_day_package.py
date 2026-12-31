@@ -347,12 +347,21 @@ async def test_morning_without_duckdb_feeds() -> None:
         ("notes", ["Unmatched"]),
         ("events", [{}]),
         ("actions", [None]),
-        ("stories", [edition["stories"][0], {**hit, "url": "https://example.org/invented"}]),
     ]:
         drafts = await drafted(mixed, {**edition, field: invalid})
         with pytest.raises(ValueError, match=field):
             await run_program("../my-day/publish.py", drafts, tools)
         assert not written
+    # A search hit the publisher's page does not confirm is left out; the rest is published.
+    invented = {**hit, "url": "https://example.org/invented"}
+    await run_program(
+        "../my-day/publish.py",
+        await drafted(mixed, {**edition, "stories": [edition["stories"][0], invented]}),
+        tools,
+    )
+    assert written["story1_3"] == "https://example.org/rail"
+    assert "story2_3" not in written
+    written.clear()
     # Publish takes only what this run's earlier steps kept, unchanged.
     drafts = await drafted(mixed, edition)
     for key in [key for key in kept if key.startswith(drafts["edition"]["key"])]:

@@ -3,7 +3,7 @@
 The authored form (``items`` as a list of figure blocks) is unchanged and is not
 validated here. In the data form ``items`` is a bind or query returning rows
 ``image`` (artifact ID or null), ``title`` and optional ``caption``, ``badge`` and
-``tone``. ``image_purpose`` grants readers the owner's raster images of that
+``tone`` and ``regions`` (rectangles highlighted on the picture). ``image_purpose`` grants readers the owner's raster images of that
 purpose, exactly like an image column of a ``data_table``. ``fallback_image`` is an
 ordinary media declaration, shown on cards whose row has no image.
 """
@@ -18,6 +18,7 @@ from pydantic import Field, model_validator
 from cognis.models.artifact import ARTIFACT_PURPOSE_PATTERN
 from cognis.models.rich_data import NAME_PATTERN, Definition
 from cognis.models.rich_genealogy import DataField
+from cognis.models.rich_live import crop_region
 
 # The status tones of data_table cells and metrics, with the aliases metrics accept.
 GALLERY_TONES = ("neutral", "positive", "warning", "critical", "info", "success", "danger")
@@ -63,7 +64,8 @@ class GalleryQueryBlock(Definition):
     items: DataField = Field(
         description=(
             "Rows image (art_ id or null), title and optional caption, badge, tone "
-            "(neutral, positive, warning, critical, info)."
+            "(neutral, positive, warning, critical, info), regions (list of "
+            "[x1, y1, x2, y2] rectangles in percent of the image to highlight)."
         )
     )
     image_purpose: str = Field(
@@ -134,6 +136,15 @@ def validate_rows(block_type: str, fields: dict[str, Any]) -> None:
                     or badge.get("tone", "neutral") not in GALLERY_TONES
                 ):
                     raise ValueError("each badge needs a label and an optional status tone")
+        regions = row.get("regions")
+        if regions is not None:
+            if not isinstance(regions, list):
+                raise ValueError("items.regions must be a list of rectangles or null")
+            for region in regions:
+                try:
+                    crop_region(region)
+                except ValueError as exc:
+                    raise ValueError(f"items.regions: {exc}") from exc
         image = row.get("image")
         if image is not None and not (isinstance(image, str) and _ARTIFACT_ID.fullmatch(image)):
             raise ValueError("items.image must be an artifact id or null")

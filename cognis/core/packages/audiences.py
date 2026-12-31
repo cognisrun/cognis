@@ -622,9 +622,7 @@ class PackageLifecycle:
                 project = await lock_project(db, ref)
                 if project is None or project.status == "deleted":
                     raise PackageError(404, "project_not_found", "This project could not be found.")
-            existing = await self._active(db, package_id, audience_type, ref)
-            if existing is not None:
-                raise PackageError(409, "already_installed", "This app is already installed here.")
+            await self.refuse_installed(db, package_id, audience_type, ref)
             row = PackageAudienceRow(
                 audience_id="paud_" + uuid.uuid4().hex,
                 package_id=package_id,
@@ -660,6 +658,13 @@ class PackageLifecycle:
             raise PackageError(
                 409, "pending_changed", "This app changed since you looked at it. Look again."
             )
+
+    async def refuse_installed(
+        self, db: Any, package_id: str, audience_type: str, ref: str
+    ) -> None:
+        """409 ``already_installed`` when the audience has the package."""
+        if await self._active(db, package_id, audience_type, ref) is not None:
+            raise PackageError(409, "already_installed", "This app is already installed here.")
 
     @staticmethod
     async def _active(

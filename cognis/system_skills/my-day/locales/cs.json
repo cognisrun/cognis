@@ -8,7 +8,7 @@
   "soon":"Ranní vydání vyjde v","later":"Večerní shrnutí vyjde v",
   "focus":"Dnešní rozhodnutí","next":"Následuje","goodnight":"Dobrý večer",
   "unpublished":"Vydání zatím není k dispozici.","quiet":"Na tento den není nic naplánováno.",
-  "no_news":"V tomto vydání nejsou žádné zprávy.","no_night":"Pro tento den není večerní shrnutí.",
+  "no_news":"V tomto vydání nejsou žádné zprávy.","news_missing":"Zprávy v tomto vydání chybí: žádný článek se nepodařilo ověřit.","no_night":"Pro tento den není večerní shrnutí.",
   "carry":"Přesouvá se na zítra","write":"Zapsat do deníku","finished":"Dnes hotovo",
   "yes":"Hotovo","no":"Nesplněno",
   "open":"Otevřené","waiting":"Čekám","overdue":"Po termínu","due":"Dnes","done":"Označit jako hotové",

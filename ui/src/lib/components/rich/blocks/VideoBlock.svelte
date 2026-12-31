@@ -1,11 +1,13 @@
 <script lang="ts">
   import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderMarkdown } from '$lib/markdown';
-  import { blockText, blockTitle, richMediaDisplayUrl, safeImageUrl, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { blockText, blockTitle, richMediaDisplayUrl, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { pictureAddress } from '../viewer-context';
   import {
     parseVideoSource, videoEmbedUrl, videoEmptyNote, videoLinkLabel, videoProviderLabel, videoWatchUrl,
   } from '$lib/rich-video';
   import type { RichViewerContext } from '../viewer-context';
+  const imageUrl = pictureAddress();
 
   /**
    * An embedded YouTube (privacy-enhanced) or Vimeo player. Offline copies cannot load a
@@ -31,7 +33,7 @@
     ? block.media as Record<string, unknown> : {});
   const thumbnail = $derived.by(() => {
     const raw = media.src ?? (typeof media.key === 'string' ? mediaUrlFor(media.key) : undefined);
-    return typeof raw === 'string' && raw ? safeImageUrl(raw) : '';
+    return typeof raw === 'string' && raw ? imageUrl(raw) : '';
   });
 </script>
 

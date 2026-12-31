@@ -95,6 +95,27 @@ def _connection_with_tool(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_connection_that_closes_while_a_call_is_admitted_starts_nothing() -> None:
+    ran: list[str] = []
+
+    async def handler(_arguments: dict[str, object], _context: object) -> str:
+        ran.append("echo")
+        return "done"
+
+    connection = _connection_with_tool("echo", handler)
+
+    async def close(_executor_id: str, _instance_id: str | None) -> None:
+        await connection.close()
+
+    result = await connection.tool_execute(
+        _contract_call(connection, call_id="call-1", name="echo", arguments={}),
+        before_send=close,
+    )
+    assert ran == []
+    assert result.output == "Executor connection is closed."
+
+
 def _mcp_server_script() -> str:
     # The MCP SDK uses newline-delimited JSON (one JSON object per line),
     # not Content-Length framing.

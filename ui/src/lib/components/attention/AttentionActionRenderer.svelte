@@ -7,9 +7,12 @@
     QuestionSetQuestion,
   } from '$lib/types/api';
   import { isAttentionActionDetailActionable } from '$lib/attention/actions';
+  import { credentialFieldLabel, vaultFieldInput } from '$lib/credential-link';
   import { attentionWorkLine } from '$lib/components/task-cockpit/attention-work';
   import GateDraftField from '$lib/components/attention/GateDraftField.svelte';
   import CredentialLinkSummary from '$lib/components/credentials/CredentialLinkSummary.svelte';
+  import CredentialSiteNotice from '$lib/components/credentials/CredentialSiteNotice.svelte';
+  import CredentialVaultSummary from '$lib/components/credentials/CredentialVaultSummary.svelte';
   import AuthorizationLink from '$lib/components/oauth/AuthorizationLink.svelte';
   import LoopbackCallbackForm from '$lib/components/oauth/LoopbackCallbackForm.svelte';
 
@@ -111,12 +114,8 @@
   }
 
   function inputType(field: string): string {
+    if (action.display.credential_vault) return vaultFieldInput(field);
     return /(password|token|secret|seed|code)/i.test(field) ? 'password' : 'text';
-  }
-
-  function fieldLabel(field: string): string {
-    const value = field.replaceAll('_', ' ');
-    return value.charAt(0).toUpperCase() + value.slice(1);
   }
 
   function preserveInteractivePointer(event: PointerEvent): void {
@@ -206,21 +205,33 @@
     {:else if action.kind === 'credential_request' && action.display.credential_link}
       <CredentialLinkSummary link={action.display.credential_link} />
     {:else if action.kind === 'credential_request' || action.kind === 'auth_challenge'}
+      {#if action.display.credential_site}<CredentialSiteNotice site={action.display.credential_site} />{/if}
+      {#if action.display.credential_vault}<CredentialVaultSummary vault={action.display.credential_vault} />{/if}
       <div class="grid gap-3 sm:grid-cols-2">
         {#each action.display.required_fields as field (field)}
-          <label class="text-sm text-foreground"><span>{fieldLabel(field)}</span>
-            <input
-              type={inputType(field)}
-              autocomplete="off"
-              disabled={busy}
-              value={fields[field] ?? ''}
-              class="mt-1 w-full rounded-xl border border-control-border bg-canvas px-3 py-2"
-              oninput={(event) => fields = { ...fields, [field]: event.currentTarget.value }}
-            />
+          <label class="text-sm text-foreground"><span>{credentialFieldLabel(field)}</span>
+            {#if inputType(field) === 'multiline'}
+              <textarea
+                autocomplete="off"
+                disabled={busy}
+                value={fields[field] ?? ''}
+                class="mt-1 min-h-24 w-full rounded-xl border border-control-border bg-canvas px-3 py-2"
+                oninput={(event) => fields = { ...fields, [field]: event.currentTarget.value }}
+              ></textarea>
+            {:else}
+              <input
+                type={inputType(field)}
+                autocomplete="off"
+                disabled={busy}
+                value={fields[field] ?? ''}
+                class="mt-1 w-full rounded-xl border border-control-border bg-canvas px-3 py-2"
+                oninput={(event) => fields = { ...fields, [field]: event.currentTarget.value }}
+              />
+            {/if}
           </label>
         {/each}
       </div>
-      {#if action.kind === 'credential_request'}
+      {#if action.kind === 'credential_request' && !action.display.credential_vault}
         <p class="text-xs text-muted">Values go directly to encrypted credential storage and are not shown to the model.</p>
       {/if}
     {:else if action.kind === 'oauth_authorization'}

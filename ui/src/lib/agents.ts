@@ -1,4 +1,5 @@
 import type { Agent, AgentRuntimeProfile, LLMProvider, SecretMetadata, Skill, ToolDefinitionSummary, Workflow } from '$lib/types/api';
+import { rulesWithChoices, type ExecutorRuleChoices } from '$lib/executor-rules';
 import { DEFAULT_INTARIS_EVALUATION } from '$lib/session-policy';
 
 export interface MCPEnvVar {
@@ -113,6 +114,9 @@ export interface AgentFormState {
    * reachable only via target_executor on a tool call or switch_executor.
    */
   additionalExecutors: AdditionalExecutorEntry[];
+  /** ``execution.executor_rules`` as stored, and what the person chose instead since. */
+  executorRules: unknown[];
+  executorRuleChoices: ExecutorRuleChoices;
   disabledCategories: string[];
   disabledTools: string[];
   /** Agent-level step profile (`tools.step_profile_id`); empty means none. */
@@ -360,6 +364,8 @@ export function createEmptyAgentForm(): AgentFormState {
     executorId: '',
     executorSelector: '',
     additionalExecutors: [],
+    executorRules: [],
+    executorRuleChoices: {},
     disabledCategories: [],
     disabledTools: [],
     stepProfileId: '',
@@ -508,6 +514,8 @@ export function agentToFormState(agent: Agent): AgentFormState {
             description: typeof entry.description === 'string' ? entry.description : ''
           }))
       : [],
+    executorRules: Array.isArray(execution.executor_rules) ? execution.executor_rules : [],
+    executorRuleChoices: {},
     stepAgentOverridesJson: JSON.stringify(execution.step_agent_overrides ?? {}, null, 2),
     mcpServers: Array.isArray(tools.mcp_servers)
       ? tools.mcp_servers
@@ -814,6 +822,11 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
                 return null;
               })
               .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+          : undefined,
+      // Only a change is sent, also when it leaves no rule: the server keeps what is left out.
+      executor_rules:
+        Object.keys(form.executorRuleChoices).length > 0
+          ? rulesWithChoices(form.executorRules, form.executorRuleChoices)
           : undefined,
       default_chat_mode: form.defaultChatMode,
       auto_profile_selection: {

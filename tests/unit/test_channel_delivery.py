@@ -161,6 +161,21 @@ def test_render_credential_request_notification_includes_form_link() -> None:
     assert "Required fields: username, password" in content
     assert "https://cognis.example.com/notifications/auth_123" in content
     assert "Do not send credential values in this chat." in content
+    assert "Site:" not in content
+
+
+def test_render_credential_request_notification_names_the_site() -> None:
+    content = _make_service()._render_credential_request_notification(
+        {
+            "label": "Shop",
+            # The first letter is Cyrillic.
+            "metadata": {"domain": "\u0430pple.example", "origin": "https://login.example.org/"},
+            "required_fields": ["password"],
+        },
+        notification_id="auth_123",
+    )
+
+    assert "Site: `xn--pple-43d.example`, `https://login.example.org`" in content
 
 
 def test_render_escalation_notification_includes_managed_origin_context() -> None:

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick } from 'svelte';
-  import { get, writable } from 'svelte/store';
+  import { get, readable, writable } from 'svelte/store';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -13,6 +13,7 @@
   import { customFrameTheme } from '$lib/rich-custom/theme';
   import { canKeepAwake, keepAwake as holdScreen, releaseKeepAwake } from '$lib/rich-custom/wake-lock';
   import { WINDOW_SWITCH_EVENT, type WindowSwitchDetail } from '$lib/dashboard/window-switcher';
+  import { FOREIGN_VIEW_CONSENT, framesAreSealed, type ForeignViewConsent } from '$lib/rich-custom/foreign';
   import { dataFailureText } from '../data-failure';
   import { getLiveContext, type LiveState } from '../live-data';
   import { ACTION_OVERLAY_TARGET, getActionsContext, type ActionDefinition, type ActionState } from '../actions';
@@ -395,12 +396,23 @@
   $: push(connection, block, $liveState, $actionState);
 
   let mounted = false, requested = false, cancelled = false;
+  // The code of another instance could tell somebody that the document was opened, where the browser
+  // does not prevent it. There the reader starts it the first time.
+  const origin = viewer?.foreignInstance?.() ?? '';
+  const consent = getContext<ForeignViewConsent | undefined>(FOREIGN_VIEW_CONSENT);
+  const consented = consent?.given ?? readable(false);
+  let started = !origin || framesAreSealed();
+  $: if ($consented) started = true;
+  function start() {
+    started = true;
+    consent?.give();
+  }
   $: declaredAssets = block.assets && typeof block.assets === 'object' && !Array.isArray(block.assets)
     ? Object.entries(block.assets as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
     : [];
   // An artifact source or asset loads through the live data endpoint, which starts after the
   // viewer mounts; the view may ask for an asset as soon as it runs.
-  $: if (mounted && !requested && ((typeof block.source === 'string' && !declaredAssets.length) || ($liveState && live?.customSource))) {
+  $: if (mounted && started && !requested && ((typeof block.source === 'string' && !declaredAssets.length) || ($liveState && live?.customSource))) {
     requested = true;
     void prepare();
   }
@@ -425,7 +437,7 @@
     measureFill();
     window.addEventListener('resize', measureFill);
     mounted = true;
-    const unavailable = setTimeout(() => { if (!requested) failure = 'The custom view source is unavailable.'; }, 15_000);
+    const unavailable = setTimeout(() => { if (started && !requested) failure = 'The custom view source is unavailable.'; }, 15_000);
     return () => { cancelled = true; clearTimeout(unavailable); window.removeEventListener('resize', measureFill); };
   });
 
@@ -451,6 +463,11 @@
       {#if prepared}
         <iframe use:bridge src={CUSTOM_FRAME_PATH} {title} sandbox="allow-scripts" referrerpolicy="no-referrer"
           allow="" data-testid="rich-custom-frame"></iframe>
+      {:else if !started}
+        <div class="note" data-testid="custom-view-start">
+          <p>This view runs code written on {origin}. In this browser, that code can let someone know that you opened it.{consent ? ' You are asked once for this document.' : ''}</p>
+          <Button variant="secondary" onclick={start}>Show {title}</Button>
+        </div>
       {:else}
         <p class="note" role="status">Loading {title}…</p>
       {/if}
@@ -489,6 +506,7 @@
      A browser paints an opaque canvas behind an iframe whose scheme differs from its document's, and
      `normal` resolves from the host page's color-scheme meta and the OS, which differ per client. */
   iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; color-scheme: light; }
+  .note p { margin: 0 0 var(--rich-space-2, .5rem); }
   .note { margin: 0; padding: var(--rich-space-3, .75rem); color: var(--rich-text-secondary); font-size: var(--rich-fs-sm, .875rem); }
   .loading { position: absolute; inset: 0; min-block-size: 0; }
   .run { display: flex; flex-wrap: wrap; align-items: center; gap: var(--rich-space-2, .5rem); margin: 0;

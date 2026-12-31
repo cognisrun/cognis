@@ -77,6 +77,8 @@ class _ScriptedLLM(_UnderestimatingTokenizerLLM):
     def __init__(self, responses: list[list[Call] | str], *, native: bool) -> None:
         super().__init__()
         self.responses = list(responses)
+        # The (model, provider) the route resolves to; requests go to it.
+        self.target = ("claude-test", "anthropic")
         if native:
             self.prepare_anthropic_native_chain = self._prepare_chain
 
@@ -97,16 +99,20 @@ class _ScriptedLLM(_UnderestimatingTokenizerLLM):
             NATIVE_TOOL_BUNDLE_KWARG: bundle.to_dict(),
         }
 
+    async def resolve_model_target(self, **_: object) -> tuple[str, str]:
+        return self.target
+
     async def stream_generate(
         self, messages: list[dict[str, Any]], **kwargs: Any
     ) -> AsyncIterator[dict[str, Any]]:
         self.requests.append([dict(message) for message in messages])
         native = NATIVE_REQUEST_CONTEXT_KWARG in kwargs
         if native:
+            model, provider_id = self.target
             build_native_request(
-                provider=provider("anthropic"),
-                model="claude-test",
-                model_info=await self.get_model_info("claude-test"),
+                provider=provider(provider_id),
+                model=model,
+                model_info=await self.get_model_info(model),
                 messages=messages,
                 request_kwargs=kwargs,
                 credential_ref="$credential:anthropic-oauth",

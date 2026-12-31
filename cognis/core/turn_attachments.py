@@ -121,10 +121,12 @@ async def build_attachment_support_messages(
     recording_text: Callable[[AttachmentRef], Awaitable[str | None]],
     transcribe_audio: Callable[..., Awaitable[str | None]],
     extract_pdf_text: Callable[[AttachmentRef], Awaitable[str | None]],
+    has_reader: bool = True,
 ) -> tuple[str | None, str | None]:
     """The notice about attachments the model cannot read and the untrusted fallback context.
 
     ``transcribe_audio`` is called as ``transcribe_audio(attachment, acting_user_email=...)``.
+    ``has_reader`` says whether the turn has ``artifact_read``, which the texts then name.
     """
     if not attachments:
         return None, None
@@ -222,7 +224,11 @@ async def build_attachment_support_messages(
                 truncated = transcript[:transcript_limit]
                 audio_transcript_chars += len(truncated)
                 if len(transcript) > transcript_limit:
-                    truncated += "\n[Transcript truncated; use artifact_read for the full text.]"
+                    truncated += (
+                        "\n[Transcript truncated; use artifact_read for the full text.]"
+                        if has_reader
+                        else "\n[Transcript truncated.]"
+                    )
                 safe_transcript = html.escape(truncated)
                 audio_transcripts.append(f"Transcript of {safe_filename}:\n{safe_transcript}")
                 continue
@@ -243,18 +249,26 @@ async def build_attachment_support_messages(
     if omitted_audio_transcripts:
         audio_transcripts.append(
             "[Additional audio transcripts omitted; use artifact_read for the remaining files.]"
+            if has_reader
+            else "[Additional audio transcripts omitted.]"
         )
     notice = None
     if unsupported:
         joined = ", ".join(unsupported)
-        notice = (
-            f"The current model ({resolved_model}) cannot read some attachments natively: {joined}. "
-            "Use artifact_read with the attachment artifact_id, and your question as prompt, to inspect "
-            "those files. artifact_read keeps the current model when it already supports the file and "
-            "falls back to the attachment_analysis route (video_analysis for videos) only when needed. "
-            "If extracted fallback text is available, use it "
-            "carefully and mention any uncertainty."
-        )
+        notice = f"The current model ({resolved_model}) cannot read some attachments natively: {joined}. "
+        if has_reader:
+            notice += (
+                "Use artifact_read with the attachment artifact_id, and your question as prompt, to "
+                "inspect those files. artifact_read keeps the current model when it already supports "
+                "the file and falls back to the attachment_analysis route (video_analysis for videos) "
+                "only when needed. If extracted fallback text is available, use it "
+                "carefully and mention any uncertainty."
+            )
+        else:
+            notice += (
+                "No tool in this conversation can open them. Use the text of those that came with "
+                "the message, and say which ones you could not read."
+            )
     attachment_fallbacks = [*recording_transcripts, *audio_transcripts, *pdf_fallbacks]
     if not attachment_fallbacks:
         return notice, None

@@ -67,7 +67,6 @@ primary agents wear for specific work.
 | Orchestration tools | None (`OrchestrationMode.NONE`) |
 | Mnemory bootstrap | No |
 | LLM config | Optional override; inherits caller's config at runtime |
-| Runtime | Optional override; inherits caller's runtime at runtime |
 | Executor | Optional override; inherits caller's executor at runtime |
 | Hidden | Can be hidden from UI (invoked only by agents/workflows) |
 
@@ -130,8 +129,7 @@ class AgentDefinition(BaseModel):
     # LLM Configuration
     llm_config: AgentLLMConfig | None = None
 
-    # Runtime + execution
-    runtime: AgentRuntimeConfig | None = None # How the agent runs
+    # Execution
     execution: dict[str, Any] | None = None   # Executor placement
 
     # Metadata
@@ -161,8 +159,6 @@ Notes:
 
 - `mcp_servers` is **legacy inline configuration** kept for backward
   compatibility. New MCP servers are stored globally and assigned to executors.
-- `runtime.type` controls how the agent executes (`native`, `claude_code`,
-  future external runtimes).
 - Agents inherit all tools exposed by their executor by default.
 - Effective tool set = executor enabled tools/groups **minus** agent
   `disabled_categories` / `disabled_tools`, then `tool_permissions` controls
@@ -212,6 +208,87 @@ Additional binding rules:
   Terraform access".
 - Additional executors are only usable by ID after resolution; there is no alias
   layer. Tool calls and executor switching use the real `executor_id`.
+
+Conditional bindings (`execution.executor_rules`):
+
+An owner can let the same agent run elsewhere when it works for somebody else,
+for example on an isolated executor whose network policy allows little. The step
+profile decides which tools such a turn has; the executor decides what they
+reach.
+
+```python
+class ExecutorCondition(BaseModel):
+    audience: list[Literal["shared", "federated", "contacts"]]  # at least one
+
+
+class ExecutorRule(BaseModel):
+    when: ExecutorCondition
+    executor_id: str | None = None                    # exactly one of these two
+    executor_selector: dict[str, str] | None = None
+    additional_executors: list[AgentExecutorBinding] = []
+```
+
+| Audience | The turn works for |
+|---|---|
+| `shared` | a person on this instance who is not the agent's owner, through a share or a project, on the owner's executors |
+| `federated` | a person on another instance who uses the agent, or a program with an access key (A2A) |
+| `contacts` | the other side of a managed channel |
+
+- The first rule whose condition holds replaces the whole binding, primary and
+  additional. The executors of the normal binding are then not assigned: they
+  cannot be selected, switched to, or named as `target_executor`. Without a
+  matching rule the normal binding applies, so an agent without rules behaves
+  as before.
+- A rule never falls back. If none of its executors is usable, the work waits
+  or fails like work on any unavailable executor. A malformed rule is an
+  `executor_configuration_invalid` error, never the normal binding.
+- One function decides which binding applies (`_resolve_executor_scope` in
+  `api/runtime_support.py`), and everything that asks for an agent's executors
+  goes through it. It reads the stored rules each time, not the agent definition
+  that a turn started with. The audience comes from what the controller knows
+  about the conversation, task and acting user (`core/executor_rules.py`), never
+  from an argument, the message, or a client. A client can create a conversation
+  of any type with any context, so only the owner's A2A conversations and managed
+  conversation links count.
+- Work that a turn starts keeps its audience: delegated children, tasks,
+  background work, and their recovery. A managed conversation inherits it through
+  its link. A task keeps it in `result_data.audience` and a schedule in
+  `task_template.audience`, because the turn that created them can be gone. Only
+  the controller writes these keys. A schedule that such a turn changes or
+  triggers works for the same people. Each primary agent in this work uses its own
+  rules; a delegated specialist uses the executors of the agent that called it.
+- A stored executor choice counts only while it belongs to the binding that
+  applies now, so its source records whether a rule chose it (`rule:` prefix).
+  After a change of the rules, the next turn chooses again. In a turn that is
+  running, a call to an executor that the rules now keep out is refused right
+  before it is sent (`executor_not_assigned`), also after a wait for approval or
+  a reconnect. While a rule is malformed, calls are refused in the same way, and
+  the turn ends with the error before the model is asked again. A command that
+  already runs there is not stopped.
+- A channel message goes through the executor that hosts the channel account.
+  The account names this executor, not the agent, so a rule does not move it. It
+  carries text and Cognis files, never a file or command of an executor.
+- Only the agent's owner reads or changes the rules. Agents do it with
+  `manage_agents` (`settings.executor_rules`). In a conversation that works for
+  others they can do neither, because they would tell the other side. An edit over the API that leaves the field out keeps the
+  rules; an empty list removes them. A person whom the agent works for gets
+  errors and notices without executor names, and cannot use `/executor` while a
+  rule applies.
+- With `grantee_executor` the grantee's executors are used, and the owner's
+  rules do not apply.
+- Document chats are not an audience. Their own hard profile bounds them to
+  the document.
+- Accepted limits: a controller from a release without rules ignores them, so
+  add rules only after every replica is upgraded. The check and the send are not
+  one transaction: a call that passed the check before an edit committed counts as
+  sent before it, also while one replica forwards it to another. Requests without
+  any of the work, such as tool lists and the status of background commands, go to
+  every connected executor as before. A deterministic step has no model that is
+  asked again: a rule that breaks while its call starts fails that call, and the
+  next step stops the task.
+
+`when` can take more conditions later. Deploying executors on demand is not part
+of this: a rule names executors that exist.
 
 Runtime behavior:
 
@@ -289,22 +366,6 @@ the secondary agent inherits the calling primary agent's LLM config.
 This allows cost optimization — a committer agent can use a cheap model
 while a code review agent uses a capable one.
 
-### Runtime Configuration
-
-```python
-class AgentRuntimeConfig(BaseModel):
-    type: Literal["native", "claude_code", "opencode"] = "native"
-    config: dict[str, Any] | None = None
-```
-
-Runtime and executor are separate:
-
-- `runtime` selects how the agent executes a direct turn or workflow step
-- `execution` selects where that runtime runs
-
-For delegated secondary agents, runtime is inherited from the calling agent if
-the secondary does not override it explicitly.
-
 ## System Agent Namespace
 
 The `system:` prefix is reserved for system agents. Validation rules:
@@ -348,31 +409,17 @@ CREATE TABLE agent_secondary_bindings (
 5. When a secondary agent is deleted, FK cascade automatically removes it
    from all primary agents' bindings
 
-### Runtime inheritance
+### Delegation inheritance
 
 When a primary agent delegates to a secondary agent:
 
 - **LLM config**: secondary agent's own config if set, otherwise inherited
   from the calling primary agent
-- **Runtime**: secondary agent's own runtime if set, otherwise inherited from
-  the calling primary agent
 - **Executor**: secondary agent's own executor config if set, otherwise
   inherited from the calling primary agent
 - **Memory**: no automatic recall/remember. If the secondary agent has
   memory tools in its tool config, the LLM decides whether to use them.
   No memory system instructions are injected into context.
-
-Runtime inheritance guardrails:
-
-- system/control-plane agents such as compaction, classification, evaluation,
-  and other Cognis-internal agents are `native`-only unless explicitly marked
-  otherwise
-- hidden secondary agents may inherit a caller's runtime only if that runtime
-  is listed as compatible for the agent definition
-- workflow-bound agents may further restrict runtime selection per step
-- runtime-scoped auth and session state must always be keyed to the **acting
-  user**, not only the agent owner, so shared/private agent future models do
-  not leak runtime credentials across users
 
 ## Pre-seeded System Agents
 
@@ -1253,7 +1300,6 @@ CREATE TABLE agents (
     tools JSON,
     permissions JSON,
     llm_config JSON,
-    runtime JSON,
     execution JSON,
     sync_metadata JSON DEFAULT '{}',
     avatar_url VARCHAR,
@@ -1367,26 +1413,11 @@ through interactions. The Cognis definition is the "reset point."
 Secondary agents have no Mnemory integration. Their identity is entirely
 defined by their system prompt.
 
-## Agent Cards (A2A-Compatible)
+## Agent Cards (A2A)
 
-Active agents with `visibility: public` generate Agent Cards:
-
-```json
-{
-  "name": "Aria",
-  "description": "Full-stack development assistant",
-  "url": "https://cognis.example.com/a2a/agents/aria",
-  "capabilities": {"streaming": true},
-  "skills": [
-    {"id": "code-review", "name": "Code Review", "tags": ["code"]}
-  ],
-  "authentication": {"schemes": ["bearer"]}
-}
-```
-
-Served at:
-- `GET /api/agents/{agent_id}/card`
-- `GET /.well-known/agent.json` (default agent)
+Each agent that its owner shared with somebody on another Cognis instance has an Agent
+Card for these people. See [Federation](08-federation.md), section 11.2. There are no
+public cards.
 
 ## Skill System
 

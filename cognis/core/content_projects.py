@@ -21,6 +21,7 @@ from typing import Any, Literal, cast
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.a2a_policy import is_a2a_project_conversation
 from cognis.core.project_access import (
     agent_usable_in_project,
     resolve_effective_project_id,
@@ -52,6 +53,9 @@ class WorkProject:
 
     project_id: str | None
     shared: bool
+    # Work for a member of the project on another instance, on the account of the agent's owner:
+    # what the project has counts, and nothing else that the owner can use.
+    only: bool = False
 
 
 async def _task_for_session(
@@ -114,6 +118,7 @@ async def work_project(
     conversation = await session.get(Conversation, conversation_id) if conversation_id else None
     if conversation is None or conversation.user_email != user_email:
         return WorkProject(project_id=None, shared=False)
+    only = is_a2a_project_conversation(conversation)
     acting = await acting_agent_id(
         session, user_email=user_email, agent_id=agent_id, session_id=session_id
     )
@@ -121,11 +126,11 @@ async def work_project(
         session, conversation=conversation, agent_id=acting, user_email=user_email
     )
     if not project_id:
-        return WorkProject(project_id=None, shared=False)
+        return WorkProject(project_id=None, shared=False, only=only)
     # A stored project is shared only when the chat is project-visible; the
     # agent-default fallback classifies the whole chat as that project's work.
     shared = conversation.project_id != project_id or conversation.visibility == "project"
-    return WorkProject(project_id=project_id, shared=shared)
+    return WorkProject(project_id=project_id, shared=shared, only=only)
 
 
 async def content_project_ids(

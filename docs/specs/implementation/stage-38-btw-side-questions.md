@@ -9,7 +9,7 @@ Backend IMPLEMENTED; web and app UI in progress.
 Let the user ask short, private side questions about the current chat that
 never enter the main conversation:
 
-- **Explain**: the user selects text in an assistant message and asks for an
+- **Explain**: the user selects text in an assistant message or a document and asks for an
   explanation, optionally with a question.
 - **`/btw <question>`**: a slash command whose answer appears as a card in the
   timeline after the current item, also while a main turn is running.
@@ -21,8 +21,8 @@ Both support cheap follow-ups as a minimal chat.
 A side thread is a **forked internal child session** of the conversation's
 current session (`core/forked_children.py`), forked at the source head, also
 while a main turn runs. Its requests extend the main chat's request byte for
-byte, so they read the main chat's hot prompt cache; cache breakpoints never
-pass the fork boundary, so the side thread writes no cache for its own tail.
+byte, so they read the main chat's hot prompt cache. The side thread's own part
+is cached for five minutes only: its next request repeats it within seconds.
 
 - **Read-only.** Every turn runs with `session_policy={"read_only_required":
   True}`. The tool router refuses mutating calls at dispatch; the tool list
@@ -37,6 +37,24 @@ pass the fork boundary, so the side thread writes no cache for its own tail.
 - **Usage.** Requests carry the usage purpose `side_thread` (shown as "Side
   threads" in the Usage dashboard) and stay attributed to the conversation and
   the child session.
+
+### Explain in a document
+
+A document selection starts its thread beside the caller's own conversation that
+produced the document (`core/document_producer.py`). A resolved feedback source
+reports `explainable` for exactly those callers. The child depends on what is
+cheap:
+
+- The producer is a chat with a warm prompt cache: the thread is the same fork
+  as in the chat, and the prompt names the document.
+- Otherwise (cold or unknown cache, task, agent work, ended session): a fresh
+  child without the history. Its prompt holds up to 24,000 characters of the
+  document around the selection and the IDs of the document, task and
+  conversation, which the read-only tools can open. A fork here would pay for
+  the whole history again.
+
+A fresh child holds no copy of the history, so compaction of the producer does
+not make it stale.
 
 ### Storage
 
@@ -256,6 +274,7 @@ POST /api/v1/conversations/{conversation_id}/side-threads   → 202 SideThread
 GET  /api/v1/conversations/{conversation_id}/side-threads   → { threads: SideThread[] } (caller's own, newest 50)
 GET  /api/v1/side-threads/{thread_id}                       → SideThread
 POST /api/v1/side-threads/{thread_id}/messages              → 202 SideThread (409 side_thread_busy / side_thread_stale)
+POST /api/v1/documents/{content_ref}/side-threads           → 202 SideThread (409 explain_unavailable)
 ```
 
 `POST …/side-threads` takes `{ kind: 'explain', anchor, quote, context_before?,

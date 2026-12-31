@@ -103,6 +103,20 @@ describe('RichDeliverable Mermaid publication ownership', () => {
     expect(engine.render.mock.calls.at(-1)?.[1]).toBe(nextSource);
   });
 
+  it('draws a diagram again when its document changes after it was drawn', async () => {
+    const view = mount();
+    await waitFor(() => expect(view.container.querySelector('.rich-mermaid')).not.toBeNull());
+    engine.render.mockResolvedValue({ svg: svg('Next') });
+    await view.rerender({ payload: payload(nextSource) });
+    await waitFor(() => expect(view.container.querySelector('.rich-mermaid')?.textContent).toContain('Next'));
+    expect(view.container.querySelectorAll('.rich-mermaid')).toHaveLength(1);
+    // Without a drawing of the new one its source is shown, and not the drawing of the last one.
+    engine.render.mockRejectedValue(new Error('Not a diagram'));
+    await view.rerender({ payload: payload('graph nonsense') });
+    await waitFor(() => expect(view.container.querySelector('pre[data-mermaid-source]')?.textContent).toBe('graph nonsense'));
+    expect(view.container.querySelector('.rich-mermaid')).toBeNull();
+  });
+
   it('invalidates an in-flight render when its resolved theme changes', async () => {
     const pending = deferred();
     engine.render.mockReturnValueOnce(pending.promise).mockResolvedValue({ svg: svg('Current theme') });

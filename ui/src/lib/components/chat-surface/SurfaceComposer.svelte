@@ -142,6 +142,11 @@
   const conversationId = $derived(sideThreadId ? `side-thread:${sideThreadId}` : workItemId ? `work-item:${workItemId}` : parentConversationId);
   /** Sends straight to a target other than the conversation: no slash commands, queue, Stop or profile. */
   const direct = $derived(Boolean(sideThreadId || workItemId));
+  /** Another instance answers: it gets every message as it is written, and nothing here acts on one. */
+  const remote = $derived(Boolean(controller?.summary?.remote_agent ?? agent?.remote_agent));
+  function normalized(content: string): ReturnType<typeof normalizeChatComposerInput> {
+    return remote ? { kind: 'message', content, chatMode: undefined } : normalizeChatComposerInput({ content });
+  }
   function editInput(): void { composerRevision++; inputRevision = crypto.randomUUID(); }
   /**
    * Text from the field. An input event is not always an edit: a keyboard can commit a pending
@@ -336,7 +341,7 @@
     // and composer; only the outgoing message leaves them out.
     let exclude = new Set<string>();
     // Slash commands take no attachments; they never ask to send without any.
-    const isCommand = !direct && normalizeChatComposerInput({ content: message.trim() }).kind === 'command';
+    const isCommand = !direct && normalized(message.trim()).kind === 'command';
     let candidates = isCommand ? [] : unsendableAttachments(attachments);
     while (true) {
       if (candidates.length > 0) {
@@ -470,8 +475,8 @@
     if (!owner) return;
     sending = true;
     onCommandResult?.(null);
-    const normalized = normalizeChatComposerInput({ content });
-    if (normalized.kind === 'command') {
+    const outgoingMessage = normalized(content);
+    if (outgoingMessage.kind === 'command') {
       if (submittedView.feedback) {
         sending = false; error = 'Exclude included feedback before running a slash command.'; return;
       }
@@ -505,10 +510,10 @@
         sending = false; error = 'Attachments are not supported in an answer to a question.'; return;
       }
       try {
-        const answered = await owner.pending.replyWithText(replyTarget, normalized.content);
+        const answered = await owner.pending.replyWithText(replyTarget, outgoingMessage.content);
         if (!answered || generation !== sendGeneration || currentId !== conversationId) return;
         clearSubmitted(submittedView, currentId);
-        onSubmitted?.({ kind: 'reply', clientMessageId: null, content: normalized.content, chatMode: null, settled: true });
+        onSubmitted?.({ kind: 'reply', clientMessageId: null, content: outgoingMessage.content, chatMode: null, settled: true });
         onFollowTail?.();
       } catch (caught) {
         if (generation === sendGeneration && currentId === conversationId) {
@@ -529,10 +534,10 @@
       client_txn_id: crypto.randomUUID(),
       client_message_id: clientMessageId,
       conversation_id: currentId,
-      content: normalized.content,
+      content: outgoingMessage.content,
       // Every candidate; `exclude` applies only when this send activates it. Recordings went into the text.
       attachments: submittedView.attachments.filter((item) => !item.voice_recording),
-      chat_mode: normalized.chatMode ?? submittedView.chat_mode,
+      chat_mode: outgoingMessage.chatMode ?? submittedView.chat_mode,
       feedback: submittedView.feedback,
       status: 'pending',
       created_at: timestamp,
@@ -585,7 +590,7 @@
     const settled = latestSubmissionId !== clientMessageId;
     if (!settled) {
       owner.send.stage({
-        content: normalized.content,
+        content: outgoingMessage.content,
         attachments: sentAttachments,
         clientMessageId,
         chatMode: entry.chat_mode ?? undefined,
@@ -593,7 +598,7 @@
     }
     void owner.send.requestDrain();
     if (!submission.isCurrentView(composerView())) return;
-    onSubmitted?.({ kind: 'message', clientMessageId, content: normalized.content, chatMode: entry.chat_mode ?? null, settled });
+    onSubmitted?.({ kind: 'message', clientMessageId, content: outgoingMessage.content, chatMode: entry.chat_mode ?? null, settled });
     onFollowTail?.();
     sending = false;
   }
@@ -817,7 +822,9 @@
       {stopping}
       {compact}
       settings={profileSettings}
-      {onOpenMode}
+      allowSlashCommands={!remote}
+      showMic={!remote}
+      onOpenMode={remote ? undefined : onOpenMode}
       allowQueue
       onSend={send}
       onStop={stop}
@@ -837,7 +844,7 @@
 </div>
 
 {#snippet profileSettings()}
-  {#if agent && controller && !direct}
+  {#if agent && controller && !direct && !remote}
     <AgentQuickProfileSwitcher {agent} conversationId={parentConversationId} {profileId} runtimeSelection={profileRuntime}
       iconOnly
       busy={profileBusy} disabled={sending || turnActive}

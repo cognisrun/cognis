@@ -12,6 +12,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.federation.people import to_person
+from cognis.core.federation.profiles import public_name
 from cognis.core.feedback.primitives import (
     Actor,
     FeedbackError,
@@ -25,8 +27,10 @@ from cognis.core.feedback.primitives import (
 )
 from cognis.core.feedback.sources import CONTEXT_ADAPTER, SOURCE_ADAPTER, Sources
 from cognis.core.feedback.staging import delivered_versions, stage_entry
+from cognis.core.lineage_events import comments_changed
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
+from cognis.store.federation_models import FederatedPrincipalRow, FederationInstanceRow
 from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
@@ -50,6 +54,13 @@ async def insert_absent(
 _AVATAR_URL_WINDOW = timedelta(hours=12)
 
 
+def author_kind(actor: Actor) -> str:
+    """How an author is known: by an account here, by their own instance, or only by a name."""
+    if actor.user_email:
+        return "verified_user"
+    return "federated_user" if actor.federated_principal_id else "guest_unverified"
+
+
 async def _author_avatar(db: AsyncSession, entry: rows.FeedbackEntryRow) -> tuple[str, str] | None:
     """The current avatar image of a verified user or agent author and its expected storage owner.
 
@@ -64,6 +75,28 @@ async def _author_avatar(db: AsyncSession, entry: rows.FeedbackEntryRow) -> tupl
         if agent is not None and agent.avatar_image_id:
             return agent.avatar_image_id, agent.owner_email
     return None
+
+
+async def _remote_author(db: AsyncSession, author_id: str) -> tuple[str, str] | None:
+    """Return the current name and handle of an author on another instance, if still known."""
+    found = (
+        await db.execute(
+            select(FederatedPrincipalRow, FederationInstanceRow.origin)
+            .join(FederationInstanceRow)
+            .where(FederatedPrincipalRow.principal_id == author_id.removeprefix("federated:"))
+        )
+    ).one_or_none()
+    if found is None:
+        return None
+    person = to_person(found[0], found[1])
+    return person.display_name, person.handle
+
+
+def _shown_audience(actor: Actor, audience: str) -> str:
+    # The audience of a guest's comment names the link they came through.
+    if actor.is_guest or (actor.is_external and audience != "internal"):
+        return "public"
+    return audience
 
 
 async def packet_subjects(db: AsyncSession, submission_id: str) -> list[str]:
@@ -113,7 +146,12 @@ class Threads:
         anchor_id: str,
     ) -> None:
         """Prepare only the author's explicitly owned chat, never public work."""
-        if actor.user_email is None or actor.share_id or context is None or context.kind != "chat":
+        if (
+            actor.user_email is None
+            or actor.is_external
+            or context is None
+            or context.kind != "chat"
+        ):
             return
         await self.sources.context(db, actor, context)
         await stage_entry(
@@ -129,10 +167,10 @@ class Threads:
 
     async def visible(self, db: AsyncSession, actor: Actor, thread: rows.FeedbackThreadRow) -> None:
         _, caps = await self.sources.authorize(db, actor, thread.subject_id)
-        if actor.share_id:
+        if actor.is_guest:
             share = await db.get(rows.FeedbackShareRow, actor.share_id)
             if (
-                thread.audience != f"public:{actor.share_id}"
+                thread.audience != actor.audience
                 or thread.hidden
                 or (
                     share is not None
@@ -155,10 +193,11 @@ class Threads:
         """One entry version as the actor may see it.
 
         ``include_avatar=False`` keeps the result deterministic for submission manifests,
-        which must never carry time-limited avatar URLs.
+        which must never carry time-limited avatar URLs or a remote author's current name.
         """
         avatar: tuple[str, str] | None = None
         author_disabled = False
+        handle: str | None = None
         async with self.factory() as db:
             version = await db.get(rows.FeedbackEntryVersionRow, entry_version_id)
             entry = await db.get(rows.FeedbackEntryRow, version.entry_id) if version else None
@@ -167,7 +206,7 @@ class Threads:
                 raise FeedbackError(404, "not_found", "Feedback entry is unavailable")
             await self.visible(db, actor, thread)
             deliveries: list[dto.EntryDelivery] = []
-            if include_delivery and not actor.share_id:
+            if include_delivery and not actor.is_external:
                 results = (
                     (
                         await db.execute(
@@ -192,9 +231,19 @@ class Threads:
                     for result in results
                     if result.sender_email == actor.user_email
                 ]
+            label = entry.author_label
+            if include_avatar and entry.author_kind == "federated_user":
+                label, handle = await _remote_author(db, entry.author_id) or (label, None)
+            if actor.federated_principal_id:
+                # People here are known to other instances by their public name, never by
+                # their email, and a picture would load from this instance.
+                include_avatar = False
+                if entry.author_kind == "verified_user":
+                    author = await db.get(User, entry.author_id)
+                    label = (public_name(author) if author is not None else "") or "Former user"
             if include_avatar:
                 avatar = await _author_avatar(db, entry)
-                if entry.author_kind == "verified_user" and not actor.share_id:
+                if entry.author_kind == "verified_user" and not actor.is_external:
                     author = await db.get(User, entry.author_id)
                     author_disabled = author is not None and not author.is_active
         payload = await self.payloads.get(version.payload_id)
@@ -206,12 +255,13 @@ class Threads:
             body=payload["body"],
             author=dto.Attribution(
                 kind=entry.author_kind,
-                label=entry.author_label,
+                label=label,
+                handle=handle,
                 is_self=entry.author_id == actor.identity,
                 avatar_url=await self._avatar_url(*avatar) if avatar else None,
                 disabled=author_disabled,
             ),
-            audience="public" if actor.share_id else entry.audience,
+            audience=_shown_audience(actor, entry.audience),
             reply_to_entry_id=entry.reply_to_entry_id,
             created_at=version.created_at,
             delivery=deliveries,
@@ -268,7 +318,7 @@ class Threads:
             version=thread.version,
             state=thread.state,
             hidden=thread.hidden,
-            audience="public" if actor.share_id else thread.audience,
+            audience=_shown_audience(actor, thread.audience),
             anchor=saved_anchor,
             entries=[await self.entry(actor, head) for head in heads],
         )
@@ -380,10 +430,10 @@ class Threads:
             query = select(rows.FeedbackThreadRow.thread_id).where(
                 rows.FeedbackThreadRow.subject_id.in_([value.subject_id for value in subjects])
             )
-            if actor.share_id:
+            if actor.is_guest:
                 share = await db.get(rows.FeedbackShareRow, actor.share_id)
                 query = query.where(
-                    rows.FeedbackThreadRow.audience == f"public:{actor.share_id}",
+                    rows.FeedbackThreadRow.audience == actor.audience,
                     rows.FeedbackThreadRow.hidden.is_(False),
                 )
                 if share and share.discussion == "own_only":
@@ -429,14 +479,9 @@ class Threads:
         subject, evidence = await self.sources.validate_anchor(
             actor, request.anchor, request.context
         )
-        if actor.share_id:
-            audience = f"public:{actor.share_id}"
-        else:
-            if request.audience != "internal":
-                raise FeedbackError(
-                    422, "invalid_audience", "Use a comment share for public comments"
-                )
-            audience = "internal"
+        if not actor.is_external and request.audience != "internal":
+            raise FeedbackError(422, "invalid_audience", "Use a comment share for public comments")
+        audience = actor.audience
         anchor_id, thread_id, entry_id, version_id = (
             identifier("fba"),
             identifier("fbt"),
@@ -500,7 +545,7 @@ class Threads:
                     entry_id=entry_id,
                     thread_id=thread_id,
                     author_id=actor.identity,
-                    author_kind="verified_user" if actor.user_email else "guest_unverified",
+                    author_kind=author_kind(actor),
                     author_label=actor.label,
                     audience=audience,
                     version=1,
@@ -522,6 +567,7 @@ class Threads:
             await self.prepare_authored(
                 db, actor, request.context, entry_id, version_id, subject.subject_id, anchor_id
             )
+            comments_changed(db, subject.lineage_id)
             await db.commit()
         return await self.thread(actor, thread_id)
 
@@ -548,7 +594,7 @@ class Threads:
             if thread is None:
                 raise FeedbackError(404, "not_found", "Feedback thread is unavailable")
             await self.visible(db, actor, thread)
-            await self.sources.authorize(db, actor, thread.subject_id, "comment")
+            subject, _ = await self.sources.authorize(db, actor, thread.subject_id, "comment")
             if thread.hidden or thread.state == "resolved":
                 raise FeedbackError(409, "thread_closed", "Reopen the thread before replying")
             if request.reply_to_entry_id:
@@ -574,7 +620,7 @@ class Threads:
                     entry_id=entry_id,
                     thread_id=thread_id,
                     author_id=actor.identity,
-                    author_kind="verified_user" if actor.user_email else "guest_unverified",
+                    author_kind=author_kind(actor),
                     author_label=actor.label,
                     audience=thread.audience,
                     reply_to_entry_id=request.reply_to_entry_id,
@@ -603,6 +649,7 @@ class Threads:
                 thread.subject_id,
                 thread.anchor_id,
             )
+            comments_changed(db, subject.lineage_id)
             await db.commit()
         return await self.entry(actor, version_id)
 
@@ -619,7 +666,7 @@ class Threads:
             if entry is None or thread is None:
                 raise FeedbackError(404, "not_found", "Feedback entry is unavailable")
             await self.visible(db, actor, thread)
-            await self.sources.authorize(db, actor, thread.subject_id, "comment")
+            subject, _ = await self.sources.authorize(db, actor, thread.subject_id, "comment")
             if entry.author_id != actor.identity:
                 raise FeedbackError(403, "feedback_forbidden", "Only the author may edit an entry")
             # Old selected versions remain immutable. Editing makes a new unsent version.
@@ -652,6 +699,7 @@ class Threads:
                 thread.subject_id,
                 thread.anchor_id,
             )
+            comments_changed(db, subject.lineage_id)
             await db.commit()
         return await self.entry(actor, version_id)
 
@@ -746,6 +794,8 @@ class Threads:
                     .where(rows.FeedbackThreadRow.thread_id == thread_id)
                     .values(**values)
                 )
+                subject = await db.get(rows.FeedbackSubjectRow, thread.subject_id)
+                comments_changed(db, subject.lineage_id if subject is not None else None)
             await db.commit()
             state = values.get("state", thread.state)
         return str(state), replied
@@ -782,8 +832,8 @@ class Threads:
             if thread is None:
                 raise FeedbackError(404, "not_found", "Feedback thread is unavailable")
             await self.visible(db, actor, thread)
-            _, caps = await self.sources.authorize(db, actor, thread.subject_id)
-            if actor.share_id or not (caps.moderate or thread.author_id == actor.identity):
+            commented, caps = await self.sources.authorize(db, actor, thread.subject_id)
+            if actor.is_guest or not (caps.moderate or thread.author_id == actor.identity):
                 raise FeedbackError(403, "feedback_forbidden", "Thread moderation is not permitted")
             values: dict[str, Any] = {"version": request.expected_version + 1}
             if isinstance(request, dto.ResolutionRequest):
@@ -852,6 +902,7 @@ class Threads:
                 )
             )
             await self.payloads.adopt(db, audit_payload)
+            comments_changed(db, commented.lineage_id)
             await db.commit()
         return await self.thread(actor, thread_id)
 

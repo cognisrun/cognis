@@ -162,6 +162,8 @@
       <dd class="min-w-0 break-words text-foreground">{serverLabel(connection, servers)}</dd>
       <dt class="text-muted">Account</dt>
       <dd class="min-w-0 break-words text-foreground">{connection.credential_label ?? 'Not available'}</dd>
+      <dt class="text-muted">Access</dt>
+      <dd class="text-foreground">{connection.read_only ? 'Read-only' : 'Read and write'}</dd>
       <dt class="text-muted">Linked credentials</dt>
       <dd class="text-foreground">{connection.link_count}</dd>
       <dt class="text-muted">Operators</dt>
@@ -171,7 +173,7 @@
         {:else}
           <ul>
             {#each operatorNames as operatorName, index (index)}
-              <li>{operatorName} <span class="text-xs text-muted">Read only</span></li>
+              <li>{operatorName}</li>
             {/each}
           </ul>
         {/if}

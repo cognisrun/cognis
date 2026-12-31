@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import RichDeliverable from './RichDeliverable.svelte';
 
@@ -128,6 +128,84 @@ it('expands a line in place without moving the focus, and collapses the tree aga
   expect(shown()).toEqual(['I1', 'I2', 'I3']);
   await fireEvent.click(screen.getByRole('button', { name: 'Rozbalit všechny generace' }));
   expect(shown()).toEqual(['G1', 'G2', 'G3', 'I1', 'I2', 'I3']);
+});
+
+it('switches the tree to ancestor and descendant fans that open the same person card', async () => {
+  const { container } = show([
+    { type: 'family_tree', title: 'Strom', focus_param: 'focus', open_param: 'person', people, home: [{ id: 'I3' }],
+      parents: [{ child: 'I3', parent: 'I1' }, { child: 'I3', parent: 'I2' }] },
+    profile,
+  ]);
+  await screen.findByRole('button', { name: 'Petr Novák, * 1980' });
+  expect(screen.getByRole('button', { name: 'Rozbalit všechny generace' })).toBeInTheDocument();
+
+  await fireEvent.click(screen.getByRole('radio', { name: 'Předci' }));
+  const fan = await screen.findByRole('group', { name: 'Vějíř předků' });
+  expect(container.querySelector('.tree-card')).toBeNull();
+  // The focus in the centre, the father on the left half and the mother on the right.
+  expect(within(fan).getByRole('button', { name: 'Petr Novák, * 1980' })).toBeInTheDocument();
+  expect([...fan.querySelectorAll('[data-person]')].map((wedge) => wedge.getAttribute('data-person'))).toEqual(['I3', 'I1', 'I2']);
+  expect(screen.queryByRole('button', { name: 'Rozbalit všechny generace' })).toBeNull();
+
+  await fireEvent.click(within(fan).getByRole('button', { name: 'Jan Novák, * 1950' }));
+  expect(await screen.findByRole('dialog', { name: 'Jan Novák' })).toBeInTheDocument();
+  // "Show in tree" refocuses the fan on the person; their descendants fan holds their son.
+  await fireEvent.click(screen.getByRole('button', { name: 'Zobrazit ve stromu' }));
+  await fireEvent.click(screen.getByRole('radio', { name: 'Potomci' }));
+  const descendants = await screen.findByRole('group', { name: 'Vějíř potomků' });
+  expect([...descendants.querySelectorAll('[data-person]')].map((wedge) => wedge.getAttribute('data-person'))).toEqual(['I1', 'I3']);
+});
+
+it('offers only the views a document lists, opening the first', async () => {
+  const { container } = show([
+    { type: 'family_tree', focus_param: 'focus', people, views: ['fan'], home: [{ id: 'I3' }],
+      parents: [{ child: 'I3', parent: 'I1' }] },
+  ]);
+  const fan = await screen.findByRole('group', { name: 'Vějíř předků' });
+  expect(screen.queryByRole('radiogroup')).toBeNull();
+  expect(container.querySelector('.tree-card')).toBeNull();
+  // The mother is not recorded: her slot says so to screen readers too.
+  expect(within(fan).getByRole('img', { name: 'matka neuvedena' })).toBeInTheDocument();
+
+  // Enter on the father refocuses the fan on him and keeps the keyboard on the new centre.
+  const father = within(fan).getByRole('button', { name: 'Jan Novák, * 1950' });
+  father.focus();
+  await fireEvent.keyDown(father, { key: 'Enter' });
+  await waitFor(() => expect(document.activeElement?.getAttribute('data-person')).toBe('I1'));
+  expect(document.activeElement?.classList.contains('centre')).toBe(true);
+});
+
+it('shows a localized evidence chip only on the cards and rows that carry evidence', async () => {
+  const rated = people.map(row => row.id === 'I1' ? { ...row, evidence: 'documented' }
+    : row.id === 'I2' ? { ...row, evidence: null } : row);
+  const { container } = show([
+    { type: 'family_tree', title: 'Strom', focus_param: 'focus', open_param: 'person', people: rated, home: [{ id: 'I3' }],
+      parents: [{ child: 'I3', parent: 'I1' }, { child: 'I3', parent: 'I2' }] },
+    { ...profile,
+      events: [{ label: 'Narození', evidence: 'family' }, { label: 'Sňatek' }],
+      relatives: [{ relation: 'partner', id: 'I2', name: 'Marie Nováková', evidence: 'other_tree' },
+        { relation: 'child', id: 'I3', name: 'Petr Novák', evidence: null }] },
+  ]);
+  const card = await screen.findByRole('button', { name: 'Jan Novák, * 1950, doloženo' });
+  expect(within(card).getByText('doloženo')).toBeInTheDocument();
+  expect(container.querySelectorAll('.tree-card .evidence-chip')).toHaveLength(1);
+
+  await fireEvent.click(card);
+  const body = within(await screen.findByRole('dialog', { name: 'Jan Novák' }));
+  expect(body.getByText('rodinné podání').closest('li')).toHaveTextContent('Narození');
+  expect(body.getByText('cizí strom').closest('li')).toHaveTextContent('Marie Nováková');
+  expect(body.getByText('Sňatek').closest('li')!.querySelector('.evidence-chip')).toBeNull();
+  expect(body.getByRole('button', { name: 'Petr Novák' }).querySelector('.evidence-chip')).toBeNull();
+});
+
+it('labels the evidence chip in the document language', async () => {
+  const { container } = render(RichDeliverable, { props: {
+    surface: 'standalone', mediaUrlFor: (key: string) => `/media/${key}`,
+    payload: { language: 'en', params, blocks: [{ type: 'family_tree', title: 'Tree', focus_param: 'focus',
+      people: [{ id: 'I1', name: 'Jan Novák', evidence: 'unknown' }], parents: [] }] },
+  } });
+  await screen.findByRole('button', { name: 'Jan Novák, unknown' });
+  expect(container.querySelector('.tree-card .evidence-chip')).toHaveTextContent('unknown');
 });
 
 it('shows only the crop of a profile photo in every avatar of the person', async () => {

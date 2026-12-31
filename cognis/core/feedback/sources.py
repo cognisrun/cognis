@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +15,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.store import ArtifactStore
+from cognis.core.document_producer import own_document_producer
+from cognis.core.federation.access import FederatedAccess, GrantAccess
 from cognis.core.feedback.diff_anchors import validate_diff_lines
 from cognis.core.feedback.primitives import (
     Actor,
@@ -31,13 +33,19 @@ from cognis.core.project_access import (
     resolve_project_role_by_id,
 )
 from cognis.models import feedback as dto
+from cognis.models.rich_quiz import outside_reader_payload
 from cognis.store import feedback_models as rows
 from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.document_locks import hold_content
 from cognis.store.document_people import direct_grant, person_may_read_document
 from cognis.store.models import ArtifactRecordRow, Conversation, DeliverableRow, Session, StepRun
-from cognis.store.queries import get_artifact_lineage_head, get_deliverable_lineage_head
+from cognis.store.queries import (
+    get_artifact_lineage_head,
+    get_deliverable_lineage_head,
+    list_artifact_lineage,
+    list_deliverable_lineage,
+)
 
 SOURCE_ADAPTER: TypeAdapter[dto.FeedbackSourceRef] = TypeAdapter(dto.FeedbackSourceRef)
 CONTEXT_ADAPTER: TypeAdapter[dto.FeedbackContext] = TypeAdapter(dto.FeedbackContext)
@@ -113,6 +121,25 @@ class SourceEvidence:
     def content_digest(self) -> str:
         return digest(self.data)
 
+    def for_outside_reader(self) -> SourceEvidence:
+        """The same revision as somebody outside its project may read it.
+
+        ``data`` stays as it is stored, because its digest identifies the revision. It must
+        not be sent. Text that the page shows is unchanged, and so are digests of it.
+        """
+        if not self.rich_payload:
+            return self
+        shown = outside_reader_payload(self.rich_payload)
+        return replace(self, rich_payload=shown, text=canonical_text(rich_text(shown)))
+
+
+SharedRow = DeliverableRow | ArtifactRecordRow
+
+
+def document_ref(row: SharedRow) -> str:
+    """Return the ID that names this one revision."""
+    return row.deliverable_id if isinstance(row, DeliverableRow) else row.artifact_id
+
 
 EventLoader = Callable[[str, dto.FeedbackSourceRef], Awaitable[SourceEvidence]]
 
@@ -126,11 +153,14 @@ class Sources:
         store: ArtifactStore,
         tokens: Tokens,
         event_loader: EventLoader,
+        grants: GrantAccess | None = None,
     ) -> None:
+        """Without ``grants``, people on other instances are refused."""
         self.factory = factory
         self.store = store
         self.tokens = tokens
         self.event_loader = event_loader
+        self.grants = grants
 
     async def context(self, db: AsyncSession, actor: Actor, context: dto.FeedbackContext) -> None:
         if context.kind == "chat":
@@ -202,6 +232,20 @@ class Sources:
                 comment=share.allow_comments and joined,
                 act=share.allow_actions and joined,
             )
+        elif actor.federated_principal_id:
+            if subject.source.get("kind") != "document":
+                raise FeedbackError(404, "not_found", "Document is unavailable")
+            federated, row = await self._shared(db, actor, subject.source["content_ref"])
+            if (subject.owner_email, subject.lineage_id) != (
+                row.owner_email,
+                federated.resource.resource_id,
+            ):
+                raise FeedbackError(404, "not_found", "Document is unavailable")
+            caps = dto.FeedbackCapabilities(
+                read=True,
+                comment="comment" in federated.capabilities,
+                act="act" in federated.capabilities,
+            )
         elif actor.user_email and await self.content_access(db, subject, actor.user_email):
             if subject.owner_email == actor.user_email:
                 caps = dto.FeedbackCapabilities(
@@ -242,6 +286,123 @@ class Sources:
         if not getattr(caps, capability, False):
             raise FeedbackError(403, "feedback_forbidden", "Feedback operation is not permitted")
         return subject, caps
+
+    async def federated_access(self, db: AsyncSession, actor: Actor) -> FederatedAccess | None:
+        """Ask the one predicate whether a person on another instance may use a document now.
+
+        Their grant is for the document, or for a project that shows it to them.
+        """
+        if (
+            self.grants is None
+            or actor.federated_principal_id is None
+            or actor.federation_grant_id is None
+        ):
+            return None
+        from cognis.core.federation.projects import document_access, split_reference
+
+        grant_id, document = split_reference(actor.federation_grant_id)
+        access = await self.grants.authorize_person(db, actor.federated_principal_id, grant_id)
+        return await document_access(db, access, document)
+
+    async def shared_document(
+        self, db: AsyncSession, actor: Actor, revision: str | None = None
+    ) -> SharedRow:
+        """Return what a federated reader sees: the current revision, or an older one by its ID.
+
+        A grant is for the document. It opens the revisions that a person here with a grant for
+        it can open, which are those of the owner who gave it. One of a project opens those that
+        its members here can open.
+        """
+        return (await self._shared(db, actor, revision))[1]
+
+    async def _shared(
+        self, db: AsyncSession, actor: Actor, revision: str | None
+    ) -> tuple[FederatedAccess, SharedRow]:
+        """Return a revision, or the current one, and what the reader may do with it."""
+        from cognis.core.federation.projects import revision_access
+
+        access = await self.federated_access(db, actor)
+        if access is None:
+            raise FeedbackError(404, "not_found", "Document is unavailable")
+        lineage = access.resource.resource_id
+        row: SharedRow | None
+        if access.resource.document_kind == "deliverable":
+            row = (
+                await db.get(DeliverableRow, revision)
+                if revision
+                else await get_deliverable_lineage_head(db, lineage)
+            )
+        else:
+            row = (
+                await db.get(ArtifactRecordRow, revision)
+                if revision
+                else await get_artifact_lineage_head(db, lineage)
+            )
+        if (
+            row is None
+            or (row.lineage_id or document_ref(row)) != lineage
+            or row.owner_email != access.owner_email
+            or not await self.document_access(db, access.owner_email, document_ref(row))
+            or (access := await revision_access(db, access, row)) is None
+        ):
+            raise FeedbackError(404, "not_found", "Document is unavailable")
+        return access, row
+
+    async def member_identity(self, actor: Actor, content_ref: str) -> str | None:
+        """Return who a federated reader is in the document's project, or None outside of it.
+
+        A grant for the document alone does not make its reader one of the project's people.
+        Neither does a chat of the project that shows a document from elsewhere.
+        """
+        async with self.factory() as db:
+            access, _ = await self._shared(db, actor, content_ref)
+        return actor.identity if access.project_id is not None and access.capabilities else None
+
+    async def shared_revisions(self, actor: Actor) -> list[SharedRow]:
+        """List the revisions that a federated reader can open, the newest first."""
+        from cognis.core.federation.projects import revision_access
+
+        async with self.factory() as db:
+            access, head = await self._shared(db, actor, None)
+            lineage = access.resource.resource_id
+            listed: Sequence[SharedRow] = (
+                await list_deliverable_lineage(db, lineage)
+                if isinstance(head, DeliverableRow)
+                else await list_artifact_lineage(db, lineage)
+            )
+            return [
+                row
+                for row in listed
+                if row.owner_email == access.owner_email
+                and await self.document_access(db, access.owner_email, document_ref(row))
+                and await revision_access(db, access, row) is not None
+            ]
+
+    async def shared_revision(
+        self, actor: Actor, revision: str | None = None
+    ) -> tuple[str, dto.DocumentSourceRef]:
+        """Return the comment subject and reference of what a federated reader sees.
+
+        The subject is created when somebody reads this revision for the first time.
+        """
+        async with self.factory() as db:
+            ref = document_ref(await self.shared_document(db, actor, revision))
+            source = dto.DocumentSourceRef(kind="document", content_ref=ref)
+            subject_id = await db.scalar(
+                select(rows.FeedbackSubjectRow.subject_id).where(
+                    rows.FeedbackSubjectRow.source_key
+                    == digest(encode(source.model_dump(mode="json")))
+                )
+            )
+        if subject_id is None:
+            resolved = await self.resolve(
+                actor,
+                dto.ResolveSourceRequest(
+                    source=source, context=dto.StandaloneFeedbackContext(kind="standalone")
+                ),
+            )
+            subject_id = resolved.subject_id
+        return subject_id, source
 
     async def document_access(self, db: AsyncSession, email: str, content_ref: str) -> bool:
         """Authorize exact document metadata without loading its private bytes."""
@@ -409,6 +570,19 @@ class Sources:
             if evidence.content_digest != share.content_digest:
                 raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
             return self.descriptor(actor, request.context, public_subject, evidence, caps)
+        if actor.federated_principal_id:
+            if request.context.kind != "standalone":
+                raise FeedbackError(404, "not_found", "Shared documents have no other context")
+            if request.source.kind != "document":
+                raise FeedbackError(404, "not_found", "Only the shared document is available")
+            async with self.factory() as db:
+                # Before a subject is created: naming something else must leave no trace.
+                access, _ = await self._shared(db, actor, request.source.content_ref)
+            evidence = await self.load(access.owner_email, request.source)
+            subject = await self.subject_for(evidence)
+            async with self.factory() as db:
+                _, caps = await self.authorize(db, actor, subject.subject_id)
+            return self.descriptor(actor, request.context, subject, evidence, caps)
         if actor.user_email is None:
             raise FeedbackError(403, "feedback_forbidden", "A signed-in source is required")
         async with self.factory() as db:
@@ -418,6 +592,22 @@ class Sources:
         async with self.factory() as db:
             _, caps = await self.authorize(db, actor, subject.subject_id)
         return self.descriptor(actor, request.context, subject, evidence, caps)
+
+    async def resolve_own(
+        self, actor: Actor, request: dto.ResolveSourceRequest
+    ) -> dto.OwnResolvedFeedbackSource:
+        """Describe a source for a signed-in person, with what they can have explained in it."""
+        resolved = await self.resolve(actor, request)
+        explainable = False
+        if request.source.kind == "document" and actor.user_email is not None:
+            async with self.factory() as db:
+                explainable = (
+                    await own_document_producer(
+                        db, user_email=actor.user_email, content_ref=request.source.content_ref
+                    )
+                    is not None
+                )
+        return dto.OwnResolvedFeedbackSource(**resolved.model_dump(), explainable=explainable)
 
     async def subject_for(self, evidence: SourceEvidence) -> rows.FeedbackSubjectRow:
         """Return the comment subject of one exact source, creating it on first use."""
@@ -507,13 +697,15 @@ class Sources:
             subject, _ = await self.authorize(db, actor, token["subject_id"], "comment")
         source = SOURCE_ADAPTER.validate_python(subject.source)
         evidence = await self.load(
-            subject.owner_email if actor.share_id else actor.identity, source
+            subject.owner_email if actor.is_external else actor.identity, source
         )
         if (
             anchor.content_digest != evidence.content_digest
             or token["digest"] != evidence.content_digest
         ):
             raise FeedbackError(409, "source_changed", "Anchor source changed")
+        if actor.is_external:
+            evidence = evidence.for_outside_reader()
         locator = anchor.locator
         if locator.kind not in evidence.locator_kinds:
             raise FeedbackError(422, "unsupported_anchor", "Anchor is unsupported for this source")
@@ -574,10 +766,12 @@ class Sources:
         async with self.factory() as db:
             subject, _ = await self.authorize(db, actor, resolved.subject_id)
         evidence = await self.load(
-            subject.owner_email if actor.share_id else actor.identity, request.source
+            subject.owner_email if actor.is_external else actor.identity, request.source
         )
         if evidence.content_digest != resolved.content_digest:
             raise FeedbackError(409, "source_changed", "Source changed during text extraction")
+        if actor.is_external:
+            evidence = evidence.for_outside_reader()
         scope = request.scope
         text = await self.text_for_scope(evidence, scope)
         if len(text.encode()) > 8 * 1024 * 1024:

@@ -50,7 +50,9 @@ from cognis.core.storage_stats import (
     snapshot_totals,
 )
 from cognis.logging import get_logger
+from cognis.providers.llm.harness.sessions import HARNESS_SESSIONS_NAMESPACE
 from cognis.store.coordination import DatabaseLeaseStore
+from cognis.store.federation_models import FederatedPrincipalRow
 from cognis.store.feedback_models import FeedbackPayloadRow
 from cognis.store.models import (
     Agent,
@@ -169,7 +171,11 @@ def _list_store(store: ArtifactStore) -> dict[str, dict[str, StoredObject]]:
     """Every stored object grouped by prefix and stored filename (blocking)."""
     listing: dict[str, dict[str, StoredObject]] = defaultdict(dict)
     for item in store.iter_objects():
-        _namespace, prefix, filename = _split(item.key)
+        namespace, prefix, filename = _split(item.key)
+        # Transcript cache of harness sessions, not Library storage; its own
+        # reconciler owns these objects.
+        if namespace == HARNESS_SESSIONS_NAMESPACE:
+            continue
         listing[prefix][filename] = item
     return dict(listing)
 
@@ -271,7 +277,7 @@ async def _load_owners(session: AsyncSession) -> list[_Owner]:
 async def _system_prefixes(session: AsyncSession) -> set[str]:
     """Prefixes owned by tables other than artifacts and deliverables."""
     prefixes: set[str] = set()
-    for model in (User, Agent, ProjectRow):
+    for model in (User, Agent, ProjectRow, FederatedPrincipalRow):
         found = await session.scalars(
             sa.select(model.avatar_image_id).where(model.avatar_image_id.is_not(None))
         )

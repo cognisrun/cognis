@@ -63,6 +63,29 @@ def test_bundled_ui_does_not_shadow_inference_routes(tmp_path: Path) -> None:
         assert "UI shell" in client.get("/settings").text
 
 
+def test_app_pages_open_directly_although_their_name_has_a_dot(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html>UI shell</html>")
+    app = FastAPI()
+    app.add_middleware(SPAMiddleware, directory=tmp_path)
+    with TestClient(app) as client:
+        for page in (
+            "/store/cognis.journal",
+            "/store/local.alice.notes?project=p",
+            "/packages/a.b",
+            "/library/shared/a2ar_1.dlv_2",
+        ):
+            assert "UI shell" in client.get(page).text, page
+        # A file that the build does not have must not turn into a page.
+        for file in (
+            "/missing.js",
+            "/_app/immutable/chunks/old.abc123.js",
+            "/store/a.b/icon.svg",
+            "/library/missing.js",
+            "/library/shared/a2ar_1.dlv_2/icon.svg",
+        ):
+            assert client.get(file).status_code == 404, file
+
+
 def test_public_links_open_on_the_server_unless_a_signed_in_browser_asks(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html>UI shell</html>")
     app = FastAPI()

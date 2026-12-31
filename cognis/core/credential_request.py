@@ -1,14 +1,17 @@
 """What ``request_credential`` decides before anybody is asked for a value.
 
-``store`` names where the value goes: the credential store by default, or the secrets. A vault
-will be one more destination.
+``store`` names where the value goes: the credential store by default, the secrets, or one of the
+user's vaults (``credential_vault_request``).
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -20,11 +23,12 @@ from cognis.core.credential_management import (
     require_changeable_secret,
 )
 from cognis.core.credential_search import SimilarValue, similar_credentials, similar_secrets
+from cognis.login_binding import LoginBinding, UnreadableSiteError, login_bindings
 from cognis.models.agent import AgentDefinition
-from cognis.models.credential import AUTH_CHALLENGE_CREDENTIAL_PREFIX
 from cognis.providers.base import CredentialsProvider
-from cognis.store.models import Agent, Secret
+from cognis.store.models import Agent, CredentialRow, Secret
 
+CREDENTIAL_STORE = "credentials"
 SECRET_STORE = "secrets"
 # The kind of a request for a secret. No credential has it, so a controller that does not know
 # about secrets yet (during a rollout or after a rollback) refuses the answer and stores nothing.
@@ -33,6 +37,119 @@ SECRET_KIND = "secret"
 SECRET_FIELD = "secret"
 _CREDENTIAL_ONLY_ARGUMENTS = ("link", "kind", "metadata", "required_fields")
 _SECRET_SCOPES = ("user", "agent")
+# What a host is made of. One with anything else in it is no site, only text.
+_HOST = re.compile(r"[a-z0-9_.:-]+")
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+class CredentialRequestSite(BaseModel):
+    """The site a requested value will be bound to, as the card shows it to the person.
+
+    The agent chose the site, so the text is made from the binding and is plain ASCII. The stored
+    site is for the person alone: it never goes into the payload, which agents can read.
+    """
+
+    #: A domain stands for its subdomains too, an origin only for itself.
+    sites: list[str] = Field(default_factory=list)
+    #: The sites of the stored credential, when the new value changes them. Both lists can be
+    #: empty: a credential without a site gets one, or one with a site loses it.
+    previous: list[str] | None = None
+
+
+def bound_sites(metadata: Any) -> list[str]:
+    """The sites that a credential with ``metadata`` is bound to, in their real form.
+
+    None too for one that names only sites nobody can read: its value goes nowhere.
+    """
+
+    if not isinstance(metadata, Mapping):
+        return []
+    try:
+        bindings = login_bindings(metadata)
+    except UnreadableSiteError:
+        return []
+    texts = (_site_text(binding) for binding in bindings)
+    return list(dict.fromkeys(text for text in texts if text is not None))
+
+
+def _site_text(binding: LoginBinding) -> str | None:
+    if "domain" in binding:
+        return _host_text(binding["domain"])
+    try:
+        origin = urlsplit(binding["origin"])
+        port = origin.port
+    except ValueError:
+        return None
+    host = _host_text(origin.hostname or "")
+    if host is None or origin.scheme not in _DEFAULT_PORTS:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and port != _DEFAULT_PORTS[origin.scheme]:
+        host = f"{host}:{port}"
+    return f"{origin.scheme}://{host}"
+
+
+def _host_text(host: str) -> str | None:
+    """``host`` in ASCII, with letters of other alphabets as punycode.
+
+    Nothing is translated into similar letters first, as browsers do. A binding is compared as it
+    is, so a host that only a browser would take for another one has to look different here.
+    """
+
+    host = ".".join(
+        label if label.isascii() else f"xn--{label.encode('punycode').decode('ascii')}"
+        for label in host.split(".")
+    )
+    return host if _HOST.fullmatch(host) else None
+
+
+async def credential_request_sites(
+    session: AsyncSession, owner_email: str, requests: Mapping[str, Mapping[str, Any]]
+) -> dict[str, CredentialRequestSite]:
+    """What the cards of ``requests`` (payloads by notification ID) say about the site.
+
+    Only for the answer to the person who decides. A request that neither names a site nor takes
+    one away has no entry. A link and a value for a vault have the sites of the vault item,
+    which their cards show, and a secret has none.
+    """
+
+    typed = {
+        notification_id: payload
+        for notification_id, payload in requests.items()
+        if "link" not in payload
+        and "vault" not in payload
+        and payload.get("kind") != SECRET_KIND
+        and isinstance(payload.get("credential_id"), str)
+    }
+    if not typed:
+        return {}
+    stored = {
+        credential_id: bound_sites(metadata)
+        for credential_id, metadata in await session.execute(
+            select(CredentialRow.credential_id, CredentialRow.metadata_json).where(
+                CredentialRow.user_email == owner_email,
+                CredentialRow.credential_id.in_({p["credential_id"] for p in typed.values()}),
+            )
+        )
+    }
+    shown: dict[str, CredentialRequestSite] = {}
+    for notification_id, payload in typed.items():
+        # The value replaces the whole metadata, so a request without a site takes it away.
+        sites = bound_sites(payload.get("metadata"))
+        previous = stored.get(payload["credential_id"])
+        if sites or previous:
+            shown[notification_id] = CredentialRequestSite(
+                sites=sites, previous=previous if previous != sites else None
+            )
+    return shown
+
+
+def vault_store(arguments: Mapping[str, Any]) -> str | None:
+    """The vault a call names as ``store``; ``None`` for the stores of Cognis itself."""
+
+    store = arguments.get("store")
+    return None if store in {None, CREDENTIAL_STORE, SECRET_STORE} else str(store)
 
 
 def secret_argument_errors(arguments: Mapping[str, Any]) -> list[str]:
@@ -66,13 +183,13 @@ async def check_new_credential(
 
     An agent that does not manage the whole store learns only about credentials it is granted,
     and about a vault item that is linked already, which the vault listing also shows. An ID it
-    knows is a request for a new value of that credential, never a duplicate.
+    knows is a request for a new value of that credential, never a duplicate; only a new vault
+    item cannot take the ID of a credential Cognis keeps itself.
     """
 
-    if arguments.get("allow_similar") is True:
-        return
+    allow_similar = arguments.get("allow_similar") is True
     credential_id = str(arguments["credential_id"])
-    if link is not None:
+    if link is not None and not allow_similar:
         linked = await credentials.external_link(
             user_email, connection_id=link.connection_id, item_id=link.item_id
         )
@@ -87,16 +204,20 @@ async def check_new_credential(
                 ],
                 "credential_id",
             )
-    records = [
-        record
-        for record in (
-            await credentials.list_credentials(user_email)
-            if whole_store
-            else await credentials.list_credentials_for_agent(user_email, agent)
-        )
-        if not record.credential_id.startswith(AUTH_CHALLENGE_CREDENTIAL_PREFIX)
-    ]
+    records = (
+        await credentials.list_credentials(user_email)
+        if whole_store
+        else await credentials.list_credentials_for_agent(user_email, agent)
+    )
     if any(record.credential_id == credential_id for record in records):
+        if vault_store(arguments) is None:
+            return
+        raise CredentialManagementError(
+            "credential_already_exists",
+            "Cognis itself keeps the credential with this credential_id. Choose another one for "
+            "the vault item, or omit store to replace the value.",
+        )
+    if allow_similar:
         return
     similar = similar_credentials(
         records,

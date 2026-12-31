@@ -106,6 +106,40 @@ def _add_media(root: Path, manifest: dict[str, Any], role: str, filename: str) -
     _write_manifest(root, manifest)
 
 
+@pytest.mark.parametrize(
+    ("source", "requires_cognis", "error"),
+    [
+        ("https://example.org/apps/store-test", "0.28.0", None),
+        ("https://example.org/apps/store-test", "1.2.0", None),
+        ("https://example.org/apps/store-test", None, "requires_cognis 0.28.0 or later"),
+        ("https://example.org/apps/store-test", "0.27.9", "requires_cognis 0.28.0 or later"),
+        (None, None, "requires_cognis 0.28.0 or later"),
+        (None, "0.28.0", None),
+        ("http://example.org/apps/store-test", "0.28.0", r"store\.source"),
+        ("javascript:alert(1)", "0.28.0", r"store\.source"),
+    ],
+)
+def test_store_source_is_https_and_needs_a_cognis_that_reads_it(
+    tmp_path: Path,
+    store_manifest: dict[str, Any],
+    source: str | None,
+    requires_cognis: str | None,
+    error: str | None,
+) -> None:
+    # Cognis 0.27 and older reject unknown manifest fields, so they must never be offered it.
+    store_manifest["store"]["source"] = source
+    if requires_cognis is not None:
+        store_manifest["requires_cognis"] = requires_cognis
+    _add_media(tmp_path, store_manifest, "icon", "icon.svg")
+    (tmp_path / "media/icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    if error is None:
+        store = load_package_dir(tmp_path).manifest.store
+        assert store is not None and store.source == source
+    else:
+        with pytest.raises(ManifestError, match=error):
+            load_package_dir(tmp_path)
+
+
 @pytest.mark.parametrize("relative", ["images/icon.svg", "media/nested/icon.svg", "icon.svg"])
 def test_store_media_must_be_directly_inside_media(
     tmp_path: Path, store_manifest: dict[str, Any], relative: str

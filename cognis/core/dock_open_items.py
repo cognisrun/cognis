@@ -36,6 +36,7 @@ from cognis.core.agent_direct import is_agent_direct_context
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.project_access import can_read_task, resolve_project_role_by_id
 from cognis.core.user_preferences import usable_dock_items
+from cognis.store.federation_models import FederationInboundItemRow
 from cognis.store.models import (
     Agent,
     ArtifactRecordRow,
@@ -70,7 +71,7 @@ def validate_open_item(value: str) -> tuple[DockOpenItemKind, str]:
     except ValidationError as exc:
         raise DockOpenItemError(
             f"Invalid open item {value!r}: use conversation:, agent:, task:, schedule:, "
-            "artifact: or deliverable: followed by its id"
+            "artifact:, deliverable: or shared: followed by its id"
         ) from exc
     kind, _, item_id = item.partition(":")
     return cast(DockOpenItemKind, kind), item_id
@@ -369,6 +370,17 @@ async def _readable(
                 and await person_may_read_document(session, artifact, user_email)
             ):
                 found[("artifact", artifact.artifact_id)] = {"title": artifact.filename}
+    if ids.get("shared"):
+        # Whether the owner still shares it is asked when it opens; its page then says so.
+        for shared in await session.scalars(
+            sa.select(FederationInboundItemRow).where(
+                FederationInboundItemRow.item_id.in_(ids["shared"]),
+                FederationInboundItemRow.recipient_email == user_email,
+                FederationInboundItemRow.kind == "document",
+                FederationInboundItemRow.status == "accepted",
+            )
+        ):
+            found[("shared", shared.item_id)] = {"title": shared.title}
     if ids.get("deliverable"):
         from cognis.core.deliverable_reads import readable_deliverables
 

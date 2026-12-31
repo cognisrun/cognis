@@ -47,6 +47,8 @@ import type {
   StoreUpdateResult,
   StoreVisibilityRequest,
   ApiKeyCreateResponse,
+  AuthMethodsResponse,
+  SsoIdentity,
   Agent,
   AgentGrant,
   AttentionActionDetail,
@@ -99,6 +101,7 @@ import type {
   ExecutorConfig,
   ExecutorCreateRequest,
   ExecutorStatus,
+  FederationStatus,
   ExecutorTokenResponse,
   EffectiveToolsPreviewRequest,
   EffectiveToolsResponse,
@@ -150,6 +153,7 @@ import type {
   LocalModelProviderRecommendation,
   LocalModelSelector,
   LocalModelTargetStatus,
+  LoginConsent,
   LLMProvider,
   LLMProviderOAuthStatus,
   CodexUsage,
@@ -168,6 +172,7 @@ import type {
   PushSubscriptionStatusResponse,
   PushSubscriptionTestResponse,
   ModelRouting,
+  HarnessPrepareResult,
   ProviderTestResult,
   PairingRequest,
   AgentProjectAssignment,
@@ -222,7 +227,8 @@ import type {
   UserDetail,
   UserPreferences,
   DockOpenItemsResponse,
-  UserSummary,
+  UserProfile,
+  UserProfileUpdate,
   UserUpdatePayload,
   VapidPublicKeyResponse,
   WebBackendUpdatePayload,
@@ -260,6 +266,9 @@ type RequestOptions = RequestInit & {
 
 const UI_LOAD_REQUEST_TIMEOUT_MS = 30_000;
 const DISABLE_API_REQUEST_TIMEOUT_MS = 0;
+// An answer can be written to a vault. When that stops answering, the server needs up to a
+// minute to find out whether the value was saved, and the person has to learn it.
+const ANSWER_REQUEST_TIMEOUT_MS = 120_000;
 /** A rate-limited read is sent again this many times before its 429 reaches the caller. */
 const RATE_LIMITED_READ_RETRIES = 3;
 const RATE_LIMITED_READ_MAX_WAIT_MS = 10_000;
@@ -742,8 +751,8 @@ export const api = {
       return request<BootstrapStatusResponse>('/api/bootstrap-status', { auth: false });
     },
 
-    me(): Promise<UserSummary> {
-      return request<UserSummary>('/api/auth/me');
+    me(): Promise<UserProfile> {
+      return request<UserProfile>('/api/auth/me');
     },
 
     changePassword(payload: { current_password: string; new_password: string }): Promise<{ ok: boolean }> {
@@ -774,12 +783,62 @@ export const api = {
       });
     },
 
-    /** `avatar_image_id: null` removes the avatar; omit it to keep the current one. */
-    updateProfile(payload: { name?: string | null; avatar_image_id?: string | null }): Promise<UserSummary> {
-      return request<UserSummary>('/api/auth/me', {
+    updateProfile(payload: UserProfileUpdate): Promise<UserProfile> {
+      return request<UserProfile>('/api/auth/me', {
         method: 'PATCH',
         body: JSON.stringify(payload)
       });
+    },
+
+    /** Asks the domain of the person's short handle. Null when they have none. */
+    checkShortHandle(): Promise<import('$lib/types/api').ShortHandleCheck | null> {
+      return request('/api/v1/federation/short-handle');
+    },
+
+    /** Returns the address where the browser signs in. `auth.finishHomeLogin` follows. */
+    startHomeLogin(payload: { home: string; return_to: string }): Promise<{ authorization_url: string }> {
+      return request('/api/auth/home-login/start', { method: 'POST', body: JSON.stringify(payload), auth: false });
+    },
+
+    startHomeLink(payload: { home: string; current_password: string; code: string | null }): Promise<{ authorization_url: string }> {
+      return request('/api/auth/home-login/link', { method: 'POST', body: JSON.stringify(payload) });
+    },
+
+    finishHomeLink(): Promise<{ home_identity: string }> {
+      return request('/api/auth/home-login/link/finish', { method: 'POST' });
+    },
+
+    /** The identity providers people can sign in with here. */
+    methods(): Promise<AuthMethodsResponse> {
+      return request<AuthMethodsResponse>('/api/auth/methods', { auth: false });
+    },
+
+    /** The identities the signed-in account signs in with. */
+    ssoIdentities(): Promise<SsoIdentity[]> {
+      return request<SsoIdentity[]>('/api/auth/sso/links');
+    },
+
+    /** After the password and second factor; returns where the browser signs in at the provider. */
+    startSsoLink(provider: string, payload: { current_password: string; code: string | null }): Promise<{ authorization_url: string }> {
+      return request(`/api/auth/sso/${encodeURIComponent(provider)}/link`, { method: 'POST', body: JSON.stringify(payload) });
+    },
+
+    finishSsoLink(): Promise<SsoIdentity[]> {
+      return request<SsoIdentity[]>('/api/auth/sso/link/finish', { method: 'POST' });
+    },
+
+    /** Signs the account out everywhere, this browser too. */
+    unlinkSso(provider: string): Promise<{ ok: boolean }> {
+      return request(`/api/auth/sso/${encodeURIComponent(provider)}/link`, { method: 'DELETE' });
+    },
+
+    /** What another instance asks the signed-in person here, and the answer to it. */
+    loginConsent(): Promise<LoginConsent> {
+      return request('/api/auth/home-login/request');
+    },
+
+    answerLoginConsent(payload: Omit<LoginConsent, 'instance'> & { approved: boolean }): Promise<{ redirect_to: string }> {
+      return request('/api/auth/home-login/request', { method: 'POST', body: JSON.stringify(payload) });
     }
   },
 
@@ -818,6 +877,13 @@ export const api = {
       });
     },
 
+    /** Remove a user's identity at a provider and sign the user out everywhere. */
+    unlinkSso(email: string, provider: string): Promise<UserDetail> {
+      return request<UserDetail>(`/api/v1/admin/users/${encodeURIComponent(email)}/sso/${encodeURIComponent(provider)}`, {
+        method: 'DELETE'
+      });
+    },
+
     /** Permanently delete a disabled user's data; 409 `user_data_shared` lists what blocks it. */
     deleteData(email: string): Promise<UserDataDeleteResult> {
       return request<UserDataDeleteResult>(`/api/v1/admin/users/${encodeURIComponent(email)}${encodeQuery({ confirm: true })}`, {
@@ -847,6 +913,80 @@ export const api = {
 
     diagnostics(): Promise<SystemDiagnostics> {
       return request<SystemDiagnostics>('/api/v1/system/diagnostics', { coalesceMetadata: true });
+    },
+
+    federation(): Promise<FederationStatus> {
+      return request<FederationStatus>('/api/v1/system/federation');
+    }
+  },
+
+  /** What the signed-in person does with people on other Cognis instances. */
+  federation: {
+    items(params: {
+      status: import('$lib/types/api').IncomingItemStatus[];
+      kind?: import('$lib/types/api').IncomingItemKind;
+      /** Only titles are searched: this instance has nothing else of what others share. */
+      query?: string;
+      starred?: boolean;
+      limit?: number;
+      cursor?: string | null;
+    }): Promise<import('$lib/types/api').IncomingItemPage> {
+      return request(`/api/v1/federation/items${encodeQuery(params)}`);
+    },
+    /** What the person decides about an accepted item for themselves. Nothing of it reaches its owner. */
+    updateItem(itemId: string, change: { starred?: boolean; custom_views_allowed?: boolean }): Promise<import('$lib/types/api').IncomingItem> {
+      return request(`/api/v1/federation/items/${encodeURIComponent(itemId)}`, { method: 'PATCH', body: JSON.stringify(change) });
+    },
+    acceptItem(itemId: string): Promise<import('$lib/types/api').IncomingItem> {
+      return request(`/api/v1/federation/items/${encodeURIComponent(itemId)}/accept`, { method: 'POST' });
+    },
+    declineItem(itemId: string): Promise<import('$lib/types/api').IncomingItem> {
+      return request(`/api/v1/federation/items/${encodeURIComponent(itemId)}/decline`, { method: 'POST' });
+    },
+    blocks(): Promise<import('$lib/types/api').FederationBlock[]> {
+      return request('/api/v1/federation/blocks');
+    },
+    /** `target` is `@user@host` for a person, or a host for a whole instance. */
+    addBlock(target: string): Promise<import('$lib/types/api').FederationBlock> {
+      return request('/api/v1/federation/blocks', { method: 'POST', body: JSON.stringify({ target }) });
+    },
+    /** The projects of other instances. Answered from here, so a slow instance does not hold it up. */
+    projects(cursor: string | null = null): Promise<import('$lib/types/api').SharedProjectPage<import('$lib/types/api').SharedProject>> {
+      return request(`/api/v1/federation/projects${encodeQuery({ cursor: cursor ?? undefined })}`, { timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true });
+    },
+    removeBlock(blockId: string): Promise<{ ok: boolean }> {
+      return request(`/api/v1/federation/blocks/${encodeURIComponent(blockId)}`, { method: 'DELETE' });
+    },
+    /** A complete handle asks the person's instance: call it for a finished query only. */
+    searchPeople(query: string): Promise<import('$lib/types/api').RemotePeopleResult> {
+      return request(`/api/v1/federation/people${encodeQuery({ query })}`);
+    }
+  },
+
+  /** Agents outside Cognis that the signed-in person added by their Agent Card. */
+  externalAgents: {
+    async list(): Promise<import('$lib/types/api').ExternalAgent[]> {
+      return (await request<{ agents: import('$lib/types/api').ExternalAgent[] }>('/api/v1/external-agents')).agents;
+    },
+    /** Asks the server at the address. Nothing is stored. */
+    preview(url: string): Promise<import('$lib/types/api').ExternalAgentCard> {
+      return request('/api/v1/external-agents/preview', { method: 'POST', body: JSON.stringify({ url }) });
+    },
+    add(agent: { url: string; name: string } & import('$lib/types/api').ExternalWayInChoice): Promise<import('$lib/types/api').ExternalAgent> {
+      return request('/api/v1/external-agents', { method: 'POST', body: JSON.stringify(agent) });
+    },
+    rename(id: string, name: string): Promise<import('$lib/types/api').ExternalAgent> {
+      return request(`/api/v1/external-agents/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
+    },
+    confirm(id: string, choice: import('$lib/types/api').ExternalWayInChoice): Promise<import('$lib/types/api').ExternalAgent> {
+      return request(`/api/v1/external-agents/${encodeURIComponent(id)}/way-in`, { method: 'PUT', body: JSON.stringify(choice) });
+    },
+    /** Reads the card again now. */
+    refresh(id: string): Promise<import('$lib/types/api').ExternalAgent> {
+      return request(`/api/v1/external-agents/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
+    },
+    remove(id: string): Promise<{ ok: boolean }> {
+      return request(`/api/v1/external-agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
     }
   },
 
@@ -1151,8 +1291,9 @@ export const api = {
       });
     },
 
-    remove(conversationId: string): Promise<{ ok: boolean }> {
-      return request<{ ok: boolean }>(`/api/v1/conversations/${conversationId}`, { method: 'DELETE' });
+    /** `onlyHere` also deletes a chat that a project of another instance may go on showing. */
+    remove(conversationId: string, onlyHere = false): Promise<{ ok: boolean }> {
+      return request<{ ok: boolean }>(`/api/v1/conversations/${conversationId}${onlyHere ? '?only_here=true' : ''}`, { method: 'DELETE' });
     },
 
     purge(conversationId: string): Promise<{ ok: boolean; intaris_cascade: boolean; warning?: string }> {
@@ -1366,6 +1507,29 @@ export const api = {
 
     revokeShare(agentId: string, grantId: string): Promise<{ ok: boolean }> {
       return request<{ ok: boolean }>(`/api/v1/agents/${agentId}/shares/${grantId}`, { method: 'DELETE' });
+    },
+
+    federation(agentId: string): Promise<import('$lib/types/api').AgentFederation> {
+      return request(`/api/v1/agents/${encodeURIComponent(agentId)}/federation`);
+    },
+
+    accessKeys(agentId: string): Promise<{ keys: import('$lib/types/api').AccessKey[]; card_url: string | null }> {
+      return request(`/api/v1/agents/${encodeURIComponent(agentId)}/access-keys`);
+    },
+
+    issueAccessKey(agentId: string, key: {
+      name: string; expires_at: string | null; step_profile_id: string | null; returns_documents: boolean; origin: string | null;
+    }): Promise<import('$lib/types/api').AccessKey> {
+      return request(`/api/v1/agents/${encodeURIComponent(agentId)}/access-keys`, { method: 'POST', body: JSON.stringify(key) });
+    },
+
+    /** Works once for each key. */
+    showAccessKey(agentId: string, keyId: string): Promise<import('$lib/types/api').AccessKeySecret> {
+      return request(`/api/v1/agents/${encodeURIComponent(agentId)}/access-keys/${encodeURIComponent(keyId)}/secret`, { method: 'POST' });
+    },
+
+    revokeAccessKey(agentId: string, keyId: string): Promise<{ ok: boolean }> {
+      return request(`/api/v1/agents/${encodeURIComponent(agentId)}/access-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
     },
 
     generateField(field: string, currentValue: string, context: Record<string, string>): Promise<{ value: string }> {
@@ -2536,6 +2700,13 @@ export const api = {
       return request<AgentProjectAssignment[]>(`/api/v1/agents/${encodeURIComponent(agentId)}/projects`);
     },
 
+    /** The agent's owner decides whether members on other instances use it in somebody else's project. */
+    allowRemoteMembers(agentId: string, projectId: string, allowed: boolean): Promise<ProjectAgent> {
+      return request<ProjectAgent>(`/api/v1/agents/${encodeURIComponent(agentId)}/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH', body: JSON.stringify({ shared_with_remote_members: allowed })
+      });
+    },
+
     generateAvatar(projectId: string): Promise<{ avatar_image_id: string; avatar_url: string }> {
       return request<{ avatar_image_id: string; avatar_url: string }>(`/api/v1/projects/${encodeURIComponent(projectId)}/avatar/generate`, { method: 'POST' });
     }
@@ -2807,6 +2978,10 @@ export const api = {
       return request<{ ok: boolean }>(`/api/v1/llm-providers/${providerId}`, { method: 'DELETE' });
     },
 
+    prepareHarness(providerId: string): Promise<HarnessPrepareResult> {
+      return request<HarnessPrepareResult>(`/api/v1/llm-providers/${providerId}/harness/prepare`, { method: 'POST' });
+    },
+
     test(providerId: string): Promise<ProviderTestResult & { provider_id: string }> {
       return request<ProviderTestResult & { provider_id: string }>(`/api/v1/llm-providers/${providerId}/test`, {
         method: 'POST'
@@ -2831,13 +3006,14 @@ export const api = {
       api_key?: string;
       secret_name?: string;
       env_var?: string;
+      owner_scope?: string;
       location?: string;
       executor_id?: string;
       executor_labels?: Record<string, string>;
       aws_region_name?: string;
       aws_profile_name?: string;
-    }): Promise<{ models: ModelEntry[] }> {
-      return request<{ models: ModelEntry[] }>('/api/v1/llm-providers/discover-models-preview', {
+    }): Promise<{ models: ModelEntry[]; default_model?: string }> {
+      return request<{ models: ModelEntry[]; default_model?: string }>('/api/v1/llm-providers/discover-models-preview', {
         method: 'POST',
         body: JSON.stringify(payload)
       });
@@ -2858,6 +3034,7 @@ export const api = {
       api_key?: string;
       secret_name?: string;
       env_var?: string;
+      owner_scope?: string;
     }): Promise<{ models: ModelEntry[] }> {
       return request<{ models: ModelEntry[] }>('/api/v1/llm-providers/enrich-models-preview', {
         method: 'POST',
@@ -3293,7 +3470,8 @@ export const api = {
     resolve(notificationId: string, payload: { decision: string; note?: string; response?: string; feedback?: string; response_payload?: Record<string, unknown>; credential?: CredentialUpsertPayload; draft_text?: string; draft_sha256?: string }): Promise<{ ok: boolean; notification_id: string; decision: string }> {
       return request<{ ok: boolean; notification_id: string; decision: string }>(`/api/v1/notifications/${notificationId}/resolve`, {
         method: 'POST',
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        timeoutMs: ANSWER_REQUEST_TIMEOUT_MS
       });
     }
   },
@@ -3323,7 +3501,7 @@ export const api = {
     ): Promise<AttentionActionResolveResponse> {
       return request<AttentionActionResolveResponse>(
         `/api/v1/attention-actions/${encodeURIComponent(actionId)}/resolve`,
-        { method: 'POST', body: JSON.stringify(payload) }
+        { method: 'POST', body: JSON.stringify(payload), timeoutMs: ANSWER_REQUEST_TIMEOUT_MS }
       );
     }
   },
@@ -3381,6 +3559,11 @@ export const api = {
     /** Who sees a package (its publisher only). */
     setVisibility(packageId: string, body: StoreVisibilityRequest): Promise<StoreListing> {
       return request<StoreListing>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/visibility`, { method: 'PATCH', body: JSON.stringify(body) });
+    },
+
+    /** Offer a package to trusted Cognis instances, or end that (its publisher only). */
+    setOffered(packageId: string, offered: boolean): Promise<void> {
+      return request<void>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/offer`, { method: 'PATCH', body: JSON.stringify({ offered }) });
     },
 
     withdraw(packageId: string, version: string): Promise<void> {

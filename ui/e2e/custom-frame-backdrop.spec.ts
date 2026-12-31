@@ -25,7 +25,8 @@ const css = (rgb: number[]) => `rgb(${rgb.join(', ')})`;
 // The card sits inside a margin, so the frame's own corner shows whatever is behind its background.
 const card = '<div id="card" style="margin:20px;height:60px;border-radius:30px;background:' + css(CARD) + '"></div>';
 
-async function open(page: Page, mode: 'light' | 'dark', source: string) {
+/** `early` follows `init` at once, before the view can listen. */
+async function open(page: Page, mode: 'light' | 'dark', source: string, early: Record<string, unknown>[] = []) {
   await page.route('http://probe.test/shell', route => route.fulfill({
     contentType: 'text/html', headers: { 'content-security-policy': frame.csp }, body: frame.html,
   }));
@@ -46,6 +47,7 @@ addEventListener('message', event => {
     libraries: [], actions: {}, state: { data: null, params: {}, status: 'ready', error: null, can_act: false },
     theme: theme(${JSON.stringify(mode)}),
   }, '*');
+  for (const message of ${JSON.stringify(early)}) frame.contentWindow.postMessage({ channel: ${JSON.stringify(frame.channel)}, instance: 'probe', ...message }, '*');
 });
 </script></body>`,
   }));
@@ -77,6 +79,15 @@ test('a transparent frame stays transparent when the theme changes', async ({ pa
     await expect(view).toHaveAttribute('data-theme', mode);
     expect(await pixel(page, 3, 3)).toEqual(HOST_BACKGROUND);
   }
+});
+
+test('data and a theme that arrive while the view still starts reach it', async ({ page }) => {
+  const view = `${card}<p id="shown"></p><script>const show = data => { document.getElementById('shown').textContent = JSON.stringify(data); }; cognis.on('data', show);</script>`;
+  const state = (stock: number) => ({ type: 'state', state: { data: { stock }, params: {}, status: 'fresh', error: null, can_act: false } });
+  await open(page, 'light', view, [state(640), { type: 'theme', theme: { mode: 'dark', tokens: {}, series: [] } }, state(999)]);
+  const frame = page.frameLocator('#f').frameLocator('iframe');
+  await expect(frame.locator('#shown')).toHaveText('{"stock":999}');
+  await expect(frame.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
 
 for (const mode of ['light', 'dark'] as const) {

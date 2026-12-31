@@ -28,6 +28,8 @@ class KnowledgebaseAccessContext:
     agent_id: str | None = None
     agent_owner_email: str | None = None
     project_id: str | None = None
+    # Only what the project has, and nothing else of the agent's owner.
+    project_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +96,8 @@ async def resolve_knowledgebase_access(
                     is_project_grantee=True,
                     is_owner=is_owner,
                 )
+        if context.project_only:
+            return None
         if agent.owner_email != kb.owner_email:
             return None
         if knowledgebase_id not in _allowed_knowledgebases(agent):
@@ -176,7 +180,7 @@ async def list_available_knowledgebases(
         )
         if grant is None:
             return []
-    ids = _allowed_knowledgebases(agent)
+    ids = [] if context.project_only else _allowed_knowledgebases(agent)
     from cognis.store.queries import list_knowledgebases_by_ids
 
     rows = await list_knowledgebases_by_ids(

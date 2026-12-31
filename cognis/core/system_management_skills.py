@@ -63,7 +63,9 @@ SYSTEM_MANAGEMENT_SKILLS = {
    selectors, current defaults, and managed-local dependencies.
 2. For `create`, choose an explicit stable provider ID. For `update`, construct a
    complete replacement config only when changing config; preserve secret refs.
-   Store provider credentials securely and reference them with `config.api_key_secret`.
+   Store the key with `manage_credentials` and reference it in `config.auth_config`
+   with the mode `secret` and its name in `secret_name`. Only a shared provider may use
+   the mode `env`; a personal one, also of an administrator, is refused.
 3. Use `discover_models` and `enrich_models` to inspect metadata. These do not save
    model changes. Apply selected metadata explicitly through a previewed update.
 4. Use `health_get` for cached status. `health_refresh` contacts a provider;
@@ -193,7 +195,8 @@ SYSTEM_MANAGEMENT_SKILLS = {
    after their consent. It stops matching when the uses or the value change; read again
    then. Revoke keeps the record for a new value.
 6. A linked credential (`source` other than `builtin`) keeps its value in the user's
-   vault. Deleting it here removes only the link.
+   vault. Deleting it here removes only the link. `credentials_trash_vault_item` moves
+   the item itself to the vault's trash; call it only when the user asked for that.
 7. Values marked `protected` are read-only: system values, sign-in tokens, executor
    tokens and vault accounts. Do not work around that.
 """,

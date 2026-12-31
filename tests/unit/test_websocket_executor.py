@@ -192,7 +192,7 @@ async def test_response_waiter_expires_during_ownership_fence(
     async def dispatch(owner: ExecutorConnectionOwner, effect: Any) -> bool:
         nonlocal effect_count
         effect_count += 1
-        if effect_count == 2:  # Response resolution, after the inbound breaker reset.
+        if effect_count == 1:  # Response resolution.
             fence_entered.set()
             await release_fence.wait()
         effect()
@@ -1602,6 +1602,32 @@ async def test_physical_disconnect_terminates_inference_stream_promptly() -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_late_acknowledgement_does_not_fail_an_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = FakeWebSocket()
+    conn = WebSocketExecutorConnection(ws, "exec-1", ExecutorCapabilities(inference=True))
+    conn.start_receiver()
+    stream = conn.llm_complete_stream("request-1", [], "model-1")
+    first = asyncio.create_task(anext(stream))
+    while not ws.sent:
+        await asyncio.sleep(0)
+
+    # The executor is busy for 30 seconds before it answers.
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    monkeypatch.setattr(loop, "time", lambda: now() + 30)
+    await asyncio.sleep(0.01)
+    ws.inject_message({"jsonrpc": "2.0", "result": {}, "id": ws.sent[0]["id"]})
+    chunk = {"request_id": "request-1", "content": "Hello"}
+    ws.inject_message({"jsonrpc": "2.0", "method": "llm.chunk", "params": chunk})
+
+    assert (await asyncio.wait_for(first, timeout=1))["content"] == "Hello"
+    await stream.aclose()
+    await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_physical_disconnect_replaces_full_inference_queue_with_terminal_error() -> None:
     ws = FakeWebSocket()
     conn = WebSocketExecutorConnection(ws, "exec-1", ExecutorCapabilities(inference=True))
@@ -1612,7 +1638,8 @@ async def test_physical_disconnect_replaces_full_inference_queue_with_terminal_e
 
     await asyncio.wait_for(conn._terminate_pending("Executor disconnected"), timeout=1)
 
-    assert await queue.get() == {"error": "Executor disconnected", "done": True}
+    # A disconnect is not the executor's end of the request, so it carries no "done".
+    assert await queue.get() == {"error": "Executor disconnected"}
     assert conn._inference_queues == {}
 
 

@@ -2283,9 +2283,14 @@ class _InProcessExecutorProvider:
         self.cancelled_ids.append(handle.executor_id)
 
 
+class _RuntimeSession:
+    async def scalar(self, _statement: object) -> None:
+        """No agent row: these agents have no executor rules."""
+
+
 class _RuntimeSessionFactory:
-    async def __aenter__(self) -> object:
-        return object()
+    async def __aenter__(self) -> _RuntimeSession:
+        return _RuntimeSession()
 
     async def __aexit__(self, *exc: object) -> None:
         return None
@@ -2582,7 +2587,9 @@ async def test_runtime_build_reuses_selection_pool_but_refreshes_admission(monke
     monkeypatch.setattr(
         runtime_support,
         "_resolve_executor_scope",
-        AsyncMock(return_value=(execution, "alice@example.com", False)),
+        AsyncMock(
+            return_value=runtime_support.ExecutorScope(execution, "alice@example.com", False)
+        ),
     )
     if selection == "concurrent_winner":
         rows.side_effect = [[selected], [selected, winner]]

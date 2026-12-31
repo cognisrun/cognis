@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from cognis.api.chat_v2.schemas import SideThreadDeltaMessage, StrictModel
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.redis_fanout import RedisFanout
 from cognis.core.redis_service import RedisService
 from cognis.logging import get_logger
 
@@ -32,9 +33,6 @@ logger = get_logger(__name__)
 
 CHANNEL = "cognis:side-thread-delta:v1"
 QUEUE_MAX_ITEMS = 256
-PUBLISH_TIMEOUT_SECONDS = 0.5
-RECONNECT_MIN_SECONDS = 0.05
-RECONNECT_MAX_SECONDS = 2.0
 
 
 class _RelayedDelta(StrictModel):
@@ -47,7 +45,7 @@ class SideThreadDeltaRelay:
     """Publish local side-thread deltas to Redis and deliver remote ones locally."""
 
     def __init__(self, *, redis_service: RedisService, event_bus: EventBus) -> None:
-        self._redis = redis_service
+        self._fanout = RedisFanout(redis_service, CHANNEL, self.receive)
         self._event_bus = event_bus
         # Unique per process: a restarted replica never mistakes old messages for its own.
         self.origin = secrets.token_urlsafe(12)
@@ -77,7 +75,7 @@ class SideThreadDeltaRelay:
         if not self._tasks:
             self._tasks = [
                 asyncio.create_task(self._publisher_loop()),
-                asyncio.create_task(self._receiver_loop()),
+                asyncio.create_task(self._fanout.listen()),
             ]
 
     async def stop(self) -> None:
@@ -113,45 +111,4 @@ class SideThreadDeltaRelay:
     async def _publisher_loop(self) -> None:
         while True:
             payload, thread_id, turn_id = await self._queue.get()
-            error: str | None = None
-            try:
-                async with asyncio.timeout(PUBLISH_TIMEOUT_SECONDS):
-                    if not await self._redis.publish(CHANNEL, payload):
-                        error = "RedisUnavailable"
-            except Exception as exc:
-                # Intentional failure isolation: live text is a preview of the
-                # saved segment, so a lost relay message only skips a frame.
-                error = type(exc).__name__
-            if error is not None:
-                logger.warning(
-                    "side threads: delta relay publish failed",
-                    extra={
-                        "extra_data": {"thread_id": thread_id, "turn_id": turn_id, "error": error}
-                    },
-                )
-
-    async def _receiver_loop(self) -> None:
-        delay = RECONNECT_MIN_SECONDS
-        while True:
-            consumer = self._redis.create_pubsub()
-            if consumer is not None:
-                try:
-                    if await consumer.subscribe(CHANNEL):
-                        delay = RECONNECT_MIN_SECONDS
-                        async for message in consumer.listen():
-                            data = message.get("data")
-                            if isinstance(data, str):
-                                data = data.encode()
-                            if isinstance(data, bytes):
-                                await self.receive(data)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "side threads: delta relay subscription lost",
-                        extra={"extra_data": {"error": type(exc).__name__}},
-                    )
-                finally:
-                    await consumer.aclose()
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+            await self._fanout.publish(payload, thread_id=thread_id, turn_id=turn_id)

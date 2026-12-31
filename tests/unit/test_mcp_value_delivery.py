@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 
 from cognis.core.mcp_credentials import authorize_mcp_dispatch
 from cognis.core.mcp_values import runtime_value_issues
@@ -13,6 +14,7 @@ from cognis.mcp_runtime import MCPClientError, build_mcp_client
 from cognis.models.credential import CredentialAccessError
 from cognis.models.tool import MCPServerConfig
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.store.models import ExecutorRow, User
 from cognis.value_refs import InvalidValueReferenceError, parse_value_reference
 from tests.unit.mcp_vault_env import (  # noqa: F401
     AGENT,
@@ -269,6 +271,76 @@ async def test_a_shared_server_never_reads_a_personal_credential(env: Env) -> No
     assert runtime.secrets == {}
     [issue] = runtime_value_issues(runtime.metadata, "mcp-1")
     assert issue["code"] == "mcp_reference_shared_server"
+
+
+async def _make_alice(env: Env, role: str) -> None:
+    async with env.session_factory() as session:
+        await session.execute(update(User).where(User.email == ALICE).values(role=role))
+        await session.commit()
+
+
+@pytest.mark.parametrize("role", ["user", "admin"])
+async def test_a_personal_server_never_reads_a_system_secret(env: Env, role: str) -> None:
+    await env.secrets.set_secret("shared-key", "system-value", SYSTEM_USER_EMAIL, scope="system")
+    await _make_alice(env, role)
+    await env.server(command="weather", env={"API_KEY": "$secret:shared-key"})
+
+    runtime = await env.resolve()
+
+    assert runtime.servers == []
+    assert runtime.secrets == {}
+    [issue] = runtime_value_issues(runtime.metadata, "mcp-1")
+    assert issue["code"] == "value_system_secret"
+    assert "shared-key" in issue["message"]
+    assert "Store your own secret" in issue["message"]
+    assert "system-value" not in str(runtime.metadata)
+
+    await env.secrets.set_secret("shared-key", "own-value", ALICE)
+    runtime = await env.resolve()
+    [server] = runtime.servers
+    assert build_mcp_client(server, runtime.secrets).env == {"API_KEY": "own-value"}
+
+
+async def _give_executor_to_instance(env: Env) -> None:
+    async with env.session_factory() as session:
+        await session.execute(
+            update(ExecutorRow)
+            .where(ExecutorRow.executor_id == EXECUTOR)
+            .values(owner_email=SYSTEM_USER_EMAIL)
+        )
+        await session.commit()
+
+
+async def test_a_shared_server_sends_a_system_secret_only_to_an_executor_of_the_instance(
+    env: Env,
+) -> None:
+    await env.secrets.set_secret("shared-key", "system-value", SYSTEM_USER_EMAIL, scope="system")
+    await env.server(
+        command="weather",
+        env={"API_KEY": "$secret:shared-key"},
+        owner_email=SYSTEM_USER_EMAIL,
+        shared=True,
+    )
+
+    # Alice owns the executor and could read everything in its configuration.
+    runtime = await env.resolve()
+
+    assert runtime.servers == []
+    assert runtime.secrets == {}
+    [issue] = runtime_value_issues(runtime.metadata, "mcp-1")
+    assert issue["code"] == "mcp_system_secret_personal_executor"
+    assert "shared-key" in issue["message"]
+    assert "system-value" not in str(runtime.metadata)
+
+    await env.secrets.set_secret("shared-key", "own-value", ALICE)
+    runtime = await env.resolve()
+    [server] = runtime.servers
+    assert build_mcp_client(server, runtime.secrets).env == {"API_KEY": "own-value"}
+
+    await _give_executor_to_instance(env)
+    runtime = await env.resolve()
+    [server] = runtime.servers
+    assert build_mcp_client(server, runtime.secrets).env == {"API_KEY": "system-value"}
 
 
 async def test_an_executor_refuses_a_value_the_controller_did_not_resolve() -> None:

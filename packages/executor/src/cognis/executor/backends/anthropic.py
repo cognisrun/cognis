@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -86,7 +86,7 @@ class AnthropicMessagesExecutorBackend:
 
     async def stream_complete(
         self, request: CognisInferenceRequest
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         client, context, payload, bundle = self._prepared(request)
         usage: dict[str, Any] = {}
         finish_reason = "stop"

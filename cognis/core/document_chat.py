@@ -36,6 +36,7 @@ from cognis.core.feedback.primitives import Actor, FeedbackError, digest, encode
 from cognis.core.feedback.public import PublicFeedback
 from cognis.core.followups import DOCUMENT_WORK_ENDED
 from cognis.core.image_variants import avatar_image_url
+from cognis.core.item_notes import item_notes_shown
 from cognis.core.message_envelope import message_metadata
 from cognis.core.packages.ownership import app_owner
 from cognis.core.project_access import resolve_agent_use_grant
@@ -48,7 +49,8 @@ from cognis.core.rich_actions import (
 from cognis.core.rich_data import (
     DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
     RichDataService,
-    item_notes_for,
+    bound_blocks,
+    has_item_notes,
     source_format,
 )
 from cognis.core.rich_sources import resolve_sources
@@ -66,7 +68,10 @@ from cognis.core.work_items import (
     get_work_item,
     list_work_items,
 )
-from cognis.models.deliverable import RichPayloadValidationError
+from cognis.models.deliverable import (
+    RichPayloadValidationError,
+    normalize_required_rich_payload,
+)
 from cognis.models.document_chat import (
     ChatDeclaration,
     DocumentActionRunArguments,
@@ -84,11 +89,14 @@ from cognis.models.rich_actions import (
     describe_action,
     gives_person_files,
 )
+from cognis.models.rich_data import DeliverableDataResponse
+from cognis.models.rich_quiz import outside_reader_payload, without_instructions
 from cognis.models.task import reports_to_controller
 from cognis.models.tool import ToolCall, ToolResult
+from cognis.models.workflow import ActionSurface
 from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
-from cognis.store.direct_turns import NONTERMINAL_STATUSES
+from cognis.store.direct_turns import NONTERMINAL_STATUSES, DirectTurnConflictError
 from cognis.store.feedback_models import FeedbackShareRow
 from cognis.store.models import (
     Agent,
@@ -127,9 +135,32 @@ def chat_declaration(head: DeliverableRow) -> ChatDeclaration | None:
     return ChatDeclaration.model_validate(raw) if isinstance(raw, dict) else None
 
 
-def conversation_id_for(lineage_id: str, reader_key: str, agent_id: str) -> str:
-    """One conversation per reader, lineage and answering agent, across revisions."""
-    return "conv_" + digest(encode([DOCUMENT_CHAT_KIND, lineage_id, reader_key, agent_id]))[:32]
+def _reads_as_member(surface: str) -> bool:
+    return surface in {"owner", "project"}
+
+
+def _shown_definition(head: DeliverableRow, surface: str) -> dict[str, Any] | None:
+    """The agent answers this reader, so it reads the definition that the reader may."""
+    if _reads_as_member(surface) or not head.rich_payload:
+        return head.rich_payload
+    return outside_reader_payload(head.rich_payload)
+
+
+def _keeps_notes_from(head: DeliverableRow, surface: str) -> bool:
+    """Whether the document has private notes that this reader does not get."""
+    return not _reads_as_member(surface) and has_item_notes(head.rich_payload)
+
+
+def conversation_id_for(lineage_id: str, reader_key: str, agent_id: str, *, surface: str) -> str:
+    """One conversation per reader, lineage and answering agent, across revisions.
+
+    A reader outside the project never continues one whose agent read the whole definition:
+    one that began before :func:`_shown_definition`, or while the reader was still a member.
+    """
+    key = [DOCUMENT_CHAT_KIND, lineage_id, reader_key, agent_id]
+    if not _reads_as_member(surface):
+        key.append("outside")
+    return "conv_" + digest(encode(key))[:32]
 
 
 _CONTENT_REF = re.compile(r"\b(?:art|att|dlv|doc|img)_[0-9a-f]{32}\b")
@@ -137,6 +168,75 @@ _CONTENT_REF = re.compile(r"\b(?:art|att|dlv|doc|img)_[0-9a-f]{32}\b")
 
 def _content_refs(payload: Any) -> set[str]:
     return set(_CONTENT_REF.findall(json.dumps(payload, ensure_ascii=False)))
+
+
+_PATH_STEP = re.compile(r"\.(\w+)|\[(\d+)\]")
+
+
+def _data_shown(payload: dict[str, Any]) -> list[str]:
+    """Everything through which a definition shows data or files, apart from its wording.
+
+    Equal for two definitions only when neither shows a reader more than the other: the
+    blocks that are evaluated, each query and parameter, and each reference to content.
+    """
+
+    def without_wording(block: dict[str, Any]) -> dict[str, Any]:
+        # Only these are text for certain. Elsewhere such a key can name a column of the data,
+        # as the label of a table column does that has no key.
+        kept = {
+            key: value
+            for key, value in block.items()
+            if key not in {"title", "description", "caption"} or not isinstance(value, str)
+        }
+        if isinstance(kept.get("columns"), list):
+            kept["columns"] = [
+                {key: value for key, value in column.items() if key != "label"}
+                if isinstance(column, dict) and column.get("key")
+                else column
+                for column in kept["columns"]
+            ]
+        return kept
+
+    def queries(value: Any, place: str = "") -> list[Any]:
+        # With its place: the same object is inert in one field and evaluated in another.
+        if isinstance(value, list):
+            return [found for item in value for found in queries(item, place)]
+        if not isinstance(value, dict):
+            return []
+        nested = [found for key, item in value.items() for found in queries(item, f"{place}/{key}")]
+        return [[place, value], *nested] if {"query", "bind"} & value.keys() else nested
+
+    open_part = {
+        key: value for key, value in payload.items() if key not in (*FROZEN_KEYS, "media_manifest")
+    }
+
+    def conditions(path: str) -> list[Any]:
+        """When a block is shown: what its page and each block around it say about that."""
+        node: Any = payload
+        place, found = "", []
+        for name, index in _PATH_STEP.findall(path):
+            node = node[name] if name else node[int(index)]
+            place = name or place
+            if isinstance(node, dict):
+                # On a page it also decides whether that page is offered.
+                owner = node.get("id") if place == "pages" else None
+                found += [
+                    [place, owner, key, node[key]] for key in ("when", "repeat") if key in node
+                ]
+        return found
+
+    shown = [
+        *(
+            [conditions(path), without_wording(block)]
+            for path, block in bound_blocks(payload).items()
+        ),
+        *queries(open_part),
+        *_CONTENT_REF.findall(json.dumps(open_part, ensure_ascii=False)),
+        payload.get("params"),
+        # It decides which rows are of today.
+        payload.get("timezone"),
+    ]
+    return sorted(json.dumps(item, sort_keys=True) for item in shown)
 
 
 def _media_grants(payload: Any) -> set[tuple[str, str]]:
@@ -281,6 +381,23 @@ class DocumentChat:
         """Connect the work buttons, which are built after this service."""
         self.work = work
 
+    async def _with_notes(
+        self,
+        reader: Actor,
+        surface: ActionSurface,
+        head: DeliverableRow,
+        evaluated: DeliverableDataResponse,
+    ) -> DeliverableDataResponse:
+        """The agent answers this reader, so it reads what the reader may."""
+        outside = reader.federated_principal_id is not None
+        if outside:
+            member = await self.actions.feedback.sources.member_identity(
+                reader, head.deliverable_id
+            )
+        else:
+            member = reader.user_email if _reads_as_member(surface) else None
+        return await item_notes_shown(self.factory, head, evaluated, member, outside=outside)
+
     async def _profile_error(
         self, declaration: ChatDeclaration, agent: Agent, conversation: Conversation | None
     ) -> str | None:
@@ -329,7 +446,7 @@ class DocumentChat:
             return base
         agent = await self._agent(subject.owner_email, head, declaration)
         conversation_id = conversation_id_for(
-            subject.lineage_id, action_identity(actor), agent.agent_id
+            subject.lineage_id, action_identity(actor), agent.agent_id, surface=surface
         )
         async with self.factory() as db:
             conversation = await db.get(Conversation, conversation_id)
@@ -365,14 +482,14 @@ class DocumentChat:
         Readers read their history with the same permission as chatting; the
         history itself belongs to the document owner, whose authority reads it.
         """
-        subject, head, _surface, _ = await self.actions.read(actor, subject_id)
+        subject, head, surface, _ = await self.actions.read(actor, subject_id)
         await hydrate_deliverable_payload(head, self.store)
         declaration = chat_declaration(head)
         if declaration is None or await self._denial(actor, subject_id) is not None:
             return None
         agent = await self._agent(subject.owner_email, head, declaration)
         conversation_id = conversation_id_for(
-            subject.lineage_id, action_identity(actor), agent.agent_id
+            subject.lineage_id, action_identity(actor), agent.agent_id, surface=surface
         )
         async with self.factory() as db:
             conversation: Conversation | None = await db.get(Conversation, conversation_id)
@@ -421,7 +538,9 @@ class DocumentChat:
             raise FeedbackError(404, "chat_unavailable", "This document has no chat")
         agent = await self._agent(subject.owner_email, head, declaration)
         reader_key = action_identity(actor)
-        conversation_id = conversation_id_for(subject.lineage_id, reader_key, agent.agent_id)
+        conversation_id = conversation_id_for(
+            subject.lineage_id, reader_key, agent.agent_id, surface=surface
+        )
         async with self.factory() as db:
             existing = await db.get(Conversation, conversation_id)
         profile_error = await self._profile_error(declaration, agent, existing)
@@ -432,19 +551,24 @@ class DocumentChat:
             f"{DOCUMENT_CHAT_KIND}:"
             + digest(encode([DOCUMENT_CHAT_KIND, subject.lineage_id, reader_key]))[:32]
         )
-        async with self.factory() as db:
-            # A resend (lost response, reconnect) of an admitted message is a no-op.
-            resent = await db.scalar(
-                select(DirectTurnRequestRow.request_id).where(
-                    DirectTurnRequestRow.idempotency_scope == idempotency_scope,
-                    DirectTurnRequestRow.idempotency_key == request.client_message_id,
-                )
-            )
-        if resent is not None:
+
+        async def is_admitted() -> bool:
+            async with self.factory() as db:
+                return (
+                    await db.scalar(
+                        select(DirectTurnRequestRow.request_id).where(
+                            DirectTurnRequestRow.idempotency_scope == idempotency_scope,
+                            DirectTurnRequestRow.idempotency_key == request.client_message_id,
+                        )
+                    )
+                ) is not None
+
+        # A resend (lost response, reconnect) of an admitted message is a no-op.
+        if await is_admitted():
             return await self.state(actor, subject_id)
         # Bounds evaluator work per reader before evaluating; admitted messages are
         # counted separately inside the admission transaction below.
-        limit = GUEST_MESSAGES_PER_MINUTE if actor.share_id else MESSAGES_PER_MINUTE
+        limit = GUEST_MESSAGES_PER_MINUTE if actor.is_guest else MESSAGES_PER_MINUTE
         await self.public.rate(actor, f"document_chat_request:{subject.lineage_id}", 2 * limit)
         # Every page of a large document takes too long to wait for on each message.
         evaluated = await self.data.evaluate(
@@ -453,9 +577,7 @@ class DocumentChat:
             page=next(iter(_pages(head.rich_payload)), None),
             timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
         )
-        # The agent answers this reader, so it reads what the reader may.
-        member = actor.user_email if surface in {"owner", "project"} else None
-        shown = item_notes_for(head.rich_payload, evaluated, member)
+        shown = await self._with_notes(actor, surface, head, evaluated)
         binding = self._binding(
             subject.lineage_id, reader_key, declaration, head, owner=surface == "owner"
         )
@@ -469,6 +591,8 @@ class DocumentChat:
                 "user_email": actor.user_email,
                 "share_id": actor.share_id,
                 "guest_session_id": actor.guest_session_id,
+                "federated_principal_id": actor.federated_principal_id,
+                "federation_grant_id": actor.federation_grant_id,
             },
             "reader_key": reader_key,
             "surface": surface,
@@ -483,41 +607,49 @@ class DocumentChat:
             if created:
                 await self.public.rate(actor, f"document_chat:{subject.lineage_id}", limit, db=db)
 
-        error = await self.scheduler.submit_turn(
-            conversation_id,
-            content,
-            user_email=subject.owner_email,
-            intention_eligible=False,
-            attachments=[],
-            client_message_id=request.client_message_id,
-            user_message_metadata={
-                # The owner writes as the conversation's own user; other readers are
-                # named participants. Both stay untrusted for the model.
-                **message_metadata(
-                    channel="web",
-                    sender=None if actor.user_email == subject.owner_email else actor.label,
-                    untrusted=True,
-                ),
-                DOCUMENT_CHAT_KIND: turn,
-            },
-            contextual_messages=[
-                {
-                    "role": "user",
-                    "content": self._notice(head, declaration, binding, surface),
-                    "message_metadata": message_metadata(channel="web"),
-                },
-                {
-                    "role": "user",
-                    "content": self._document_context(head, shown.model_dump(mode="json")),
-                    "message_metadata": message_metadata(
-                        channel="web", sender="document", untrusted=True
+        try:
+            error = await self.scheduler.submit_turn(
+                conversation_id,
+                content,
+                user_email=subject.owner_email,
+                intention_eligible=False,
+                attachments=[],
+                client_message_id=request.client_message_id,
+                user_message_metadata={
+                    # The owner writes as the conversation's own user; other readers are
+                    # named participants. Both stay untrusted for the model.
+                    **message_metadata(
+                        channel="web",
+                        sender=None if actor.user_email == subject.owner_email else actor.label,
+                        untrusted=True,
                     ),
+                    DOCUMENT_CHAT_KIND: turn,
                 },
-            ],
-            idempotency_scope=idempotency_scope,
-            idempotency_key=request.client_message_id,
-            admission_transaction_participant=admit,
-        )
+                contextual_messages=[
+                    {
+                        "role": "user",
+                        "content": self._notice(head, declaration, binding, surface),
+                        "message_metadata": message_metadata(channel="web"),
+                    },
+                    {
+                        "role": "user",
+                        "content": self._document_context(
+                            head, _shown_definition(head, surface), shown.model_dump(mode="json")
+                        ),
+                        "message_metadata": message_metadata(
+                            channel="web", sender="document", untrusted=True
+                        ),
+                    },
+                ],
+                idempotency_scope=idempotency_scope,
+                idempotency_key=request.client_message_id,
+                admission_transaction_participant=admit,
+            )
+        except DirectTurnConflictError:
+            # The same message, sent twice at once, sees the document at two moments.
+            if not await is_admitted():
+                raise
+            return await self.state(actor, subject_id)
         if error is not None:
             if error.code == "rate_limited" or (error.detail or {}).get("code") == "rate_limited":
                 raise FeedbackError(429, "rate_limited", "Too many messages; wait a moment")
@@ -565,7 +697,9 @@ class DocumentChat:
         declaration = chat_declaration(head) or ChatDeclaration(actions=[])
         agent = await self._agent(subject.owner_email, head, declaration)
         reader_key = action_identity(actor)
-        conversation_id = conversation_id_for(subject.lineage_id, reader_key, agent.agent_id)
+        conversation_id = conversation_id_for(
+            subject.lineage_id, reader_key, agent.agent_id, surface=surface
+        )
         await self._ensure_conversation(
             conversation_id,
             subject.owner_email,
@@ -712,7 +846,7 @@ class DocumentChat:
             revise = DocumentReviseArguments.model_validate(tc.arguments)
             if not declaration.allow_revisions:
                 raise FeedbackError(403, "revisions_disabled", "This chat may not revise")
-            revised = await self._revise(head, revise, reader, subject)
+            revised = await self._revise(head, revise, reader, subject, surface)
             return {
                 "deliverable_id": revised.deliverable_id,
                 "revision": revised.revision,
@@ -721,8 +855,21 @@ class DocumentChat:
         if tc.name in DOCUMENT_SOURCE_TOOLS:
             if not declaration.allow_revisions:
                 raise FeedbackError(403, "revisions_disabled", "This chat may not revise")
+            self._require_open_sources(head, surface)
             return await self._source_tool(tc, head, reader, subject)
         raise FeedbackError(404, "unknown_tool", "Unknown document chat tool")
+
+    @staticmethod
+    def _require_open_sources(head: DeliverableRow, surface: str) -> None:
+        """Refuse raw source data that holds more than the reader may see."""
+        if _keeps_notes_from(head, surface):
+            raise FeedbackError(
+                403,
+                "private_notes",
+                "This document keeps private notes that this reader may not read as they are "
+                "stored, so its data sources cannot be read or changed in this chat. Use document_read part=data for "
+                "what the reader sees, or a declared action to change data.",
+            )
 
     async def _read(
         self, tc: ToolCall, reader: Actor, subject_id: str, params: dict[str, Any]
@@ -732,17 +879,18 @@ class DocumentChat:
         if read.part == "source":
             # Raw source data is more than the document shows: only a chat the
             # publisher lets revise, for a reader who may act, reads it.
-            _, head, _, _ = await self.actions.read(reader, subject_id, act=True)
+            _, head, surface, _ = await self.actions.read(reader, subject_id, act=True)
             await hydrate_deliverable_payload(head, self.store)
             declared = chat_declaration(head)
             if declared is None or not declared.allow_revisions:
                 raise FeedbackError(403, "revisions_disabled", "This chat may not revise")
+            self._require_open_sources(head, surface)
             assert read.source is not None
             return await self._read_source(head, read.source, read.offset)
         _, head, surface, _ = await self.actions.read(reader, subject_id)
         await hydrate_deliverable_payload(head, self.store)
         note_content_access("deliverable", head.deliverable_id, "agent")
-        value: Any = head.rich_payload
+        value: Any = _shown_definition(head, surface)
         if read.part == "data":
             try:
                 evaluated = await self.data.evaluate(
@@ -753,9 +901,8 @@ class DocumentChat:
                 )
             except EvaluationError as exc:
                 raise FeedbackError(422, str(exc), "The data could not be read") from exc
-            # The agent answers this reader, so it reads what the reader may.
-            member = reader.user_email if surface in {"owner", "project"} else None
-            value = item_notes_for(head.rich_payload, evaluated, member).model_dump(mode="json")
+            shown = await self._with_notes(reader, surface, head, evaluated)
+            value = shown.model_dump(mode="json")
             if read.find is not None:
                 value = _rows_containing(value["blocks"], read.find, work_lists(head.rich_payload))
         text, next_offset = _page(value, read.offset, READ_PAGE_CHARS)
@@ -1046,6 +1193,7 @@ class DocumentChat:
         revise: DocumentReviseArguments,
         reader: Actor,
         subject: Any,
+        surface: str,
     ) -> Any:
         from cognis.core.artifact_revisions import ContentActor
         from cognis.core.deliverable_authoring import resolve_deliverable_authoring
@@ -1059,6 +1207,10 @@ class DocumentChat:
         payload = copy.deepcopy(head.rich_payload or {})
         # Edit the authoring source: media stay referenced by their manifest keys.
         payload.pop("media_manifest", None)
+        stored = {key: payload[key] for key in FROZEN_KEYS if key in payload}
+        if not _reads_as_member(surface):
+            # A patch can copy one part into another, so it applies to what this reader may read.
+            payload = without_instructions(payload)
         arguments: dict[str, Any] = (
             {"edits": [edit.model_dump() for edit in revise.edits]}
             if revise.edits is not None
@@ -1086,6 +1238,18 @@ class DocumentChat:
             raise FeedbackError(
                 422, "new_reference", "A chat revision cannot add media or content references"
             )
+        patched.update(stored)
+        # Before anything evaluates the revision: a failed query quotes the data it read.
+        if _keeps_notes_from(head, surface) and _data_shown(
+            normalize_required_rich_payload(patched)[0]
+        ) != _data_shown(head.rich_payload or {}):
+            raise FeedbackError(
+                403,
+                "private_notes",
+                "This document keeps private notes that this reader may not read as they are "
+                "stored, so a revision in this chat may change only text and labels of what shows data, and add only "
+                "content that reads none",
+            )
         (
             owner_email,
             agent_id,
@@ -1093,14 +1257,24 @@ class DocumentChat:
             session_id,
             lineage_id,
         ) = await self._authoring_scope(head)
-        authoring = await resolve_deliverable_authoring(
-            {"action": "rich", "payload": patched, "supersedes": head.deliverable_id},
-            session_factory=self.factory,
-            artifact_store=self.store,
-            owner_email=owner_email,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-        )
+        try:
+            authoring = await resolve_deliverable_authoring(
+                {"action": "rich", "payload": patched, "supersedes": head.deliverable_id},
+                session_factory=self.factory,
+                artifact_store=self.store,
+                owner_email=owner_email,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+            )
+        except RichPayloadValidationError as exc:
+            if not _keeps_notes_from(head, surface):
+                raise
+            # A query that fails on newer data quotes the value, which can be a private note.
+            raise FeedbackError(
+                422,
+                exc.reason,
+                f"The document cannot be evaluated at {exc.path}. Only its owner can see why.",
+            ) from None
 
         async def reader_still_acts(db: AsyncSession, _deliverable_id: str, created: bool) -> None:
             # Permission withdrawn while the revision was prepared rolls the write back,
@@ -1295,7 +1469,13 @@ class DocumentChat:
                 "a change that fits the document; every reader sees the new revision."
             )
             sources = sorted((head.rich_payload or {}).get("data_sources") or {})
-            if sources:
+            if sources and _keeps_notes_from(head, surface):
+                lines.append(
+                    "The document keeps private notes that this reader may not read as they are "
+                    "stored. You cannot read or change its data sources here, nor revise what reads them. Change "
+                    "data only with a declared action."
+                )
+            elif sources:
                 lines.append(
                     "Correct declared tables with data_sql or state documents with artifact_write "
                     f"({', '.join(sources)}): read the source first with document_read "
@@ -1309,8 +1489,10 @@ class DocumentChat:
         return "\n".join(lines)
 
     @staticmethod
-    def _document_context(head: DeliverableRow, evaluated: dict[str, Any]) -> str:
-        payload, payload_next = _page(head.rich_payload, 0, CONTEXT_PAYLOAD_CHARS)
+    def _document_context(
+        head: DeliverableRow, definition: dict[str, Any] | None, evaluated: dict[str, Any]
+    ) -> str:
+        payload, payload_next = _page(definition, 0, CONTEXT_PAYLOAD_CHARS)
         data = {
             "params": evaluated.get("params"),
             "invalid_params": evaluated.get("invalid_params"),

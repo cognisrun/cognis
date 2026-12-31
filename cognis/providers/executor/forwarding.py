@@ -2124,6 +2124,18 @@ class ForwardedExecutorConnection:
         result = await self.rpc_call("tool.background", {"call_id": call_id}, timeout=timeout)
         return parse_tool_background_rpc_result(result)
 
+    async def cancel_inference(self, request_id: str) -> dict[str, Any] | None:
+        """Cancel an inference on the owning replica's executor; returns its usage."""
+
+        try:
+            return await self.rpc_call("llm.cancel", {"request_id": request_id}, timeout=10.0)
+        except (RuntimeError, TimeoutError):
+            _logger.debug(
+                "bridge client: failed to cancel inference",
+                extra={"extra_data": {"executor_id": self.executor_id, "request_id": request_id}},
+            )
+            return None
+
     async def llm_complete_stream(
         self,
         request_id: str,
@@ -2324,6 +2336,7 @@ class ForwardedExecutorConnection:
         provider_id: str | None = None,
         owner_email: str | None = None,
         aws_config: dict[str, str] | None = None,
+        connection_options: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         result = await self.rpc_call(
             "llm.discover_models",
@@ -2334,6 +2347,7 @@ class ForwardedExecutorConnection:
                 "provider_id": provider_id,
                 "owner_email": owner_email,
                 **({"aws_config": aws_config} if aws_config else {}),
+                **(connection_options or {}),
             },
             timeout=30,
         )

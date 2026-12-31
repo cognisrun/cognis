@@ -75,7 +75,7 @@
         <li>
           <div class="note-head">
             <span class="note-meta">
-              {note.mine ? copy.noteYou : note.author} · <time datetime={note.at}>{when(note.at)}</time>{note.edited ? ` · ${copy.noteEdited}` : ''}
+              {note.mine ? copy.noteYou : note.author}{#if note.handle && !note.mine}{' '}<bdi>{note.handle}</bdi>{/if} · <time datetime={note.at}>{when(note.at)}</time>{note.edited ? ` · ${copy.noteEdited}` : ''}
             </span>
             {#if note.mine && editing?.id !== note.id && deleting !== note.id}
               <span class="note-actions">

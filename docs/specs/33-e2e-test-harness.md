@@ -398,6 +398,66 @@ e2e-promote: python scripts/promote_e2e_scenario.py $(SCENARIO)
 
 ---
 
+## Part G — Complete instances that federate
+
+`tests/qualification/federation/` starts complete Cognis instances that share with each
+other: `a` with two controllers in HA mode, `k` with one, and `c` as small as an instance can
+be. Each has its own Intaris, Mnemory, executor and federation key. Only the model is
+scripted (`helpers.py`). It also extracts the memories for Mnemory, and guardrails are off,
+so a run costs nothing. The network of the stack has no way out.
+
+`outside/` is an agent and a program that are no Cognis, for sections 11.5 and 11.6 of
+`08-federation.md`. They are made with the official A2A SDK, in an image that has nothing else.
+The agent does what the words of a message say, and notes what it got.
+
+```bash
+tests/qualification/federation/stack.sh up      # build, start and set up a, k and c
+tests/qualification/federation/stack.sh test    # every scenario in Chromium and WebKit
+tests/qualification/federation/stack.sh no-key  # an instance without a key, updated step by step
+tests/qualification/federation/stack.sh all     # the three above, one after the other
+tests/qualification/federation/stack.sh down    # remove everything
+```
+
+`test` passes its arguments to Playwright, such as `--project=webkit 2-agents`. The scenarios
+are in `ui/e2e/federation-stack/`. A person's browser reaches only their own instance, so a
+page that asks another one fails the test. Where people here and elsewhere take the same
+steps, the test prints what only one of them has on the page. `FED_PICTURES=<directory>` keeps
+pictures.
+
+`no-key` needs no other instance. It starts `n` from the main commit that the branch contains
+(`OLD=<commit>` for another one), fills it with data, updates one controller, uses old and new
+side by side, updates the other, and compares the pages. `watch.py` prints every name that its
+controllers look up and every connection they open.
+
+The stack needs about 6 GB of memory and is not a part of CI.
+
+---
+
+## Part H — Harness providers on a live cluster
+
+`tests/qualification/harness/` runs the harness providers of `17-harness-providers.md` on two
+controllers and two session executors as real processes, with PostgreSQL, Redis, MinIO and
+Intaris in Docker. The real Claude Code and Codex binaries talk to scripted models in the
+process of the runner, so a run costs nothing and every request can be compared with the one
+before it.
+
+```bash
+export COGNIS_TEST_CLAUDE_CODE_PATH=<site-packages with claude_agent_sdk>
+export COGNIS_TEST_CODEX_PATH=<directory with codex-app-server>
+uv run --no-sync python -m tests.qualification.harness --output /tmp/harness \
+    --harness claude codex -- balanced kill:c2:tool workflow recovery
+```
+
+`--help` lists the scenarios. Each saves its evidence as JSON; `coding` also writes a
+transcript of what the models received. A scenario fails only when it cannot finish, so read
+the evidence: `breaks` lists the requests that do not extend an earlier one. `load` puts 20
+chats on the session slots; run it with `--slots 4`. The scenarios with an old release need
+`--old-tree`, a synced checkout of it.
+
+The stack needs about 4 GB of memory and is not a part of CI.
+
+---
+
 ## Backend registry extensibility
 
 Adding a new backend:

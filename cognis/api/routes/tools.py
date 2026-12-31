@@ -42,9 +42,12 @@ from cognis.api.models import (
     ToolResponse,
 )
 from cognis.api.runtime_support import (
+    ExecutorScope,
     _merge_remote_runtime_inventory,
     _resolve_executor_mcp_servers,
     _resolve_intaris_mcp_tools,
+    apply_executor_rules,
+    can_federate,
     disabled_mcp_server_keys,
     select_static_tools,
     tool_disabled_by_agent_config,
@@ -59,6 +62,7 @@ from cognis.api.tool_inventory import (
 from cognis.core.executor_availability import available_executor_types
 from cognis.core.executor_policy import is_executor_row_usable, load_executor_policy
 from cognis.core.executor_resolution import is_tool_enabled, select_executor_for_agent
+from cognis.core.executor_rules import executor_rules_of
 from cognis.core.mcp_reference_access import MCPReferenceError, check_server_references
 from cognis.core.mcp_values import (
     ExecutorMCPRuntime,
@@ -73,6 +77,7 @@ from cognis.core.program_config import (
     program_runtime_executor_enabled,
     program_tool_allowed,
 )
+from cognis.core.runtime import ExecutorRulesInvalid
 from cognis.core.skill_access import list_readable_skills
 from cognis.mcp_runtime import (
     MCPClient,
@@ -261,6 +266,7 @@ async def _discover_local_mcp_tools(
 async def list_tools(request: Request) -> list[ToolResponse]:
     require_current_user(request)
     kb_enabled = bool(getattr(request.app.state, "knowledgebase_enabled", False))
+    federation_enabled = can_federate(getattr(request.app.state, "federation_sharing", None))
     controller_tool_names = {
         STEP_REQUEST_QUESTIONS_TOOL.name,
         STEP_TODO_WRITE_TOOL.name,
@@ -268,7 +274,9 @@ async def list_tools(request: Request) -> list[ToolResponse]:
     }
     static_tools = [
         tool
-        for tool in select_static_tools(knowledgebase_enabled=kb_enabled)
+        for tool in select_static_tools(
+            knowledgebase_enabled=kb_enabled, federation_enabled=federation_enabled
+        )
         if tool.name not in controller_tool_names
     ]
     tools = await resolve_tool_classifications(
@@ -383,7 +391,20 @@ async def get_agent_effective_tools(
         execution = overrides.get("execution") if isinstance(overrides, dict) else None
         agent.execution = execution if isinstance(execution, dict) else {}
         require_default_executor = not agent.execution
-    return await _resolve_effective_tools_response(
+    rule_bound = False
+    if access.executor_scope == "owner_executor" and not access.is_owner:
+        # Somebody the agent is shared with sees what it can do for them.
+        try:
+            scope = apply_executor_rules(
+                agent,
+                ExecutorScope(agent.execution or {}, executor_owner_email, False, hides_names=True),
+                executor_rules_of(row.execution) or [],
+                {"shared"},
+            )
+        except ExecutorRulesInvalid as exc:
+            raise api_exception(409, "executor_configuration_invalid", str(exc)) from exc
+        agent.execution, rule_bound = scope.execution, scope.rule_bound
+    response = await _resolve_effective_tools_response(
         request,
         agent,
         acting_user_email=access.user.email,
@@ -397,6 +418,13 @@ async def get_agent_effective_tools(
             agent_type=agent.agent_type,
         ),
     )
+    if rule_bound:
+        # Which executors a rule names is only the owner's to know.
+        response.executor.executor_id = None
+        response.executors = []
+        for item in (*response.configured_state.tools, *response.live_state.tools):
+            item.available_on = []
+    return response
 
 
 @router.post("/api/v1/agents/effective-tools/preview", response_model=EffectiveToolsResponse)
@@ -616,10 +644,14 @@ async def _resolve_effective_tools_response(
 
     configured_tools: list[ToolDefinition] = []
     kb_enabled = bool(getattr(request.app.state, "knowledgebase_enabled", False))
+    federation_enabled = can_federate(getattr(request.app.state, "federation_sharing", None))
     for tool in [
         tool
         for tool in select_static_tools(
-            agent, access_context=access_context, knowledgebase_enabled=kb_enabled
+            agent,
+            access_context=access_context,
+            knowledgebase_enabled=kb_enabled,
+            federation_enabled=federation_enabled,
         )
         if tool.category != "web"
     ]:
@@ -999,8 +1031,14 @@ async def list_agent_tools(request: Request, agent_id: str) -> list[ToolResponse
         agent_type=agent.agent_type,
     )
     kb_enabled = bool(getattr(request.app.state, "knowledgebase_enabled", False))
+    federation_enabled = can_federate(getattr(request.app.state, "federation_sharing", None))
     classified_static = await resolve_tool_classifications(
-        select_static_tools(agent, access_context=access_context, knowledgebase_enabled=kb_enabled),
+        select_static_tools(
+            agent,
+            access_context=access_context,
+            knowledgebase_enabled=kb_enabled,
+            federation_enabled=federation_enabled,
+        ),
         session_factory=request.app.state.session_factory,
         owner_email=agent.owner_email,
         queue=getattr(request.app.state, "tool_classification_queue", None),

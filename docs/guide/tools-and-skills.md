@@ -166,11 +166,11 @@ returns a `ToolValue`. `.text` is the tool output without the
 `<tool_result id="…" trust="untrusted">` framing that the model sees; `.trust`
 keeps that provenance (`"untrusted"` for every tool unless its definition opts
 out as `"trusted"`). `.text` is the complete output, not the model's
-preview: the tool's model-facing limit (50,000 characters by default) does not
+preview: the tool's model-facing limit (30,000 characters by default) does not
 apply, and a producer that returns a compact preview with a full copy, such as
 `web_fetch`, delivers the full copy. `.truncated` is true only when the output is
 still partial, for example a producer preview without a full copy. Producers keep
-their own limits: `read` returns at most 2,000 lines and 50,000 characters per
+their own limits: `read` returns at most 2,000 lines and 29,000 characters per
 call, so read a large local file with Python or page through it. Calls relayed
 through another controller replica get complete results too when both replicas
 carry chunked program results. Executors built before this change, and bridges
@@ -372,7 +372,8 @@ with similar names retain their own authorization.
 
 An agent can keep the stored credentials in order. It never sees a value and never
 passes one: you type a value into the form of `request_credential`, or it stays in
-your vault.
+your vault. The answer to a sign-in challenge (a one-time code) is not a credential: no
+list shows it, and Cognis deletes it once it has expired.
 
 - **Find:** `list_credentials(domain="example.com")` also finds `login.example.com`,
   but not `notexample.com`. The search does not change where a credential may be used.
@@ -391,7 +392,10 @@ your vault.
   providers, web search, skills, workflows, schedules and project sources, but not scripts
   or notes.
 - **The site** (`domain`, `origin`) of a credential changes only when you enter its value
-  again, so an agent cannot send a password to another site.
+  again, so an agent cannot send a password to another site. The form names the site that
+  your value will be for, and says from where to where a stored credential moves. A name in
+  another alphabet appears in its real form, for example `xn--pple-43d.example`. See
+  "Where the browser enters a credential" below.
 - **Duplicates:** when a similar credential exists, `request_credential` asks nobody and
   names it. An agent sees only similar credentials it may use.
 - **Read-only:** system secrets, model provider sign-ins, executor tokens and vault
@@ -399,6 +403,30 @@ your vault.
 
 With `manage_credentials`, `request_credential(store="secrets")` asks you for a secret.
 Prefer a credential: an agent, a skill or an MCP server can use it by reference.
+
+## Where the browser enters a credential
+
+A credential that names a site is entered only on that site. The browser checks the address of
+the page or frame that receives the value while it writes, so a redirect, a look-alike
+address or a foreign frame gets nothing. The agent reads which credential was refused, where
+it belongs and where it was tried.
+
+| The credential has | It is entered on |
+|---|---|
+| `domain: example.com` | `https://example.com` and its subdomains, never `http://` |
+| `origin: http://nas.example:8080` | Exactly this address. Use it for `http`, a port or a local name |
+| A link to a vault item | Every website the item lists |
+| No `domain` and no `origin` | Any page. The tool result says that nothing was checked |
+
+- **Give your logins a site.** Enter the value again with a `domain` or an `origin`, or list
+  the website in the vault item. A payment card is used on many payment pages, so it can stay
+  without one.
+- **Sign-in on another address** (a company login, a payment gateway): the address of the page
+  with the password field counts. Add it to the vault item, or save a credential for it.
+- **One-time codes** follow the credential they belong to. A code an agent asks you for is
+  entered only on the site named in the request, and the request tells you which one that is.
+- **Older executors** cannot check the page. They do not receive a value that names a site; the
+  agent reads that the executor needs an update.
 
 ## Linked vault credentials
 
@@ -432,7 +460,9 @@ With `store` set to a vault, the tool lists that vault's items instead:
   `truncated`, `total` and a hint to narrow it.
 - Each item has `item_id`, `name`, `type` (`login`, `secure_note` or `ssh_key`),
   `field_names`, `uri_origins` and `collections` (ID and name). The result also
-  lists the vault's collections. No value is ever returned.
+  lists the vault's collections, and `store.read_only` says whether Cognis may
+  change the vault at all. What its account may change is decided by the vault.
+  No value is ever returned.
 - `linked_credential_id` means an active, user-scoped link of the item already
   exists. It does not mean this agent has a grant: if the credential is not in
   the agent's own list, the agent calls `request_credential` with that
@@ -488,17 +518,59 @@ the moment of use and is not stored in Cognis. A field the account may not view
 (for example a password in a collection shared as "view, except passwords") fails
 with `credential_field_not_allowed`.
 
-The value of a linked credential cannot be changed in Cognis, and
-`credential_externally_managed` refuses a typed value or saved browser state for it. Deleting one removes only the link
-and its grants, never the vault item.
+Revoking or deleting a linked credential changes only the link and its grants, never the
+vault item. Saved browser state is refused for it (`credential_externally_managed`).
+
+### Save a value to a vault: `request_credential(store)`
+
+A vault connection accepts changes when its owner turned **Read-only** off (see
+[Settings](settings.md#vault-connections)). The user types every value; the agent never
+sees or passes it.
+
+- **A new item.** `store` names the vault, as in `list_credentials`. The kinds are
+  `username_password` and `token` (a login; the token becomes its password) and `text` (a
+  secure note). The item is named after `label`, and its website comes from `domain`,
+  `origin` or `login_url` in `metadata`; all of them have to name one site. A note keeps no
+  website, so `text` does not accept one. Cognis creates the item in the collection the
+  owner chose, links it and grants it to the agent. The result has `vault_item: "created"`
+  and `credential_fields`, the fields to use in a `$credential:` reference.
+- **Where it can go.** The form says on which sites the browser may enter the value: the site
+  of a new item, or every website of the item that gets a new value. The same rules decide it
+  when the value is used, see "Where the browser enters a credential" above.
+- **A new value.** With the `credential_id` of a linked credential, the value goes into
+  its item (`vault_item: "updated"`); everything else in the item stays, and a login keeps
+  its previous password in the history. `required_fields` names what to change:
+  `username`, `password`, `notes` or an existing `fields.<name>`; the default is the
+  password, or the note. One-time code seeds and the website are changed in the vault.
+- **Refused before anybody is asked:** `vault_read_only`, `vault_write_refused` (the
+  account may not add items to the chosen collection), `similar_vault_item_exists`,
+  `vault_kind_not_supported`, `vault_website_invalid`, `vault_item_field_missing`,
+  `vault_item_website_differs`.
+- **Refused in the form**, with nothing saved: the item changed in the vault after the
+  request was made, the account may not change it, the connection was switched to another
+  vault, or the vault does not answer. When the
+  vault stops answering during the write, the form says that the outcome is unknown.
+  Sending the form again is safe: Cognis finds what it wrote. If that item was edited in
+  the vault since, nothing is saved and the form names it as an existing item.
+
+### Remove a vault item: `trash_vault_item`
+
+`change_credential(action="trash_vault_item")`, or `credentials_trash_vault_item` of
+`manage_credentials`, moves the item behind a linked credential to the vault's trash,
+never further. The first call changes nothing and returns every use of all credentials
+linked to the item with a `confirmation`; the one from `get` does not count, because it
+confirms only the removal of the link. The confirmation stops matching when the item or
+its uses change. The links stay, so the credential works again after the item is restored
+in the vault.
 
 ### Step profiles
 
 A hard step profile that does not list `list_credentials` or `request_credential`
-rejects it with `tool_not_in_profile`. A hard profile that lists
-`list_credentials` blocks only browsing a vault: a call with any `store` other
-than `cognis` is rejected (`store_not_in_profile`, or `tool_not_in_profile` where
-the tool router rejects it first) and reads nothing from the vault. Credentials
+rejects it with `tool_not_in_profile`. A hard profile that lists one of them does not
+let it name a vault as `store`, or ask for a new value of a linked credential: such a call is
+rejected (`store_not_in_profile`, or
+`tool_not_in_profile` where the tool router rejects it first) and reads nothing from the
+vault. Credentials
 already linked and granted still appear in the default listing, like any granted
 credential.
 
@@ -526,7 +598,10 @@ cannot stand in `command`, `args`, `url` or OAuth authorization parameters.
 
 **Whose value.** The server's owner decides: a value is read with the owner's
 authority and no agent needs a grant to call the server's tools. A server shared by
-an administrator can use only saved secrets (`mcp_reference_shared_server`).
+an administrator can use only saved secrets (`mcp_reference_shared_server`). Only a
+shared server can name a system secret; a personal server, also one of an
+administrator, that names a secret existing only as a system secret is not started
+(`value_system_secret`) until its owner stores their own secret of that name.
 
 **When an agent changes a server.** An agent that creates or changes a server with
 stored values, or assigns it to an executor, needs access to every value the server
@@ -542,6 +617,7 @@ empty value or the text of the reference is never sent.
 | Code | Meaning |
 |---|---|
 | `value_not_found`, `value_inactive`, `value_expired`, `value_empty` | The credential or secret does not exist, is revoked, has expired, or holds nothing |
+| `value_system_secret` | The secret exists only as a system secret, which only shared servers can use |
 | `value_item_missing`, `value_field_missing`, `value_field_hidden` | The vault item or its field is gone, or the vault account may not see it |
 | `value_vault_unavailable`, `value_vault_login_failed`, `value_vault_disconnected` | The vault cannot be reached, refuses the account, or its connection is off |
 | `value_agent_scoped` | The credential belongs to one agent and cannot serve a server |
@@ -672,13 +748,13 @@ In the UI you can:
 - attach a skill to all agents by default
 - bind linked runtime tools that should become available when the skill is attached or explicitly loaded
 - review or save workflow decomposition on the skill itself
-- share a skill you own: open it and use **Share** in its **Sharing** section to choose **People** (a Cognis user's email), **Project** (a project you manage or own) or, for admins, **Everyone**. **Remove** next to a share takes it back. People you share with can use the skill with their agents; they cannot change it
+- share a skill you own: open it and use **Share** in its **Sharing** section to choose **People** (a Cognis user's email or username), **Project** (a project you manage or own) or, for admins, **Everyone**. **Remove** next to a share takes it back. People you share with can use the skill with their agents; they cannot change it
 
 ### How skills work at runtime
 
 Skills use a hybrid lazy-loading model for token efficiency:
 
-1. **Attached skills in the system prompt** -- only skills attached to the agent or to all agents are listed in the immutable prompt prefix, each with its ID, name, and description (capped at 1,024 characters). Skills whose instructions are auto-loaded are omitted from the list because their full instructions are already in context. Every other visible skill is summarized as one line with a count.
+1. **Attached skills in the system prompt** -- only skills attached to the agent or to all agents are listed in the immutable prompt prefix, each with its ID, name, and description (capped at 1,024 characters). Skills whose instructions are auto-loaded are omitted from the list because their full instructions are already in context. Every other visible skill is summarized as one line with a count. A session keeps the list it started with and gets a current one when it is compacted or renewed, or when the agent loses access to a listed skill.
 2. **Search via `skill_search`** -- the agent finds unlisted skills by name, description, and tags. Each result contains only the skill ID, name, and description. Like `skill_load`, `skill_search` is always directly callable; the agent never needs `search_tools` to reach it.
 3. **On-demand loading via `skill_load`** -- the agent uses the `skill_load` tool to read full instructions when a skill is relevant to the current task. Instructions, prompt templates, and asset references are loaded into the mutable context, not the cached prefix. When a skill's templates exceed 8,000 characters in total, only their names, sizes, and first words are loaded; the agent opens one with `skill_load(skill_id, template="<name>")`. Start each large template with a line that says when to use it. Saved workflow decomposition and tool summaries stay out of the model context.
 4. **Deferred tool exposure** -- linked runtime tools and bundled executable skill tools are discoverable but treated as deferred. Attached skills start available by default; other skills expose their tools through the normal tool runtime after the agent loads the skill, without duplicating their schemas in the skill context.
@@ -692,9 +768,9 @@ with a notice that they replace the earlier version, not as a diff. If earlier
 instructions are no longer in context after compaction, loading supplies them again.
 
 This means:
-- adding or removing skills does not invalidate the entire prompt cache
+- adding or editing skills does not invalidate the prompt cache of running sessions, except for skills whose instructions are auto-loaded
 - the agent only pays token costs for skills it actually uses
-- skill edits are visible on the next turn without restarting the session
+- `skill_load` and `skill_search` always use the latest skills; only the names and descriptions listed in the system prompt can be older
 - after `skill_load`, the loaded skill's linked runtime tools and bundled executable tools become eligible for subsequent model calls in the turn
 - if a skill carries saved decomposition, tasks and schedules that use that skill materialize from the latest saved skill version
 

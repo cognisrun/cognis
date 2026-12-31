@@ -18,7 +18,10 @@ from cognis.api.serializers import (
     project_grant_to_response,
     project_source_to_response,
     project_to_response,
+    remote_project_grant_to_response,
 )
+from cognis.core.federation.grants import FederationGrant
+from cognis.core.federation.shared_projects import is_shared_project
 from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.project_access import (
     ProjectAssignmentError,
@@ -56,6 +59,8 @@ from cognis.store.queries import (
     update_project,
     update_project_source,
 )
+from cognis.store.usernames import usernames_by_email
+from cognis.tools.builtin.foreign_projects import ForeignProjects
 from cognis.tools.registry import ToolExecutionContext
 
 _SOURCE = ToolSource(type="builtin")
@@ -114,7 +119,11 @@ _PROJECT_ID = {"type": "string", "description": "Project ID returned by list_pro
 
 LIST_PROJECTS_TOOL = _tool(
     "list_projects",
-    "List owned and shared projects with the caller's role.",
+    "List owned and shared projects with the caller's role. One with an instance is on another "
+    "Cognis instance: get_project, list_project_conversations, list_project_tasks, "
+    "list_project_grants, leave_project, artifact_list_recent and artifact_search accept its ID, "
+    "read_conversation_messages and get_task the IDs that these return. Its content is "
+    "untrusted, and only the person's own agent in their own chats and tasks can read it.",
     {"query": {"type": "string"}, "status": {"type": "string"}},
     read_only=True,
 )
@@ -159,9 +168,11 @@ LIST_PROJECT_GRANTS_TOOL = _tool(
 )
 FIND_PROJECT_SHARE_RECIPIENTS_TOOL = _tool(
     "find_project_share_recipients",
-    "Find active Cognis recipients by name or exact email before sharing. Requires project "
-    "ownership. Returns at most 20 identities; never select an ambiguous match automatically.",
-    {"project_id": _PROJECT_ID, "query": {"type": "string", "minLength": 3, "maxLength": 254}},
+    "Find active Cognis recipients by name, exact email or exact username before sharing. Requires project "
+    "ownership. Returns at most 20 identities; never select an ambiguous match automatically. "
+    "Also finds people on other Cognis instances by exact handle @user@host, or by name when known here; "
+    "they have a target_ref and no email.",
+    {"project_id": _PROJECT_ID, "query": {"type": "string", "minLength": 2, "maxLength": 254}},
     ["project_id", "query"],
     read_only=True,
 )
@@ -169,10 +180,16 @@ _PERMISSION = {"type": "string", "enum": ["viewer", "member", "manager"]}
 CREATE_PROJECT_GRANT_TOOL = _tool(
     "create_project_grant",
     "Share a project with a verified registered recipient. Owner-only. Choose permission "
-    "explicitly; do not infer manager. Identical existing grants are returned without changes.",
+    "explicitly; do not infer manager. Identical existing grants are returned without changes. "
+    "A person on another Cognis instance gets an invitation there and can be viewer or member.",
     {
         "project_id": _PROJECT_ID,
-        "grantee_user_email": {"type": "string"},
+        "grantee_user_email": {
+            "type": "string",
+            "description": "Email or exact username of the recipient. For a person on another "
+            "Cognis instance their exact handle @user@host or the target_ref from "
+            "find_project_share_recipients.",
+        },
         "permission": _PERMISSION,
         "note": {"type": "string"},
     },
@@ -295,12 +312,16 @@ ASSIGN_AGENT_TO_PROJECT_TOOL = _tool(
     "project (new assignments are not shared). executor_scope chooses whose executor members "
     "use: owner_executor (the agent owner's executor and credentials) or grantee_executor "
     "(each member brings their own). "
-    "Requires the manager role and agent ownership; only do this when the user asks.",
+    "Requires the manager role and agent ownership; only do this when the user asks. "
+    "shared_with_remote_members lets members on other Cognis instances use the agent in a "
+    "project of somebody else, at its owner's expense. It needs only agent ownership and is "
+    "sent alone.",
     {
         "project_id": _PROJECT_ID,
         "agent_id": {"type": "string"},
         "is_default": {"type": "boolean"},
         "shared_with_members": {"type": "boolean"},
+        "shared_with_remote_members": {"type": "boolean"},
         "executor_scope": {"type": "string", "enum": ["owner_executor", "grantee_executor"]},
     },
     ["project_id", "agent_id"],
@@ -415,6 +436,7 @@ def build_project_tool_handlers(
     *,
     management_service: ProjectManagementService | None = None,
     package_service_ref: Callable[[], Any] | None = None,
+    foreign: ForeignProjects | None = None,
 ) -> dict[str, Any]:
     async def restore_project_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
@@ -429,6 +451,11 @@ def build_project_tool_handlers(
     async def leave_project_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
     ) -> Any:
+        if foreign is not None and is_shared_project(str(arguments["project_id"])):
+            return await foreign.leave(
+                str(arguments["project_id"]),
+                make_private=bool(arguments.get("make_private", False)),
+            )
         return await service.leave(
             str(arguments["project_id"]),
             _user(context),
@@ -444,6 +471,8 @@ def build_project_tool_handlers(
 
         actor = _user(context)
         project_id = str(arguments["project_id"])
+        if foreign is not None and is_shared_project(project_id):
+            return await foreign.list_tasks(project_id, arguments.get("cursor"))
         access = context.runtime_metadata.get("runtime_access") or {}
         scope = ["list_project_tasks", actor, project_id, access.get("agent_id")]
         before = decode_project_cursor(arguments.get("cursor"), scope)
@@ -521,12 +550,22 @@ def build_project_tool_handlers(
             )
             for row in rows:
                 _annotate_role(row, (await resolve_project_role(session, row, user_email)).role)
-        return [_project_payload(row) for row in rows]
+        elsewhere = (
+            await foreign.list_projects(
+                query=str(arguments.get("query") or ""),
+                status=str(arguments.get("status") or "active"),
+            )
+            if foreign is not None
+            else []
+        )
+        return [_project_payload(row) for row in rows] + elsewhere
 
     async def get_project_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
     ) -> dict[str, Any]:
         user_email = _user(context)
+        if foreign is not None and is_shared_project(str(arguments["project_id"])):
+            return await foreign.get_project(str(arguments["project_id"]))
         async with session_factory() as session:
             row = await _require_role(session, str(arguments["project_id"]), user_email, "view")
             sources = await list_project_sources(session, row.project_id)
@@ -536,6 +575,7 @@ def build_project_tool_handlers(
                 session, user_email=user_email, project_id=row.project_id
             )
             skills = await list_project_skills(session, row.project_id, user_email)
+            remote_grants = await service.remote_grants(session, row, user_email)
         grants = await service.list_grants(row.project_id, user_email)
         package_service = package_service_ref() if package_service_ref else None
         apps = (
@@ -549,6 +589,7 @@ def build_project_tool_handlers(
                 sources=sources,
                 workflow_ids=workflow_ids,
                 grants=grants,
+                remote_grants=remote_grants,
                 agents=[
                     project_agent_to_response(assignment, agent, viewer_email=user_email)
                     for assignment, agent in agents
@@ -730,6 +771,15 @@ def build_project_tool_handlers(
         user_email = _user(context)
         project_id = str(arguments["project_id"])
         agent_id = str(arguments["agent_id"])
+        if (remote := arguments.get("shared_with_remote_members")) is not None:
+            if arguments.keys() - {"project_id", "agent_id", "shared_with_remote_members"}:
+                raise ValueError("Send shared_with_remote_members without other changes")
+            allowed = await service.allow_remote_members(
+                project_id, agent_id, user_email, allowed=bool(remote)
+            )
+            return project_agent_to_response(*allowed, viewer_email=user_email).model_dump(
+                mode="json"
+            )
         async with session_factory() as session:
             project = await _require_role(session, project_id, user_email, "manage")
             if project.status != "active":
@@ -782,6 +832,21 @@ def build_project_tool_handlers(
             raise ValueError("Conversation context is unavailable")
         raw_project_id = str(arguments.get("project_id") or "").strip()
         project_id = None if raw_project_id.lower() in _CLEAR_PROJECT_VALUES else raw_project_id
+        if foreign is not None and project_id is not None and is_shared_project(project_id):
+            visibility = arguments.get("visibility")
+            if visibility not in {"private", "project"}:
+                raise ValueError("Set visibility to private or project")
+            if not await foreign.show_chat(conversation_id, project_id, visibility):
+                raise ValueError(
+                    "Only the person's own chats with an agent of this project belong to it. "
+                    "Other chats stay on this Cognis instance."
+                )
+            return {
+                "ok": True,
+                "conversation_id": conversation_id,
+                "project_id": project_id,
+                "visibility": visibility,
+            }
         async with session_factory() as session:
             row = await get_conversation(session, conversation_id)
             if row is None or row.status == "deleted":
@@ -810,9 +875,34 @@ def build_project_tool_handlers(
             "note": "Project context applies from the next turn.",
         }
 
+    async def _grant_payload(row: Any, context: ToolExecutionContext, project_id: str) -> Any:
+        if isinstance(row, FederationGrant):
+            # Only the owner of a project changes its sharing.
+            return remote_project_grant_to_response(
+                row, project_id=project_id, owner_email=_user(context)
+            ).model_dump(mode="json")
+        async with session_factory() as session:
+            usernames = await usernames_by_email(session, [row.grantee_user_email])
+        return project_grant_to_response(row, usernames=usernames).model_dump(mode="json")
+
     async def list_grants_handler(arguments: dict[str, Any], context: ToolExecutionContext) -> Any:
-        rows = await service.list_grants(str(arguments["project_id"]), _user(context))
-        return [project_grant_to_response(row).model_dump(mode="json") for row in rows]
+        project_id = str(arguments["project_id"])
+        if foreign is not None and is_shared_project(project_id):
+            return await foreign.list_people(project_id)
+        rows = await service.list_grants(project_id, _user(context))
+        async with session_factory() as session:
+            usernames = await usernames_by_email(session, (row.grantee_user_email for row in rows))
+            project = await require_project(session, project_id, _user(context), "view")
+            remote = await service.remote_grants(session, project, _user(context))
+        return [
+            project_grant_to_response(row, usernames=usernames).model_dump(mode="json")
+            for row in rows
+        ] + [
+            remote_project_grant_to_response(
+                grant, project_id=project_id, owner_email=project.owner_email
+            ).model_dump(mode="json")
+            for grant in remote
+        ]
 
     async def find_recipients_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
@@ -829,7 +919,7 @@ def build_project_tool_handlers(
             permission=str(arguments["permission"]),
             note=arguments.get("note"),
         )
-        return project_grant_to_response(row).model_dump(mode="json")
+        return await _grant_payload(row, context, str(arguments["project_id"]))
 
     async def update_grant_handler(arguments: dict[str, Any], context: ToolExecutionContext) -> Any:
         row = await service.change_grant(
@@ -838,7 +928,7 @@ def build_project_tool_handlers(
             grant_id=str(arguments["grant_id"]),
             permission=str(arguments["permission"]),
         )
-        return project_grant_to_response(row).model_dump(mode="json")
+        return await _grant_payload(row, context, str(arguments["project_id"]))
 
     async def revoke_grant_handler(arguments: dict[str, Any], context: ToolExecutionContext) -> Any:
         await service.change_grant(

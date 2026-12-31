@@ -18,11 +18,153 @@ POST /api/auth/login
   → 200 {token, expires_at, user}
 ```
 
-MVP supports: username + password (**argon2id**), API key.
-Future: OAuth 2.0 / OIDC, passkeys.
+Supported: email + password (**argon2id**), API key, single sign-on through the
+configured identity providers, and for a linked account the home instance
+instead of the password. Future: passkeys.
 
 Password hashing: argon2id with `time_cost=3, memory_cost=65536 (64 MiB),
 parallelism=4`. No bcrypt — argon2id is the modern standard.
+
+**Home instance.** An account may be linked to one identity on another Cognis
+instance that an administrator lists as trusted. Its owner links it after
+confirming the password and the second factor. From then on that instance can
+replace the password, and nothing else: the account's second factor, its role and
+its state apply as after a password, and no account is created or matched by email
+or username. `_issue_authenticated_session` stays the only place that issues a
+session, and `finish_first_factor` the only way to it from either first factor.
+[Federation](08-federation.md), section 16.2, has the protocol and its rules.
+
+### Single Sign-On
+
+Cognis signs people in through any number of identity providers next to the
+password. Each one is infrastructure configuration (`COGNIS_SSO_PROVIDERS` and
+`COGNIS_SSO_<ID>_*`, Helm `sso.providers`; see the deployment guide). Kinds:
+
+| Type | Protocol | Covers |
+|---|---|---|
+| `oidc` | OpenID Connect, discovery from `ISSUER` | Keycloak, Authentik, Authelia, Zitadel, Kanidm, Pocket ID, Dex, Gitea and Forgejo, Okta, Auth0, OneLogin, AWS Cognito and any other OpenID provider |
+| `gitlab` | OpenID Connect, `ISSUER` defaults to `https://gitlab.com` | GitLab.com and self-managed GitLab |
+| `google` | OpenID Connect | Google accounts; `HOSTED_DOMAIN` limits it to one Workspace domain (`hd` claim) |
+| `microsoft` | OpenID Connect | Microsoft Entra ID: one tenant (ID or domain), or `organizations`, `common`, `consumers` |
+| `github` | OAuth 2.0 and the REST API | GitHub.com and GitHub Enterprise Server (`URL`) |
+
+Apple and SAML are not supported.
+
+**Protocol.** Authorization code with PKCE `S256` for every kind, `state`, and
+for OpenID providers a `nonce`. Each provider has its own redirect URI,
+`<COGNIS_PUBLIC_BASE_URL>/api/auth/sso/<id>/callback`, which also keeps one
+provider's response from being taken for another's. A response that names an
+issuer (RFC 9207 `iss`) must name this provider's. The ID token is verified
+against the provider's JWKS (`RS256/384/512`, `ES256/384/512`; never a
+shared-secret algorithm or `none`), with `iss`, `aud`, `azp`, `exp`, `iat` and
+`nonce`. Google tokens may name the issuer with or without `https://`. Entra ID's
+shared authorities report an issuer template: the token's `iss` must be the
+template filled with its own `tid`. GitHub has no ID token: the subject is the
+numeric user ID from `GET /user`, and the address is the primary one from
+`GET /user/emails`. Metadata and keys are cached for an hour, refreshed at most
+once a minute for an unknown key, and kept through a failed refresh; with nothing
+cached a provider that is down is asked again after five seconds. The token
+request is never retried.
+
+**Flow.**
+
+```
+GET  /api/auth/methods                → {sso: [{id, name, type}]}
+GET  /api/auth/sso/<id>/start         → 303 to the provider (?return_to=<path>; native: ?client=native&handoff=<S256>)
+GET  /api/auth/sso/<id>/callback      → 303 to the web app (/login?sso=return…) or to cognis-sso://done?result=…
+POST /api/auth/sso/finish             → session or native tokens, as after a password
+POST /api/auth/sso/<id>/link          → {authorization_url}; session, password and second factor
+POST /api/auth/sso/link/finish        → the account's identities
+GET  /api/auth/sso/links              → the account's identities
+DELETE /api/auth/sso/<id>/link        → unlink; signs the account out everywhere
+DELETE /api/v1/admin/users/<email>/sso/<id> → the same, by an administrator
+```
+
+1. `start` seals the attempt (provider, `state`, `nonce`, PKCE verifier, return
+   path, and for linking the account and its `auth_version`) into the cookie
+   `__Host-cognis-sso` (`Secure`, `HttpOnly`, `SameSite=Lax`, path `/`, no
+   domain, 10 minutes), so a sibling domain cannot plant an attempt in somebody's
+   browser. It is encrypted and authenticated with a key derived from the Cognis
+   secrets key. Nothing is stored before somebody is signed in, and any replica
+   can finish. `COGNIS_PUBLIC_BASE_URL` must be `https` while providers are
+   configured; only a loopback address may use `http` (cookie `cognis-sso`).
+2. `callback` compares `state` with the cookie before anything else, takes the
+   code out of the address into a sealed step (2 minutes) and sends the browser
+   to the web app. Nothing reaches the provider for a response this browser did
+   not ask for. A code too long for a browser cookie ends the sign-in as
+   `unavailable` instead of losing the cookie. The code is PKCE-bound, so a copy
+   in an access log cannot be redeemed without the sealed verifier.
+3. The web app posts `finish` from the public address (`Origin` must be
+   `COGNIS_PUBLIC_BASE_URL`), which exchanges the code, resolves the account and
+   issues the session in one transaction, through the same
+   `issue_authenticated_session` as a password sign-in. A session cookie is never
+   set for another website.
+
+Callbacks and finishes are limited to 20 a minute for one client address and
+replica, because each costs the provider a token request.
+
+**Native apps.** The macOS companion cannot keep the browser's cookie, and
+providers such as Google refuse embedded web views. It signs in in a system web
+authentication session (`ASWebAuthenticationSession`): `start?client=native`
+carries the S256 challenge of a secret that only the app (or its web page) keeps,
+and the callback ends the session at `cognis-sso://done?result=<sealed>` instead
+of the web app. Only that session receives the custom scheme. `finish` with
+`{result, secret}` opens the result only when the secret matches the challenge:
+with `mode=browser` the app's web view gets a browser session (its `Origin` is
+the server's), with `mode=native` the recording uploader gets native tokens.
+
+**Accounts.** `user_sso_identities` links one identity `(issuer, subject)` to
+one user, and a user to at most one identity per configured provider.
+
+1. A linked identity signs in to its user. The email is not looked at again, so
+   a changed or reassigned address at the provider moves nobody.
+2. Otherwise the provider must vouch for the address now, not only once at
+   sign-up: `oidc`/`gitlab` `email_verified` (or `TRUST_EMAIL=true`); Google
+   `email_verified` for Gmail addresses and Workspace accounts (`hd`) only;
+   GitHub the verified primary address; Entra ID every address of a single
+   configured tenant, and on the shared authorities only with the optional claim
+   `xms_edov` (any tenant's administrator can set the plain `email` claim, and a
+   personal account's address was confirmed once). Such identities still sign in
+   once their owner linked them.
+3. A user with that address (case ignored unless that is ambiguous) is linked
+   only when the account has **no password**: an administrator created it for
+   single sign-on. An account with a password is refused (`password_account`),
+   because linking it would get past its own second factor; its owner links an
+   identity in Settings after the password and the account's second factor.
+   Under `security.mfa_policy=required` the account must have one first
+   (`mfa_enrollment_required`).
+4. Without such a user, an account (role `user`, no password) is created only
+   for an email domain listed in `security.sso_auto_provision_domains`.
+5. Disabled accounts and the `system` user never sign in this way.
+
+The account is locked (`lock_user`) and the link read again before the session
+commits, so an unlink, a disable or a new password that commits first wins. Two
+first sign-ins of one identity are decided by the unique constraints; the loser
+resolves again. Linking by the owner checks the account's `auth_version` from
+the start of the attempt, so a new password, signing out everywhere or unlinking
+in between ends it. An identity linked to another account is refused
+(`identity_taken`). Unlinking signs the account out everywhere. The owner cannot
+remove the only way into an account without a password; an administrator can,
+and the next sign-in by verified address links it again, so ending somebody's
+access means disabling the account.
+
+**Second factor.** The provider owns it. Single sign-on does not ask for the
+Cognis TOTP, also not under `security.mfa_policy=required`, which applies to
+password sign-ins. An account without a password cannot change a password or
+enroll TOTP until an administrator sets a password.
+
+**Errors.** `finish` and the link routes answer `{error: {code, message}}`:
+`not_found`, `unavailable` (502), `provider_denied`, `cancelled`, `expired`
+(409), `email_missing`, `email_unverified`, `not_provisioned`,
+`password_account`, `account_disabled` (403), `identity_conflict`,
+`identity_taken`, `already_linked`, `last_sign_in_method` (409), `rate_limited`
+(429). Failures are logged with the provider, code and a content-free reason,
+never with codes, tokens or claims. Administrator diagnostics list each
+provider's last fetch outcome (`config.sso_providers`).
+
+**Trust.** Whoever administers a configured provider can sign in to the
+accounts linked to it and to every account without a password whose address it
+vouches for. Configure providers you trust with that.
 
 ### JWT Token Structure
 
@@ -269,8 +411,8 @@ API keys, executors, skills). Does NOT cascade to Mnemory/Intaris.
 **Safety guards:** Cannot delete/disable yourself. Cannot demote, disable,
 or delete the last admin user.
 
-**Self-service:** Users can update their own display name via
-`PATCH /api/auth/me`. Password changes use the existing
+**Self-service:** Users can update their own display name, username, bio, avatar,
+discoverability, listing and short handle via `PATCH /api/auth/me`. A locked username returns 409. Password changes use the existing
 `POST /api/auth/change-password` endpoint.
 
 ### Resource Authorization
@@ -351,11 +493,24 @@ Secrets are resolved by the controller at executor spawn time:
 ```python
 async def resolve_for_execution(self, agent, user_email) -> dict[str, str]:
     """Resolve secrets for agent's allowed_secrets list."""
+    instance_owned = is_shared_owner_email(agent.owner_email) and not agent.is_system
     resolved = {}
     for name in agent.permissions.allowed_secrets:
-        resolved[name] = await self.get_secret(name, user_email, agent.agent_id)
+        resolved[name] = await self.get_secret(
+            name, user_email, agent.agent_id, include_system=instance_owned
+        )
     return resolved
 ```
+
+System secrets (scope `system`, owner `SYSTEM_USER_EMAIL`) belong to the instance.
+`get_secret` reads them for the instance itself and, with `include_system`, for
+configuration the instance owns: shared providers, shared MCP servers
+(`resolve_server_reference`), shared channels and agents owned by the instance. A user's
+configuration reads only the user's agent, user and global scopes; when the name exists
+only as a system secret, `get_secret` raises `SystemSecretNotAvailable`, whose message
+names the secret and never holds a value. The owner of each feature decides
+`include_system` once; the only exception is an active administrator's personal LLM
+provider (`LiteLLMProvider._get_owned_secret`).
 
 Passed in `ExecutorConfig.secrets` for MCP server authentication. The
 executor uses them only for local MCP connections — never for Mnemory/Intaris.
@@ -445,6 +600,9 @@ Two complementary audit mechanisms:
 | Threat | Mitigation |
 |--------|-----------|
 | User impersonation | JWT with short TTL, ES256 |
+| Reassigned or spoofed email at an identity provider | Accounts bind to `(issuer, sub)`; a first link needs a verified address and an account without a password |
+| Single sign-on getting past an account's second factor | Accounts with a password are linked only by their owner after the password and TOTP |
+| Forged, replayed or mixed-up single sign-on response | `state`, `nonce` and PKCE sealed in a browser cookie, per-provider redirect URIs, `iss` check, ID token signature and audience checks; native results bound to the app's secret |
 | Cross-tenant access | User-scoped queries, controller-mediated service calls |
 | Secret exfiltration | Encrypted at rest, executor gets only allowed secrets |
 | Prompt injection via tools | Intaris evaluates, non-bypassable for destructive tools |

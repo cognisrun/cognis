@@ -9,7 +9,7 @@ GUEST_HEADER = "X-Cognis-Feedback-Guest"
 
 # method, relative path, input DTO (or transport), response DTO, success status
 PRIVATE_ROUTES = (
-    ("POST", "/sources/resolve", "ResolveSourceRequest", "ResolvedFeedbackSource", 200),
+    ("POST", "/sources/resolve", "ResolveSourceRequest", "OwnResolvedFeedbackSource", 200),
     ("POST", "/sources/text", "ScopedTextRequest", "ScopedCanonicalFeedbackText", 200),
     ("GET", "/subjects/{subject_id}/threads", "cursor,limit", "ThreadPage", 200),
     ("POST", "/threads", "ThreadCreateRequest", "FeedbackThread", 201),

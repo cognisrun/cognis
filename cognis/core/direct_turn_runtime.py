@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.core import turn_latency
 from cognis.store.coordination import LEASE_RENEWAL_DELAY_SECONDS, DatabaseLeaseStore, Lease
 from cognis.store.direct_turns import (
+    CONTROLLER_DRAIN_CANCELLED_PHASE,
     DirectTurnStatus,
     DirectTurnStore,
     MaterializedDirectTurnPayload,
@@ -709,7 +710,7 @@ class DurableDirectTurnRuntime:
                     row.request_id,
                     lease=lease,
                     status=DirectTurnStatus.CANCELLED,
-                    outcome={"phase": "cancelled_during_controller_drain"},
+                    outcome={"phase": CONTROLLER_DRAIN_CANCELLED_PHASE},
                 )
             raise
         except Exception:

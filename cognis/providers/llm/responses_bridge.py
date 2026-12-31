@@ -26,6 +26,7 @@ from cognis.providers.llm.terminal import (
     ResponseIncompleteDetails,
     response_incomplete_details,
 )
+from cognis.sent_credentials import redact_sent_credentials
 
 RESPONSES_MODE_ENV = "COGNIS_OPENAI_RESPONSES_MODE"
 RESPONSES_TOOL_CALL_TYPES = frozenset({"function_call", "apply_patch_call", "custom_tool_call"})
@@ -1108,14 +1109,13 @@ async def responses_stream_to_chat_chunks(
                     )
                     last_error_event_details = None
                 failure_payload = classify_response_failure(failure_details)
-                message = failure_details.get("message")
                 logger.warning(
                     "Responses stream failed event",
-                    extra={"extra_data": failure_details},
+                    extra={"extra_data": failure_payload.get("details") or {}},
                 )
                 yield {
                     **provider_liveness_chunk,
-                    "error": str(message or "Responses stream failed"),
+                    "error": str(failure_payload.get("message") or "Responses stream failed"),
                     "response_error": failure_payload,
                     "mid_stream_failure": True,
                 }
@@ -1123,9 +1123,10 @@ async def responses_stream_to_chat_chunks(
             yield provider_liveness_chunk
         if last_error_event_details is not None and not state.completed_seen:
             # Some providers close after `error` without sending `response.failed`.
+            failure_payload = classify_response_failure(last_error_event_details)
             yield {
-                "error": str(last_error_event_details.get("message") or "Responses stream failed"),
-                "response_error": classify_response_failure(last_error_event_details),
+                "error": str(failure_payload.get("message") or "Responses stream failed"),
+                "response_error": failure_payload,
                 "mid_stream_failure": True,
             }
     finally:
@@ -1138,7 +1139,8 @@ async def responses_stream_to_chat_chunks(
 def _truncate_response_failure_value(value: Any, *, max_chars: int = 500) -> Any:
     if value is None or isinstance(value, bool | int | float):
         return value
-    text = str(value)
+    # Before shortening, which could cut a key apart.
+    text = redact_sent_credentials(str(value))
     if len(text) <= max_chars:
         return text
     return f"{text[:max_chars]}...<truncated {len(text) - max_chars} chars>"

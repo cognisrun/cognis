@@ -1,4 +1,5 @@
 import { mount, onDestroy, unmount } from 'svelte';
+import type { Crop } from './image-crop';
 
 export interface LightboxImage {
   /** Image URL. Empty when `svg` carries the image. */
@@ -9,6 +10,8 @@ export interface LightboxImage {
   caption?: string;
   credit?: string;
   sourceUrl?: string;
+  /** Rectangles outlined on a raster image, in percent of it. */
+  regions?: Crop[];
 }
 
 export const LIGHTBOX_LOAD_ERROR = 'Image preview could not load. Reload the page to retry.';

@@ -390,7 +390,7 @@ export function formatLabel(format: string): string {
     rich: 'Rich document', markdown: 'Markdown', plain: 'Text', html: 'HTML',
     'application/pdf': 'PDF', 'text/markdown': 'Markdown', 'text/plain': 'Text',
     'application/json': 'JSON', 'application/vnd.cognis.recording+json': 'Recording',
-    'application/vnd.cognis.rich+json': 'Rich document',
+    'application/vnd.cognis.rich+json': 'Rich document', shared: 'Shared document',
   };
   return known[format] ?? format.split('/').pop()?.toUpperCase() ?? format;
 }

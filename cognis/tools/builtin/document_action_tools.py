@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cognis import json_codec as json
+from cognis.core.artifact_access import artifact_authorized_for_conversation
 from cognis.core.feedback.primitives import Actor, FeedbackError, digest, encode
 from cognis.models.deliverable import DeliverableRevisionError
 from cognis.models.rich_actions import (
     ACTION_ADAPTER,
     ActionRunRequest,
     ActionRunResponse,
-    gives_person_files,
+    FileInput,
+    IntakeInput,
 )
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
+from cognis.store.content_liveness import DELIVERABLE_MIRROR_PURPOSE
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
-from cognis.store.models import DeliverableActionRun, DeliverableRow
+from cognis.store.models import ArtifactRecordRow, DeliverableActionRun, DeliverableRow
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,8 +52,11 @@ DELIVERABLE_ACTION_RUN_TOOL = ToolDefinition(
             "action": {"type": "string", "minLength": 1, "maxLength": 64},
             "inputs": {
                 "type": "object",
-                "description": "Values for the action's declared inputs (file inputs, and "
-                "files or recordings of an intake input, are not supported).",
+                "description": "Values for the action's declared inputs. A file input takes "
+                "a list of IDs of the person's saved files that you can read (art_...), only "
+                "on the person's own documents; each is copied for this run, the copy is "
+                "visible to everyone who sees the document, and the source stays. Files and "
+                "recordings of an intake input are not supported.",
             },
             "params": {
                 "type": "object",
@@ -135,11 +141,12 @@ def _note_actions(payload: Any) -> set[str]:
     return found
 
 
-def _without_file_inputs(action: str, inputs: dict[str, Any]) -> Callable[[DeliverableRow], bool]:
-    """Refuse values for file inputs: an agent has no upload of its own to give.
+def _agent_may_run(action: str, inputs: dict[str, Any]) -> Callable[[DeliverableRow], bool]:
+    """Refuse what only a person may submit.
 
-    An intake takes text and links from an agent, never files or Library recordings: the
-    admission checks those against the person, not the agent's narrower document scope.
+    File inputs take saved files the agent can read (``_stage_saved_files``). An intake
+    takes text and links from an agent, never files or Library recordings: the admission
+    checks those against the person, not the agent's narrower document scope.
     """
 
     def admits(head: DeliverableRow) -> bool:
@@ -152,13 +159,148 @@ def _without_file_inputs(action: str, inputs: dict[str, Any]) -> Callable[[Deliv
             )
         definitions = ACTION_ADAPTER.validate_python((head.rich_payload or {}).get("actions", {}))
         definition = definitions.get(action)
-        if definition is not None and gives_person_files(definition, inputs):
-            raise FeedbackError(
-                422, "file_inputs_unsupported", "File inputs cannot be given through this tool"
-            )
+        if definition is None:
+            return True
+        for name, field in definition.inputs.items():
+            value = inputs.get(name)
+            if (
+                isinstance(field, IntakeInput)
+                and isinstance(value, dict)
+                and (value.get("files") or value.get("recordings"))
+            ):
+                raise FeedbackError(
+                    422,
+                    "file_inputs_unsupported",
+                    "Files and recordings of an intake input cannot be given through this tool",
+                )
         return True
 
     return admits
+
+
+async def _may_give(
+    db: AsyncSession, row: ArtifactRecordRow, email: str, runtime_metadata: dict[str, Any]
+) -> bool:
+    """Whether the saved file is the person's own and the agent may read it."""
+    return (
+        row.owner_email == email
+        and row.purpose != DELIVERABLE_MIRROR_PURPOSE
+        and await artifact_authorized_for_conversation(
+            db,
+            artifact=row,
+            owner_email=email,
+            conversation_id=runtime_metadata.get("conversation_id"),
+            agent_id=runtime_metadata.get("agent_id"),
+            session_id=runtime_metadata.get("session_id"),
+        )
+    )
+
+
+async def _stage_saved_files(
+    actions: RichActions,
+    actor: Actor,
+    subject_id: str,
+    head: DeliverableRow,
+    action: str,
+    request: ActionRunRequest,
+    runtime_metadata: dict[str, Any],
+) -> tuple[ActionRunRequest, list[str]]:
+    """Replace saved file IDs in file inputs with uploads of this run.
+
+    Each source is the person's own file and the agent must be able to read it: a copy
+    is visible to everyone who sees the document, so neither a file somebody else shared
+    with the person nor somebody else's document takes part. The upload is then admitted
+    exactly as a person's: same type, size and image checks, bound to this run.
+
+    Also returns the source IDs, which admission authorizes again.
+    """
+    definition = ACTION_ADAPTER.validate_python((head.rich_payload or {}).get("actions", {})).get(
+        action
+    )
+    given = {
+        name: (field, request.inputs[name])
+        for name, field in (definition.inputs.items() if definition else ())
+        if isinstance(field, FileInput) and request.inputs.get(name)
+    }
+    if not given:
+        return request, []
+    from cognis.core.content_refs import current_revision_ref
+    from cognis.core.rich_actions import file_size_limit
+
+    email = actor.user_email
+    assert email is not None
+    if head.owner_email != email:
+        raise FeedbackError(
+            403,
+            "file_inputs_unsupported",
+            "Saved files can be given only to the person's own documents",
+        )
+    sources: dict[str, list[ArtifactRecordRow]] = {}
+    async with actions.factory() as db:
+        for name, (field, value) in given.items():
+            if (
+                not isinstance(value, list)
+                or len(value) > field.max_files
+                or not all(isinstance(item, str) for item in value)
+            ):
+                raise FeedbackError(
+                    422,
+                    "invalid_inputs",
+                    f"{name} takes a list of up to {field.max_files} file IDs",
+                )
+            sources[name] = []
+            for item in value:
+                row = await db.get(ArtifactRecordRow, await current_revision_ref(db, item))
+                if row is None or not await _may_give(db, row, email, runtime_metadata):
+                    raise FeedbackError(404, "file_not_found", f"File not found: {item}")
+                if row.size_bytes > file_size_limit(actor, field):
+                    raise FeedbackError(413, "file_too_large", f"File is too large: {item}")
+                # Only the revision named is copied, so a repeated call never stages other
+                # content than an earlier one under the same key.
+                if row.artifact_id != item:
+                    raise FeedbackError(
+                        409,
+                        "file_revised",
+                        f"{item} has a newer revision; pass {row.artifact_id}",
+                    )
+                sources[name].append(row)
+    # A reused idempotency key with other files must not find the files staged before.
+    key = digest(
+        encode([request.idempotency_key, {name: value for name, (_, value) in given.items()}])
+    )[:64]
+    inputs = dict(request.inputs)
+    for name, rows in sources.items():
+        staged = []
+        for slot, row in enumerate(rows):
+            try:
+                content, _ = await actions.store.async_load(
+                    row.namespace, row.object_id, row.filename
+                )
+            except FileNotFoundError as exc:
+                raise FeedbackError(
+                    404, "file_not_found", f"File not found: {row.artifact_id}"
+                ) from exc
+            ref = await actions.upload(
+                actor,
+                subject_id,
+                head.deliverable_id,
+                action,
+                name,
+                key,
+                row.filename,
+                row.mime_type,
+                len(content),
+                _single_chunk(content),
+                slot,
+            )
+            staged.append(ref.artifact_id)
+        inputs[name] = staged
+    staged_request = request.model_copy(update={"inputs": inputs, "idempotency_key": key})
+    return staged_request, [row.artifact_id for rows in sources.values() for row in rows]
+
+
+async def _single_chunk(content: bytes) -> AsyncIterator[bytes]:
+    yield content
 
 
 async def authorize_document_head(
@@ -281,10 +423,17 @@ async def handle_document_action_tool(
         return _error("invalid_arguments", str(exc.errors(include_url=False)[0]["msg"]))
     email = user_email
 
+    sources: list[str] = []
+
     async def authorize(db: AsyncSession, head_id: str) -> None:
         await authorize_document_head(
             db, head_id, user_email=email, runtime_metadata=runtime_metadata
         )
+        # Access to a source may have been revoked while it was copied.
+        for artifact_id in sources:
+            row = await db.get(ArtifactRecordRow, artifact_id)
+            if row is None or not await _may_give(db, row, email, runtime_metadata):
+                raise FeedbackError(404, "file_not_found", f"File not found: {artifact_id}")
 
     try:
         async with session_factory() as db:
@@ -302,20 +451,23 @@ async def handle_document_action_tool(
         if isinstance(parsed, _RunArguments):
             # Refuse before the document's feedback subject is resolved (and written).
             await hydrate_deliverable_payload(head, actions.store)
-            _without_file_inputs(parsed.action, parsed.inputs)(head)
+            _agent_may_run(parsed.action, parsed.inputs)(head)
         actor = Actor.user(user_email)
         subject_id = await actions.subject(actor, head.deliverable_id)
         if request is None:
             assert isinstance(parsed, _GetArguments)
             return _run_result(await actions.get(actor, subject_id, parsed.run_id))
         assert isinstance(parsed, _RunArguments)
+        request, sources = await _stage_saved_files(
+            actions, actor, subject_id, head, parsed.action, request, runtime_metadata
+        )
         run = await actions.run(
             actor,
             subject_id,
             head.deliverable_id,
             parsed.action,
             request,
-            admits=_without_file_inputs(parsed.action, request.inputs),
+            admits=_agent_may_run(parsed.action, request.inputs),
             authorize=authorize,
         )
     except FeedbackError as exc:

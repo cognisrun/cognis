@@ -22,7 +22,7 @@ from cognis.models.rich_data import (
     TextDefinition,
 )
 from cognis.models.task import WorkOrigin
-from cognis.models.workflow import StepDefinition, Workflow
+from cognis.models.workflow import ActionSurface, StepDefinition, Workflow
 
 ACTION_FILE_MAX_BYTES = 20 * 1024 * 1024
 MAX_OPTION_QUERIES = 32
@@ -944,7 +944,7 @@ class ActionRunResponse(Definition):
     deliverable_id: str
     action: str
     triggered_by: str
-    surface: Literal["owner", "grant", "project", "link"]
+    surface: ActionSurface
     share_id: str | None = None
     guest_label: str | None = None
     status: str

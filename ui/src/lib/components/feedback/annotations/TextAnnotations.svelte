@@ -2,7 +2,7 @@
   import { getFeedbackSurface } from '$lib/feedback/context';
   import { canonicalText, domTextRange, looseQuoteRange, selectText, rangeOffsets } from '$lib/feedback/annotations/text';
   import { textDigest } from '$lib/feedback/annotations/digest';
-  import { nativeSelection, rangeGeometry, clearNativeSelection } from '$lib/feedback/annotations/native-selection';
+  import { nativeSelection, rangeGeometry, clearNativeSelection, prepareOnSelection } from '$lib/feedback/annotations/native-selection';
   import type { FeedbackLocator } from '$lib/feedback/types';
   import { exposeGeometry } from '$lib/feedback/annotations/expose-target';
   import type { Snippet } from 'svelte';
@@ -63,7 +63,7 @@
 <div>
   {#if error}<p role="alert" class="p-2 text-sm text-danger">{error}</p>{/if}
   <div class="relative">
-    <div bind:this={root} use:nativeSelection={{ binding, instance, map, error: message => { error = message; } }}>{@render children()}</div>
+    <div bind:this={root} use:prepareOnSelection={{ bound: !!binding, prepare: surface?.prepare }} use:nativeSelection={{ binding, instance, map, error: message => { error = message; } }}>{@render children()}</div>
     {#if binding?.mode !== 'view'}<TextHighlights {root} highlights={binding?.highlights ?? []} />{/if}
   </div>
   {#if error && binding?.source.capabilities.comment}<details><summary class="min-h-11 cursor-pointer p-2 text-xs">Select canonical source text instead</summary><ScopedTextSelection {binding} scope={{ kind: 'document' }} locator={range => ({ kind: 'text', range })} /></details>{/if}

@@ -12,11 +12,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 
 from cognis.api.authentication import AuthenticatedUser
 from cognis.api.package_models import StoreCatalog, StoreProduct
+from cognis.core.packages.federated_release import federated_package_id
+from cognis.core.packages.releases import verified_archive
 from cognis.core.packages.service import seed_bundled_packages
+from cognis.store.models import PackageVersionRow
 from tests.unit.package_env import OWNER, package_env
+from tests.unit.test_federation_packages import A, Side, two_instances
 from tests.unit.test_official_store import (
     PACKAGE,
     FixtureStore,
@@ -26,6 +31,8 @@ from tests.unit.test_official_store import (
     store_on,
 )
 from tests.unit.test_store_routes import (
+    EXECUTABLE_PACKAGE,
+    PLAIN_PACKAGE,
     instance_payload,
     seed_instance_packages,
     seed_store_configurations,
@@ -44,9 +51,15 @@ def test_recorded_store_responses_match_api_models() -> None:
         ("instance_catalog", StoreCatalog),
         ("official_catalog", StoreCatalog),
         ("official_unreachable_catalog", StoreCatalog),
+        ("federated_catalog", StoreCatalog),
+        ("federated_silent_catalog", StoreCatalog),
     ):
         assert model.model_validate(recorded[key]).model_dump(mode="json") == recorded[key]
-    for product in (*recorded["instance_products"], *recorded["official_products"]):
+    for product in (
+        *recorded["instance_products"],
+        *recorded["official_products"],
+        *recorded["federated_products"].values(),
+    ):
         assert StoreProduct.model_validate(product).model_dump(mode="json") == product
 
 
@@ -111,6 +124,51 @@ async def official_payload(tmp_path: Path, fixture: FixtureStore) -> dict[str, A
     }
 
 
+async def federated_payload(tmp_path: Path) -> dict[str, Any]:
+    """Apps of another instance: one that runs programs and one that the person got, before
+    and after the instance stopped answering, and the publisher's page over there."""
+    plain = federated_package_id(A, PLAIN_PACKAGE)
+    async with two_instances(tmp_path, "sqlite") as (a, k):
+        async with k.env.factory() as db:
+            await seed_bundled_packages(db)
+            await db.commit()
+        await seed_instance_packages(a.env, tmp_path)
+        async with a.env.factory() as db:
+            # The shared seed records an invented size, which the other instance would refuse.
+            for row in await db.scalars(
+                select(PackageVersionRow).where(PackageVersionRow.source == "instance")
+            ):
+                row.size_bytes = len(await verified_archive(a.env.store, row))
+            await db.commit()
+
+        async def read(side: Side, path: str) -> Any:
+            async with rest(side.packages, OWNER) as client:
+                response = await client.get(f"/api/v1/store{path}")
+                response.raise_for_status()
+                return response.json()
+
+        async def pages(names: dict[str, str]) -> dict[str, Any]:
+            return {name: await read(k, f"/packages/{item}") for name, item in names.items()}
+
+        products = {"own": await read(a, f"/packages/{EXECUTABLE_PACKAGE}")}
+        for package_id in (EXECUTABLE_PACKAGE, PLAIN_PACKAGE):
+            await a.offer(package_id)
+        products["own_offered"] = await read(a, f"/packages/{EXECUTABLE_PACKAGE}")
+        await k.store.instances.refresh()
+        await k.get("1.0.0", OWNER, package_id=plain)
+        executable = federated_package_id(A, EXECUTABLE_PACKAGE)
+        products |= await pages({"get": executable, "got": plain})
+        catalog = await read(k, "/catalog")
+        k.network.down.add(A)
+        await k.store.instances.refresh()
+        products |= await pages({"get_silent": executable, "got_silent": plain})
+        return {
+            "federated_catalog": catalog,
+            "federated_silent_catalog": await read(k, "/catalog"),
+            "federated_products": products,
+        }
+
+
 async def test_recorded_store_responses_match_live_routes(
     tmp_path: Path,
     store: FixtureStore,  # noqa: F811
@@ -128,6 +186,8 @@ async def test_recorded_store_responses_match_live_routes(
             live |= await instance_payload(client)
     (tmp_path / "official").mkdir()
     live |= await official_payload(tmp_path / "official", store)
+    (tmp_path / "federated").mkdir()
+    live |= await federated_payload(tmp_path / "federated")
     if os.environ.get("COGNIS_UPDATE_STORE_FIXTURE") == "1":
         FIXTURE.write_text(json.dumps(live, indent=2) + "\n")
     else:

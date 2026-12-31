@@ -32,7 +32,9 @@ for (const warmed of [false, true]) {
     render(FeedbackHostLoaderHarness, { props: { context: { kind: 'standalone' } } });
     if (warmed) {
       await fireEvent.click(screen.getByRole('button', { name: /^Comments/ }));
-      await fireEvent.click(await screen.findByRole('button', { name: 'Close comments' }));
+      // The loading row has the same button, and goes away with it.
+      await screen.findByRole('button', { name: 'Comment on document' });
+      await fireEvent.click(screen.getByRole('button', { name: 'Close comments' }));
       await waitFor(() => expect(screen.queryByRole('region', { name: 'Feedback panel' })).toBeNull());
     }
     await fireEvent.click(screen.getByRole('button', { name: /^Comments/ }));

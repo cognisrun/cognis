@@ -22,7 +22,7 @@
   import { chatWork } from '$lib/stores/chatWork';
   import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
   import { isSidebarConversationWaiting } from '$lib/conversation-sidebar';
-  import { isDashboardConversationActive, isDashboardTopicConversation } from '$lib/dashboard/dashboard';
+  import { isDashboardConversationActive, isProjectConversation } from '$lib/dashboard/dashboard';
   import {
     DASHBOARD_MOBILE_PAGE_SIZE,
     DASHBOARD_MOBILE_QUERY,
@@ -102,7 +102,7 @@
     }, backgroundWork);
     if (waitingConversations === undefined) return history;
     const waiting = waitingConversations.filter((item: Conversation) =>
-      isDashboardTopicConversation(item)
+      isProjectConversation(item)
       && isSidebarConversationWaiting(item, isDashboardConversationActive(item)
         || backgroundIds.has(item.conversation_id)));
     const ids = new Set(waiting.map((item: Conversation) => item.conversation_id));

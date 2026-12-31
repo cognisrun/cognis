@@ -87,7 +87,7 @@ class ActionFixes:
         run = await self.actions.get(actor, subject_id, run_id)
         if run.status not in {"failed", "cancelled"} or run.error_source == "document":
             raise FeedbackError(409, "not_a_failure", "Only a failed run can go to the agent")
-        owner = actor.share_id is None and actor.user_email == subject.owner_email
+        owner = not actor.is_external and actor.user_email == subject.owner_email
         return subject, head, run, owner
 
     async def state(self, actor: Actor, subject_id: str, run_id: str) -> ActionFix:

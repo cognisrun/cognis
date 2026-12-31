@@ -50,7 +50,7 @@ export interface LiveContext {
    */
   sourceArtifacts?: () => Promise<Record<string, string>>;
 }
-export interface DocumentChange { head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean; action_runs_changed?: boolean }
+export interface DocumentChange { head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean; action_runs_changed?: boolean; comments_changed?: boolean }
 export interface DocumentDataClient {
   details?(): Promise<RichDetails>;
   /** Evaluates one `pages` page, or the whole document when `page` is omitted. */

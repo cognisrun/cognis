@@ -21,8 +21,13 @@ from pydantic_core import PydanticCustomError
 from cognis.api.datetimes import utc_datetime
 from cognis.api.package_models import ProjectApp
 from cognis.core.conversation_icons import normalize_icon_input
+from cognis.core.credential_request import CredentialRequestSite
 from cognis.core.deliverable_icon import DeliverableIcon
+from cognis.core.federation.local import FederationUnavailableReason
+from cognis.core.federation.people import RemotePerson
+from cognis.core.federation.policy import FederationMode
 from cognis.core.gate_drafts import GateDraftView
+from cognis.core.harness_executors import HarnessHostReport
 from cognis.core.question_sets import normalize_questions, normalize_reply
 from cognis.core.work_items import TaskWorkContext, WorkItem
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
@@ -35,6 +40,7 @@ from cognis.models.skill import ProjectSkill, SkillShareAudience
 from cognis.models.task import TaskDelivery, WorkExternal, WorkOrigin
 from cognis.models.workflow import GATE_DRAFT_MAX_LENGTH, SessionPolicy, WorkflowState
 from cognis.providers.llm.monitoring import MonitoringOptions
+from cognis.sso_config import SsoProviderType
 
 InteractionModeOverride = Literal["none", "explicit_gates", "step_requests"]
 
@@ -48,12 +54,15 @@ DockPin = Annotated[
 # The open items one dock scope keeps. Minimized items cost a device nothing, so this only bounds the list.
 # Keep it equal to MAX_RETAINED_WORKSPACE_WINDOWS in ui/src/lib/dashboard/workspace.ts.
 MAX_DOCK_OPEN_ITEMS = 30
-DockOpenItemKind = Literal["conversation", "agent", "task", "schedule", "artifact", "deliverable"]
+# ``shared`` is a document of another instance, by the incoming item that it was shared as.
+DockOpenItemKind = Literal[
+    "conversation", "agent", "task", "schedule", "artifact", "deliverable", "shared"
+]
 DockOpenItemKey = Annotated[
     str,
     StringConstraints(
         pattern=(
-            r"^(conversation|agent|task|schedule|artifact|deliverable):"
+            r"^(conversation|agent|task|schedule|artifact|deliverable|shared):"
             r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$"
         )
     ),
@@ -348,6 +357,95 @@ class MfaRecoveryCodesResponse(BaseModel):
     recovery_codes: list[str]
 
 
+class HomeLoginStartRequest(BaseModel):
+    # A handle or a host, as it was typed.
+    home: str = Field(max_length=400)
+    # Path of the web app to open once signed in.
+    return_to: str = Field(default="/", max_length=1000)
+
+
+class HomeLinkStartRequest(BaseModel):
+    home: str = Field(max_length=400)
+    current_password: str
+    # A TOTP or recovery code. Needed when the account has a second factor.
+    code: str | None = Field(default=None, max_length=32)
+
+
+class HomeLoginStartResponse(BaseModel):
+    """Where the browser goes to agree on the home instance."""
+
+    authorization_url: str
+
+
+class HomeLinkResponse(BaseModel):
+    home_identity: str
+
+
+class SsoProviderResponse(BaseModel):
+    """An identity provider people can sign in with."""
+
+    id: str
+    name: str
+    type: SsoProviderType
+
+
+class AuthMethodsResponse(BaseModel):
+    """How people sign in to this server, besides email and password."""
+
+    sso: list[SsoProviderResponse] = Field(default_factory=list)
+
+
+class SsoFinishRequest(BaseModel):
+    """Finish a sign-in. A browser sends nothing; its cookie carries the attempt.
+
+    A native app sends the ``result`` its web authentication session ended with, and the
+    secret whose S256 challenge started it.
+    """
+
+    result: str | None = Field(default=None, max_length=8192)
+    secret: str | None = Field(default=None, max_length=128)
+    mode: Literal["browser", "native"] = "browser"
+
+
+class SsoLinkStartRequest(BaseModel):
+    current_password: str
+    # A TOTP or recovery code. Needed when the account has a second factor.
+    code: str | None = Field(default=None, max_length=32)
+
+
+class SsoLinkStartResponse(BaseModel):
+    """Where the browser signs in at the provider."""
+
+    authorization_url: str
+
+
+class SsoIdentityResponse(BaseModel):
+    """An account at an identity provider that a user signs in with."""
+
+    provider: str
+    provider_name: str
+    # False after the provider was removed from the configuration.
+    available: bool
+    # The address the provider last reported.
+    provider_email: str | None = None
+    linked_at: datetime
+    last_login_at: datetime | None = None
+
+
+class LoginConsentAnswer(BaseModel):
+    """What the person decided about the question that the page showed."""
+
+    request_id: str = Field(max_length=128)
+    # The email and the handle that the page showed.
+    account: str = Field(max_length=320)
+    handle: str | None = Field(max_length=400)
+    approved: bool
+
+
+class LoginConsentResponse(BaseModel):
+    redirect_to: str
+
+
 class ExchangeTokenResponse(BaseModel):
     token: str
     target: str
@@ -395,6 +493,14 @@ class UserResponse(BaseModel):
     disabled_by: str | None = None
     avatar_image_id: str | None = None
     avatar_url: str | None = None
+    username: str | None = None
+    # Set once the username was used with other instances; it cannot change afterwards.
+    username_locked_at: datetime | None = None
+    # ``@user@host`` that the person may sign in with instead of the password.
+    home_identity: str | None = None
+    # False for an account that signs in only through single sign-on.
+    has_password: bool = True
+    sso_identities: list[SsoIdentityResponse] = Field(default_factory=list)
 
 
 class UserDataDeleteResponse(BaseModel):
@@ -407,7 +513,8 @@ class UserDataDeleteResponse(BaseModel):
 class UserCreateRequest(BaseModel):
     email: EmailStr
     name: str | None = None
-    password: str = Field(min_length=8)
+    # Without one the account signs in through single sign-on only.
+    password: str | None = Field(default=None, min_length=8)
     role: str = "user"
     # An image the admin uploaded; the user receives their own copy.
     avatar_image_id: str | None = None
@@ -419,12 +526,24 @@ class UserUpdateRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8)
     # Explicit null removes the avatar; omit to keep it.
     avatar_image_id: str | None = None
+    username: str | None = None
+    # Only null, which unlinks it and signs the account out everywhere.
+    home_identity: None = None
 
 
 class ProfileUpdateRequest(BaseModel):
     name: str | None = None
     # Explicit null removes the avatar; omit to keep it.
     avatar_image_id: str | None = None
+    username: str | None = None
+    # Plain text; null or blank clears it, omit to keep it.
+    bio: str | None = Field(default=None, max_length=280)
+    federation_discoverable: bool | None = None
+    federation_listed: bool | None = None
+    # ``@name@domain``; null or blank gives it up, omit to keep it. Fixes the username.
+    short_handle: str | None = Field(default=None, max_length=400)
+    # Only null, which unlinks it and signs the account out everywhere.
+    home_identity: None = None
 
 
 class ProfileResponse(BaseModel):
@@ -432,6 +551,21 @@ class ProfileResponse(BaseModel):
     name: str | None = None
     role: str
     avatar_url: str | None = None
+    username: str | None = None
+    # Set once the username was used with other instances; it cannot change afterwards.
+    username_locked_at: datetime | None = None
+    bio: str | None = None
+    # Whether other instances may look this person up by exact handle.
+    federation_discoverable: bool
+    # Whether instances that this one trusts may list this person in their people search.
+    federation_listed: bool
+    # What the person claims; ``GET /api/v1/federation/short-handle`` tells whether it works.
+    short_handle: str | None = None
+    # ``@user@host`` that the person may sign in with instead of the password.
+    home_identity: str | None = None
+    # False for an account that signs in only through single sign-on.
+    has_password: bool = True
+    profile_version: int
 
 
 class UserDisplayPreferences(BaseModel):
@@ -578,10 +712,40 @@ class ProviderTestResultResponse(BaseModel):
     executor_routed: bool | None = None
     executor_id: str | None = None
     executor_backend: str | None = None
+    # False when the test stopped before the model, so it cost nothing.
+    model_called: bool = True
+    message: str | None = None
+
+
+class HarnessPrepareResponse(BaseModel):
+    provider_id: str
+    # Executors that were asked to install the harness; their status follows.
+    executor_ids: list[str]
 
 
 class LLMProviderTestResponse(ProviderTestResultResponse):
     provider_id: str
+
+
+class FederationHealthResponse(BaseModel):
+    active: bool
+    reason: FederationUnavailableReason | None = None
+    # The address at which people can sign in with their home instance. Null while no
+    # instance may vouch for anybody.
+    home_login_origin: str | None = None
+
+
+class FederationStatusResponse(BaseModel):
+    """What the Settings UI shows administrators; delivery details are the agent tool's."""
+
+    model_config = {"from_attributes": True}
+
+    active: bool
+    reason: FederationUnavailableReason | None
+    mode: FederationMode
+    origin: str | None
+    trusted_instances: list[str]
+    blocked_instances: list[str]
 
 
 class HealthResponse(BaseModel):
@@ -590,6 +754,7 @@ class HealthResponse(BaseModel):
     usage_analytics_enabled: bool = True
     remember_queue: dict[str, Any] | None = None
     trusted_evidence_policy: dict[str, Any] | None = None
+    federation: FederationHealthResponse | None = None
 
 
 class ClientDiscoveryProduct(BaseModel):
@@ -955,6 +1120,17 @@ class AttentionCredentialLink(BaseModel):
     field_names: list[str] = Field(default_factory=list)
 
 
+class AttentionVaultItem(BaseModel):
+    """Where in the user's vault the submitted value goes: display data, never a value."""
+
+    action: Literal["create", "update"]
+    store_name: str
+    item_name: str
+    collection_name: str | None = None
+    # Where a browser may enter the value, as a sentence.
+    browser_use: str
+
+
 class AttentionActionDisplay(BaseModel):
     message: str | None = None
     tool_name: str | None = None
@@ -968,6 +1144,9 @@ class AttentionActionDisplay(BaseModel):
     credential_label: str | None = None
     credential_scope: str | None = None
     credential_link: AttentionCredentialLink | None = None
+    #: The site a typed value will be bound to, and the one it is taken from.
+    credential_site: CredentialRequestSite | None = None
+    credential_vault: AttentionVaultItem | None = None
     authorization_url: str | None = None
     user_code: str | None = None
     callback_mode: str | None = None
@@ -986,13 +1165,41 @@ class AttentionActionDetail(AttentionActionSummary):
     allowed_actions: list[AttentionActionChoice] = Field(default_factory=list)
 
 
+class RemoteAgentIdentity(BaseModel):
+    """The agent of another instance, or the external agent, that answers in a conversation.
+
+    What it was called when the conversation began, so it stays when the access ends. The
+    names come from the other side: show them as plain text, and with the instance.
+    """
+
+    # What starts another conversation with it.
+    agent_id: str
+    item_id: str
+    name: str
+    # Both empty for an external agent.
+    owner_name: str
+    owner_handle: str
+    # The host that answers.
+    instance: str
+    # Whether the agent is outside Cognis, added by the person.
+    is_external: bool = False
+    # The project of that instance through which the person has the agent. Such a conversation
+    # can be shared with the project (``visibility``).
+    project_id: str | None = None
+    project_name: str | None = None
+
+
 class ConversationResponse(BaseModel):
+    # Who wrote it, when that is a member of the project on another Cognis instance. It is
+    # kept under ``user_email``, the owner of the agent that answers them.
+    author: RemotePerson | None = None
     project_icon: str | None = None
     project_name: str | None = None
     project_color: str | None = None
     project_avatar_url: str | None = None
     agent_display_name: str | None = None
     agent_avatar_url: str | None = None
+    remote_agent: RemoteAgentIdentity | None = None
     can_continue: bool = False
     conversation_id: str
     user_email: str
@@ -1233,7 +1440,12 @@ ProjectRoleValue = Literal["viewer", "member", "manager"]
 
 class ProjectGrantCreateRequest(BaseModel):
     grantee_type: Literal["user", "group"] = "user"
-    grantee_user_email: str | None = None
+    grantee_user_email: str | None = Field(
+        default=None,
+        description="Email or exact username of the person. For a person on another Cognis "
+        "instance their exact handle `@user@host`, or the `target_ref` of a people search; "
+        "they can be `viewer` or `member`.",
+    )
     grantee_group_id: str | None = None
     permission: Literal["viewer", "member", "manager", "use"] = Field(
         default="member",
@@ -1259,6 +1471,15 @@ class ProjectAgentUpsertRequest(BaseModel):
     shared_with_members: bool | None = None
 
 
+class AgentProjectConsentRequest(BaseModel):
+    """What the owner of an agent decides about a project of somebody else."""
+
+    shared_with_remote_members: bool = Field(
+        description="Let members on other Cognis instances use the agent in this project. It "
+        "runs on its owner's executors and at their expense, under its federation profile."
+    )
+
+
 class ProjectAgentResponse(BaseModel):
     project_id: str
     agent_id: str
@@ -1270,6 +1491,9 @@ class ProjectAgentResponse(BaseModel):
     is_default: bool = False
     executor_scope: str = "owner_executor"
     shared_with_members: bool = False
+    # Whether members on other Cognis instances have it too. Its owner decides, unless the
+    # project is theirs.
+    shared_with_remote_members: bool = False
     added_by: str
     is_owned_by_caller: bool = False
     created_at: datetime | None = None
@@ -1284,6 +1508,8 @@ class AgentProjectAssignmentResponse(BaseModel):
     is_default: bool = False
     executor_scope: str = "owner_executor"
     caller_role: str | None = None
+    shared_with_members: bool = False
+    shared_with_remote_members: bool = False
 
 
 class AgentSkillUsageResponse(BaseModel):
@@ -1357,6 +1583,7 @@ class ProjectGrantResponse(BaseModel):
     project_id: str
     grantee_type: str = "user"
     grantee_user_email: str | None = None
+    grantee_username: str | None = None
     grantee_group_id: str | None = None
     permission: str = "member"
     granted_by: str
@@ -1364,6 +1591,10 @@ class ProjectGrantResponse(BaseModel):
     revoked_at: datetime | None = None
     note: str | None = None
     grantee_disabled: bool = False
+    # Only for ``grantee_type`` ``remote_person``: somebody on another Cognis instance. An
+    # invitation that they declined has the status ``declined`` and a ``revoked_at``.
+    person: RemotePerson | None = None
+    status: Literal["active", "declined", "revoked"] | None = None
 
 
 class ProjectCreateRequest(BaseModel):
@@ -1395,6 +1626,7 @@ class ProjectResponse(BaseModel):
     color: str = "#38bdf8"
     project_id: str
     owner_email: str
+    owner_username: str | None = None
     owner_disabled: bool = False
     name: str
     description: str | None = None
@@ -1767,17 +1999,13 @@ class SidebarProjectionResponse(BaseModel):
     background_work_changed: bool = True
 
 
-class AgentCardResponse(BaseModel):
-    name: str
-    description: str | None = None
-    url: str
-    capabilities: dict[str, Any] = Field(default_factory=dict)
-    skills: list[dict[str, Any]] = Field(default_factory=list)
-    authentication: dict[str, Any] = Field(default_factory=dict)
-
-
 class AgentGrantCreateRequest(BaseModel):
-    grantee_email: str
+    grantee_email: str = Field(
+        description=(
+            "Email or exact username of the person. For a person on another Cognis instance, "
+            "their handle @user@host or the target_ref of a people search."
+        )
+    )
     executor_scope: Literal["owner_executor", "grantee_executor"] = "owner_executor"
     note: str | None = None
 
@@ -1792,6 +2020,7 @@ class AgentGrantResponse(BaseModel):
     agent_id: str
     grantee_type: str
     grantee_user_email: str | None = None
+    grantee_username: str | None = None
     grantee_group_id: str | None = None
     permission: str
     executor_scope: Literal["owner_executor", "grantee_executor"]
@@ -1801,6 +2030,23 @@ class AgentGrantResponse(BaseModel):
     note: str | None = None
     grantee_overrides: dict[str, Any] | None = None
     grantee_disabled: bool = False
+    # Only for ``grantee_type`` ``remote_person``: somebody on another Cognis instance.
+    grantee_handle: str | None = None
+    grantee_name: str | None = None
+
+
+class AgentFederationResponse(BaseModel):
+    """What people on other instances who have the agent get."""
+
+    # The hard step profile that bounds their turns.
+    step_profile_id: str
+    # Whether results may contain documents and files.
+    returns_documents: bool
+
+
+class AgentFederationUpdateRequest(BaseModel):
+    step_profile_id: str | None = None
+    returns_documents: bool | None = None
 
 
 class AgentGrantOverrideUpdateRequest(BaseModel):
@@ -1874,6 +2120,9 @@ class LLMProviderResponse(BaseModel):
     backend: str
     owner_email: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+    # Paths in ``config`` (``extra_headers.<name>``, ``base_url``) whose value is set but shown
+    # masked. Send the masked value back to keep it.
+    masked_config: list[str] = Field(default_factory=list)
     is_default: bool = False
     status: str
     created_at: datetime | None = None
@@ -1891,6 +2140,8 @@ class LLMProviderOAuthStatusResponse(BaseModel):
     user_code: str | None = None
     interval: int | None = None
     expires_at: float | None = None
+    # When the token of a Claude Code sign-in stops working; Cognis does not renew it.
+    token_expires_at: float | None = None
 
 
 class LLMProviderOAuthCompleteRequest(BaseModel):
@@ -1996,7 +2247,6 @@ class ModelRoutingResponse(CompanionRoutingEntries):
     default: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     classifier: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     auxiliary_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
-    compaction: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     evaluator: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     speech_to_text: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     recording_transcription: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
@@ -2015,7 +2265,6 @@ class ModelRoutingUpdateRequest(CompanionRoutingEntries):
     default: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     classifier: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     auxiliary_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
-    compaction: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     evaluator: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     speech_to_text: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     recording_transcription: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
@@ -2043,6 +2292,7 @@ class EnrichModelsPreviewRequest(BaseModel):
     api_key: str | None = None
     secret_name: str | None = None
     env_var: str | None = None
+    owner_scope: str | None = None
 
 
 class QuestionSetOption(BaseModel):
@@ -3041,6 +3291,8 @@ class CredentialStoreCollectionResponse(BaseModel):
     collection_id: str
     # Null when the account may not read the collection's name.
     name: str | None = None
+    # Whether the vault lets the account add items here.
+    writable: bool = False
 
 
 class CredentialStoreItemsResponse(BaseModel):
@@ -3074,17 +3326,23 @@ class CredentialStoreCreateRequest(BaseModel):
     base_url: str | None = None
     provider: str = "bitwarden"
     enabled: bool = True
+    # Agents can ask to change a vault only through a connection that is not read-only.
+    read_only: bool = True
+    # The collection of new items; null keeps them among the account's own items.
+    new_items_collection_id: str | None = None
     # Written in the same transaction as the connection; each must be one of your own agents.
     operators: list[CredentialStoreOperatorPayload] = Field(default_factory=list)
 
 
 class CredentialStoreUpdateRequest(BaseModel):
-    """Only the fields present change; ``base_url`` null clears it."""
+    """Only the fields present change; null clears ``base_url`` and the collection."""
 
     name: str | None = None
     credential_id: str | None = None
     server: str | None = None
     base_url: str | None = None
+    read_only: bool | None = None
+    new_items_collection_id: str | None = None
 
 
 class CredentialStoreEnabledRequest(BaseModel):
@@ -3111,6 +3369,8 @@ class CredentialStoreResponse(BaseModel):
     updated_at: datetime
     # idle | unlocking | ready | stale | error: what the answering replica holds, not persisted.
     replica_state: str = "idle"
+    read_only: bool = True
+    new_items_collection_id: str | None = None
     operators: list[CredentialStoreOperatorPayload] = Field(default_factory=list)
 
 
@@ -3505,6 +3765,8 @@ class ExecutorConfigResponse(BaseModel):
     observed_tools: list[dict[str, Any]] = Field(default_factory=list)
     observed_capabilities: RuntimeCapabilityReport | None = None
     resource_snapshot: ExecutorResourceSnapshot | None = None
+    # Whether Claude Code or Codex can run here for a provider, and what to do if not.
+    harnesses: list[HarnessHostReport] = Field(default_factory=list)
     last_observed_at: datetime | None = None
     is_default: bool = False
     shared: bool = False

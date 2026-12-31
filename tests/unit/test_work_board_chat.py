@@ -101,7 +101,9 @@ async def run_turn(
     if turn_id is None:
         conversation_id, turn_id = await _bound_conversation(h, client, row, {"x-test-user": OWNER})
     else:
-        conversation_id = conversation_id_for(row.lineage_id, f"user:{OWNER}", h.agent_id)
+        conversation_id = conversation_id_for(
+            row.lineage_id, f"user:{OWNER}", h.agent_id, surface="owner"
+        )
     async with h.factory() as db:
         conversation = _to_conversation_model(await db.get(Conversation, conversation_id))
     step, surface = direct_chat_inference_contract(conversation.context.platform_data)

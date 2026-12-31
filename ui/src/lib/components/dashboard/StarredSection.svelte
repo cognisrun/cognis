@@ -15,8 +15,9 @@
   import { desktopLists } from '$lib/dashboard/desktop-lists';
   import { canExpandList, listRows } from '$lib/dashboard/list-bound';
   import { HOME_ROW } from '$lib/dashboard/row-style';
+  import { federationAvailable, sharedDocumentPreview } from '$lib/federation';
   import { formatLabel, libraryHref, type LibraryItem } from '$lib/library';
-  import type { PackageConfigurationSummary } from '$lib/types/api';
+  import type { IncomingItem, PackageConfigurationSummary } from '$lib/types/api';
 
   const FIRST_PAGE = 5;
   const DESKTOP_ROWS = 6;
@@ -27,6 +28,7 @@
   /**
    * The newest Library favourites, with the icons the Library shows. Apps are not repeated here: an app's
    * own document is shown by the Apps dock. Hidden while there are none; "Show more" scrolls the rest.
+   * Starred documents of other instances come first; they belong to the person and to no project.
    */
   let { projectId = '', apps = [], class: className = '' } = $props<{
     projectId?: string;
@@ -50,7 +52,10 @@
   const filters = (scope: string) => ({ favorites: true, sort: 'updated' as const, ...(scope ? { project_id: scope } : {}) });
   const items = $derived(loaded.filter((item) => !isDockAppDocument(item, apps)));
   // On a desktop layout the card scrolls its rows in place at once; the count says there are more than fit.
-  const visible = $derived(listRows(items, FIRST_PAGE, expanded || $desktopLists));
+  let shared = $state<IncomingItem[]>([]);
+  const count = $derived(items.length + shared.length);
+  const visibleShared = $derived(listRows(shared, FIRST_PAGE, expanded || $desktopLists));
+  const visible = $derived(listRows(items, Math.max(0, FIRST_PAGE - shared.length), expanded || $desktopLists));
   let scrolls = $state(false);
   const showCount = $derived($desktopLists && (scrolls || cursor !== null));
 
@@ -72,6 +77,14 @@
       // Starred is a convenience: a failed read keeps the previous rows instead of an error on home.
       .catch(() => undefined);
     if (request === 1) trackInitialLoad(read);
+  });
+
+  $effect(() => {
+    if (projectId || !$federationAvailable) { shared = []; return; }
+    let live = true;
+    void api.federation.items({ status: ['accepted'], kind: 'document', starred: true, limit: 100 })
+      .then((page) => { if (live) shared = page.items; }, () => undefined);
+    return () => { live = false; };
   });
 
   // Documents the Apps dock already shows are left out, so a page can come up short: fetch on, a few pages
@@ -103,13 +116,26 @@
 </script>
 
 <!-- Hidden while there is nothing to show, but not when more favourites or a failed page await the person. -->
-{#if items.length || moreError !== null || (cursor !== null && fillPages >= FILL_PAGES && !loadingMore)}
+{#if count || moreError !== null || (cursor !== null && fillPages >= FILL_PAGES && !loadingMore)}
   <section class={`min-w-0 ${className}`} aria-label="Starred documents" data-testid="dashboard-starred">
-    <HomeSectionHeader title="Starred documents" count={showCount ? items.length : null} countMore={cursor !== null} href="/library?favorites=true" linkLabel="All starred" linkTestId="dashboard-starred-library" />
+    <HomeSectionHeader title="Starred documents" count={showCount ? count : null} countMore={cursor !== null} href="/library?favorites=true" linkLabel="All starred" linkTestId="dashboard-starred-library" />
     <Card class="min-w-0 overflow-hidden">
-      <ExpandableRows bind:expanded bind:overflowing={scrolls} canExpand={canExpandList(items.length, FIRST_PAGE, cursor !== null)} hasMore={cursor !== null} {loadingMore} stalled={moreError !== null}
+      <ExpandableRows bind:expanded bind:overflowing={scrolls} canExpand={canExpandList(count, FIRST_PAGE, cursor !== null)} hasMore={cursor !== null} {loadingMore} stalled={moreError !== null}
         onNearEnd={() => void showMore()} label="All starred documents" testId="dashboard-starred-more" rows={DESKTOP_ROWS}>
         <ul class="divide-y divide-separator">
+          {#each visibleShared as item (item.item_id)}
+            {@const preview = sharedDocumentPreview(item)}
+            <li>
+              <!-- Not preloaded on hover: opening the item tells its sender. -->
+              <a href={preview.open_href} data-workspace-launch data-sveltekit-preload-data="off" class={HOME_ROW} data-testid="dashboard-starred-shared">
+                <ResourceThumb item={{ ...preview.document!, size_bytes: 0 }} compact />
+                <span class="min-w-0 flex-1" use:hscroll>
+                  <span class="block whitespace-nowrap text-sm font-medium text-strong"><bdi>{preview.document!.title}</bdi></span>
+                  <span class="block whitespace-nowrap text-xs text-muted">Shared by <bdi>{item.owner.display_name}</bdi> <bdi>{item.owner.handle}</bdi></span>
+                </span>
+              </a>
+            </li>
+          {/each}
           {#each visible as item (`${item.kind}:${item.id}`)}
             <li>
               <a href={libraryHref(item)} data-workspace-launch class={HOME_ROW} data-testid="dashboard-starred-item">

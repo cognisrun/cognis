@@ -954,7 +954,13 @@ class _IntarisHistory(_Guardrails):
 
 
 async def _assemble_on_replica(
-    intaris: _IntarisHistory, cache: object, *, llm: object | None = None
+    intaris: _IntarisHistory,
+    cache: object,
+    *,
+    llm: object | None = None,
+    agent: AgentDefinition | None = None,
+    session: SessionModel | None = None,
+    skip_memory: bool = True,
 ) -> ContextAssemblyResult:
     assembler = ContextAssembler(
         memory=_Memory(),
@@ -964,12 +970,151 @@ async def _assemble_on_replica(
         session_manager=_SessionManager(),
     )
     return await assembler.assemble(
-        session=_session(),
+        session=session or _session(),
         conversation=_conversation(),
-        agent=_agent(),
+        agent=agent or _agent(),
         user_message="Continue",
-        skip_memory=True,
+        skip_memory=skip_memory,
     )
+
+
+def _agent_planning(skills: dict[str, str], *, memory_mode: str = "full_auto") -> AgentDefinition:
+    """Return the agent after runtime planning found these skills (ID to description)."""
+
+    from cognis.api.runtime_support import apply_runtime_skill_plan
+    from cognis.models.skill import ResolvedSkill, ResolvedSkillSet
+
+    agent = _agent()
+    agent.capabilities.memory_backend_options = {"mode": memory_mode}
+    apply_runtime_skill_plan(
+        agent,
+        ResolvedSkillSet(
+            skills=[
+                ResolvedSkill(
+                    skill_id=skill_id,
+                    name=skill_id.title(),
+                    description=description,
+                    version_id=f"{skill_id}-v1",
+                    version_number=1,
+                    content_hash="hash",
+                    instructions="Follow the checklist.",
+                    attached=True,
+                )
+                for skill_id, description in skills.items()
+            ]
+        ),
+    )
+    return agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("skip_memory", "memory_mode"),
+    [(True, "full_auto"), (False, "full_auto"), (False, "on_demand")],
+    ids=["no-memory", "full-auto", "on-demand"],
+)
+async def test_a_skill_edit_does_not_rewrite_the_system_prompt_of_a_running_session(
+    skip_memory: bool, memory_mode: str
+) -> None:
+    """Another session's skill edit must not cost this one its cached prompt.
+
+    Every turn start, and every turn resumed on another replica, assembles the
+    system prompt again. A new session lists the skills as they are then.
+    """
+
+    from cognis.core.session_cache import SessionCache
+
+    intaris = _IntarisHistory([])
+    serving = SessionCache(intaris)
+    session = _session(mnemory_session_id=None)
+    before = _agent_planning({"release": "Drafts releases"}, memory_mode=memory_mode)
+    after = _agent_planning(
+        {"release": "Drafts and publishes releases", "triage": "Sorts issues"},
+        memory_mode=memory_mode,
+    )
+
+    first = await _assemble_on_replica(
+        intaris, serving, agent=before, session=session, skip_memory=skip_memory
+    )
+    same_replica = await _assemble_on_replica(
+        intaris, serving, agent=after, session=session, skip_memory=skip_memory
+    )
+    other_replica = await _assemble_on_replica(
+        intaris, SessionCache(intaris), agent=after, session=session, skip_memory=skip_memory
+    )
+
+    assert "Drafts releases" in str(first.messages[0]["content"])
+    assert same_replica.messages[0] == first.messages[0]
+    assert other_replica.messages[0] == first.messages[0]
+    # The recorded catalog is part of the system prompt only, never of the history.
+    assert "Drafts releases" not in json.dumps(other_replica.messages[1:])
+    # Controllers of release 0.27 resume a deferred workflow step only when they
+    # know every prefix message and the snapshot lists exactly those messages.
+    snapshot = next(event for event in intaris.events if event["type"] == "context_snapshot")
+    prefix_messages = [
+        {"role": event["data"]["role"], "source": event["data"]["source"], "seq": event["seq"]}
+        for event in intaris.events[: snapshot["seq"]]
+        if event["type"] in {"system_message", "developer_message"}
+    ]
+    assert snapshot["data"]["entries"] == prefix_messages
+    assert {item["source"] for item in prefix_messages} <= {
+        "identity",
+        "memory_instructions",
+        "core_memories",
+    }
+
+    new_log = _IntarisHistory([])
+    new_session = await _assemble_on_replica(
+        new_log, SessionCache(new_log), agent=after, skip_memory=skip_memory
+    )
+    assert "Drafts and publishes releases" in str(new_session.messages[0]["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_memory", [True, False])
+@pytest.mark.parametrize(
+    "readable", [{"triage": "Sorts issues"}, {}], ids=["one-skill-left", "no-skill-left"]
+)
+async def test_a_skill_the_agent_may_no_longer_read_leaves_the_system_prompt(
+    skip_memory: bool, readable: dict[str, str]
+) -> None:
+    """A revoked share must not stay visible for the rest of the session."""
+
+    from cognis.core.session_cache import SessionCache
+
+    intaris = _IntarisHistory([])
+    serving = SessionCache(intaris)
+    session = _session(mnemory_session_id=None)
+    before = _agent_planning({"release": "Drafts releases", "triage": "Sorts issues"})
+    revoked = _agent_planning(readable)
+
+    first = await _assemble_on_replica(
+        intaris, serving, agent=before, session=session, skip_memory=skip_memory
+    )
+    assert "Drafts releases" in str(first.messages[0]["content"])
+
+    for cache in (serving, SessionCache(intaris)):
+        result = await _assemble_on_replica(
+            intaris, cache, agent=revoked, session=session, skip_memory=skip_memory
+        )
+        assert "Drafts releases" not in json.dumps(result.messages)
+        assert ("Sorts issues" in str(result.messages[0]["content"])) is bool(readable)
+
+    # Handoff and compaction render a recorded snapshot without preparing a turn.
+    detached = await ContextAssembler(
+        memory=_Memory(),
+        guardrails=intaris,
+        llm=_ExplicitCacheLLM(),
+        session_cache=serving,
+        session_manager=_SessionManager(),
+    )._assemble_without_memory(
+        session=session,
+        conversation=_conversation(),
+        agent=revoked,
+        user_message="Summarize",
+        snapshot=await serving.acquire_context_snapshot(session),
+    )
+    assert "Drafts releases" not in json.dumps(detached.messages)
 
 
 @pytest.mark.asyncio

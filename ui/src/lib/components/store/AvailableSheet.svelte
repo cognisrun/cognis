@@ -2,7 +2,7 @@
   import { api } from '$lib/api/client';
   import Button from '$lib/components/ui/Button.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
-  import { audienceKey, audienceRequest, lifecycleFailure } from '$lib/store-lifecycle';
+  import { audienceKey, audienceRequest, lifecycleFailure, versionOf } from '$lib/store-lifecycle';
   import type { StoreProduct } from '$lib/types/api';
 
   /** Make an app available to a project the person manages, or to everyone (admins): they can then find it and get it. */
@@ -52,7 +52,11 @@
     const target = selected;
     busy = true; error = '';
     try {
-      await api.store.install(product.package_id, { version: product.latest_version, audience: audienceRequest(target.audience) });
+      // Another instance can change an app at any time: only what this page showed is made available.
+      const digest = product.remote ? versionOf(product, product.latest_version)?.release_digest : null;
+      await api.store.install(product.package_id, {
+        version: product.latest_version, audience: audienceRequest(target.audience), ...(digest ? { release_digest: digest } : {}),
+      });
       onDone(`Made available to ${target.label}.`);
     } catch (caught) {
       const failure = lifecycleFailure(caught, 'available');

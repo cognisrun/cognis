@@ -22,6 +22,7 @@ from cognis.api.chat_v2.schemas import (
     CompactionTimelineItem,
     FileDiffRef,
     MessageTimelineItem,
+    RemoteAnswerMark,
     RuntimeActiveTurn,
     RuntimeAuthority,
     RuntimeOverlaySnapshot,
@@ -285,7 +286,12 @@ def assistant_stream_runtime_item(
         text_streaming=text_streaming,
         chat_mode=cast(Any, chat_mode) if chat_mode in {"default", "plan", "build"} else None,
         chat_mode_source=chat_mode_source if isinstance(chat_mode_source, str) else None,
+        remote_answer=_remote_answer_mark(_str(snapshot.get("foreign"))),
     )
+
+
+def _remote_answer_mark(instance: str | None) -> RemoteAnswerMark | None:
+    return None if instance is None else RemoteAnswerMark(instance=instance)
 
 
 def assistant_completion_runtime_item(
@@ -300,6 +306,7 @@ def assistant_completion_runtime_item(
     chat_mode: str | None = None,
     chat_mode_source: str | None = None,
     turn_cycle_index: int | None = None,
+    remote_instance: str | None = None,
 ) -> MessageTimelineItem:
     return MessageTimelineItem(
         id=assistant_message_item_id(message_id=message_id, phase=phase),
@@ -335,6 +342,7 @@ def assistant_completion_runtime_item(
         partial=partial,
         chat_mode=cast(Any, chat_mode) if chat_mode in {"default", "plan", "build"} else None,
         chat_mode_source=chat_mode_source if isinstance(chat_mode_source, str) else None,
+        remote_answer=_remote_answer_mark(remote_instance),
     )
 
 

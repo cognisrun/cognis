@@ -71,6 +71,27 @@ def test_parent_relation_outside_the_contract_names_the_column(relation):
         validate_rows("family_tree", rows)
 
 
+EVIDENCE_ROWS = [
+    ("family_tree", "people", {"id": "I1", "name": "Ada"}),
+    ("person_profile", "events", {"label": "Birth"}),
+    ("person_profile", "relatives", {"relation": "parent", "id": "I2", "name": "Bea"}),
+]
+
+
+@pytest.mark.parametrize(("block_type", "field", "row"), EVIDENCE_ROWS)
+def test_evidence_column_is_optional_and_takes_the_documented_values(block_type, field, row):
+    validate_rows(block_type, {field: [row]})
+    for value in (None, "documented", "probable", "family", "other_tree", "unknown"):
+        validate_rows(block_type, {field: [{**row, "evidence": value}]})
+
+
+@pytest.mark.parametrize(("block_type", "field", "row"), EVIDENCE_ROWS)
+@pytest.mark.parametrize("value", ["Documented", "proven", "", 1, ["documented"]])
+def test_evidence_outside_the_contract_names_the_column(block_type, field, row, value):
+    with pytest.raises(ValueError, match=f"{field}.evidence must be"):
+        validate_rows(block_type, {field: [{**row, "evidence": value}]})
+
+
 def test_genealogy_blocks_validate_param_references_and_row_actions():
     normalized, _ = normalize_rich_payload(_payload())
     assert normalized["blocks"][0]["focus_param"] == "focus"
@@ -105,6 +126,23 @@ def test_genealogy_blocks_validate_param_references_and_row_actions():
     with pytest.raises(RichPayloadValidationError) as error:
         normalize_rich_payload(bad_language)
     assert error.value.path == "$.language"
+
+
+def test_family_tree_views_are_optional_known_and_unique():
+    normalized, _ = normalize_rich_payload(_payload())
+    assert "views" not in normalized["blocks"][0]
+
+    chosen = _payload()
+    chosen["blocks"][0]["views"] = ["fan", "tree"]
+    normalized, _ = normalize_rich_payload(chosen)
+    assert normalized["blocks"][0]["views"] == ["fan", "tree"]
+
+    for views in (["tree", "tree"], ["hourglass"], []):
+        wrong = _payload()
+        wrong["blocks"][0]["views"] = views
+        with pytest.raises(RichPayloadValidationError) as error:
+            normalize_rich_payload(wrong)
+        assert error.value.reason == "invalid_family_tree_block"
 
 
 def test_exports_show_the_tree_note_and_never_the_profile_panel():

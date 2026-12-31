@@ -1,24 +1,25 @@
 import { settingsTabVisible, type SettingsTab } from '$lib/settings-navigation';
 import { availableNavigationItems } from '$lib/navigation';
 import { appLaunchHref } from '$lib/packages';
-import type { DeliverableIcon, PackageAppInfo, PackageConfigurationSummary } from '$lib/types/api';
+import type { DeliverableIcon, IncomingItem, PackageAppInfo, PackageConfigurationSummary } from '$lib/types/api';
 
 export const entityKinds = ['agent', 'project', 'conversation', 'task', 'schedule', 'deliverable', 'artifact'] as const;
 export type EntityKind = typeof entityKinds[number];
-export const resultTypes = [...entityKinds, 'app', 'page', 'action', 'setting'] as const;
+export const resultTypes = [...entityKinds, 'shared', 'app', 'page', 'action', 'setting'] as const;
 export function isEntityKind(kind: PaletteItem['kind']): kind is EntityKind {
   return (entityKinds as readonly string[]).includes(kind);
 }
-export function isWindowKind(kind: PaletteItem['kind']): kind is Exclude<EntityKind, 'agent' | 'project'> {
-  return ['conversation', 'task', 'schedule', 'artifact', 'deliverable'].includes(kind);
+export function isWindowKind(kind: PaletteItem['kind']): kind is Exclude<EntityKind, 'agent' | 'project'> | 'shared' {
+  return ['conversation', 'task', 'schedule', 'artifact', 'deliverable', 'shared'].includes(kind);
 }
 export const typeLabels: Record<typeof resultTypes[number], string> = {
   conversation: 'Conversations', task: 'Tasks', schedule: 'Schedules',
-  deliverable: 'Documents', artifact: 'Files', action: 'Actions', setting: 'Settings',
+  deliverable: 'Documents', artifact: 'Files', shared: 'From other instances', action: 'Actions', setting: 'Settings',
   agent: 'Main agents', project: 'Projects', page: 'App pages', app: 'Apps',
 };
 export interface PaletteItem {
-  kind: EntityKind | 'setting' | 'action' | 'page' | 'app';
+  /** `shared`: a document of another instance, by the item it was shared as. */
+  kind: EntityKind | 'shared' | 'setting' | 'action' | 'page' | 'app';
   id: string;
   title: string;
   project_id: string | null;
@@ -54,7 +55,7 @@ export const identity = (item: PaletteItem): string => `${item.kind}:${item.id}`
 export const normalize = (value: string): string => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLocaleLowerCase();
 export const labels: Record<PaletteItem['kind'], string> = {
   conversation: 'Conversation', task: 'Task', schedule: 'Schedule',
-  deliverable: 'Document', artifact: 'File', setting: 'Settings', action: 'Action',
+  deliverable: 'Document', artifact: 'File', shared: 'Shared document', setting: 'Settings', action: 'Action',
   agent: 'Main conversation', project: 'Project', page: 'App page', app: 'App',
 };
 export function matches(title: string, query: string): boolean {
@@ -63,7 +64,7 @@ export function matches(title: string, query: string): boolean {
 }
 export function destinationLabel(item: PaletteItem): string {
   return ({ conversation: 'Chat', task: 'Tasks', schedule: 'Schedules', artifact: 'Library',
-    deliverable: 'Library', setting: 'Settings', action: 'Chat',
+    deliverable: 'Library', shared: 'Library', setting: 'Settings', action: 'Chat',
     agent: 'Chat', project: 'Projects', page: item.title, app: 'Apps' })[item.kind];
 }
 export function shouldOpenWindow(item: PaletteItem, scope: { projectId: string | null } | null, forceRoute: boolean): boolean {
@@ -84,6 +85,7 @@ const settingTabs: readonly (readonly [SettingsTab, string, string])[] = [
   ['web', 'Web', 'search browser'],
   ['system', 'System', 'configuration'],
   ['users', 'Users', 'accounts permissions'],
+  ['federation', 'Federation', 'instances sharing trusted blocked'],
 ] as const;
 /** The installed apps as palette items; the dock's All panel lists the same apps. */
 export function appItems(apps: readonly PackageConfigurationSummary[], query: string): PaletteItem[] {
@@ -94,6 +96,15 @@ export function appItems(apps: readonly PackageConfigurationSummary[], query: st
       kind: 'app', id: app.id, title: app.title, project_id: null, agent_id: null, status: null, format: null,
       updated_at: '', href: appLaunchHref({ id: app.id, entry: app.entry }), app: app.app, app_icon_url: app.icon_url,
     }));
+}
+
+/** The documents that people on other instances share with the person, by title: nothing else of them is here. */
+export function sharedItems(shared: readonly IncomingItem[], query: string): PaletteItem[] {
+  if (!query.trim()) return [];
+  return shared.filter((item) => item.kind === 'document' && matches(item.title, query)).map((item) => ({
+    kind: 'shared', id: item.item_id, title: item.title, project_id: null, agent_id: null, status: item.owner.handle, format: null,
+    updated_at: '', href: `/library/shared/${encodeURIComponent(item.item_id)}`,
+  }));
 }
 
 /** A sentence or a question, as opposed to the name of something. */

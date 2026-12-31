@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from types import SimpleNamespace
@@ -26,18 +27,24 @@ from cognis.api.chat_v2.routes import router as chat_v2_router
 from cognis.api.chat_v2.schemas import TimelineScope
 from cognis.api.routes.side_threads import router as side_threads_router
 from cognis.api.websocket import _authorize_chat_v2_scope
+from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core.commands import CommandDispatcher
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.feedback.primitives import Actor, Tokens
+from cognis.core.feedback.sources import Sources
+from cognis.core.prompt_cache_state import prompt_cache_observation
 from cognis.core.session import SessionManager
 from cognis.core.side_threads import SideThreadService
+from cognis.models.feedback import ResolveSourceRequest
 from cognis.providers.llm.retry import LLMContextOverflowError
 from cognis.providers.llm.usage_attribution import controller_request
 from cognis.providers.llm.usage_capture import UsageCapture
 from cognis.providers.llm.usage_scope import current_usage_execution
 from cognis.store.coordination import DatabaseLeaseStore
-from cognis.store.models import Conversation, CoordinationLeaseRow, Session
+from cognis.store.models import Conversation, CoordinationLeaseRow, DeliverableRow, Session
 from cognis.store.queries import (
     create_artifact_record,
+    create_deliverable,
     get_artifact_record,
     list_active_delegation_sessions,
     list_conversation_sessions,
@@ -1396,3 +1403,229 @@ def test_controller_usage_records_the_side_thread_purpose() -> None:
         current_usage_execution.reset(token)
     assert request is not None
     assert request.attribution.purpose == "side_thread"
+
+
+async def _add_document(harness: _Harness, tmp_path: Any, *, owner: str = OWNER) -> str:
+    """Store a Markdown deliverable that the harness conversation produced."""
+    store = ArtifactStore(ArtifactStoreConfig(path=str(tmp_path / "objects")))
+    harness.app.state.feedback = SimpleNamespace(
+        sources=Sources(harness.factory, store, Tokens("side-thread-tests"), AsyncMock())
+    )
+    content_ref = f"dlv_{uuid.uuid4().hex}"
+    async with harness.factory() as db:
+        await create_deliverable(
+            db,
+            deliverable_id=content_ref,
+            conversation_id=CONVERSATION,
+            title="Cache report",
+            content=f"Savings come from the {SELECTION} of the chat.",
+            artifact_store=store,
+        )
+        # Otherwise the producing chat's owner.
+        await db.execute(
+            update(DeliverableRow)
+            .where(DeliverableRow.deliverable_id == content_ref)
+            .values(owner_email=owner)
+        )
+        await db.commit()
+    return content_ref
+
+
+async def _resolve(harness: _Harness, content_ref: str, email: str) -> Any:
+    return await harness.app.state.feedback.sources.resolve_own(
+        Actor.user(email),
+        ResolveSourceRequest.model_validate(
+            {
+                "source": {"kind": "document", "content_ref": content_ref},
+                "context": {"kind": "standalone"},
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_document_of_a_cold_chat_is_explained_by_a_fresh_child(
+    harness: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fresh child is not bound to the chat's target; it uses the agent's own model.
+    monkeypatch.setattr(
+        harness.setup.llm,
+        "resolve_model_target",
+        AsyncMock(return_value=("fork-model", "anthropic")),
+    )
+    content_ref = await _add_document(harness, tmp_path)
+    assert (await _resolve(harness, content_ref, OWNER)).explainable is True
+
+    created = await harness.request(
+        "POST", f"/api/v1/documents/{content_ref}/side-threads", json=_explain()
+    )
+    assert created.status_code == 202, created.text
+    thread = created.json()
+    assert thread["conversation_id"] == CONVERSATION
+    assert thread["anchor"]["source_item_id"] == content_ref
+    done = await harness.settled(thread["thread_id"])
+    assert (done["status"], done["answer_preview"]) == ("completed", "Explained.")
+
+    # The document and where it came from are in the prompt; the long chat is not.
+    request = json.dumps(harness.setup.llm.requests[2]["messages"])
+    assert "Savings come from the prompt cache of the chat." in request
+    assert content_ref in request
+    assert CONVERSATION in request
+    assert "Source answer." not in request
+    row = await harness.thread_row(thread["thread_id"])
+    assert "Savings come from" not in json.dumps(row.delegation_metadata)
+
+    # The fresh child copied nothing, so a new session of the chat does not end it.
+    async with harness.factory() as db:
+        db.add(
+            Session(
+                session_id="sess-rotated",
+                conversation_id=CONVERSATION,
+                user_email=OWNER,
+                agent_id=harness.setup.agent.agent_id,
+                status="active",
+            )
+        )
+        await db.flush()
+        await db.execute(
+            update(Conversation)
+            .where(Conversation.conversation_id == CONVERSATION)
+            .values(active_session_id="sess-rotated", context_type="agent_work")
+        )
+        await db.commit()
+    followed = await harness.request(
+        "POST", f"/api/v1/side-threads/{thread['thread_id']}/messages", json={"content": "More?"}
+    )
+    assert followed.status_code == 202, followed.text
+    assert (await harness.settled(thread["thread_id"]))["answer_preview"] == "Follow-up answer."
+
+
+@pytest.mark.asyncio
+async def test_a_document_of_a_finished_task_is_explained_and_continued(
+    harness: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        harness.setup.llm,
+        "resolve_model_target",
+        AsyncMock(return_value=("fork-model", "anthropic")),
+    )
+    content_ref = await _add_document(harness, tmp_path)
+    # A finished task completes its step session and leaves no active one.
+    async with harness.factory() as db:
+        await db.execute(
+            update(Session)
+            .where(Session.conversation_id == CONVERSATION)
+            .values(status="completed")
+        )
+        await db.execute(
+            update(Conversation)
+            .where(Conversation.conversation_id == CONVERSATION)
+            .values(active_session_id=None, context_type="task")
+        )
+        await db.commit()
+    assert (await _resolve(harness, content_ref, OWNER)).explainable is True
+
+    created = await harness.request(
+        "POST", f"/api/v1/documents/{content_ref}/side-threads", json=_explain()
+    )
+    assert created.status_code == 202, created.text
+    thread_id = created.json()["thread_id"]
+    done = await harness.settled(thread_id)
+    assert (done["answer_preview"], done["follow_up_allowed"]) == ("Explained.", True)
+    followed = await harness.request(
+        "POST", f"/api/v1/side-threads/{thread_id}/messages", json={"content": "More?"}
+    )
+    assert followed.status_code == 202, followed.text
+    assert (await harness.settled(thread_id))["answer_preview"] == "Follow-up answer."
+
+
+@pytest.mark.asyncio
+async def test_a_document_of_a_warm_chat_forks_it(
+    harness: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content_ref = await _add_document(harness, tmp_path)
+    observation = prompt_cache_observation(
+        provider_id="anthropic",
+        model="fork-model",
+        ttl="5m",
+        usage={"prompt_tokens": 9000, "cache_read_input_tokens": 8000},
+    )
+    assert observation is not None
+    harness.setup.cache.note_prompt_cache_observation("session-hooks", observation)
+
+    created = await harness.request(
+        "POST", f"/api/v1/documents/{content_ref}/side-threads", json=_explain()
+    )
+    assert created.status_code == 202, created.text
+    assert (await harness.settled(created.json()["thread_id"]))["status"] == "completed"
+    prefix = harness.setup.llm.requests[1]["messages"]
+    child = harness.setup.llm.requests[2]["messages"]
+    assert child[: len(prefix)] == prefix
+    assert content_ref in json.dumps(child[len(prefix) :])
+    # The chat holds the document already, or the agent reads it by its ID.
+    assert "Savings come from" not in json.dumps(child[len(prefix) :])
+
+
+@pytest.mark.asyncio
+async def test_a_document_made_in_a_sub_session_without_a_confirmed_cache_names_its_session(
+    harness: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        harness.setup.llm,
+        "resolve_model_target",
+        AsyncMock(return_value=("fork-model", "anthropic")),
+    )
+    content_ref = await _add_document(harness, tmp_path)
+    async with harness.factory() as db:
+        db.add(
+            Session(
+                session_id="sess-writer",
+                conversation_id=CONVERSATION,
+                user_email=OWNER,
+                agent_id=harness.setup.agent.agent_id,
+                status="completed",
+            )
+        )
+        await db.flush()
+        await db.execute(
+            update(DeliverableRow)
+            .where(DeliverableRow.deliverable_id == content_ref)
+            .values(session_id="sess-writer")
+        )
+        await db.commit()
+    # The newest response neither read nor wrote a cache: a fork would pay for the whole chat.
+    observation = prompt_cache_observation(
+        provider_id="anthropic", model="fork-model", ttl="5m", usage={"prompt_tokens": 9000}
+    )
+    harness.setup.cache.note_prompt_cache_observation("session-hooks", observation)
+
+    created = await harness.request(
+        "POST", f"/api/v1/documents/{content_ref}/side-threads", json=_explain()
+    )
+    assert created.status_code == 202, created.text
+    assert (await harness.settled(created.json()["thread_id"]))["status"] == "completed"
+    request = json.dumps(harness.setup.llm.requests[2]["messages"])
+    assert "Source answer." not in request
+    assert "sess-writer" in request
+
+
+@pytest.mark.asyncio
+async def test_only_the_producing_chats_owner_can_have_a_document_explained(
+    harness: _Harness, tmp_path: Any
+) -> None:
+    content_ref = await _add_document(harness, tmp_path)
+    url = f"/api/v1/documents/{content_ref}/side-threads"
+    assert (await harness.request("POST", url, user=OTHER, json=_explain())).status_code == 404
+    assert (
+        await harness.request("POST", url, user="viewer@hooks.test", json=_explain())
+    ).status_code == 403
+
+    # A reader who may open the document still gets nothing of the owner's chat.
+    theirs = await _add_document(harness, tmp_path, owner=OTHER)
+    assert (await _resolve(harness, theirs, OTHER)).explainable is False
+    refused = await harness.request(
+        "POST", f"/api/v1/documents/{theirs}/side-threads", user=OTHER, json=_explain()
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "explain_unavailable"
+    assert harness.setup.llm.purposes == []

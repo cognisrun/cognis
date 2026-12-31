@@ -9,6 +9,7 @@ from contextlib import aclosing
 from typing import Any
 
 from cognis.models.speech import MAX_SPEECH_FRAME_BYTES, SpeechStreamEvent
+from cognis.providers.llm.litellm_environment import host_request_kwargs
 from cognis.providers.llm.speech_streaming import stream_synthesis, stream_transcription
 from cognis.providers.llm.usage_binding import UsageBinding
 
@@ -41,7 +42,7 @@ class ExecutorSpeechStreams:
         request_id = str(params["request_id"])
         model = str(params["model"])
         preset = params.get("provider_preset")
-        request_kwargs = dict(params.get("request_kwargs") or {})
+        request_kwargs = host_request_kwargs(params.get("request_kwargs") or {})
         if params["speech_operation"] == "tts":
             stream = stream_synthesis(
                 text=str(params["text"]),

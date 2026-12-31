@@ -3,7 +3,7 @@
   "id": "cognis.journal",
   "action_exports": {"journal":"dashboard/exported-actions.json"},
   "name": "Journal",
-  "version": "1.4.4",
+  "version": "1.5.0",
   "publisher": "cognis",
   "license": "Apache-2.0",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
@@ -41,6 +41,18 @@
   },
   "requires_cognis": null,
   "skills": ["cognis-journal"],
+  "hooks": [
+    {
+      "name": "capture",
+      "definition": {
+        "name": "Capture open loops",
+        "description": "When the chat goes quiet, write the commitments, replies you wait for, reminders, deadlines and decisions it left open into your Journal, and update the items it moved on.",
+        "trigger": "conversation_idle",
+        "mode": "fork",
+        "prompt": "Review this conversation for open loops that outlive it and need a later touch from outside it: a commitment for a later date, something the person waits for from someone else or an external event, a reminder they asked for, a deadline, a watch, or a decision they must make. Load the `cognis-journal` skill and follow its rules for what to write and how. The journal's artifact ID is among the resources of the person's Journal setup: `package_get` of `cognis.journal` lists the setup, and `package_get` of its `configuration_id` shows the resources.\n\nRead the open items first and search by title and `source_ref`, so you never add a duplicate; update or close the items this conversation advanced or resolved. Do not journal what belongs to this conversation: implementation decisions, questions asked here, verification of the work done here, or follow-ups of this same work, unless the person asked to continue it later. Journal items describe work; they do not authorize it, so do not act on them here.\n\nIf the person has no journal or you cannot write to it, finish without writing. Report what you added, updated or closed with the item IDs, or that nothing needed recording."
+      }
+    }
+  ],
   "app": {
     "icon": {"name": "check"},
     "accent": "amber",

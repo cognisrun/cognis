@@ -556,6 +556,11 @@ replace-whole volatile UI overlay
 
 ### Multi-controller Redis acceleration
 
+What an agent of another instance still writes is published to the other controllers
+and left out of the latest envelope, because its instance can take it back
+([Federation](08-federation.md), section 11.4). That envelope then has
+`volatile_items_complete=false`, and the owner repeats the text every few seconds.
+
 PostgreSQL remains authoritative for durable turn orchestration, ownership
 leases, and fencing. Intaris remains authoritative for canonical content.
 Redis is optional and disposable; it cannot create final timeline truth or

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from urllib.parse import urlparse
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,9 @@ from cognis.api.models import (
     AttentionActionSummary,
     AttentionCredentialLink,
     AttentionQuestion,
+    AttentionVaultItem,
 )
+from cognis.core.credential_request import CredentialRequestSite
 from cognis.core.gate_drafts import gate_draft_view
 from cognis.core.notifications import NotificationType, safe_display_arguments
 from cognis.core.question_sets import normalize_questions
@@ -243,6 +246,18 @@ def _credential_link(payload: dict[str, object]) -> AttentionCredentialLink | No
     )
 
 
+def _credential_vault(payload: dict[str, object]) -> AttentionVaultItem | None:
+    """Where a credential request saves the value in the user's vault, if it does."""
+
+    vault = payload.get("vault")
+    if not isinstance(vault, dict):
+        return None
+    try:
+        return AttentionVaultItem.model_validate(vault)
+    except ValidationError:
+        return None
+
+
 def _has_action_form(kind: AttentionActionKind, payload: dict[str, object]) -> bool:
     if kind == "escalation":
         return _nonempty_string(payload.get("tool_name"))
@@ -281,10 +296,12 @@ def project_attention_detail(
     can_mutate: bool,
     now: datetime | None = None,
     work: TaskWorkContext | None = None,
+    credential_site: CredentialRequestSite | None = None,
 ) -> AttentionActionDetail:
     """Project an owner-authorized, allowlisted action detail.
 
-    ``work`` names the task the action belongs to; the caller reads it for the owner.
+    ``work`` names the task the action belongs to and ``credential_site`` the site of a requested
+    credential; the caller reads both for the owner.
     """
 
     summary = project_attention_summary(row, can_mutate=can_mutate, now=now)
@@ -389,7 +406,13 @@ def project_attention_detail(
                 payload.get("scope") if isinstance(payload.get("scope"), str) else "user"
             ),
             credential_link=_credential_link(payload),
+            credential_site=credential_site,
+            credential_vault=_credential_vault(payload),
         )
+        if display.credential_vault:
+            # The card already shows where the value goes; only the agent's reason adds something.
+            description = payload.get("description")
+            display.message = description if isinstance(description, str) else None
         if display.credential_id and display.credential_kind and display.credential_link:
             # Nothing to type and nothing to postpone: the user only approves or denies.
             actions = [

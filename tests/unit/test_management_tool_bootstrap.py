@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -105,16 +106,18 @@ async def test_dynamic_assignment_options_include_unassigned_settings() -> None:
         current_runtime_access_context.reset(token)
     for operation in resolved[0].descriptor.operations:
         if operation.operation in {"tools_add", "tools_set", "tools_remove"}:
-            described = describe_available_tool(
-                resolved,
-                "manage_agents",
-                operation.operation,
-                ["#/extensions/dynamic_options"],
-            )
-            for option in described["parts"]["#/extensions/dynamic_options"]:
+
+            def part(ref: str, name: str = operation.operation) -> Any:
+                described = describe_available_tool(resolved, "manage_agents", name, [ref])
+                return described["parts"][ref]
+
+            for option in part("#/extensions/dynamic_options"):
                 if option["source"] == "agent_management.assignable_tools":
-                    assert set(option["values"]) == expected
-                    assert "builtin:manage_settings" in option["values"]
+                    values = option["values"]
+                    # A long list is left out, with a pointer that opens it.
+                    values = part(values["$ref"]) if isinstance(values, dict) else values
+                    assert set(values) == expected
+                    assert "builtin:manage_settings" in values
 
 
 @pytest.mark.parametrize(

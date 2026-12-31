@@ -9,6 +9,15 @@ export function rememberProject(email: string | undefined, projectId: string, ta
   } catch { /* Navigation remains available when client storage is disabled. */ }
 }
 
+/** The project that was open last, whether or not it still exists. */
+export function lastProjectId(email: string | undefined): string | null {
+  if (!email) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key(email)) ?? 'null');
+    return typeof saved?.projectId === 'string' ? saved.projectId : null;
+  } catch { return null; }
+}
+
 export function lastProjectUrl(email: string | undefined, availableIds: string[]): string | null {
   if (!email) return null;
   try {

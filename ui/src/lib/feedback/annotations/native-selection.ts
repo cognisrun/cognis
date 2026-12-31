@@ -116,3 +116,30 @@ export function nativeSelection(root: HTMLElement, initial: NativeSelectionOptio
     },
   };
 }
+
+interface PrepareOnSelectionOptions { bound: boolean; prepare?: () => void | Promise<void> }
+/**
+ * Text selection needs no mode: the first selection loads comments for this source, then the
+ * native selection observer on the same root maps it once the binding exists.
+ */
+export function prepareOnSelection(root: HTMLElement, initial: PrepareOnSelectionOptions) {
+  let options = initial, waiting = false;
+  function intent() {
+    if (options.bound || waiting || !options.prepare) return;
+    const selection = root.ownerDocument.getSelection();
+    if (!selection || selection.isCollapsed || !root.contains(selection.anchorNode)
+      || !root.contains(selection.focusNode) || !selection.toString().trim()) return;
+    waiting = true;
+    void Promise.resolve(options.prepare()).catch(() => { waiting = false; });
+  }
+  const stop = listenNativeSelection(root.ownerDocument, root, intent);
+  return {
+    update(next: PrepareOnSelectionOptions) {
+      options = next;
+      if (!next.bound || !waiting) return;
+      waiting = false;
+      queueMicrotask(() => root.dispatchEvent(new Event('pointerup')));
+    },
+    destroy: stop,
+  };
+}

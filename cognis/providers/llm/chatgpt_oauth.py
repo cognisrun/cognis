@@ -89,3 +89,9 @@ def oauth_secret_description(provider: Any) -> str:
 
 def oauth_secret_owner(provider: Any) -> str:
     return provider.owner_email or SYSTEM_USER_EMAIL
+
+
+def oauth_secret_scope(provider: Any) -> str:
+    """The scope that the secret lookup reads for the owner of the provider."""
+
+    return "system" if oauth_secret_owner(provider) == SYSTEM_USER_EMAIL else "user"

@@ -71,6 +71,10 @@ spec:
               value: /var/run/cognis/crypto/public.pem
             - name: COGNIS_SECRETS_KEY_PATH
               value: /var/run/cognis/crypto/secrets.key
+            {{- if .Values.crypto.federationKeysKey }}
+            - name: COGNIS_FEDERATION_KEYS_PATH
+              value: /var/run/cognis/crypto/federation.json
+            {{- end }}
             {{- end }}
           {{- with .Values.config.extraEnvFrom }}
           envFrom:
@@ -131,6 +135,10 @@ spec:
                 path: public.pem
               - key: {{ .Values.crypto.secretsKeyKey }}
                 path: secrets.key
+              {{- if .Values.crypto.federationKeysKey }}
+              - key: {{ .Values.crypto.federationKeysKey }}
+                path: federation.json
+              {{- end }}
         {{- end }}
       {{- with .Values.topologySpreadConstraints }}
       topologySpreadConstraints:

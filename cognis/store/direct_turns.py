@@ -42,6 +42,7 @@ from cognis.store.models import (
     DirectTurnRequestRow,
     ManagedConversationLink,
 )
+from cognis.store.models import Session as SessionRow
 
 
 class DirectTurnStatus(StrEnum):
@@ -71,6 +72,8 @@ TERMINAL_STATUSES = frozenset(
     }
 )
 NONTERMINAL_STATUSES = CLAIMABLE_STATUSES | ACTIVE_STATUSES
+# Outcome phase of a running turn that a controller drain cancelled.
+CONTROLLER_DRAIN_CANCELLED_PHASE = "cancelled_during_controller_drain"
 OPERATOR_RECOVERY_LEASE_SECONDS = 30
 
 
@@ -433,6 +436,72 @@ class MaterializedDirectTurnPayload:
 
 def conversation_lease_key(conversation_id: str) -> str:
     return f"direct-turn:conversation:{conversation_id}"
+
+
+async def roots_with_interrupted_turns(
+    session: AsyncSession, roots: Sequence[SessionRow]
+) -> set[str]:
+    """Return root sessions whose chat has a direct turn a controller stopped before it settled.
+
+    That is a turn of the conversation still waiting for a controller, or a
+    drain-cancelled turn that is the last one a controller took up in the
+    root's activity scope (compaction keeps the scope, a reset starts a new
+    one). Turns that never started, such as queued turns cancelled by the
+    person, and turns absorbed into another do not end that check. A chat
+    whose turns all settled has nothing to resume, however long its root
+    session stays open.
+    """
+    if not roots:
+        return set()
+    conversation_ids = sorted({row.conversation_id for row in roots})
+    pending = set(
+        await session.scalars(
+            select(DirectTurnRequestRow.conversation_id)
+            .where(
+                DirectTurnRequestRow.conversation_id.in_(conversation_ids),
+                DirectTurnRequestRow.status.in_([status.value for status in NONTERMINAL_STATUSES]),
+            )
+            .distinct()
+        )
+    )
+    scope_ids = sorted({row.activity_scope_id for row in roots})
+    taken_up = (
+        select(
+            SessionRow.activity_scope_id,
+            func.max(DirectTurnRequestRow.admission_order).label("admission_order"),
+        )
+        .join(SessionRow, SessionRow.session_id == DirectTurnRequestRow.session_id)
+        .where(
+            SessionRow.activity_scope_id.in_(scope_ids),
+            DirectTurnRequestRow.claimed_at.is_not(None),
+            DirectTurnRequestRow.status != DirectTurnStatus.ABSORBED.value,
+        )
+        .group_by(SessionRow.activity_scope_id)
+        .subquery()
+    )
+    drained_scopes = {
+        scope_id
+        for scope_id, status, outcome in (
+            await session.execute(
+                select(
+                    taken_up.c.activity_scope_id,
+                    DirectTurnRequestRow.status,
+                    DirectTurnRequestRow.outcome,
+                ).join(
+                    taken_up,
+                    DirectTurnRequestRow.admission_order == taken_up.c.admission_order,
+                )
+            )
+        ).tuples()
+        if status == DirectTurnStatus.CANCELLED.value
+        and isinstance(outcome, dict)
+        and outcome.get("phase") == CONTROLLER_DRAIN_CANCELLED_PHASE
+    }
+    return {
+        row.session_id
+        for row in roots
+        if row.conversation_id in pending or row.activity_scope_id in drained_scopes
+    }
 
 
 def _canonical_hash(value: Any) -> str:
@@ -2660,8 +2729,14 @@ class DirectTurnStore:
         lease: Lease,
         outcome: dict[str, Any],
         retry_after_seconds: float | None = None,
+        before_commit: Callable[[AsyncSession, DirectTurnRequestRow], Awaitable[None]]
+        | None = None,
     ) -> DirectTurnRequestRow | None:
-        """Recover only when no concurrent cancellation is already pending."""
+        """Recover only when no concurrent cancellation is already pending.
+
+        ``before_commit`` adds database work to the transaction that parks the turn;
+        it is not called when a cancellation won.
+        """
         async with self._session_factory() as session:
             now = await database_now(session)
             next_attempt_at = (
@@ -2686,6 +2761,8 @@ class DirectTurnStore:
                 },
                 predicates=(DirectTurnRequestRow.cancel_requested_at.is_(None),),
             )
+            if row is not None and before_commit is not None:
+                await before_commit(session, row)
             if row is None:
                 row = (
                     await session.execute(

@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
 from cognis.ownership import SYSTEM_USER_EMAIL
-from cognis.store.models import ModelRouting
+from cognis.store.models import ModelRouting, User
 from cognis.store.queries import (
     create_executor,
     create_llm_provider,
@@ -31,7 +31,9 @@ class _ChatGptOAuthStub:
             "expires_at": 1234567890,
         }
 
-    async def get_chatgpt_oauth_status(self, provider_id: str) -> dict[str, object]:
+    async def get_chatgpt_oauth_status(
+        self, provider_id: str, *, complete_pending: bool = True
+    ) -> dict[str, object]:
         self.status_checked.append(provider_id)
         return {"provider_id": provider_id, "status": "authorized"}
 
@@ -275,7 +277,7 @@ def test_model_routing_get_does_not_invent_reasoning_defaults(
         assert response.status_code == 200
         payload = response.json()
         assert payload["classifier"] == {"model": None, "reasoning_effort": None}
-        assert payload["compaction"] == {"model": None, "reasoning_effort": None}
+        assert "compaction" not in payload
         assert payload["evaluator"] == {"model": None, "reasoning_effort": None}
 
 
@@ -485,7 +487,7 @@ def test_executor_provider_requires_explicit_executor_target(
                 "preset": "openai_compatible",
                 "default_model": "gpt-4o-mini",
                 "models": [{"model_id": "gpt-4o-mini"}],
-                "auth_config": {"mode": "env", "env_var": "OPENAI_API_KEY"},
+                "auth_config": {"mode": "secret", "secret_name": "own-key"},
             },
         }
 
@@ -517,7 +519,7 @@ def test_admin_provider_create_defaults_to_user_owned(monkeypatch: object, tmp_p
                     "preset": "openai_compatible",
                     "default_model": "gpt-4o-mini",
                     "models": [{"model_id": "gpt-4o-mini"}],
-                    "auth_config": {"mode": "env", "env_var": "OPENAI_API_KEY"},
+                    "auth_config": {"mode": "secret", "secret_name": "own-key"},
                 },
             },
         )
@@ -583,7 +585,7 @@ def test_admin_can_reassign_existing_provider_between_personal_and_system_scope(
                         "preset": "openai_compatible",
                         "default_model": "gpt-4o-mini",
                         "models": [{"model_id": "gpt-4o-mini"}],
-                        "auth_config": {"mode": "env", "env_var": "OPENAI_API_KEY"},
+                        "auth_config": {"mode": "secret", "secret_name": "own-key"},
                     },
                     status="active",
                 )
@@ -606,7 +608,7 @@ def test_admin_can_reassign_existing_provider_between_personal_and_system_scope(
                     "preset": "openai_compatible",
                     "default_model": "gpt-4o-mini",
                     "models": [{"model_id": "gpt-4o-mini"}],
-                    "auth_config": {"mode": "env", "env_var": "OPENAI_API_KEY"},
+                    "auth_config": {"mode": "secret", "secret_name": "own-key"},
                 },
             },
         )
@@ -628,7 +630,7 @@ def test_admin_can_reassign_existing_provider_between_personal_and_system_scope(
                     "preset": "openai_compatible",
                     "default_model": "gpt-4o-mini",
                     "models": [{"model_id": "gpt-4o-mini"}],
-                    "auth_config": {"mode": "env", "env_var": "OPENAI_API_KEY"},
+                    "auth_config": {"mode": "secret", "secret_name": "own-key"},
                 },
             },
         )
@@ -704,7 +706,7 @@ def test_non_admin_can_create_provider_for_themselves(monkeypatch: object, tmp_p
                 "config": {
                     "preset": "openai_compatible",
                     "base_url": "https://llm.example.test/v1",
-                    "auth_config": {"mode": "env", "env_var": "LOCAL_OPENAI_API_KEY"},
+                    "auth_config": {"mode": "secret", "secret_name": "own-key"},
                     "models": [{"model_id": "local-model", "supports_tools": True}],
                     "default_model": "local-model",
                 },
@@ -835,6 +837,83 @@ def test_non_admin_anthropic_oauth_start_state_is_readable(
         )
         assert response.status_code == 200
         assert response.json()["status"] == "pending"
+
+
+def test_viewer_reads_but_never_changes_the_sign_in_of_an_owned_provider(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+        llm = app.state.providers.llm
+        email = "viewer@example.com"
+        polls: list[str] = []
+
+        async def poll(payload: dict[str, object]) -> None:
+            polls.append(str(payload["user_code"]))
+
+        async def device_code() -> dict[str, object]:
+            return {"device_auth_id": "synthetic", "user_code": "ABCD-EFGH", "interval": 5}
+
+        llm._poll_chatgpt_device_code_once = poll
+        llm._request_chatgpt_device_code = device_code
+
+        async def _seed() -> None:
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session, email=email, name="Viewer", password_hash="hash", role="user"
+                )
+                for provider_id, preset, vendor in (
+                    ("own-chatgpt", "chatgpt", "chatgpt"),
+                    ("own-claude", "anthropic", "anthropic_subscription"),
+                ):
+                    await create_llm_provider(
+                        session,
+                        provider_id=provider_id,
+                        display_name=provider_id,
+                        location="controller",
+                        backend="litellm",
+                        owner_email=email,
+                        config={
+                            "preset": preset,
+                            "auth_config": {"mode": "oauth", "provider": vendor},
+                        },
+                        status="active",
+                    )
+                await session.commit()
+
+        async def _set_role(role: str) -> None:
+            async with app.state.session_factory() as session:
+                (await session.get(User, email)).role = role
+                await session.commit()
+
+        client.portal.call(_seed)
+        viewer = _auth_headers(app, email=email, role="viewer")
+        chatgpt = "/api/v1/llm-providers/own-chatgpt/oauth/chatgpt"
+        claude = "/api/v1/llm-providers/own-claude/oauth/anthropic"
+        owner = _auth_headers(app, email=email, role="user")
+        assert client.post(f"{chatgpt}/start", headers=owner).status_code == 200
+        client.portal.call(_set_role, "viewer")
+        for response in (
+            client.post(f"{chatgpt}/start", headers=viewer),
+            client.delete(chatgpt, headers=viewer),
+            client.post(f"{claude}/start", headers=viewer),
+            client.post(
+                f"{claude}/complete", headers=viewer, json={"callback_input": "code#state"}
+            ),
+            client.delete(claude, headers=viewer),
+        ):
+            assert response.status_code == 403, response.text
+            assert "read-only" in response.text
+
+        status = client.get(f"{chatgpt}/status", headers=viewer).json()
+        assert (status["status"], status["user_code"]) == ("pending", "ABCD-EFGH")
+        assert polls == []
+        status = client.get(f"{claude}/status", headers=viewer).json()
+        assert status["status"] == "not_started"
+
+        client.portal.call(_set_role, "user")
+        client.get(f"{chatgpt}/status", headers=owner)
+        assert polls == ["ABCD-EFGH"]
 
 
 def test_non_admin_cannot_manage_other_users_chatgpt_oauth_provider(
@@ -1160,57 +1239,6 @@ def test_model_routing_put_accepts_inferred_embedding_models(
         }
 
 
-def test_model_routing_put_accepts_same_session_model_for_compaction_only(
-    monkeypatch: object, tmp_path: Path
-) -> None:
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'routing.db'}")  # type: ignore[attr-defined]
-    with _create_test_client(monkeypatch, tmp_path) as client:
-        app = client.app
-
-        async def _seed() -> None:
-            async with app.state.session_factory() as session:
-                await create_user(
-                    session,
-                    email="admin@example.com",
-                    name="Admin",
-                    password_hash=app.state.password_hasher.hash("password123"),
-                    role="admin",
-                )
-                await session.commit()
-
-        client.portal.call(_seed)
-
-        headers = _auth_headers(app, email="admin@example.com", role="admin")
-        accepted = client.put(
-            "/api/v1/model-routing",
-            headers=headers,
-            json={
-                "compaction": {
-                    "model": "__same_session_model__",
-                    "reasoning_effort": None,
-                }
-            },
-        )
-        rejected = client.put(
-            "/api/v1/model-routing",
-            headers=headers,
-            json={
-                "classifier": {
-                    "model": "__same_session_model__",
-                    "reasoning_effort": None,
-                }
-            },
-        )
-
-        assert accepted.status_code == 200
-        assert accepted.json()["compaction"] == {
-            "model": "__same_session_model__",
-            "reasoning_effort": None,
-        }
-        assert rejected.status_code == 422
-        assert "same-session model sentinel" in rejected.json()["error"]["message"]
-
-
 def test_model_routing_put_rejects_invalid_reasoning_effort_value(
     monkeypatch: object, tmp_path: Path
 ) -> None:
@@ -1377,7 +1405,7 @@ def test_monitor_routes_cache_manual_only_usage_and_enforce_visibility(monkeypat
         assert cached.json()["primary"]["used_percent"] == 90
         assert calls == ["manual-monitor"]
 
-        async def authorized_status(provider_id):
+        async def authorized_status(provider_id, *, complete_pending=True):
             return {"provider_id": provider_id, "status": "authorized"}
 
         async def clear_oauth(provider_id):

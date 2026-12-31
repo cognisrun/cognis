@@ -12,8 +12,11 @@ import litellm
 from cognis.models.config import TextToSpeechResult
 from cognis.providers.llm.usage_binding import UsageBinding, observed_sdk, take_binding
 from cognis.providers.llm.usage_http import observed_http
+from cognis.sent_credentials import redact_sent_credentials
 
 logger = logging.getLogger(__name__)
+
+_OPENAI_PRESETS = frozenset({"openai", "openai_compatible", "litellm_proxy", "groq", "openrouter"})
 
 _TTS_FORMAT_TO_CONTENT_TYPE: dict[str, str] = {
     "mp3": "audio/mpeg",
@@ -66,7 +69,8 @@ async def run_synthesize_local(
     if callable(aspeech) and not direct_first:
         try:
             result = await observed_sdk(aspeech, binding, operation="native")(
-                model=wire_model,
+                # An explicit route: LiteLLM must not pick a vendor, and its key, by base URL.
+                model=f"openai/{wire_model}" if provider_preset in _OPENAI_PRESETS else wire_model,
                 input=text,
                 voice=voice,
                 response_format=response_format,
@@ -122,7 +126,9 @@ async def run_synthesize_local(
             )
             response.raise_for_status()
     except Exception as exc:
-        raise RuntimeError(f"Text-to-speech request failed: {str(exc)[:500]}") from exc
+        raise RuntimeError(
+            f"Text-to-speech request failed: {redact_sent_credentials(str(exc))[:500]}"
+        ) from exc
 
     audio_bytes = response.content
     if not audio_bytes:

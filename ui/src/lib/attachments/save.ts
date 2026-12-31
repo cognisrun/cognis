@@ -9,7 +9,8 @@ export async function prepareAttachmentFile(
   filename: string,
   signal: AbortSignal,
 ): Promise<File> {
-  const response = await fetch(url, { signal, credentials: 'omit', referrerPolicy: 'no-referrer' });
+  // A file of somebody else has no signed link, only one that needs the session of the reader.
+  const response = await fetch(url, { signal, credentials: 'same-origin', referrerPolicy: 'no-referrer' });
   if (!response.ok) throw new Error('The file could not be loaded. Please try again.');
   const blob = await response.blob();
   return new File([blob], filename, { type: blob.type || 'application/octet-stream' });

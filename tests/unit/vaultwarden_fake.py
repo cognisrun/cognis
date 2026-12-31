@@ -53,6 +53,8 @@ class FakeServer:
                 "id": COLLECTION_ID,
                 "organizationId": ORG_ID,
                 "name": enc_string(self.org_key, COLLECTION_NAME.encode()),
+                "readOnly": False,
+                "hidePasswords": False,
             }
         ]
         self.revision = 1000
@@ -78,6 +80,21 @@ class FakeServer:
         self.failure_body = ""
         self.events: list[dict[str, Any]] = []
         self.events_status = 200
+        # One-shot behaviors for the next writes: "lost_answer" stores and then times out,
+        # "lost_request" times out without storing, "offline" also stops the server.
+        self.write_queue: list[str] = []
+        self.writes: list[tuple[str, str]] = []
+        # Runs right before the next write is stored, like another client that is faster.
+        self.before_write: Callable[[], None] | None = None
+
+    def cipher(self, item_id: str) -> dict[str, Any]:
+        return next(cipher for cipher in self.ciphers if cipher["id"] == item_id)
+
+    def change(self, item_id: str, **values: Any) -> None:
+        """Another client changes an item."""
+        self.revision += 1
+        stamp = f"2026-12-23T10:00:00.{self.revision:06d}Z"
+        self.cipher(item_id).update({"revisionDate": stamp, **values})
 
     def item_key_cipher(self, **overrides: Any) -> dict[str, Any]:
         """A cipher whose fields are encrypted with its own item key (as bw 2026.x does)."""
@@ -102,6 +119,7 @@ class FakeServer:
         ssh_key: dict[str, str] | None = None,
         deleted: bool = False,
         view_password: bool = True,
+        edit: bool = True,
     ) -> dict[str, Any]:
         def enc(value: str | None) -> str | None:
             return None if value is None else enc_string(key, value.encode())
@@ -117,6 +135,8 @@ class FakeServer:
             "revisionDate": "2026-12-22T10:00:00.000000Z",
             "deletedDate": "2026-12-22T11:00:00.000000Z" if deleted else None,
             "viewPassword": view_password,
+            "edit": edit,
+            "permissions": {"delete": edit, "restore": edit},
             "fields": [
                 {"name": enc(field_name), "value": enc(value), "type": field_type}
                 for field_name, value, field_type in fields or []
@@ -129,7 +149,7 @@ class FakeServer:
                 "username": enc(login.get("username")),
                 "password": enc(login.get("password")),
                 "totp": enc(login.get("totp")),
-                "uris": [{"uri": enc(login["uri"])}] if login.get("uri") else [],
+                "uris": [{"uri": enc(uri)} for uri in login.get("uris", [login.get("uri")]) if uri],
             }
         if ssh_key:
             cipher["sshKey"] = {
@@ -233,7 +253,58 @@ class FakeServer:
                     "profile": {"organizations": [{"id": ORG_ID, "key": self.wrapped_org_key}]},
                 },
             )
+        if path.startswith("/api/ciphers"):
+            return self._cipher_response(request, path.removeprefix("/api/ciphers").strip("/"))
         return httpx.Response(404)
+
+    def _cipher_response(self, request: httpx.Request, path: str) -> httpx.Response:
+        """Items as Vaultwarden 1.38 serves them: every refusal is a 400."""
+        refused = httpx.Response(400, json={"message": "refused"})
+        item_id, _, action = path.partition("/")
+        stored = next((cipher for cipher in self.ciphers if cipher["id"] == item_id), None)
+        if request.method == "GET":
+            return httpx.Response(200, json=stored) if stored else refused
+        body = json.loads(request.content) if request.content else {}
+        self.writes.append((request.method, path))
+        behavior = self.write_queue.pop(0) if self.write_queue else ""
+        if behavior == "lost_request":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if self.before_write is not None:
+            competitor, self.before_write = self.before_write, None
+            competitor()
+        if request.method == "POST":
+            data = body.get("cipher", body)
+            collections = body.get("collectionIds", [])
+            writable = {entry["id"] for entry in self.collections if entry["readOnly"] is False}
+            if data["organizationId"] and not (collections and writable.issuperset(collections)):
+                return refused
+            stored = {
+                **data,
+                "id": f"00000000-0000-4000-8000-{len(self.ciphers) + 1:012d}",
+                "collectionIds": collections,
+                "creationDate": "2026-12-23T10:00:00.000000Z",
+                "deletedDate": None,
+                "edit": True,
+                "viewPassword": True,
+                "permissions": {"delete": True, "restore": True},
+            }
+            self.ciphers.append(stored)
+            self.change(stored["id"])
+        elif stored is None or not stored["edit"]:
+            return refused
+        elif action == "delete":
+            self.change(item_id, deletedDate="2026-12-23T11:00:00.000000Z")
+        else:
+            if body["lastKnownRevisionDate"] != stored["revisionDate"]:
+                return refused
+            self.change(
+                item_id, **{key: body[key] for key in body if key != "lastKnownRevisionDate"}
+            )
+        if behavior == "offline":
+            self.online = False
+        if behavior in {"offline", "lost_answer"}:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200) if action == "delete" else httpx.Response(200, json=stored)
 
 
 def make_vaultwarden_client(server: FakeServer, **overrides: Any) -> VaultwardenClient:

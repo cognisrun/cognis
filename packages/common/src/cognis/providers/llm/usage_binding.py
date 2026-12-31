@@ -54,8 +54,12 @@ class UsageBinding:
         semantic_profile: Literal["openai", "anthropic", "unknown"] = "unknown",
         applicability: UsageServiceTierApplicability | None = None,
         tier_omitted: bool = False,
+        beside: bool = False,
     ) -> UsageAttempt | None:
-        """Allocate observation state; malformed telemetry never gates inference."""
+        """Allocate observation state; malformed telemetry never gates inference.
+
+        ``beside`` books work done beside the answer (see :meth:`UsageRequest.begin`).
+        """
         try:
             attempt = self.request.begin(
                 attribution=self.attribution(),
@@ -71,6 +75,7 @@ class UsageBinding:
                     tier_omitted=tier_omitted,
                 ),
                 semantic_profile=semantic_profile,
+                beside=beside,
             )
             attempt.on_generated = self.request.mark_generated
             if self.input_audio_ms is not None:

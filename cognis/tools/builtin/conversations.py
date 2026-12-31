@@ -8,10 +8,12 @@ from typing import Any, cast
 
 from cognis import json_codec as json
 from cognis.api.serializers import conversation_to_response, serialize_event_rows
+from cognis.core.a2a_remote import remote_author
 from cognis.core.agent_registry import AgentRegistry
 from cognis.core.agent_routing import AgentRoutingError, route_agent
 from cognis.core.artifact_inputs import safe_attachment_metadata
 from cognis.core.conversation_search import join_session_matches
+from cognis.core.federation.shared_projects import is_shared_project
 from cognis.core.historical_tool_output import source_session_authority
 from cognis.core.long_lived_chat import is_long_lived_chat_context
 from cognis.core.project_conversation_access import (
@@ -33,6 +35,7 @@ from cognis.store.queries import (
     list_conversation_sessions,
     list_conversations,
 )
+from cognis.tools.builtin.foreign_projects import ForeignProjects
 from cognis.tools.registry import ToolExecutionContext
 
 _SOURCE = ToolSource(type="builtin")
@@ -512,7 +515,10 @@ def build_conversation_tool_handlers(
     *,
     event_bus: Any | None = None,
     llm: Any | None = None,
+    foreign: ForeignProjects | None = None,
 ) -> dict[str, Any]:
+    """Build the handlers. ``foreign`` answers for projects of other instances."""
+
     async def route_conversation_agent_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
     ) -> dict[str, Any]:
@@ -603,6 +609,10 @@ def build_conversation_tool_handlers(
 
         actor = _user(context)
         project_id = str(arguments["project_id"])
+        if foreign is not None and is_shared_project(project_id):
+            if arguments.get("agent_id"):
+                raise ValueError("The chats of this project cannot be filtered by agent")
+            return await foreign.list_chats(project_id, arguments.get("cursor"))
         access = context.runtime_metadata.get("runtime_access") or {}
         scope = [
             "list_project_conversations",
@@ -843,6 +853,8 @@ def build_conversation_tool_handlers(
         q = str(arguments.get("q") or "").strip()
         if not q:
             raise ValueError("Search query cannot be empty")
+        if foreign is not None and is_shared_project(str(project_id or "")):
+            return await foreign.search_chats(str(project_id), q, arguments.get("cursor"))
         health = await intaris.search_health(user_email=user_email)
         if not health.enabled:
             return {"error": "search_disabled", "matches": [], "notes": health.notes}
@@ -902,6 +914,18 @@ def build_conversation_tool_handlers(
         include_truncation = bool(arguments.get("include_content_truncation", True))
         raw_anchor = arguments.get("anchor")
         anchor: dict[str, Any] = raw_anchor if isinstance(raw_anchor, dict) else {}
+        if foreign is not None and is_shared_project(conversation_id):
+            if tool_history or anchor.get("kind", "latest") != "latest":
+                raise ValueError(
+                    "A chat of another Cognis instance has only its messages, from the newest "
+                    "ones back. Pass prev_cursor as cursor for older ones."
+                )
+            return await foreign.read_chat(
+                conversation_id,
+                before=arguments.get("cursor"),
+                limit=limit,
+                shortened=include_truncation,
+            )
         async with session_factory() as session:
             conversation = await get_conversation(session, conversation_id)
             if conversation is None or conversation.status == "deleted":
@@ -1199,12 +1223,15 @@ def build_conversation_tool_handlers(
                 include_truncation=include_truncation,
             )
             seq_value = item.seq
+            instance = remote_author(event_data)
             response_events.append(
                 {
                     "session_id": session_id,
                     "seq": seq_value,
                     "kind": item.type,
                     "role": item.data.get("role") if isinstance(item.data, dict) else None,
+                    # An agent of another instance wrote it, not the agent of this chat.
+                    **({"remote_instance": instance} if instance is not None else {}),
                     "ts": item.timestamp,
                     "content": content,
                     "content_truncated": truncated,

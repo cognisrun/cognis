@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 import httpcore
 import httpx
 import pytest
+from anyio.streams.tls import TLSStream
 
 from cognis.config import load_config, mcp_oauth_trusted_destinations
 from cognis.core.mcp_oauth import MCPOAuthError, MCPOAuthService, _safe_url
@@ -158,14 +159,20 @@ def test_public_default_and_loopback_compatibility(monkeypatch: pytest.MonkeyPat
         resolve_oauth_destination("http://127.0.0.1/", allow_http_localhost=False)
 
 
+def answer(body: Any = None, *headers: str, status: int = 200) -> bytes:
+    content = b"" if body is None else json.dumps(body).encode()
+    lines = [f"HTTP/1.1 {status} ", f"Content-Length: {len(content)}", "Connection: close"]
+    return "\r\n".join([*lines, *headers]).encode() + b"\r\n\r\n" + content
+
+
 class WireStream(httpcore.AsyncNetworkStream):
-    def __init__(self) -> None:
+    def __init__(self, received: bytes = answer({})) -> None:
+        self.received = received
         self.writes: list[bytes] = []
-        self.tls: list[tuple[ssl.SSLContext, str | None]] = []
         self.closed = False
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        return self.received
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         self.writes.append(buffer)
@@ -173,17 +180,35 @@ class WireStream(httpcore.AsyncNetworkStream):
     async def aclose(self) -> None:
         self.closed = True
 
-    async def start_tls(
-        self,
-        ssl_context: ssl.SSLContext,
-        server_hostname: str | None = None,
-        timeout: float | None = None,
-    ) -> httpcore.AsyncNetworkStream:
-        self.tls.append((ssl_context, server_hostname))
-        return self
-
     def get_extra_info(self, info: str) -> Any:
         return None
+
+
+def without_tls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[ssl.SSLContext, str]]:
+    """Return how TLS would be used, and go on without it."""
+    seen = []
+
+    async def wrap(
+        network: Any, *, ssl_context: ssl.SSLContext, hostname: str, **options: Any
+    ) -> Any:
+        seen.append((ssl_context, hostname))
+        return network
+
+    monkeypatch.setattr(TLSStream, "wrap", wrap)
+    return seen
+
+
+def wire(monkeypatch: pytest.MonkeyPatch, *answers: bytes) -> list[tuple[str, WireStream]]:
+    """Return where connections go. Each is for one request, and the last answer repeats."""
+    seen: list[tuple[str, WireStream]] = []
+
+    async def connect(self: Any, host: str, port: int, **kwargs: Any) -> WireStream:
+        seen.append((host, WireStream(answers[min(len(seen), len(answers) - 1)])))
+        return seen[-1][1]
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    without_tls(monkeypatch)
+    return seen
 
 
 @pytest.mark.asyncio
@@ -201,13 +226,14 @@ async def test_real_httpx_stack_pins_ip_preserves_tls_and_host(
         return wire
 
     monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    tls = without_tls(monkeypatch)
     async with httpx.AsyncClient(transport=OAuthDestinationTransport(), trust_env=False) as client:
         response = await client.post(
             f"https://{HOST}:8443/token", data={"grant_type": "refresh_token"}
         )
     assert response.url == f"https://{HOST}:8443/token"
     assert connections == [(IP, 8443)]
-    context, sni = wire.tls[0]
+    [(context, sni)] = tls
     assert sni == HOST
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     assert f"Host: {HOST}:8443\r\n".encode() in b"".join(wire.writes)
@@ -236,15 +262,8 @@ async def test_metadata_redirects_use_guard(
 ) -> None:
     trust(monkeypatch)
     dns(monkeypatch, IP)
-    seen = []
-
-    async def handle(self, request):
-        seen.append(request)
-        if len(seen) == 1:
-            return httpx.Response(302, headers={"Location": location})
-        return httpx.Response(200, json={"issuer": f"https://{HOST}"})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    redirect = answer(None, f"Location: {location}", status=302)
+    seen = wire(monkeypatch, redirect, answer({"issuer": f"https://{HOST}"}))
     key = tmp_path / "key"
     key.write_bytes(base64.urlsafe_b64encode(b"0" * 32))
     service = MCPOAuthService(
@@ -255,7 +274,7 @@ async def test_metadata_redirects_use_guard(
     if location.startswith("/"):
         assert await service._fetch_json(URL) == {"issuer": f"https://{HOST}"}
         assert len(seen) == 2
-        assert all(request.url.host == IP for request in seen)
+        assert all(host == IP for host, _ in seen)
     else:
         with pytest.raises(MCPOAuthError, match="private"):
             await service._fetch_json(URL)
@@ -313,22 +332,17 @@ async def test_all_credential_paths_enforce_guard(
     dns(monkeypatch, IP)
     if trusted:
         trust(monkeypatch)
-    seen = []
-
-    async def handle(self, request):
-        seen.append(request)
-        return httpx.Response(200, json={"access_token": "test-access", "client_id": "test-client"})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    seen = wire(monkeypatch, answer({"access_token": "test-access", "client_id": "test-client"}))
     if not trusted:
         with pytest.raises((MCPOAuthError, httpx.ConnectError)):
             await credential_request(service, operation)
         assert not seen
     else:
         await credential_request(service, operation)
-        assert len(seen) == 1 and seen[0].url.host == IP
+        [(host, connection)] = seen
+        assert host == IP
         if operation != "registration":
-            data = parse_qs((await seen[0].aread()).decode())
+            data = parse_qs(b"".join(connection.writes).partition(b"\r\n\r\n")[2].decode())
             assert data["resource"] == [URL]
             if operation == "code":
                 assert data["code_verifier"] == ["test-verifier"]
@@ -343,13 +357,8 @@ async def test_credential_redirects_never_follow(
 ) -> None:
     trust(monkeypatch)
     dns(monkeypatch, IP)
-    seen = []
-
-    async def handle(self, request):
-        seen.append(request)
-        return httpx.Response(307, headers={"Location": "https://other.fpy.cz/token"})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    redirect = answer(None, "Location: https://other.example.test/token", status=307)
+    seen = wire(monkeypatch, redirect)
     with pytest.raises(MCPOAuthError):
         await credential_request(service, operation)
     assert len(seen) == 1
@@ -361,13 +370,7 @@ async def test_rebinding_after_first_request_cannot_reuse_pool(
 ) -> None:
     trust(monkeypatch)
     dns(monkeypatch, IP)
-    seen = []
-
-    async def handle(self, request):
-        seen.append(request)
-        return httpx.Response(200, json={})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    seen = wire(monkeypatch, answer({}))
     async with httpx.AsyncClient(transport=OAuthDestinationTransport(), trust_env=False) as client:
         await client.get(URL)
         dns(monkeypatch, "192.168.33.209")

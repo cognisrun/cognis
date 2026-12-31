@@ -20,6 +20,7 @@ from cognis.core.user_deletion import (
     ATTRIBUTION_FOREIGN_KEYS,
     KEPT_ATTRIBUTION_COLUMNS,
     OWNER_COLUMNS_WITHOUT_FK,
+    REMOTE_PERSON_COLUMNS,
     UserDeletionError,
     delete_user_data,
     user_columns,
@@ -158,13 +159,17 @@ def test_every_user_identifying_column_is_classified() -> None:
         for column in table.columns
         if ("email" in column.name or column.name.endswith("_by") or column.name in named)
         and column.name not in _names(table)
+        and (table.name, column.name) not in REMOTE_PERSON_COLUMNS
         and not table.name.startswith(("recording", "usage_"))
         and (table.name, column.name) != ("users", "email")
     ]
     assert unclassified == []
     stale = [
         key
-        for key in OWNER_COLUMNS_WITHOUT_FK | KEPT_ATTRIBUTION_COLUMNS | ATTRIBUTION_FOREIGN_KEYS
+        for key in OWNER_COLUMNS_WITHOUT_FK
+        | KEPT_ATTRIBUTION_COLUMNS
+        | ATTRIBUTION_FOREIGN_KEYS
+        | REMOTE_PERSON_COLUMNS
         if key[0] not in Base.metadata.tables or key[1] not in Base.metadata.tables[key[0]].c
     ]
     assert stale == []
@@ -190,6 +195,10 @@ async def _assert_every_owned_row_is_removed(engine: AsyncEngine) -> None:
                 "revoked_at": datetime.now(UTC),
             },
         }
+        # A block names either a person elsewhere or a whole instance.
+        principals = Base.metadata.tables["federated_principals"]
+        principal = await _insert(conn, principals, VICTIM, created, overrides)
+        overrides["federation_user_blocks"] = {"principal_id": principal["principal_id"]}
         for table in _user_tables():
             if not table.name.startswith("project"):
                 await _insert(conn, table, VICTIM, created, overrides)

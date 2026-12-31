@@ -35,6 +35,8 @@ class ToolCapability(StrEnum):
 
 
 NATIVE_TOOL_SOURCE_TYPES = frozenset({"builtin", "controller", "executor"})
+# Output budget of a tool without its own ``max_result_size``, in characters.
+DEFAULT_TOOL_RESULT_MAX_CHARS = 30_000
 
 # Native categories are declarations, not text-classifier hints. New categories
 # must be mapped here or declare a profile_group at their owning definition.
@@ -168,7 +170,10 @@ class ToolDefinition(BaseModel):
     requires_secrets: list[str] = Field(default_factory=list)
     timeout_seconds: int = 30
     non_bypassable: bool = False
-    max_result_size: int = 50_000
+    # Characters of one result the model sees; larger output is saved in full
+    # with a recovery handle. A larger explicit value is bounded again at
+    # ingestion by the controller's context rule.
+    max_result_size: int = DEFAULT_TOOL_RESULT_MAX_CHARS
     # Every tool result is external data unless a definition explicitly opts
     # out; the router frames untrusted results for the model.
     content_trust: Literal["trusted", "untrusted"] = "untrusted"
@@ -937,9 +942,19 @@ class ExecutorCapabilities(BaseModel):
     mcp_server_replace: bool = False
     # Masks resolved credential values at the source; ``CREDENTIAL_MASKING_PROTOCOL``.
     credential_masking: bool = False
+    # Enters a stored value only on the sites of its credential;
+    # ``cognis.login_binding.CREDENTIAL_SITE_BINDING_PROTOCOL``.
+    credential_sites: bool = False
     # Returns timed segments, accepts measured audio duration and reports
     # non-delivery evidence for transcription; ``STT_SEGMENTS_PROTOCOL``.
     stt_segments_v1: bool = False
+    # Can host harness sessions; ``harness_contracts.HARNESS_PROTOCOL``.
+    harness_v1: bool = False
+    # Hosts harness sessions also while its local inference setting is off.
+    harness_without_local_inference: bool = False
+    # Resolves the environment references the controller marks in request options;
+    # ``cognis.providers.llm.litellm_environment.ENVIRONMENT_REFERENCES_PROTOCOL``.
+    environment_references: bool = False
     tools: list[str] = Field(default_factory=list)
     inference: bool = False
     local_inference: bool = False

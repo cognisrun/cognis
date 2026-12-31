@@ -22,9 +22,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, perf_counter
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlsplit
 
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed
 
 from cognis import json_codec as json
@@ -67,6 +68,7 @@ from cognis.executor_transport import (
     JSONMessageReceiver,
     JSONMessageSender,
 )
+from cognis.login_binding import CREDENTIAL_SITE_BINDING_PROTOCOL
 from cognis.models.captcha import (
     CAPTCHA_BINDING_KEY,
     CAPTCHA_CANCEL_METHOD,
@@ -102,13 +104,29 @@ from cognis.models.tool import (
     ToolSource,
 )
 from cognis.providers.circuit_breaker import CircuitBreakerError
+from cognis.providers.llm.harness_contracts import (
+    HARNESS_BACKEND,
+    HARNESS_EVENT_KEY,
+    HARNESS_PROTOCOL,
+    HARNESS_RUNTIME_CONFIG_KEY,
+    HARNESS_RUNTIMES_KEY,
+    HARNESS_USAGE_KEY,
+    HarnessRuntimeConfig,
+)
+from cognis.providers.llm.litellm_environment import (
+    ENVIRONMENT_REFERENCES_KEY,
+    ENVIRONMENT_REFERENCES_PROTOCOL,
+    host_request_kwargs,
+)
 from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.providers.llm.terminal import LLMStreamTerminal, response_incomplete_details
+from cognis.sent_credentials import redact_sent_credentials
 from cognis.tool_result_masking import (
     MASKED_AT_SOURCE_KEY,
     SECRET_VALUES_KEY,
     ResolvedSecrets,
     mask_tool_result,
+    masked_error_text,
 )
 from cognis.tools.executor.browser.handlers import build_manager_from_config
 from cognis.tools.executor.browser.manager import (
@@ -140,6 +158,7 @@ from cognis.tools.executor.shell import (
     SHELL_MANAGER_KEY,
     BackgroundShellCompletionCallback,
     cleanup_shell_manager,
+    ensure_shell_manager,
     list_background_shell_statuses,
     notify_pending_background_shell_completions,
     set_background_shell_completion_callback,
@@ -150,7 +169,20 @@ from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
 from cognis.tools.registry import ToolBackgroundControl, ToolBackgroundRequestOutcome
 from cognis.value_refs import SECRET_REF_PREFIX
 
+if TYPE_CHECKING:
+    from cognis.executor.harness.host import HarnessHost
+
 logger = logging.getLogger("cognis.executor.runner")
+
+
+def _discovery_connection(params: dict[str, Any]) -> dict[str, Any]:
+    """Endpoint and key of a discovery request, prepared like any other request on this host."""
+    connection = {"base_url": params.get("base_url"), "api_key": params.get("api_key")}
+    if ENVIRONMENT_REFERENCES_KEY in params:
+        connection[ENVIRONMENT_REFERENCES_KEY] = params[ENVIRONMENT_REFERENCES_KEY]
+    return host_request_kwargs(connection)
+
+
 _PROGRAM_RPC_ACTIVE_TIMEOUT_SECONDS = 300.0
 # The controller's own limit plus room for the image transfer.
 _CAPTCHA_RPC_TIMEOUT_SECONDS = CAPTCHA_SOLVE_TIMEOUT_SECONDS + 15.0
@@ -292,6 +324,7 @@ def _mcp_connection_identity(config: MCPServerConfig) -> tuple[Any, ...]:
 
 
 _HEARTBEAT_INTERVAL = 15
+_HARNESS_STATUS_DELAY = 1.0
 _RECONNECT_BASE = 1.0
 _RECONNECT_MAX = 60.0
 _MCP_PREPARE_TOTAL_TIMEOUT_SECONDS = 90.0
@@ -333,6 +366,26 @@ _LOCAL_INFERENCE_START_METHODS = {
     "local_model.show",
     "local_model.operation.start",
 }
+
+
+def _is_local_inference_start(method: Any, params: Any) -> bool:
+    """Whether the local inference setting decides if this request may start.
+
+    A harness exchange is not local inference, although it arrives as ``llm.complete``.
+    """
+    if method not in _LOCAL_INFERENCE_START_METHODS:
+        return False
+    return not (
+        method == "llm.complete"
+        and isinstance(params, dict)
+        and params.get("backend") == HARNESS_BACKEND
+        # Speech is handled before the backend is looked at.
+        and not params.get("speech_operation")
+    )
+
+
+def _harness_available() -> bool:
+    return component_available("inference") and component_available("mcp")
 
 
 def _env_float(name: str, default: float, *, minimum: float | None = None) -> float:
@@ -805,6 +858,8 @@ class ExecutorRunner:
         self._mcp_credential_revisions: dict[str, dict[str, str | int]] = {}
         self._runtime_config_lock = asyncio.Lock()
         self._inference_handler: Any | None = None
+        self._harness_host: HarnessHost | None = None
+        self._harness_status_changed = asyncio.Event()
         self._local_inference_enabled = True
         self._ollama_runtime_handler: Any | None = None
         self._channel_handler: Any | None = None
@@ -917,6 +972,9 @@ class ExecutorRunner:
             if self._inference_handler is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._inference_handler.close()
+            if self._harness_host is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._harness_host.close()
             if self._ollama_runtime_handler is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._ollama_runtime_handler.close()
@@ -1265,7 +1323,7 @@ class ExecutorRunner:
                     continue
                 if msg_id is not None:
                     self._unary_dedup_requests[str(msg_id)] = (call_id, digest)
-            if method in _LOCAL_INFERENCE_START_METHODS and not self._local_inference_enabled:
+            if not self._local_inference_enabled and _is_local_inference_start(method, params):
                 await self._send_rpc_error(
                     ws,
                     msg_id,
@@ -1568,6 +1626,10 @@ class ExecutorRunner:
                     await self._send_rpc_result(ws, msg_id, {"accepted": True})
                 except (ValueError, asyncio.QueueFull):
                     await self._send_rpc_error(ws, msg_id, -32602, "Invalid speech input")
+            elif method in {"harness.prepare", "harness.transcript_part", "harness.close"}:
+                self._create_background_handler_task(
+                    self._handle_harness_rpc(ws, msg_id, method, params), method, msg_id=msg_id
+                )
             elif method == "llm.cancel":
                 self._create_background_handler_task(
                     self._handle_llm_cancel(ws, msg_id, params),
@@ -2184,12 +2246,15 @@ class ExecutorRunner:
         previous_clients = self._mcp_clients
         previous_tool_handlers = dict(self._tool_handlers)
         previous_tool_definitions = list(self._configured_tool_definitions)
+        # A call that is running now may move to the background while this reconfigures.
+        ensure_shell_manager(self._runtime_metadata)
         previous_runtime_metadata = dict(self._runtime_metadata)
         previous_capability_report = self._capability_report
         previous_mcp_credential_revisions = dict(self._mcp_credential_revisions)
         previous_lsp_manager = previous_runtime_metadata.get(LSP_MANAGER_KEY)
         previous_shell_manager = previous_runtime_metadata.get(SHELL_MANAGER_KEY)
         previous_ollama_handler = self._ollama_runtime_handler
+        previous_harness_config = self._harness_host.config if self._harness_host else None
         previous_local_inference_enabled = self._local_inference_enabled
         previous_ollama_config = (
             previous_ollama_handler.config if previous_ollama_handler is not None else None
@@ -2203,6 +2268,12 @@ class ExecutorRunner:
                 update={"management_enabled": inference_config.ollama_management_enabled}
             )
             mcp_servers = [MCPServerConfig.model_validate(item) for item in mcp_servers_raw]
+            harness_host = await self._configure_harness(
+                HarnessRuntimeConfig.model_validate(
+                    (config.get(HARNESS_RUNTIME_CONFIG_KEY) if isinstance(config, dict) else None)
+                    or {}
+                )
+            )
             if not component_available("mcp"):
                 staged_mcp_clients: dict[str, MCPClient] = {}
                 discovered_tools: list[ToolDefinition] = []
@@ -2232,6 +2303,7 @@ class ExecutorRunner:
             self._capability_report = previous_capability_report
             self._mcp_credential_revisions = previous_mcp_credential_revisions
             self._local_inference_enabled = previous_local_inference_enabled
+            await self._restore_harness(previous_harness_config)
             self._configured = previous_configured
             self._runtime_state = "blocked" if not previous_configured else previous_runtime_state
             await self._send_rpc_error(ws, msg_id, -32021, f"Executor configure failed: {exc}")
@@ -2253,6 +2325,7 @@ class ExecutorRunner:
             self._capability_report = previous_capability_report
             self._mcp_credential_revisions = previous_mcp_credential_revisions
             self._local_inference_enabled = previous_local_inference_enabled
+            await self._restore_harness(previous_harness_config)
             self._configured = previous_configured
             self._runtime_state = "blocked" if not previous_configured else previous_runtime_state
             await self._send_rpc_error(
@@ -2441,6 +2514,8 @@ class ExecutorRunner:
                 from cognis.executor.inference import InferenceHandler
 
                 self._inference_handler = InferenceHandler()
+                if harness_host is not None:
+                    self._inference_handler.register_backend(harness_host)
             elif not component_available("inference"):
                 self._runtime_metadata["inference_unavailable"] = (
                     "Install cognis-executor[inference] to enable local inference."
@@ -2489,6 +2564,7 @@ class ExecutorRunner:
             self._capability_report = previous_capability_report
             self._mcp_credential_revisions = previous_mcp_credential_revisions
             self._local_inference_enabled = previous_local_inference_enabled
+            await self._restore_harness(previous_harness_config)
             self._configured = previous_configured
             self._runtime_state = "blocked" if not previous_configured else previous_runtime_state
             if isinstance(
@@ -2524,6 +2600,7 @@ class ExecutorRunner:
             old_browser_manager, BrowserManager
         ) and old_browser_manager is not self._runtime_metadata.get(BROWSER_MANAGER_KEY):
             self._browser_cleanup_retainer.retain(old_browser_manager)
+        self._update_harness_status()
         self._config_version = requested_version
         self._configured = True
         self._runtime_state = runtime_state
@@ -2596,6 +2673,58 @@ class ExecutorRunner:
                     "runtime_metadata": self._public_runtime_metadata(),
                 },
             )
+
+    async def _configure_harness(self, config: HarnessRuntimeConfig) -> HarnessHost | None:
+        """Apply the harness settings, creating the host on first use."""
+        if self._harness_host is None and _harness_available():
+            from cognis.executor.harness.claude import ClaudeAdapter
+            from cognis.executor.harness.codex import CodexAdapter
+            from cognis.executor.harness.host import HarnessHost
+
+            self._harness_host = HarnessHost(
+                [ClaudeAdapter(), CodexAdapter()],
+                get_config_paths().data_dir,
+                on_change=self._update_harness_status,
+            )
+        if self._harness_host is not None:
+            await self._harness_host.configure(config)
+        return self._harness_host
+
+    async def _restore_harness(self, config: HarnessRuntimeConfig | None) -> None:
+        if self._harness_host is not None:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await self._harness_host.configure(config or HarnessRuntimeConfig())
+
+    def _update_harness_status(self) -> None:
+        if self._harness_host is not None:
+            self._runtime_metadata[HARNESS_RUNTIMES_KEY] = self._harness_host.status()
+            self._harness_status_changed.set()
+
+    async def _handle_harness_rpc(
+        self, ws: Any, msg_id: str | None, method: str, params: dict[str, Any]
+    ) -> None:
+        host = self._harness_host
+        if host is None:
+            await self._send_rpc_error(ws, msg_id, -32601, "Harness sessions are unavailable")
+            return
+        from cognis.executor.harness.install import HarnessError
+
+        try:
+            if method == "harness.prepare":
+                result = host.prepare(params)
+            elif method == "harness.transcript_part":
+                result = await host.transcript_part(params)
+            else:
+                result = await host.close_session(params)
+        except ValidationError:
+            # Its text would quote the parameters.
+            await self._send_rpc_error(ws, msg_id, -32602, f"Invalid {method} parameters")
+        except HarnessError as exc:
+            await self._send_rpc_error(ws, msg_id, -32000, str(exc), data={"code": exc.code.value})
+        except Exception as exc:
+            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+        else:
+            await self._send_rpc_result(ws, msg_id, result)
 
     async def _handle_mcp_credential_reload(
         self,
@@ -3699,7 +3828,10 @@ class ExecutorRunner:
             )
         except Exception as exc:
             result = ToolResult(
-                output=f"Tool execution failed: {str(exc)[:500]}",
+                output=(
+                    "Tool execution failed: "
+                    f"{masked_error_text(exc, request_runtime_metadata, limit=500)}"
+                ),
                 is_error=True,
                 duration_ms=int((perf_counter() - start) * 1000),
             )
@@ -3812,6 +3944,11 @@ class ExecutorRunner:
                     result["backend_metadata"] = metadata
             except (asyncio.CancelledError, TimeoutError):
                 pass
+        # Also for an exchange that ended before the controller read all of it.
+        if self._harness_host is not None and (
+            usage := self._harness_host.reported_usage(request_id)
+        ):
+            result[HARNESS_USAGE_KEY] = usage
         if msg_id is not None:
             await self._send_rpc_result(ws, msg_id, result)
 
@@ -3918,88 +4055,93 @@ class ExecutorRunner:
 
         request_kwargs = dict(params.get("request_kwargs") or {})
 
-        async for chunk in self._inference_handler.stream_complete(
-            model=str(params.get("model", "")),
-            messages=list(params.get("messages", [])),
-            request_kwargs=request_kwargs,
-            request_id=str(request_id),
-            backend=params.get("backend") if isinstance(params.get("backend"), str) else None,
-            provider_id=params.get("provider_id")
-            if isinstance(params.get("provider_id"), str)
-            else None,
-            owner_email=params.get("owner_email")
-            if isinstance(params.get("owner_email"), str)
-            else None,
-            backend_metadata=params.get("backend_metadata")
-            if isinstance(params.get("backend_metadata"), dict)
-            else None,
-            usage_observer=usage_observer,
-        ):
-            safe_chunk = json_safe_inference_payload(chunk)
-            if not isinstance(safe_chunk, dict):
-                safe_chunk = {}
-            if chunk.get("done"):
-                terminal: LLMStreamTerminal = {
-                    "usage": safe_chunk.get("usage", {}),
-                    "finish_reason": safe_chunk.get("finish_reason", "stop"),
-                    "response_status": safe_chunk.get("response_status", "completed"),
-                    "error": safe_chunk.get("error"),
-                    "response_error": safe_chunk.get("response_error"),
-                    "backend_metadata": safe_chunk.get("backend_metadata"),
-                }
-                incomplete_details = response_incomplete_details(
-                    safe_chunk.get("response_incomplete_details")
-                )
-                if incomplete_details is not None:
-                    terminal["response_incomplete_details"] = incomplete_details
-                await self._send_ws(
-                    ws,
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "llm.done",
-                            "params": {"request_id": request_id, **terminal},
-                        }
-                    ),
-                )
-            else:
-                chunk_params: dict[str, Any] = {
-                    "request_id": request_id,
-                    "content": safe_chunk.get("content"),
-                    "tool_calls": safe_chunk.get("tool_calls"),
-                    "reasoning_content": safe_chunk.get("reasoning_content"),
-                    "reasoning": safe_chunk.get("reasoning"),
-                    "refusal": safe_chunk.get("refusal"),
-                    "index": safe_chunk.get("index", 0),
-                }
-                # Structured stream fields (thinking block boundaries, raw
-                # Responses output items, apply_patch progress, liveness
-                # markers) — required for executor-routed inference to match
-                # controller-direct behavior.
-                for extra_key in (
-                    "backend_metadata",
-                    "anthropic_native_events",
-                    "reasoning_part_boundary",
-                    "tool_progress",
-                    "responses_output_item",
-                    "provider_event_type",
-                    "response_item_id",
-                    "content_source",
-                    "response_message_phase",
-                    "provider_thinking_blocks",
-                ):
-                    if safe_chunk.get(extra_key) is not None:
-                        chunk_params[extra_key] = safe_chunk[extra_key]
-                await self._send_ws(
-                    ws,
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "llm.chunk",
-                            "params": chunk_params,
-                        }
-                    ),
-                )
+        # Leaving the stream early ends the request before a cancellation is acknowledged.
+        async with contextlib.aclosing(
+            self._inference_handler.stream_complete(
+                model=str(params.get("model", "")),
+                messages=list(params.get("messages", [])),
+                request_kwargs=request_kwargs,
+                request_id=str(request_id),
+                backend=params.get("backend") if isinstance(params.get("backend"), str) else None,
+                provider_id=params.get("provider_id")
+                if isinstance(params.get("provider_id"), str)
+                else None,
+                owner_email=params.get("owner_email")
+                if isinstance(params.get("owner_email"), str)
+                else None,
+                backend_metadata=params.get("backend_metadata")
+                if isinstance(params.get("backend_metadata"), dict)
+                else None,
+                usage_observer=usage_observer,
+            )
+        ) as chunks:
+            async for chunk in chunks:
+                safe_chunk = json_safe_inference_payload(chunk)
+                if not isinstance(safe_chunk, dict):
+                    safe_chunk = {}
+                if chunk.get("done"):
+                    terminal: LLMStreamTerminal = {
+                        "usage": safe_chunk.get("usage", {}),
+                        "finish_reason": safe_chunk.get("finish_reason", "stop"),
+                        "response_status": safe_chunk.get("response_status", "completed"),
+                        "error": safe_chunk.get("error"),
+                        "response_error": safe_chunk.get("response_error"),
+                        "backend_metadata": safe_chunk.get("backend_metadata"),
+                    }
+                    incomplete_details = response_incomplete_details(
+                        safe_chunk.get("response_incomplete_details")
+                    )
+                    if incomplete_details is not None:
+                        terminal["response_incomplete_details"] = incomplete_details
+                    await self._send_ws(
+                        ws,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "llm.done",
+                                "params": {"request_id": request_id, **terminal},
+                            }
+                        ),
+                    )
+                else:
+                    chunk_params: dict[str, Any] = {
+                        "request_id": request_id,
+                        "content": safe_chunk.get("content"),
+                        "tool_calls": safe_chunk.get("tool_calls"),
+                        "reasoning_content": safe_chunk.get("reasoning_content"),
+                        "reasoning": safe_chunk.get("reasoning"),
+                        "refusal": safe_chunk.get("refusal"),
+                        "index": safe_chunk.get("index", 0),
+                    }
+                    # Structured stream fields (thinking block boundaries, raw
+                    # Responses output items, apply_patch progress, liveness
+                    # markers) — required for executor-routed inference to match
+                    # controller-direct behavior.
+                    for extra_key in (
+                        "backend_metadata",
+                        "anthropic_native_events",
+                        "reasoning_part_boundary",
+                        "tool_progress",
+                        "responses_output_item",
+                        "provider_event_type",
+                        "response_item_id",
+                        "content_source",
+                        "response_message_phase",
+                        "provider_thinking_blocks",
+                        HARNESS_EVENT_KEY,
+                    ):
+                        if safe_chunk.get(extra_key) is not None:
+                            chunk_params[extra_key] = safe_chunk[extra_key]
+                    await self._send_ws(
+                        ws,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "llm.chunk",
+                                "params": chunk_params,
+                            }
+                        ),
+                    )
 
     async def _handle_llm_discover_voices(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4012,9 +4154,10 @@ class ExecutorRunner:
                 raise ValueError("Voice discovery is not supported for this provider")
             from cognis.providers.llm.elevenlabs import discover_voices
 
+            connection = _discovery_connection(params)
             voices = await discover_voices(
-                base_url=str(params.get("base_url") or ""),
-                api_key=str(params.get("api_key") or ""),
+                base_url=str(connection.get("base_url") or ""),
+                api_key=str(connection.get("api_key") or ""),
             )
             await self._send_rpc_result(ws, msg_id, {"voices": voices})
         except Exception:
@@ -4028,10 +4171,11 @@ class ExecutorRunner:
             return
 
         try:
+            connection = _discovery_connection(params)
             models = await self._inference_handler.discover_models(
                 preset=str(params.get("preset", "")),
-                base_url=str(params.get("base_url", "")),
-                api_key=str(params.get("api_key") or ""),
+                base_url=str(connection.get("base_url") or ""),
+                api_key=str(connection.get("api_key") or ""),
                 **({"aws_config": params["aws_config"]} if params.get("aws_config") else {}),
             )
             safe_models = json_safe_inference_payload(models)
@@ -4041,7 +4185,7 @@ class ExecutorRunner:
                 {"models": safe_models if isinstance(safe_models, list) else []},
             )
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_local_model_status(self, ws: Any, msg_id: str | None) -> None:
         if self._ollama_runtime_handler is None:
@@ -4233,7 +4377,7 @@ class ExecutorRunner:
                     ws, msg_id, observer.attach(chunk) if observer is not None else chunk
                 )
                 return
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_video(self, ws: Any, msg_id: str | None, params: dict[str, Any]) -> None:
         from cognis.executor.video import video_rpc
@@ -4305,7 +4449,7 @@ class ExecutorRunner:
                     ws, msg_id, observer.attach(build_mid_stream_error_chunk(exc))
                 )
                 return
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_llm_synthesize(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4342,7 +4486,7 @@ class ExecutorRunner:
                     ws, msg_id, observer.attach(build_mid_stream_error_chunk(exc))
                 )
                 return
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_start(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4362,7 +4506,7 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_stop(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4374,7 +4518,7 @@ class ExecutorRunner:
             result = await self._channel_handler.stop(account_id=params.get("account_id", ""))
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_send(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4389,7 +4533,7 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_resolve_recipient(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4452,7 +4596,7 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_typing(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4467,7 +4611,7 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_mark_read(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4483,7 +4627,7 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _handle_channel_sync_profile(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
@@ -4498,10 +4642,11 @@ class ExecutorRunner:
             )
             await self._send_rpc_result(ws, msg_id, result)
         except Exception as exc:
-            await self._send_rpc_error(ws, msg_id, -32000, str(exc)[:500])
+            await self._send_rpc_error(ws, msg_id, -32000, redact_sent_credentials(str(exc))[:500])
 
     async def _heartbeat_loop(self, ws: Any) -> None:
         while self._running:
+            self._harness_status_changed.clear()
             self._prune_unconfirmed_results()
             resource_snapshot = await self._refresh_resource_snapshot(force=False)
             params: dict[str, Any] = {
@@ -4514,6 +4659,8 @@ class ExecutorRunner:
             }
             if resource_snapshot is not None:
                 params["resource_snapshot"] = resource_snapshot
+            if self._harness_host is not None:
+                params[HARNESS_RUNTIMES_KEY] = self._harness_host.status()
             await self._send_ws(
                 ws,
                 json.dumps(
@@ -4524,7 +4671,13 @@ class ExecutorRunner:
                     }
                 ),
             )
-            await asyncio.sleep(_HEARTBEAT_INTERVAL)
+            try:
+                async with asyncio.timeout(_HEARTBEAT_INTERVAL):
+                    await self._harness_status_changed.wait()
+                    # Sessions come and go in bursts; one report covers them.
+                    await asyncio.sleep(_HARNESS_STATUS_DELAY)
+            except TimeoutError:
+                pass
 
     def _register_call(self, call_id: str, tool_name: str, *, turn_id: Any = None) -> None:
         now = datetime.now(UTC).isoformat()
@@ -4650,7 +4803,14 @@ class ExecutorRunner:
         resource_snapshot: dict[str, Any] | None,
         capability_report: RuntimeCapabilityReport,
     ) -> dict[str, Any]:
+        harness: dict[str, Any] = {}
+        if _harness_available():
+            harness["harness_protocol"] = HARNESS_PROTOCOL
+            harness["harness_without_local_inference"] = True
+        if self._harness_host is not None:
+            harness[HARNESS_RUNTIMES_KEY] = self._harness_host.status()
         return {
+            **harness,
             "message_transport": CHUNKED_JSON_PROTOCOL,
             "durable_tool_receipts": self._call_journal is not None,
             "binary_transfer_protocol": "http-binary-v1",
@@ -4660,7 +4820,9 @@ class ExecutorRunner:
             "background_shell_stop_protocol": BACKGROUND_SHELL_STOP_PROTOCOL,
             "mcp_server_replace_protocol": MCP_SERVER_REPLACE_PROTOCOL,
             "credential_masking_protocol": CREDENTIAL_MASKING_PROTOCOL,
+            "credential_site_binding_protocol": CREDENTIAL_SITE_BINDING_PROTOCOL,
             "stt_protocol": STT_SEGMENTS_PROTOCOL,
+            "environment_reference_protocol": ENVIRONMENT_REFERENCES_PROTOCOL,
             "token": self.config.controller_token,
             "environment": _build_environment_payload(),
             "platform": _build_platform_payload(),
@@ -5502,7 +5664,8 @@ class ExecutorRunner:
     ) -> None:
         if msg_id is None:
             return
-        error: dict[str, Any] = {"code": code, "message": message}
+        # Provider errors can echo the key this executor sent.
+        error: dict[str, Any] = {"code": code, "message": redact_sent_credentials(message)}
         if data is not None:
             error["data"] = data
         frame = {"jsonrpc": "2.0", "error": error, "id": msg_id}

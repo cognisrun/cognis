@@ -212,6 +212,18 @@
           "title": "Disabled",
           "type": "boolean"
         },
+        "handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Handle"
+        },
         "is_self": {
           "default": false,
           "title": "Is Self",
@@ -221,6 +233,7 @@
           "enum": [
             "verified_user",
             "guest_unverified",
+            "federated_user",
             "agent"
           ],
           "title": "Kind",
@@ -2728,6 +2741,172 @@
         "conversation_id"
       ],
       "title": "OriginChatDestination",
+      "type": "object"
+    },
+    "OwnResolvedFeedbackSource": {
+      "additionalProperties": false,
+      "description": "What a signed-in person gets on this instance.\n\nKept apart from the shared model: manifests and other instances reject unknown fields.",
+      "properties": {
+        "availability": {
+          "enum": [
+            "available",
+            "partial",
+            "unavailable"
+          ],
+          "title": "Availability",
+          "type": "string"
+        },
+        "canonical_text": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "capabilities": {
+          "$ref": "#/$defs/FeedbackCapabilities"
+        },
+        "content_digest": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Content Digest",
+          "type": "string"
+        },
+        "context": {
+          "discriminator": {
+            "mapping": {
+              "chat": "#/$defs/ChatFeedbackContext",
+              "standalone": "#/$defs/StandaloneFeedbackContext"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ChatFeedbackContext"
+            },
+            {
+              "$ref": "#/$defs/StandaloneFeedbackContext"
+            }
+          ],
+          "title": "Context"
+        },
+        "explainable": {
+          "default": false,
+          "title": "Explainable",
+          "type": "boolean"
+        },
+        "format": {
+          "title": "Format",
+          "type": "string"
+        },
+        "latest_content_ref": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Latest Content Ref"
+        },
+        "lineage_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lineage Id"
+        },
+        "permitted_locator_kinds": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Permitted Locator Kinds",
+          "type": "array"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "source": {
+          "discriminator": {
+            "mapping": {
+              "document": "#/$defs/DocumentSourceRef",
+              "transcript": "#/$defs/TranscriptSourceRef",
+              "work_diff": "#/$defs/WorkDiffSourceRef"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DocumentSourceRef"
+            },
+            {
+              "$ref": "#/$defs/TranscriptSourceRef"
+            },
+            {
+              "$ref": "#/$defs/WorkDiffSourceRef"
+            }
+          ],
+          "title": "Source"
+        },
+        "source_token": {
+          "title": "Source Token",
+          "type": "string"
+        },
+        "subject_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Subject Id",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        }
+      },
+      "required": [
+        "subject_id",
+        "source",
+        "source_token",
+        "context",
+        "content_digest",
+        "format",
+        "availability",
+        "permitted_locator_kinds",
+        "capabilities"
+      ],
+      "title": "OwnResolvedFeedbackSource",
       "type": "object"
     },
     "PdfLocator": {
@@ -5291,8 +5470,8 @@
       "type": "object"
     }
   },
-  "maxItems": 107,
-  "minItems": 107,
+  "maxItems": 108,
+  "minItems": 108,
   "prefixItems": [
     {
       "$ref": "#/$defs/FeedbackModel"
@@ -5380,6 +5559,9 @@
     },
     {
       "$ref": "#/$defs/ResolvedFeedbackSource"
+    },
+    {
+      "$ref": "#/$defs/OwnResolvedFeedbackSource"
     },
     {
       "$ref": "#/$defs/SelectedVersion"

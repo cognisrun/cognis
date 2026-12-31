@@ -785,6 +785,11 @@
               agents={inspectorAgents}
               onBack={() => { void navigation.back(); }}
             />
+          {:else if variant !== 'logs' && !sideThreadId}
+            <!-- Lazy, like the inspector: the same Conversation section as the conversation page. -->
+            {#await import('./SurfaceConversationDetails.svelte') then { default: SurfaceConversationDetails }}
+              <SurfaceConversationDetails {controller} contextUsage={focusedDiagnostics.contextUsage} />
+            {/await}
           {/if}
         {/snippet}
       </Inspector>

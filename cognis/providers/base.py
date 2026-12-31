@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Protocol
 
 from cognis.core.workflow_step_scope import (
@@ -270,7 +271,14 @@ class ExecutorConnection(Protocol):
 
 
 class SecretsProvider(Protocol):
-    async def get_secret(self, name: str, user_id: str, agent_id: str | None = None) -> str: ...
+    async def get_secret(
+        self,
+        name: str,
+        user_id: str,
+        agent_id: str | None = None,
+        *,
+        include_system: bool = False,
+    ) -> str: ...
     async def set_secret(
         self,
         name: str,
@@ -306,6 +314,51 @@ class CredentialsProvider(Protocol):
     async def list_credentials_for_agent(
         self, user_email: str, agent: AgentDefinition
     ) -> list[Any]: ...
+    async def linked_item(self, credential_id: str, user_email: str) -> Any | None: ...
+    async def create_external_item(
+        self,
+        user_email: str,
+        item: Any,
+        *,
+        connection_id: str,
+        vault: str,
+        collection_id: str | None,
+        request_id: str,
+        requested_at: datetime,
+    ) -> Any: ...
+    async def update_external_item(
+        self,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        changes: Mapping[str, str],
+        *,
+        vault: str,
+        request_id: str,
+        expected_revision: datetime | None,
+    ) -> Any: ...
+    async def trash_external_item(
+        self,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        *,
+        vault: str,
+        expected_revision: datetime | None,
+    ) -> None: ...
+    async def require_vault_in(
+        self, session: Any, user_email: str, connection_id: str, vault: str
+    ) -> None: ...
+    async def credentials_of_item_in(
+        self, session: Any, user_email: str, external_ref: Mapping[str, Any]
+    ) -> list[str]: ...
+    async def renew_linked_credential_in(
+        self,
+        session: Any,
+        credential_id: str,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        *,
+        revision: datetime | None,
+    ) -> Any: ...
     async def credential_exists(self, credential_id: str, user_email: str) -> bool: ...
     async def get_credential(self, credential_id: str, user_email: str) -> Any | None: ...
     async def upsert_credential(self, **kwargs: Any) -> Any: ...
@@ -329,6 +382,7 @@ class CredentialsProvider(Protocol):
     async def describe_external_item(
         self, user_email: str, external_ref: Mapping[str, Any]
     ) -> Any: ...
+    async def site_bindings(self, record: Any) -> list[dict[str, str]]: ...
     async def revoke_credential(self, credential_id: str, user_email: str) -> bool: ...
     async def revoke_credential_in(
         self, session: Any, credential_id: str, user_email: str

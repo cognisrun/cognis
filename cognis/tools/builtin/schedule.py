@@ -6,14 +6,21 @@ The agent can create, inspect, list, update, delete, and trigger schedules.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any
 
 from cognis import json_codec as json
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import normalize_agent_profile_id, resolve_agent_profile
+from cognis.core.executor_rules import (
+    ExecutorAudience,
+    recorded_audience,
+    with_recorded_audience,
+)
 from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.schedule_management import (
+    changes_definition,
     next_fire_for_update,
     refuse_app_schedule_change,
     timing_changed,
@@ -519,12 +526,14 @@ async def handle_schedule_tool(
     user_email: str,
     agent_id: str | None = None,
     creation_origin: str | None = None,
+    audience: Collection[ExecutorAudience] = (),
 ) -> ToolResult:
     """Handle a schedule management tool call.
 
     ``creation_origin`` is the calling turn's agent provenance, decided by the
     agent loop; only ``owner_delegated`` keeps a created or changed schedule
-    granting.
+    granting. ``audience`` names the outside people the calling turn works for: a
+    schedule it creates, changes or triggers works for them too.
     """
     origin = OWNER_DELEGATED if creation_origin == OWNER_DELEGATED else AGENT_COMPOSED
     from cognis.core.intaris_policy import profile_mutation_error
@@ -552,7 +561,7 @@ async def handle_schedule_tool(
             return await _handle_get(session_factory, user_email, arguments)
         if action == "create":
             return await _handle_create(
-                session_factory, scheduler, user_email, agent_id, arguments, origin
+                session_factory, scheduler, user_email, agent_id, arguments, origin, audience
             )
         if action == "update":
             return await _handle_update(
@@ -562,11 +571,14 @@ async def handle_schedule_tool(
                 arguments,
                 agent_id=agent_id,
                 creation_origin=origin,
+                audience=audience,
             )
         if action == "delete":
             return await _handle_delete(session_factory, scheduler, user_email, arguments)
         if action == "trigger":
-            return await _handle_trigger(session_factory, scheduler, user_email, arguments)
+            return await _handle_trigger(
+                session_factory, scheduler, user_email, arguments, audience
+            )
         if action == "status":
             return await _handle_status(session_factory, user_email, arguments)
         return ToolResult(
@@ -650,6 +662,7 @@ async def _handle_create(
     agent_id: str | None,
     arguments: dict[str, Any],
     creation_origin: str = AGENT_COMPOSED,
+    audience: Collection[ExecutorAudience] = (),
 ) -> ToolResult:
     """Create a new schedule."""
     name = arguments.get("name")
@@ -739,6 +752,7 @@ async def _handle_create(
             return ToolResult(output=str(exc), is_error=True)
 
     task_template["delivery"] = delivery
+    task_template = with_recorded_audience(task_template, audience)
 
     # Compute initial next_fire_at
     from cognis.core.scheduler import Scheduler
@@ -817,6 +831,7 @@ async def _handle_update(
     *,
     agent_id: str | None = None,
     creation_origin: str = AGENT_COMPOSED,
+    audience: Collection[ExecutorAudience] = (),
 ) -> ToolResult:
     """Update an existing schedule."""
     schedule_id = arguments.get("schedule_id")
@@ -981,6 +996,11 @@ async def _handle_update(
         # owner's chat keeps it granting, every other agent demotes it.
         fields["creation_origin"] = creation_origin
         fields["configured_by_agent_id"] = agent_id
+        works_for = recorded_audience(existing.task_template)
+        if not works_for.issuperset(audience) and changes_definition(existing, fields):
+            fields["task_template"] = with_recorded_audience(
+                fields.get("task_template", existing.task_template), works_for.union(audience)
+            )
         try:
             # An app's schedule only pauses and resumes here; its plan changes the rest.
             await refuse_app_schedule_change(db, existing, fields)
@@ -1042,6 +1062,7 @@ async def _handle_trigger(
     scheduler: Any | None,
     user_email: str,
     arguments: dict[str, Any],
+    audience: Collection[ExecutorAudience] = (),
 ) -> ToolResult:
     """Trigger a schedule immediately."""
     schedule_id = arguments.get("schedule_id")
@@ -1056,7 +1077,9 @@ async def _handle_trigger(
     if scheduler is None:
         return ToolResult(output="Scheduler is not running.", is_error=True)
 
-    task_id = await scheduler.trigger_now(schedule_id)
+    task_id = await scheduler.trigger_now(
+        schedule_id, **({"audience": audience} if audience else {})
+    )
     if task_id is None:
         return ToolResult(output=f"Schedule {schedule_id} was not triggered.")
     return ToolResult(output=f"Schedule {schedule_id} triggered as task {task_id}.")

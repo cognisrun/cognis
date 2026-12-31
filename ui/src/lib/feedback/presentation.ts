@@ -1,5 +1,6 @@
 import type { Readable } from 'svelte/store';
 import type { FeedbackPresenterSession } from './presenter-session';
+import type { ReplyDrafts } from './replies';
 import type {
   FeedbackAnchorCandidate, FeedbackContext, FeedbackEntryVersion, FeedbackMode, FeedbackSurfaceBinding,
   FeedbackThread, FeedbackTargetGeometry, FeedbackVisibleArea, ResolvedFeedbackSource, FeedbackLocator,
@@ -16,6 +17,8 @@ export interface FeedbackPresentationState {
   saving: boolean;
   pending_body: string | null;
   reply_draft?: { thread_id: string | null; body: string };
+  /** Replies that are written and not sent, by discussion, where the port `offersReply`. */
+  reply_drafts?: ReplyDrafts;
   error: string;
   loading: boolean;
   next_cursor: string | null;
@@ -54,6 +57,12 @@ export interface FeedbackPresentationPort {
   moderate?: (thread: FeedbackThread, reason: string) => Promise<void>;
   reattach?: (thread: FeedbackThread, reason: string) => Promise<void>;
   capturePixels?: (id: string) => Promise<Blob>;
+  /** Where an earlier revision opens; null when this reader has only the current one. */
+  revisionHref?: (contentRef: string) => string | null;
+  /** False where the reader cannot learn whether a comment was sent to an agent. Only a resolved one has a status then. */
+  showsDelivery?: boolean;
+  /** Whether open discussions have Reply. Its text is kept in `reply_drafts` with `setReplyDraft`. */
+  offersReply?: boolean;
   loadHistory?: () => Promise<void>;
 }
 

@@ -1,0 +1,389 @@
+# Complete Cognis instances that federate with each other. Use it through stack.sh.
+#
+#   a  two controllers in HA mode, PostgreSQL, Redis, S3, a provided signing key, two executors
+#   k  one controller in simple mode, PostgreSQL, S3, a generated signing key
+#   c  one controller in simple mode, SQLite and files
+#   n  HA mode without a federation key; starts with the old image (profile "update")
+#   outside-agent, outside-program
+#      speak A2A with the official SDK, and are no Cognis. See outside/.
+#
+# Every instance has its own Intaris, Mnemory and executor. The network "stack" has no way out, so
+# nothing here can reach a real host. Browsers come in through the exits of the service "helpers".
+name: cognis-federation
+
+x-controller: &controller
+  image: ${FED_NEW:-cognis-federation:new}
+  networks: [stack]
+  mem_limit: 1500m
+  restart: unless-stopped
+  healthcheck:
+    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/readyz')"]
+    interval: 3s
+    timeout: 3s
+    retries: 60
+
+x-controller-env: &controller-env
+  COGNIS_HOST: 0.0.0.0
+  COGNIS_PORT: 8080
+  COGNIS_LOG_FORMAT: json
+  COGNIS_DEFAULT_GUARDRAILS_BACKEND: none
+  COGNIS_INITIAL_ADMIN_EMAIL: admin@example.com
+  COGNIS_INITIAL_ADMIN_PASSWORD: ${FED_PASSWORD}
+  COGNIS_TRUSTED_PROXY_CIDRS: 172.31.240.10/32
+  COGNIS_FEDERATION_CA_FILE: /run/stack/ca.pem
+  COGNIS_FEDERATION_PRIVATE_DESTINATIONS: "a.example.test=172.31.240.10/32,k.example.test=172.31.240.10/32,c.example.test=172.31.240.10/32,family.example.test=172.31.240.10/32,agent.example.test=172.31.240.11/32,program.example.test=172.31.240.12/32"
+  COGNIS_MAP_TILE_URL: "http://helpers:8090/tiles/{z}/{x}/{y}.png"
+  COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND: qdrant
+  COGNIS_KNOWLEDGEBASE_QDRANT_URL: http://qdrant:6333
+
+x-s3-env: &s3-env
+  COGNIS_ARTIFACT_BACKEND: s3
+  COGNIS_ARTIFACT_S3_ENDPOINT: http://minio:9000
+  COGNIS_ARTIFACT_S3_ACCESS_KEY: ${FED_S3_USER}
+  COGNIS_ARTIFACT_S3_SECRET_KEY: ${FED_S3_PASSWORD}
+  COGNIS_TOOL_OUTPUT_BACKEND: s3
+  COGNIS_TOOL_OUTPUT_S3_ENDPOINT: http://minio:9000
+  COGNIS_TOOL_OUTPUT_S3_ACCESS_KEY: ${FED_S3_USER}
+  COGNIS_TOOL_OUTPUT_S3_SECRET_KEY: ${FED_S3_PASSWORD}
+
+x-ha-env: &ha-env
+  COGNIS_RUNTIME_MODE: ha
+  COGNIS_SCHEMA_MODE: validate
+  COGNIS_REQUIRE_EXTERNAL_CRYPTO: "true"
+  COGNIS_JWT_PRIVATE_KEY_PATH: /run/stack/private.pem
+  COGNIS_JWT_PUBLIC_KEY_PATH: /run/stack/public.pem
+  COGNIS_SECRETS_KEY_PATH: /run/stack/secrets.key
+  COGNIS_ARTIFACT_SIGNING_SECRET: ${FED_SIGNING_SECRET}
+  COGNIS_DATA_DIR: /data
+
+x-a-env: &a-env
+  <<: [*controller-env, *s3-env, *ha-env]
+  COGNIS_PUBLIC_BASE_URL: https://a.example.test
+  COGNIS_FEDERATION_KEYS_PATH: /run/stack/federation.json
+  DATABASE_URL: postgresql+asyncpg://postgres:${FED_DB_PASSWORD}@postgres:5432/a
+  COGNIS_REDIS_URL: redis://redis:6379/0
+  COGNIS_ARTIFACT_S3_BUCKET: a-artifacts
+  COGNIS_TOOL_OUTPUT_S3_BUCKET: a-outputs
+  COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION: knowledge-a
+  COGNIS_INTARIS_URL: http://a-intaris:8060
+  COGNIS_MNEMORY_URL: http://a-mnemory:8050
+  MODEL_KEY: a
+
+x-n-env: &n-env
+  <<: [*controller-env, *s3-env, *ha-env]
+  COGNIS_PUBLIC_BASE_URL: https://n.example.test
+  DATABASE_URL: postgresql+asyncpg://postgres:${FED_DB_PASSWORD}@postgres:5432/n
+  COGNIS_REDIS_URL: redis://redis:6379/1
+  COGNIS_ARTIFACT_S3_BUCKET: n-artifacts
+  COGNIS_TOOL_OUTPUT_S3_BUCKET: n-outputs
+  COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION: knowledge-n
+  COGNIS_INTARIS_URL: http://n-intaris:8060
+  COGNIS_MNEMORY_URL: http://n-mnemory:8050
+  MODEL_KEY: n
+
+x-intaris: &intaris
+  image: ${INTARIS_IMAGE:-ghcr.io/cognisrun/intaris:latest}
+  networks: [stack]
+  mem_limit: 700m
+  restart: unless-stopped
+
+x-intaris-env: &intaris-env
+  DATA_DIR: /data
+  DB_BACKEND: sqlite
+  DB_PATH: /data/intaris.db
+  INTARIS_HOST: 0.0.0.0
+  INTARIS_PORT: 8060
+  EVENT_STORE_ENABLED: "true"
+  EVENT_STORE_BACKEND: filesystem
+  EVENT_STORE_PATH: /data/events
+  INTARIS_SEARCH_ENABLED: "false"
+  ANALYSIS_ENABLED: "false"
+  LLM_API_KEY: intaris
+  LLM_BASE_URL: http://helpers:8090/v1
+  ANALYSIS_LLM_API_KEY: intaris
+  ANALYSIS_LLM_BASE_URL: http://helpers:8090/v1
+
+x-mnemory: &mnemory
+  image: ${MNEMORY_IMAGE:-ghcr.io/cognisrun/mnemory:latest}
+  networks: [stack]
+  mem_limit: 700m
+  restart: unless-stopped
+
+x-mnemory-env: &mnemory-env
+  DATA_DIR: /data
+  MCP_HOST: 0.0.0.0
+  MCP_PORT: 8050
+  MGMT_PORT: 9090
+  LLM_API_KEY: mnemory
+  LLM_BASE_URL: http://helpers:8090/v1
+  LLM_MODEL: scripted
+  EMBED_API_KEY: mnemory
+  EMBED_BASE_URL: http://helpers:8090/v1
+  EMBED_MODEL: scripted-embedding
+  EMBED_DIMS: 256
+
+x-executor: &executor
+  image: ${FED_EXECUTOR:-cognis-federation-executor:new}
+  networks: [stack]
+  mem_limit: 700m
+  restart: unless-stopped
+
+x-executor-env: &executor-env
+  COGNIS_EXECUTOR_TOKEN_WAIT_SECONDS: 900
+  COGNIS_EXECUTOR_WORKDIR: /home/cognis/workspace
+  SSL_CERT_FILE: /run/stack/ca.pem
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    networks: [stack]
+    # A disposable database: nothing here has to survive a crash of the host.
+    command: [postgres, -c, fsync=off, -c, max_connections=300]
+    environment:
+      POSTGRES_PASSWORD: ${FED_DB_PASSWORD}
+    volumes:
+      - ./databases.sql:/docker-entrypoint-initdb.d/databases.sql:ro
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d n"]
+      interval: 2s
+      retries: 60
+
+  redis:
+    image: redis:7.2-alpine
+    networks: [stack]
+
+  qdrant:
+    image: qdrant/qdrant:v1.18.1
+    networks: [stack]
+    mem_limit: 700m
+
+  minio:
+    image: bitnamilegacy/minio:2025.4.22
+    networks: [stack]
+    mem_limit: 700m
+    environment:
+      MINIO_ROOT_USER: ${FED_S3_USER}
+      MINIO_ROOT_PASSWORD: ${FED_S3_PASSWORD}
+      MINIO_DEFAULT_BUCKETS: a-artifacts,a-outputs,k-artifacts,k-outputs,n-artifacts,n-outputs
+    healthcheck:
+      test: [CMD, curl, -fs, "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      retries: 60
+
+  nginx:
+    image: nginx:1.27-alpine
+    networks:
+      stack:
+        ipv4_address: 172.31.240.10
+        aliases: [a.example.test, k.example.test, c.example.test, n.example.test, family.example.test]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${FED_STATE}/tls:/run/tls:ro
+    restart: unless-stopped
+
+  # The scripted model, the map tiles, and the exits for browsers. See helpers.py.
+  helpers:
+    image: ${FED_NEW:-cognis-federation:new}
+    networks: [stack, edge]
+    working_dir: /stack
+    command: [python, helpers.py]
+    volumes:
+      - .:/stack:ro
+      - ${FED_STATE}/public:/run/stack:ro
+      - ${FED_STATE}/shared:/run/shared
+    environment:
+      FED_PASSWORD: ${FED_PASSWORD}
+    ports:
+      - 127.0.0.1:${FED_MODEL_PORT:-18090}:8090
+      - 127.0.0.1:${FED_EXIT_ALL:-19000}:9000
+      - 127.0.0.1:${FED_EXIT_A:-19001}:9001
+      - 127.0.0.1:${FED_EXIT_K:-19002}:9002
+      - 127.0.0.1:${FED_EXIT_C:-19003}:9003
+      - 127.0.0.1:${FED_EXIT_N:-19004}:9004
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health')"]
+      interval: 2s
+      retries: 60
+
+  # --- Outside Cognis ---
+
+  outside-agent: &outside
+    image: ${FED_OUTSIDE:-cognis-federation-outside:new}
+    networks:
+      stack:
+        ipv4_address: 172.31.240.11
+        aliases: [agent.example.test]
+    volumes: ["${FED_STATE}/tls:/run/tls:ro"]
+    environment:
+      AGENT_TOKEN: ${FED_OUTSIDE_TOKEN}
+    command: [python, agent.py]
+    restart: unless-stopped
+  outside-program:
+    <<: *outside
+    networks:
+      stack:
+        ipv4_address: 172.31.240.12
+        aliases: [program.example.test]
+    command: [python, program.py, listen]
+
+  # --- a: two controllers ---
+
+  a-upgrade:
+    image: ${FED_NEW:-cognis-federation:new}
+    networks: [stack]
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    environment: {<<: *a-env, COGNIS_CONTROLLER_ID: upgrade, COGNIS_CONTROLLER_INTERNAL_URL: "http://a-upgrade:8080"}
+    volumes: &a-volumes ["${FED_STATE}/a:/run/stack:ro"]
+    command: [cognis-controller, db, upgrade]
+    restart: "no"
+  a1:
+    <<: *controller
+    depends_on: &a-needs
+      a-upgrade: {condition: service_completed_successfully}
+    environment: {<<: *a-env, COGNIS_CONTROLLER_ID: a1, COGNIS_CONTROLLER_INTERNAL_URL: "http://a1:8080"}
+    volumes: *a-volumes
+  a2:
+    <<: *controller
+    depends_on: *a-needs
+    environment: {<<: *a-env, COGNIS_CONTROLLER_ID: a2, COGNIS_CONTROLLER_INTERNAL_URL: "http://a2:8080"}
+    volumes: *a-volumes
+  a-intaris:
+    <<: *intaris
+    environment: {<<: *intaris-env, INTARIS_JWKS_URL: "http://a.example.test:8080/.well-known/jwks.json"}
+  a-mnemory:
+    <<: *mnemory
+    environment: {<<: *mnemory-env, MNEMORY_JWKS_URL: "http://a.example.test:8080/.well-known/jwks.json"}
+  a-executor:
+    <<: *executor
+    hostname: a-executor
+    environment: {<<: *executor-env, COGNIS_CONTROLLER_URL: "wss://a.example.test/api/executor/ws", COGNIS_EXECUTOR_TOKEN_FILE: /run/tokens/a-main.env}
+    volumes: &executor-volumes ["${FED_STATE}/public:/run/stack:ro", "${FED_STATE}/shared:/run/tokens:ro"]
+  a-isolated:
+    <<: *executor
+    hostname: a-isolated
+    environment: {<<: *executor-env, COGNIS_CONTROLLER_URL: "wss://a.example.test/api/executor/ws", COGNIS_EXECUTOR_TOKEN_FILE: /run/tokens/a-isolated.env}
+    volumes: *executor-volumes
+
+  # --- k: one controller ---
+
+  k1:
+    <<: *controller
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    environment:
+      <<: [*controller-env, *s3-env]
+      COGNIS_DATA_DIR: /data
+      COGNIS_PUBLIC_BASE_URL: https://k.example.test
+      DATABASE_URL: postgresql+asyncpg://postgres:${FED_DB_PASSWORD}@postgres:5432/k
+      COGNIS_ARTIFACT_S3_BUCKET: k-artifacts
+      COGNIS_TOOL_OUTPUT_S3_BUCKET: k-outputs
+      COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION: knowledge-k
+      COGNIS_INTARIS_URL: http://k-intaris:8060
+      COGNIS_MNEMORY_URL: http://k-mnemory:8050
+      MODEL_KEY: k
+    volumes: ["k-data:/data", "${FED_STATE}/public:/run/stack:ro"]
+  k-intaris:
+    <<: *intaris
+    environment: {<<: *intaris-env, INTARIS_JWKS_URL: "http://k.example.test:8080/.well-known/jwks.json"}
+  k-mnemory:
+    <<: *mnemory
+    environment: {<<: *mnemory-env, MNEMORY_JWKS_URL: "http://k.example.test:8080/.well-known/jwks.json"}
+  k-executor:
+    <<: *executor
+    hostname: k-executor
+    environment: {<<: *executor-env, COGNIS_CONTROLLER_URL: "wss://k.example.test/api/executor/ws", COGNIS_EXECUTOR_TOKEN_FILE: /run/tokens/k-main.env}
+    volumes: *executor-volumes
+
+  # --- c: as small as an instance can be ---
+
+  c1:
+    <<: *controller
+    environment:
+      <<: *controller-env
+      COGNIS_DATA_DIR: /data
+      COGNIS_PUBLIC_BASE_URL: https://c.example.test
+      COGNIS_KNOWLEDGEBASE_QDRANT_COLLECTION: knowledge-c
+      COGNIS_INTARIS_URL: http://c-intaris:8060
+      COGNIS_MNEMORY_URL: http://c-mnemory:8050
+      MODEL_KEY: c
+    volumes: ["c-data:/data", "${FED_STATE}/public:/run/stack:ro"]
+  c-intaris:
+    <<: *intaris
+    environment: {<<: *intaris-env, INTARIS_JWKS_URL: "http://c.example.test:8080/.well-known/jwks.json"}
+  c-mnemory:
+    <<: *mnemory
+    environment: {<<: *mnemory-env, MNEMORY_JWKS_URL: "http://c.example.test:8080/.well-known/jwks.json"}
+  c-executor:
+    <<: *executor
+    hostname: c-executor
+    environment: {<<: *executor-env, COGNIS_CONTROLLER_URL: "wss://c.example.test/api/executor/ws", COGNIS_EXECUTOR_TOKEN_FILE: /run/tokens/c-main.env}
+    volumes: *executor-volumes
+
+  # --- n: updated from the old image, never got a federation key ---
+
+  n-upgrade:
+    image: ${FED_N_IMAGE:-cognis-federation:old}
+    profiles: [update]
+    networks: [stack]
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    environment: {<<: *n-env, COGNIS_CONTROLLER_ID: upgrade, COGNIS_CONTROLLER_INTERNAL_URL: "http://n-upgrade:8080"}
+    volumes: &n-volumes ["${FED_STATE}/n:/run/stack:ro"]
+    command: [cognis-controller, db, upgrade]
+    restart: "no"
+  n1:
+    <<: *controller
+    image: ${FED_N1_IMAGE:-cognis-federation:old}
+    profiles: [update]
+    environment: {<<: *n-env, COGNIS_CONTROLLER_ID: n1, COGNIS_CONTROLLER_INTERNAL_URL: "http://n1:8080"}
+    volumes: *n-volumes
+  n2:
+    <<: *controller
+    image: ${FED_N2_IMAGE:-cognis-federation:old}
+    profiles: [update]
+    environment: {<<: *n-env, COGNIS_CONTROLLER_ID: n2, COGNIS_CONTROLLER_INTERNAL_URL: "http://n2:8080"}
+    volumes: *n-volumes
+  # Says which names n's controllers look up and what they connect to. See watch.py.
+  n1-watch: &watch
+    image: ${FED_NEW:-cognis-federation:new}
+    profiles: [update]
+    network_mode: service:n1
+    cap_add: [NET_RAW]
+    volumes: ["./watch.py:/watch.py:ro"]
+    command: [python, -u, /watch.py]
+  n2-watch:
+    <<: *watch
+    network_mode: service:n2
+  n-intaris:
+    <<: *intaris
+    profiles: [update]
+    environment: {<<: *intaris-env, INTARIS_JWKS_URL: "http://n.example.test:8080/.well-known/jwks.json"}
+  n-mnemory:
+    <<: *mnemory
+    profiles: [update]
+    environment: {<<: *mnemory-env, MNEMORY_JWKS_URL: "http://n.example.test:8080/.well-known/jwks.json"}
+  n-executor:
+    <<: *executor
+    hostname: n-executor
+    profiles: [update]
+    environment: {<<: *executor-env, COGNIS_CONTROLLER_URL: "wss://n.example.test/api/executor/ws", COGNIS_EXECUTOR_TOKEN_FILE: /run/tokens/n-main.env}
+    volumes: *executor-volumes
+
+networks:
+  stack:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
+          ip_range: 172.31.240.128/25
+  edge: {}
+
+volumes:
+  postgres:
+  k-data:
+  c-data:

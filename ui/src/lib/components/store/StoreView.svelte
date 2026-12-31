@@ -12,8 +12,8 @@
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import { planFailure } from '$lib/packages';
   import {
-    categoryLabel, comesWithCognis, comesWithText, discoverRows, heroListings, launcherOrder, listingAction, productHref, searchListings,
-    sourceLabels,
+    categoryLabel, comesWithCognis, comesWithText, discoverRows, heroListings, instanceListings, launcherOrder, listingAction, productHref,
+    searchListings, silentInstances, sourceLabels,
   } from '$lib/store';
   import { appUpdateVersion, lifecycleFailure } from '$lib/store-lifecycle';
   import { packageHealthPresentation } from '$lib/status';
@@ -75,6 +75,17 @@
     try { catalog = await api.store.catalog(); }
     catch (caught) { error = `The store could not be loaded: ${planFailure(caught).message}`; }
   }
+  // Other instances are asked in the background. Look again for their answers, longer than one may take, but not for ever.
+  let looks = 0;
+  $effect(() => {
+    if (!catalog?.instances.some((item) => item.asking) || looks >= 10) return;
+    looks += 1;
+    const timer = setTimeout(() => {
+      // What is shown stays when this fails: nobody asked for it. The next look may work.
+      api.store.catalog().then((value) => { catalog = value; }).catch(() => { if (catalog) catalog = { ...catalog }; });
+    }, 3000);
+    return () => clearTimeout(timer);
+  });
   async function loadApps(): Promise<void> {
     apps = await api.packages.configurations().catch(() => []);
   }
@@ -105,6 +116,8 @@
   const actionOf = (listing: StoreListing) => listingAction(listing, { configurations: apps, projectId, viewer });
   const heroes = $derived(catalog ? heroListings(catalog) : []);
   const bundled = $derived(catalog ? comesWithCognis(catalog) : []);
+  const remote = $derived(catalog ? instanceListings(catalog) : []);
+  const silent = $derived(catalog ? silentInstances(catalog) : null);
   const yourApps = $derived(launcherOrder(apps));
   const listingsById = $derived(new Map(catalog?.listings.map(item => [item.package_id, item])));
   const setupUpdates = $derived(new Set(apps
@@ -187,8 +200,25 @@
             </ul>
           </section>
         {:else}
-          {#if !bundled.length}<p class="text-sm text-muted">The store has no apps yet.</p>{/if}
+          {#if !bundled.length && !remote.length}<p class="text-sm text-muted">The store has no apps yet.</p>{/if}
         {/each}
+
+        {#if remote.length || silent}
+          <section aria-labelledby="store-instances" data-testid="store-instances">
+            <h2 id="store-instances" class="mb-1 text-lg font-semibold text-foreground">From other Cognis instances</h2>
+            <p class="m-0 mb-3 text-sm text-muted">
+              Made by people there. Cognis Store has not reviewed them.
+              {#if silent}<span role="status" data-testid="store-instances-silent">{silent}{#if remote.length}{' '}You see what was offered before.{/if}</span>{/if}
+            </p>
+            {#if remote.length}
+              <ul class="store-card-row" aria-label="From other Cognis instances">
+                {#each remote as listing (listing.package_id)}
+                  <li class="min-w-0"><ListingCard {listing} categories={catalog.categories} {projectId} action={actionOf(listing)} /></li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
 
         {#if catalog.categories.some((item) => counts[item.id])}
           <section aria-labelledby="store-categories">

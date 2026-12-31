@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.9] - 2026-12-30
+
+### Fixed
+
+- Weather, exchange rates and indices work again with executors that name the fetch backend at the top of a page.
+- A busy executor no longer costs you the news: each article gets up to 45 seconds instead of 12, within a fixed total for all stories. A story that cannot be verified is left out and no longer stops the edition.
+- When no story can be verified, the edition still appears with its decision, calendar, mail and facts. The app and the short message then say that the news is missing. A morning with nothing else to show still fails.
+
 ## [0.4.8] - 2026-12-27
 
 ### Changed

@@ -5,6 +5,10 @@ One resolver for every configuration that names a stored value instead of holdin
 a linked vault item). It answers for an owner, never for an agent: whether an agent may put a
 reference into a configuration is decided when the configuration is written.
 
+A ``$secret:`` reference reads the owner's own secrets. System secrets belong to the instance:
+only configuration the instance owns (``instance_config``) may name one, because a user's
+configuration sends its values where the user chooses.
+
 Every failure is a ``ValueReferenceError`` with a stable code and a readable message that names
 the reference and never a value or a provider message. Callers must not go on with an empty or a
 literal value instead.
@@ -21,6 +25,7 @@ from cognis.models.credential import (
     CredentialResolution,
     SourceConfirmation,
 )
+from cognis.providers.secrets.protocol import SystemSecretNotAvailable
 from cognis.value_refs import (
     InvalidValueReferenceError,
     ValueReference,
@@ -131,16 +136,22 @@ class ValueReferenceResolver:
         self._secrets = secrets
         self._credentials = credentials
         self.confirmation = SourceConfirmation() if confirm else None
-        self._cache: dict[tuple[str, str], ResolvedValue | ValueReferenceError] = {}
+        self._cache: dict[tuple[str, str, bool], ResolvedValue | ValueReferenceError] = {}
 
-    async def resolve(self, reference: ValueReference, *, owner_email: str) -> ResolvedValue:
-        """The value of ``reference`` in ``owner_email``'s stores, or ``ValueReferenceError``."""
+    async def resolve(
+        self, reference: ValueReference, *, owner_email: str, instance_config: bool = False
+    ) -> ResolvedValue:
+        """The value of ``reference`` in ``owner_email``'s stores, or ``ValueReferenceError``.
 
-        key = (owner_email, reference.label)
+        ``instance_config``: the configuration that names it belongs to the instance, so a system
+        secret of that name may be used when ``owner_email`` has none.
+        """
+
+        key = (owner_email, reference.label, instance_config)
         found = self._cache.get(key)
         if found is None:
             try:
-                found = await self._read(reference, owner_email)
+                found = await self._read(reference, owner_email, instance_config)
             except ValueReferenceError as exc:
                 found = exc
             self._cache[key] = found
@@ -156,13 +167,17 @@ class ValueReferenceResolver:
         if value.resolution is not None:
             self._credentials.record_use(value.resolution, user_email=owner_email)
 
-    async def _read(self, reference: ValueReference, owner_email: str) -> ResolvedValue:
+    async def _read(
+        self, reference: ValueReference, owner_email: str, instance_config: bool
+    ) -> ResolvedValue:
         resolution: CredentialResolution | None = None
         failure: ValueReferenceError | None = None
         text: Any = None
         try:
             if reference.kind == "secret":
-                text = await self._secrets.get_secret(reference.name, owner_email)
+                text = await self._secrets.get_secret(
+                    reference.name, owner_email, include_system=instance_config
+                )
             else:
                 resolution = await self._credentials.resolve_owner_value(
                     reference.name,
@@ -171,6 +186,8 @@ class ValueReferenceResolver:
                     confirm=self.confirmation,
                 )
                 text = resolution.value
+        except SystemSecretNotAvailable as exc:
+            failure = ValueReferenceError("value_system_secret", exc.message)
         except KeyError:
             failure = ValueReferenceError(
                 "value_not_found",

@@ -36,7 +36,66 @@ export interface UserSummary {
   avatar_url?: string | null;
 }
 
+/** The signed-in person's own profile. */
+export interface UserProfile extends UserSummary {
+  username: string | null;
+  /** Set once the username can no longer change. */
+  username_locked_at: string | null;
+  bio: string | null;
+  federation_discoverable: boolean;
+  /** Whether trusted instances may list the person in their people search. */
+  federation_listed: boolean;
+  /** `@name@domain` as claimed; `api.auth.checkShortHandle` tells whether it works. */
+  short_handle: string | null;
+  /** `@user@host` that the person may sign in with instead of the password. */
+  home_identity: string | null;
+  /** False for an account that signs in only through single sign-on. */
+  has_password: boolean;
+  profile_version: number;
+}
+
+/** `null` clears the avatar, bio or short handle; omit a field to keep it. */
+export interface UserProfileUpdate {
+  name?: string | null;
+  avatar_image_id?: string | null;
+  username?: string;
+  bio?: string | null;
+  federation_discoverable?: boolean;
+  federation_listed?: boolean;
+  short_handle?: string | null;
+  /** `null` unlinks it and signs the account out everywhere. */
+  home_identity?: null;
+}
+
+/** Another instance asks who the signed-in person is (docs/specs/08-federation.md, section 16.2). */
+export interface LoginConsent {
+  request_id: string;
+  /** Host of the instance that asks. */
+  instance: string;
+  /** Email of the account that agrees. The answer names it and the handle again. */
+  account: string;
+  /** What it gets to know. Null for an account that gets its username with the first answer. */
+  handle: string | null;
+}
+
+/** Whether a short handle works, and what its domain has to serve for it. */
+export interface ShortHandleCheck {
+  short_handle: string;
+  state: 'works' | 'hidden' | 'not_found' | 'elsewhere' | 'unreachable' | 'not_allowed';
+  /** Whom the domain names instead. */
+  points_to: string | null;
+  /** Where on the domain others ask, and what it has to answer there. */
+  url: string;
+  answer: Record<string, unknown>;
+  /** Where the domain can forward that request instead, if this instance would answer it. */
+  forward_to: string | null;
+}
+
 export interface UserDetail extends UserSummary {
+  username: string | null;
+  username_locked_at: string | null;
+  /** `@user@host` that the person may sign in with instead of the password. */
+  home_identity: string | null;
   is_active: boolean;
   created_at: string | null;
   updated_at: string | null;
@@ -44,14 +103,44 @@ export interface UserDetail extends UserSummary {
   disabled_at: string | null;
   disabled_by: string | null;
   avatar_image_id: string | null;
+  /** False for an account that signs in only through single sign-on. */
+  has_password: boolean;
+  sso_identities: SsoIdentity[];
 }
 
+/** Without a password the account signs in through single sign-on only. */
 export interface UserCreatePayload {
   email: string;
   name?: string | null;
-  password: string;
+  password?: string;
   role?: UserRole;
   avatar_image_id?: string | null;
+}
+
+export type SsoProviderType = 'oidc' | 'gitlab' | 'google' | 'microsoft' | 'github';
+
+/** An identity provider people can sign in with. */
+export interface SsoProvider {
+  id: string;
+  name: string;
+  type: SsoProviderType;
+}
+
+/** How people sign in to this server, besides email and password (`GET /api/auth/methods`). */
+export interface AuthMethodsResponse {
+  sso: SsoProvider[];
+}
+
+/** An account at an identity provider that a user signs in with. */
+export interface SsoIdentity {
+  provider: string;
+  provider_name: string;
+  /** False after the provider was removed from the configuration. */
+  available: boolean;
+  /** The address the provider last reported. */
+  provider_email: string | null;
+  linked_at: string;
+  last_login_at: string | null;
 }
 
 /** `avatar_image_id: null` removes the avatar; omit it to keep the current one. */
@@ -60,6 +149,9 @@ export interface UserUpdatePayload {
   role?: UserRole;
   password?: string;
   avatar_image_id?: string | null;
+  username?: string;
+  /** `null` unlinks it and signs the account out everywhere. */
+  home_identity?: null;
 }
 
 export type UserThemePreference = 'system' | 'dark' | 'light';
@@ -104,7 +196,7 @@ export interface UserNotificationPreferences {
   include_content: boolean;
 }
 
-export type DockOpenItemKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'artifact' | 'deliverable';
+export type DockOpenItemKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'artifact' | 'deliverable' | 'shared';
 
 /** One item open in a dock scope on all the person's devices. */
 export interface DockOpenItem {
@@ -204,6 +296,13 @@ export interface ProviderTestResult {
   executor_routed?: boolean | null;
   executor_id?: string | null;
   executor_backend?: string | null;
+  model_called?: boolean;
+  message?: string | null;
+}
+
+export interface HarnessPrepareResult {
+  provider_id: string;
+  executor_ids: string[];
 }
 
 export interface ApiErrorPayload {
@@ -407,6 +506,9 @@ export interface Conversation {
   project_avatar_url?: string | null;
   agent_display_name?: string | null;
   agent_avatar_url?: string | null;
+  remote_agent?: RemoteAgentIdentity | null;
+  /** A member of the project on another instance who wrote it. It is kept under the agent's owner. */
+  author?: RemotePerson | null;
   can_continue?: boolean;
   conversation_id: string;
   root_controller_conversation_id?: string | null;
@@ -666,6 +768,7 @@ export interface ProjectGrant {
   project_id: string;
   grantee_type: string;
   grantee_user_email: string | null;
+  grantee_username?: string | null;
   grantee_group_id: string | null;
   permission: string;
   granted_by: string;
@@ -673,12 +776,17 @@ export interface ProjectGrant {
   revoked_at: string | null;
   note: string | null;
   grantee_disabled?: boolean;
+  /** Set when `grantee_type` is `remote_person`: somebody on another Cognis instance. */
+  person?: RemotePerson | null;
+  /** Only with `person`. A declined invitation also has a `revoked_at`. */
+  status?: 'active' | 'declined' | 'revoked' | null;
 }
 
 export interface Project {
   color?: string;
   project_id: string;
   owner_email: string;
+  owner_username?: string | null;
   owner_disabled?: boolean;
   name: string;
   description: string | null;
@@ -736,6 +844,7 @@ export interface SkillShare {
   audience_type: SkillShareAudience;
   audience_id: string | null;
   audience_label: string;
+  audience_username?: string | null;
   granted_by: string;
   granted_at: string;
 }
@@ -756,6 +865,8 @@ export interface ProjectAgent {
   is_default: boolean;
   executor_scope: ExecutorScope;
   shared_with_members: boolean;
+  /** Whether its owner lets members on other Cognis instances use it, in a project of somebody else. */
+  shared_with_remote_members?: boolean;
   added_by: string;
   is_owned_by_caller: boolean;
   created_at: string | null;
@@ -780,6 +891,8 @@ export interface AgentProjectAssignment {
   is_default: boolean;
   executor_scope: ExecutorScope;
   caller_role: ProjectRole | null;
+  shared_with_members?: boolean;
+  shared_with_remote_members?: boolean;
 }
 
 export interface ProjectTaskSummary {
@@ -1254,7 +1367,108 @@ export interface MemoryBackendDescriptor {
   modes: MemoryModeDescriptor[];
 }
 
+/**
+ * The agent of another instance that answers in a chat. Its names come from there: show them as plain text,
+ * and always with the instance.
+ */
+export interface RemoteAgentIdentity {
+  /** Starts another chat with it. */
+  agent_id: string;
+  item_id: string;
+  name: string;
+  /** Both empty for an external agent. */
+  owner_name: string;
+  owner_handle: string;
+  /** The host that answers. */
+  instance: string;
+  /** An agent outside Cognis that the person added themselves. */
+  is_external?: boolean;
+  /** The project of that instance through which the person has the agent. Its chats can be shared with it. */
+  project_id?: string | null;
+  project_name?: string | null;
+}
+
+/** How an external agent wants to know who asks. */
+export interface ExternalWayIn {
+  kind: 'none' | 'bearer' | 'api_key' | 'oauth2';
+  header: string | null;
+  token_url: string | null;
+  scopes: string[];
+}
+
+/** What the Agent Card of an external agent says. All of it is what the agent claims: show it as plain text. */
+export interface ExternalAgentCard {
+  name: string;
+  description: string;
+  provider: string;
+  host: string;
+  card_url: string;
+  skills: { name: string; description: string }[];
+  streaming: boolean;
+  takes_files: boolean;
+  ways_in: ExternalWayIn[];
+  /** Names what was shown, to confirm exactly that. */
+  terms: string;
+}
+
+/** `GET /api/v1/external-agents`: an agent outside Cognis that the person added. */
+export interface ExternalAgent {
+  external_agent_id: string;
+  /** Starts a chat with it. */
+  agent_id: string;
+  name: string;
+  own_name: string | null;
+  status: 'ready' | 'review' | 'unavailable';
+  review: 'card' | 'way_in' | 'credential' | null;
+  problem: string | null;
+  card: ExternalAgentCard;
+  way_in: ExternalWayIn;
+  /** A reference to the stored credential, never its value. */
+  credential: string | null;
+  client_id: string | null;
+  local_conversation_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `GET /api/v1/agents/{id}/access-keys`: a key with which a program outside Cognis uses the agent. */
+export interface AccessKey {
+  access_key_id: string;
+  agent_id: string;
+  name: string;
+  /** `not_shown`: nobody has seen the key yet. `unavailable`: the administrator's rules exclude the program. */
+  status: 'active' | 'not_shown' | 'expired' | 'unavailable';
+  step_profile_id: string;
+  returns_documents: boolean;
+  origin: string | null;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+/** The only answer that has the key itself. Never keep it. */
+export interface AccessKeySecret {
+  secret: string;
+  card_url: string;
+}
+
+/** What people on other instances get from an agent. */
+export interface AgentFederation {
+  step_profile_id: string;
+  returns_documents: boolean;
+}
+
+/** What the person confirmed after they saw a card. */
+export interface ExternalWayInChoice {
+  terms: string;
+  way_in: number;
+  credential: string;
+  client_id: string;
+}
+
 export interface Agent {
+  /** Set for an agent of another instance, which has nothing else than its name here. */
+  remote_agent?: RemoteAgentIdentity;
   is_contact_only?: boolean;
   contact_conversation_id?: string | null;
   agent_id: string;
@@ -1301,6 +1515,7 @@ export interface AgentGrant {
   agent_id: string;
   grantee_type: string;
   grantee_user_email: string | null;
+  grantee_username?: string | null;
   grantee_group_id: string | null;
   permission: string;
   executor_scope: string;
@@ -1310,6 +1525,15 @@ export interface AgentGrant {
   note: string | null;
   grantee_overrides: Record<string, unknown> | null;
   grantee_disabled?: boolean;
+  // Only for grantee_type 'remote_person': somebody on another Cognis instance.
+  grantee_handle?: string | null;
+  grantee_name?: string | null;
+}
+
+/** What people on other instances who have an agent get. */
+export interface AgentFederation {
+  step_profile_id: string;
+  returns_documents: boolean;
 }
 
 export type KnowledgebaseStatus = 'active' | 'archived' | 'deleted';
@@ -1338,6 +1562,7 @@ export interface KnowledgebaseShareModel {
   grant_id: string;
   user_email: string;
   user_name: string | null;
+  user_username?: string | null;
   user_disabled?: boolean;
   permission: 'view';
   granted_at: string;
@@ -1347,6 +1572,7 @@ export interface KnowledgebaseShareModel {
 export interface KnowledgebaseShareCandidate {
   email: string;
   name: string | null;
+  username?: string | null;
 }
 
 export interface KnowledgebaseCreateRequest {
@@ -2093,6 +2319,20 @@ export interface RuntimeCapabilityReport {
   lsp: RuntimeCapabilityStatus;
 }
 
+export type HarnessKind = 'claude_code' | 'codex_cli';
+
+export interface HarnessHostReport {
+  harness: HarnessKind;
+  supported: boolean;
+  state: 'ready' | 'installing' | 'configuring' | 'not_installed' | 'install_failed' | 'unusable';
+  version: string | null;
+  code: string | null;
+  message: string;
+  can_retry: boolean;
+  /** Set for a private executor: why a shared provider cannot use it. */
+  shared_provider_message: string | null;
+}
+
 export interface ExecutorConfig {
   executor_id: string;
   name: string;
@@ -2114,6 +2354,7 @@ export interface ExecutorConfig {
   applied_config_version: number;
   runtime_metadata: ExecutorRuntimeMetadata;
   resource_snapshot: ExecutorResourceSnapshot | null;
+  harnesses?: HarnessHostReport[];
   last_observed_at: string | null;
   observed_tools?: Array<Record<string, unknown>>;
   observed_capabilities?: RuntimeCapabilityReport | null;
@@ -2463,6 +2704,14 @@ export interface ExecutorOfficeCliConfig {
   cache_dir?: string;
 }
 
+export interface ExecutorHarnessRuntimeConfig {
+  auto_install?: boolean;
+  claude_code_path?: string | null;
+  codex_path?: string | null;
+  max_sessions?: number;
+  idle_seconds?: number;
+}
+
 export interface ExecutorRuntimeConfig {
   mcp_server_ids?: string[];
   local_inference_enabled?: boolean;
@@ -2475,6 +2724,7 @@ export interface ExecutorRuntimeConfig {
     request_timeout_seconds?: number;
     model_store_path?: string | null;
   };
+  harness_runtime?: ExecutorHarnessRuntimeConfig;
   lsp_enabled?: boolean;
   lsp_auto_install?: boolean;
   lsp_diagnostics_timeout_ms?: number;
@@ -2520,6 +2770,7 @@ export interface ExecutorRuntimeMetadata {
   environment?: Record<string, string>;
   platform?: Record<string, unknown>;
   local_inference_enabled?: boolean;
+  capabilities?: { harness_without_local_inference?: boolean };
   ollama_runtime?: {
     runtime_type: 'ollama';
     port: number;
@@ -3472,6 +3723,8 @@ export interface LLMProvider {
   backend: string;
   owner_email?: string | null;
   config: Record<string, unknown>;
+  /** Config paths whose value is set but shown masked; sending the mask back keeps the value. */
+  masked_config?: string[];
   is_default: boolean;
   status: string;
   created_at: string | null;
@@ -3489,6 +3742,8 @@ export interface LLMProviderOAuthStatus {
   user_code: string | null;
   interval: number | null;
   expires_at: number | null;
+  /** When the token of a Claude Code sign-in stops working (Unix seconds). */
+  token_expires_at: number | null;
 }
 
 export interface CodexUsageWindow {
@@ -3588,7 +3843,6 @@ export interface ModelRouting {
   default: ModelRoutingEntry;
   classifier: ModelRoutingEntry;
   auxiliary_generation: ModelRoutingEntry;
-  compaction: ModelRoutingEntry;
   evaluator: ModelRoutingEntry;
   speech_to_text: ModelRoutingEntry;
   recording_transcription?: ModelRoutingEntry;
@@ -3961,6 +4215,10 @@ export interface CredentialStoreConnection {
   updated_at: string;
   /** What the answering replica holds; not persisted. */
   replica_state: CredentialStoreReplicaState;
+  /** Cognis never changes the vault while this is set. */
+  read_only: boolean;
+  /** The collection of new items; null keeps them among the account's own items. */
+  new_items_collection_id: string | null;
   /** Agents of the owner that link items of this vault without per-item approval. */
   operators: CredentialStoreOperator[];
 }
@@ -4009,6 +4267,8 @@ export interface CredentialStoreCreatePayload {
   base_url?: string | null;
   provider?: string;
   enabled?: boolean;
+  read_only?: boolean;
+  new_items_collection_id?: string | null;
   operators?: CredentialStoreOperator[];
 }
 
@@ -4027,6 +4287,8 @@ export interface CredentialStoreCollection {
   collection_id: string;
   /** Null when the account may not read the name. */
   name: string | null;
+  /** Whether the vault lets the account add items here. */
+  writable: boolean;
 }
 
 export interface CredentialStoreItems {
@@ -4043,12 +4305,14 @@ export interface CredentialLinkCreatePayload {
   item_id: string;
 }
 
-/** Only the fields present change; `base_url: null` clears it. */
+/** Only the fields present change; null clears `base_url` and the collection of new items. */
 export interface CredentialStoreUpdatePayload {
   name?: string;
   credential_id?: string;
   server?: CredentialStoreServer;
   base_url?: string | null;
+  read_only?: boolean;
+  new_items_collection_id?: string | null;
 }
 
 export interface CredentialStoreEnabledPayload {
@@ -4151,6 +4415,31 @@ export interface HealthResponse {
   remember_queue?: {
     depth: number;
   } | null;
+  federation?: {
+    active: boolean;
+    reason: FederationUnavailableReason | null;
+    /** The address at which people can sign in with their home instance, if they can. */
+    home_login_origin?: string | null;
+  } | null;
+}
+
+export type FederationUnavailableReason =
+  | 'federation_disabled'
+  | 'no_public_https_origin'
+  | 'federation_key_missing'
+  | 'federation_key_invalid'
+  | 'federation_ca_invalid';
+
+export type FederationMode = 'open' | 'allowlist' | 'off';
+
+/** `GET /api/v1/system/federation`, for administrators. */
+export interface FederationStatus {
+  active: boolean;
+  reason: FederationUnavailableReason | null;
+  mode: FederationMode;
+  origin: string | null;
+  trusted_instances: string[];
+  blocked_instances: string[];
 }
 
 export interface SystemDiagnostics {
@@ -4194,6 +4483,15 @@ export interface Notification {
   resolved_at: string | null;
   /** The task a request belongs to, by title and origin. */
   work?: TaskWorkContext | null;
+  /** The site a requested credential will be bound to. */
+  credential_site?: CredentialRequestSite | null;
+}
+
+/** Where a typed credential will belong, in plain ASCII made by the server. */
+export interface CredentialRequestSite {
+  sites: string[];
+  /** The sites of the stored credential, when the new value changes them. None is an empty list. */
+  previous: string[] | null;
 }
 
 export interface TaskWorkContext {
@@ -4244,6 +4542,16 @@ export interface AttentionActionChoice {
   edit?: boolean;
 }
 
+/** Where in the user's vault a requested value is saved: display data, never a value. */
+export interface CredentialRequestVault {
+  action: 'create' | 'update';
+  store_name: string;
+  item_name: string;
+  collection_name: string | null;
+  /** Where a browser may enter the value, as a sentence. */
+  browser_use: string;
+}
+
 export interface AttentionActionDisplay {
   message: string | null;
   tool_name: string | null;
@@ -4257,6 +4565,9 @@ export interface AttentionActionDisplay {
   credential_label: string | null;
   credential_scope: string | null;
   credential_link: CredentialRequestLink | null;
+  /** The site a typed value will be bound to, and the one it is taken from. */
+  credential_site?: CredentialRequestSite | null;
+  credential_vault: CredentialRequestVault | null;
   authorization_url: string | null;
   user_code: string | null;
   callback_mode: string | null;
@@ -4696,6 +5007,7 @@ export interface WebSocketCredentialRequestEvent {
   metadata?: Record<string, unknown>;
   required_fields?: unknown[];
   link?: CredentialRequestLink | null;
+  vault?: CredentialRequestVault | null;
 }
 
 export interface WebSocketCredentialRequestResolvedEvent {
@@ -5297,7 +5609,8 @@ export interface WebSocketSidebarConversationRemovedEvent {
 }
 
 export type CognisWebSocketEvent =
-  | { type: 'document_changed'; view_id: string; lineage_id: string; head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean }
+  | { type: 'document_changed'; view_id: string; lineage_id: string; head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean; action_runs_changed?: boolean; comments_changed?: boolean }
+  | { type: 'project_changed'; view_id: string; parts: SharedProjectPart[]; chat_id: string | null; task_id: string | null; unavailable: boolean }
   | WebSocketExecutorMonitorEvent
   | { type: 'inbox_changed' }
   | { type: 'preferences_changed' }
@@ -5381,6 +5694,172 @@ export interface InboxPage {
   items: InboxItem[];
   unread_count: number;
   next_cursor: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// People and shares of other Cognis instances. Mirrors cognis/core/federation
+// (docs/specs/08-federation.md, sections 8 and 13).
+// ---------------------------------------------------------------------------
+
+/** A person on another instance. Name and bio are their own words: show `instance` with them. */
+export interface RemotePerson {
+  /** Names the person in calls that share something. */
+  target_ref: string;
+  handle: string;
+  display_name: string;
+  instance: string;
+  /** `@name@domain` on the person's own domain, which confirmed it. Never show it without `instance`. */
+  short_handle: string | null;
+  bio: string | null;
+  avatar_url: string | null;
+}
+
+/** `lookup` is null when no instance was asked, because the query was not a complete handle. */
+export interface RemotePeopleResult {
+  people: RemotePerson[];
+  lookup: 'found' | 'not_found' | 'unreachable' | null;
+  /** The query is the short handle of this person here, who is no remote person. */
+  local_username: string | null;
+}
+
+export type IncomingItemKind = 'document' | 'channel' | 'agent' | 'project';
+export type IncomingItemStatus = 'pending' | 'accepted' | 'declined' | 'revoked' | 'ended';
+
+/** Something that a person on another instance shared with, or started toward, this person. */
+export interface IncomingItem {
+  item_id: string;
+  kind: IncomingItemKind;
+  title: string;
+  status: IncomingItemStatus;
+  /** False while the owner's instance cannot be used. Access may come back. */
+  available: boolean;
+  owner: RemotePerson;
+  capabilities: string[];
+  local_conversation_id: string | null;
+  /** This person's own bookmark. Its owner does not know about it. */
+  starred: boolean;
+  /** Whether this person let the document's custom views run where the browser cannot contain them. */
+  custom_views_allowed: boolean;
+  /** What a new chat with an accepted agent takes as its agent. */
+  agent_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type SharedProjectPart = 'project' | 'documents' | 'chats' | 'tasks';
+
+/** A project of another instance that the person takes part in, as far as this one knows it. */
+export interface SharedProject {
+  /** The ID of the share. Its page here is `/projects/{project_id}`, like that of a project here. */
+  project_id: string;
+  name: string;
+  instance: string;
+  owner: RemotePerson;
+  role: 'member' | 'viewer';
+  /** False while the other instance cannot be used from here. */
+  available: boolean;
+  updated_at: string;
+}
+
+export interface SharedProjectPerson {
+  /** Empty for somebody without an account there. */
+  handle: string;
+  name: string;
+  role: ProjectRole | null;
+}
+
+export interface SharedProjectAgent {
+  /** What a new chat takes as its agent. */
+  agent_id: string;
+  name: string;
+  description: string | null;
+  avatar_url: string | null;
+  owner: SharedProjectPerson;
+}
+
+export interface SharedProjectDetail extends SharedProject {
+  description: string | null;
+  avatar_url: string | null;
+  people: SharedProjectPerson[];
+  agents: SharedProjectAgent[];
+}
+
+export interface SharedProjectDocument {
+  /** Opens it like a document that was shared alone. */
+  item_id: string;
+  content_ref: string;
+  kind: 'deliverable' | 'file';
+  title: string;
+  format: string;
+  size_bytes: number | null;
+  revision: number;
+  capabilities: string[];
+  updated_at: string;
+}
+
+export interface SharedProjectChat {
+  chat_id: string;
+  title: string;
+  author: SharedProjectPerson;
+  agent_name: string;
+  visibility: ResourceVisibility;
+  is_mine: boolean;
+  /** Set for the person's own chat: it is on this instance under this ID. */
+  conversation_id: string | null;
+  has_unread: boolean;
+  created_at: string;
+  last_message_at: string | null;
+}
+
+export interface SharedProjectMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  created_at: string | null;
+  files: { item_id: string | null; title: string }[];
+}
+
+export interface SharedProjectChatView {
+  chat: SharedProjectChat;
+  messages: SharedProjectMessage[];
+  older_cursor: string | null;
+}
+
+export interface SharedProjectTask {
+  task_id: string;
+  title: string;
+  status: string;
+  author: SharedProjectPerson;
+  agent_name: string | null;
+  summary: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface SharedProjectTaskView {
+  task: SharedProjectTask;
+  description: string | null;
+  documents: SharedProjectDocument[];
+}
+
+export interface SharedProjectPage<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+export interface IncomingItemPage {
+  items: IncomingItem[];
+  pending_count: number;
+  next_cursor: string | null;
+}
+
+/** `person` is null when everybody on `instance` is blocked. */
+export interface FederationBlock {
+  block_id: string;
+  person: RemotePerson | null;
+  instance: string;
+  created_at: string;
 }
 
 export interface WebSocketTtsSentenceReadyEvent {
@@ -5617,7 +6096,7 @@ export interface StoreListing {
   banner_url: string | null;
   /** The app's accent name from its manifest; null for a skill and for a Cognis Store listing. */
   accent: string | null;
-  source: 'bundled' | 'instance' | 'store';
+  source: 'bundled' | 'instance' | 'store' | 'federated';
   latest_version: string;
   installed_version: string | null;
   update_available: boolean;
@@ -5626,11 +6105,34 @@ export interface StoreListing {
   /** The projects the caller can see that the package was made available to (instance packages). */
   available_for: string[];
   /** Why the shown version cannot be installed on this Cognis. */
-  install_blocked: 'requires_cognis' | null;
+  install_blocked: StoreInstallBlocked | null;
   /** The Cognis version the shown Cognis Store version needs. */
   requires_cognis: string | null;
   /** For a package that ships with Cognis: the newer version a later Cognis brings. */
   comes_with: StoreComesWith | null;
+  /** For a package from another Cognis instance: where it comes from. */
+  remote: StoreRemoteSource | null;
+}
+
+/** The last two are for packages of other instances: it does not answer, or its release breaks a rule of this Cognis. */
+export type StoreInstallBlocked = 'requires_cognis' | 'instance_unreachable' | 'not_usable';
+
+export interface StoreRemoteSource {
+  /** The other instance's host. */
+  instance: string;
+  /** `@username@host` on that instance. */
+  publisher_handle: string;
+  /** Whether the instance offers the package now, as far as this one knows. */
+  offered: boolean;
+}
+
+/** A trusted Cognis instance whose offer the Store shows. */
+export interface StoreInstance {
+  instance: string;
+  /** `unreachable`: its listings are what it offered before. `loading`: it is asked for the first time. */
+  status: 'ok' | 'unreachable' | 'loading';
+  /** It is being asked at this moment, so the catalog may change soon. */
+  asking: boolean;
 }
 
 export interface StoreComesWith {
@@ -5649,6 +6151,8 @@ export interface StoreCatalog {
   new_on_store: string[];
   /** Package IDs of the rotating New on Cognis Store hero, in order; never a package that comes with Cognis. */
   heroes: string[];
+  /** The other instances whose offers are shown; empty while this one does not federate or trusts none. */
+  instances: StoreInstance[];
 }
 
 export interface StoreScreenshot {
@@ -5691,6 +6195,7 @@ export interface StoreInformation {
   requires_cognis: string | null;
   homepage: string | null;
   support: string | null;
+  source_code: string | null;
   publisher_name: string;
   source_label: string;
   /** Language tags the package comes in, default first when known; empty when it does not say. */
@@ -5748,6 +6253,8 @@ export interface StoreGot {
 export interface StorePublisherVisibility {
   visibility: StoreVisibility;
   targets: string[];
+  /** For `people`: each target's username, by email. */
+  target_usernames?: Record<string, string>;
 }
 
 export interface StoreProduct extends StoreListing {
@@ -5769,6 +6276,8 @@ export interface StoreProduct extends StoreListing {
   publisher_can_manage: boolean;
   /** Set for the publisher only. */
   publisher_visibility: StorePublisherVisibility | null;
+  /** For the publisher: whether the app is offered to trusted instances. Null when it is not theirs or Cognis does not federate. */
+  offered_to_instances: boolean | null;
 }
 
 export interface ValidationIssue {

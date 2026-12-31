@@ -191,6 +191,12 @@ async def test_large_skill_templates_are_listed_and_loaded_one_at_a_time(tmp_pat
     assert missing.is_error is True
     assert "case_7" in missing.output
 
+    described = await _handle_skill_get(session_factory, "user@example.com", {"skill_id": skill_id})
+    listed = json.loads(described.output)["current_version"]["prompt_templates"]
+    assert listed["case_7"] == {"chars": len(templates["case_7"])}
+    assert set(listed) == set(templates)
+    assert len(described.output) < 30_000
+
     # The new version differs only behind the preview and has the same length.
     edited = await _handle_skill_patch(
         session_factory,
@@ -379,9 +385,16 @@ async def test_skill_patch_preserves_omitted_content_and_edits_nested_items(tmp_
     assert payload["description"] == "preserve me"
     assert payload["current_version"]["instructions"] == "Updated"
     assert payload["current_version"]["prompt_templates"] == {
-        "first": "changed",
-        "second": "two",
+        "first": {"chars": len("changed")},
+        "second": {"chars": len("two")},
     }
+    for template, text in (("first", "changed"), ("second", "two")):
+        opened = await _handle_skill_load(
+            session_factory,
+            "user@example.com",
+            {"skill_id": original["skill_id"], "template": template},
+        )
+        assert text in opened.metadata["protected_context"]
     assert [step["name"] for step in payload["current_version"]["steps"]] == [
         "research",
         "finish",

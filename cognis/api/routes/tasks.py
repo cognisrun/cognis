@@ -58,6 +58,7 @@ from cognis.api.models import (
     WorkflowRunResponse,
 )
 from cognis.api.serializers import (
+    active_executor_fields,
     agent_to_response,
     deliverable_to_response,
     dependency_to_response,
@@ -3292,10 +3293,7 @@ def _row_to_task(row: Any) -> TaskModel:
         attempt_number=getattr(row, "attempt_number", 1),
         workspace_root=getattr(row, "workspace_root", None),
         working_directory=getattr(row, "working_directory", None),
-        active_executor_id=getattr(row, "active_executor_id", None),
-        active_executor_assigned_at=getattr(row, "active_executor_assigned_at", None),
-        active_executor_expires_at=getattr(row, "active_executor_expires_at", None),
-        active_executor_source=getattr(row, "active_executor_source", None),
+        **active_executor_fields(row),
         workflow_state=user_visible_workflow_state(WorkflowState.model_validate(row.workflow_state))
         if row.workflow_state
         else None,

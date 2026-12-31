@@ -106,6 +106,7 @@ export interface MessageTimelineItem {
   /** New volatile live content, never a persisted historical partial reply. */
   arrivalEligible?: boolean;
   attachments?: AttachmentRef[];
+  remoteAnswer?: import('$lib/chat-v2/types').RemoteAnswer | null;
   optimistic?: boolean;
   deliveryStatus?: 'sending' | 'queued' | 'failed' | 'cancelled';
   clientMessageId?: string | null;

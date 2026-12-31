@@ -43,8 +43,10 @@ from cognis.api.serializers import (
     project_grant_to_response,
     project_source_to_response,
     project_to_response,
+    remote_project_grant_to_response,
 )
 from cognis.core.deliverable_icon import deliverable_icon
+from cognis.core.federation.grants import FederationGrant
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.packages.planner import PackageError
 from cognis.core.project_access import append_project_instructions
@@ -86,6 +88,7 @@ from cognis.store.queries import (
     update_project,
     update_project_source,
 )
+from cognis.store.usernames import usernames_by_email
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
@@ -120,12 +123,16 @@ async def _project_response(
             created_by=user.email,
         )
         grants: list[Any] = []
+        remote_grants: list[Any] = []
         if include_grants:
             # Owners see grant history; every other member sees who is in the project.
             grants = (
                 await list_project_grants(session, project.project_id)
                 if project.owner_email == user.email
                 else await list_active_project_grants(session, project.project_id)
+            )
+            remote_grants = await request.app.state.project_management_service.remote_grants(
+                session, project, user.email
             )
         agents = await list_project_agents(session, project.project_id, viewer_email=user.email)
         skills = (
@@ -136,6 +143,9 @@ async def _project_response(
         disabled = await disabled_user_emails(
             session, [project.owner_email, *(grant.grantee_user_email for grant in grants)]
         )
+        usernames = await usernames_by_email(
+            session, [project.owner_email, *(grant.grantee_user_email for grant in grants)]
+        )
     apps = (
         await request.app.state.package_service.project_apps(user.email, project.project_id)
         if include_apps
@@ -144,10 +154,12 @@ async def _project_response(
     return project_to_response(
         project,
         disabled=disabled,
+        usernames=usernames,
         sources=sources,
         workflow_ids=workflow_ids,
         active_schedule_count=active_schedule_count,
         grants=grants,
+        remote_grants=remote_grants,
         agents=[
             project_agent_to_response(assignment, agent, viewer_email=user.email)
             for assignment, agent in agents
@@ -428,7 +440,31 @@ async def list_grants_route(request: Request, project_id: str) -> list[ProjectGr
             else await list_active_project_grants(session, project_id)
         )
         disabled = await disabled_user_emails(session, (row.grantee_user_email for row in rows))
-    return [project_grant_to_response(row, disabled=disabled) for row in rows]
+        usernames = await usernames_by_email(session, (row.grantee_user_email for row in rows))
+        remote = await request.app.state.project_management_service.remote_grants(
+            session, project, user.email
+        )
+    return [
+        project_grant_to_response(row, disabled=disabled, usernames=usernames) for row in rows
+    ] + [
+        remote_project_grant_to_response(
+            grant, project_id=project_id, owner_email=project.owner_email
+        )
+        for grant in remote
+    ]
+
+
+async def _changed_grant_response(
+    request: Request, project_id: str, row: Any
+) -> ProjectGrantResponse:
+    if isinstance(row, FederationGrant):
+        # Only the owner of a project changes its sharing.
+        return remote_project_grant_to_response(
+            row, project_id=project_id, owner_email=require_current_user(request).email
+        )
+    async with request.app.state.session_factory() as session:
+        usernames = await usernames_by_email(session, [row.grantee_user_email])
+    return project_grant_to_response(row, usernames=usernames)
 
 
 @router.post("/{project_id}/grants", response_model=ProjectGrantResponse, status_code=201)
@@ -451,7 +487,7 @@ async def create_grant_route(
         )
     except ProjectManagementError as exc:
         raise api_exception(exc.status, exc.code, str(exc)) from exc
-    return project_grant_to_response(row)
+    return await _changed_grant_response(request, project_id, row)
 
 
 @router.patch("/{project_id}/grants/{grant_id}", response_model=ProjectGrantResponse)
@@ -471,7 +507,7 @@ async def update_grant_route(
         )
     except ProjectManagementError as exc:
         raise api_exception(exc.status, exc.code, str(exc)) from exc
-    return project_grant_to_response(row)
+    return await _changed_grant_response(request, project_id, row)
 
 
 @router.post("/{project_id}/leave", response_model=dict)

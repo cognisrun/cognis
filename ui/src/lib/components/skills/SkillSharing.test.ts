@@ -28,11 +28,11 @@ describe('skill sharing section', () => {
   });
 
   it('lists who the skill is shared with in plain words', async () => {
-    shares.mockResolvedValue([share('shr_1', 'project', 'Marketing'), share('shr_2', 'instance', 'Everyone'), share('shr_3', 'user', 'Alice', 'admin@example.com')]);
+    shares.mockResolvedValue([share('shr_1', 'project', 'Marketing'), share('shr_2', 'instance', 'Everyone'), { ...share('shr_3', 'user', 'Alice', 'admin@example.com'), audience_username: 'alice' }]);
     render(SkillSharing, { skillId: 'skill_1', skillName: 'Release notes' });
     const list = await screen.findByRole('list', { name: 'Shared with' });
     const rows = within(list).getAllByRole('listitem');
-    expect(rows.map((row) => row.querySelector('p')?.textContent)).toEqual(['Shared with Marketing', 'Everyone in this Cognis', 'Shared with Alice']);
+    expect(rows.map((row) => row.querySelector('p')?.textContent)).toEqual(['Shared with Marketing', 'Everyone in this Cognis', 'Shared with Alice (@alice)']);
     expect(rows[0]).toHaveTextContent('Added by you');
     expect(rows[2]).toHaveTextContent('Added by admin@example.com');
     expect(list).not.toHaveTextContent(/project_id|instance|audience|shr_/);
@@ -69,7 +69,7 @@ describe('skill sharing section', () => {
     render(SkillSharing, { skillId: 'skill_1', skillName: 'Release notes' });
     await screen.findByText('Only you can use this skill.');
     await fireEvent.click(screen.getByRole('button', { name: 'Share' }));
-    await fireEvent.input(await screen.findByLabelText('Cognis user email'), { target: { value: 'alice@example.org' } });
+    await fireEvent.input(await screen.findByLabelText('Email or username'), { target: { value: 'alice@example.org' } });
     await fireEvent.click(within(screen.getByRole('dialog', { name: /Share/ })).getByRole('button', { name: 'Share' }));
     expect(await screen.findByText('Shared with Alice')).toBeInTheDocument();
     expect(screen.queryByText('Only you can use this skill.')).not.toBeInTheDocument();
@@ -82,7 +82,7 @@ describe('skill sharing section', () => {
     render(SkillSharing, { skillId: 'skill_1', skillName: 'Release notes' });
     await screen.findByRole('alert');
     await fireEvent.click(screen.getByRole('button', { name: /^Share$/ }));
-    await fireEvent.input(await screen.findByLabelText('Cognis user email'), { target: { value: 'alice@example.org' } });
+    await fireEvent.input(await screen.findByLabelText('Email or username'), { target: { value: 'alice@example.org' } });
     await fireEvent.click(within(screen.getByRole('dialog', { name: /Share/ })).getByRole('button', { name: /^Share$/ }));
     const list = await screen.findByRole('list', { name: 'Shared with' });
     expect(within(list).getAllByRole('listitem').map((row) => row.querySelector('p')?.textContent)).toEqual(['Shared with Marketing', 'Shared with Alice']);
@@ -97,7 +97,7 @@ describe('skill sharing section', () => {
     const view = render(SkillSharing, { skillId: 'skill_1', skillName: 'Release notes' });
     await screen.findByText('Only you can use this skill.');
     await fireEvent.click(screen.getByRole('button', { name: /^Share$/ }));
-    await fireEvent.input(await screen.findByLabelText('Cognis user email'), { target: { value: 'alice@example.org' } });
+    await fireEvent.input(await screen.findByLabelText('Email or username'), { target: { value: 'alice@example.org' } });
     await fireEvent.click(within(screen.getByRole('dialog', { name: /Share/ })).getByRole('button', { name: /^Share$/ }));
     // The detail sheet moves on to another skill while the save is still running.
     await view.rerender({ skillId: 'skill_2', skillName: 'Style guide' });

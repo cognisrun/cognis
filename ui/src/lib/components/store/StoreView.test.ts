@@ -4,7 +4,7 @@ import { storeFixtures } from '$lib/store.fixtures';
 import { packagesSource } from '$lib/packages.fixtures';
 import StoreView from './StoreView.svelte';
 
-const { storeCatalog, household, checklist, officialCatalog, unreachableCatalog, showcase, followupSummary, personalSummary } = storeFixtures(packagesSource());
+const { storeCatalog, household, checklist, officialCatalog, unreachableCatalog, federatedCatalog, silentCatalog, showcase, followupSummary, personalSummary } = storeFixtures(packagesSource());
 
 vi.mock('$lib/projects/icon-catalog', () => ({ projectIconCatalog: [] }));
 const { catalog, projectDetail, remove, configurations, session } = vi.hoisted(() => ({
@@ -250,6 +250,90 @@ describe('store', () => {
     const installed = await screen.findByRole('list', { name: 'Installed' });
     expect(within(installed).getByText('Comes with Cognis 99.0.0')).toBeVisible();
     expect(screen.queryByText(/^Update to/)).not.toBeInTheDocument();
+  });
+
+  it('shows what trusted instances offer in a section of its own, with who made it', async () => {
+    catalog.mockResolvedValue(federatedCatalog());
+    render(StoreView, { onSelect: vi.fn() });
+    const section = within(await screen.findByTestId('store-instances'));
+    expect(section.getByRole('heading')).toHaveTextContent('From other Cognis instances');
+    expect(section.getByText(/Cognis Store has not reviewed them\./)).toBeVisible();
+    expect(section.queryByTestId('store-instances-silent')).not.toBeInTheDocument();
+    const cards = section.getAllByRole('listitem');
+    expect(cards).toHaveLength(2);
+    expect(section.getAllByTestId('remote-publisher').map((item) => item.textContent)).toEqual([
+      'Alice @alice@a.example.org', 'Alice @alice@a.example.org',
+    ]);
+    // The person has the other one already.
+    expect(section.getAllByTestId('listing-action').map((item) => item.textContent)).toEqual(['Get']);
+    // Pictures come through this Cognis.
+    for (const image of document.querySelectorAll('img')) expect(image.getAttribute('src')).toMatch(/^\/api\//);
+    // They never lead the page.
+    expect(screen.queryByTestId('store-hero')).not.toBeInTheDocument();
+  });
+
+  it('says which instance does not answer and offers nothing to get from it', async () => {
+    catalog.mockResolvedValue(silentCatalog());
+    render(StoreView, { onSelect: vi.fn() });
+    expect(await screen.findByTestId('store-instances-silent')).toHaveTextContent('a.example.org isn’t answering right now. You see what was offered before.');
+    const section = within(screen.getByTestId('store-instances'));
+    expect(section.queryByText('Get')).not.toBeInTheDocument();
+    expect(section.getByText('Not reachable')).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('has no such section without trusted instances', async () => {
+    render(StoreView, { onSelect: vi.fn() });
+    await screen.findByTestId('store-panel-discover');
+    expect(screen.queryByTestId('store-instances')).not.toBeInTheDocument();
+  });
+
+  it('keeps an app that its instance no longer offers under Yours only', async () => {
+    const value = federatedCatalog();
+    value.instances = [];
+    value.listings = value.listings.filter((item) => item.source !== 'federated' || item.installed_version)
+      .map((item) => (item.remote ? { ...item, remote: { ...item.remote, offered: false } } : item));
+    catalog.mockResolvedValue(value);
+    const { rerender } = render(StoreView, { onSelect: vi.fn() });
+    await screen.findByTestId('store-panel-discover');
+    expect(screen.queryByTestId('store-instances')).not.toBeInTheDocument();
+    await rerender({ tab: 'installed', onSelect: vi.fn() });
+    expect(within(screen.getByRole('list', { name: 'Installed' })).getByText('Another Cognis')).toBeVisible();
+  });
+
+  it('looks again while an instance is being asked', async () => {
+    vi.useFakeTimers();
+    try {
+      // A copy that is no longer fresh is shown at once, and the instance turns out to be gone.
+      const old = { ...federatedCatalog(), instances: [{ instance: 'a.example.org', status: 'ok' as const, asking: true }] };
+      catalog.mockResolvedValueOnce(old).mockResolvedValueOnce({ ...old }).mockResolvedValueOnce(silentCatalog());
+      render(StoreView, { onSelect: vi.fn() });
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(catalog).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('store-instances-silent')).not.toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(3200);
+      expect(catalog).toHaveBeenCalledTimes(3);
+      expect(screen.getByTestId('store-instances-silent')).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(catalog).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the page when a look in the background fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const loading = { ...storeCatalog(), instances: [{ instance: 'a.example.org', status: 'loading' as const, asking: true }] };
+      catalog.mockResolvedValueOnce(loading).mockRejectedValue(new Error('offline'));
+      render(StoreView, { onSelect: vi.fn() });
+      // It tries again, but not for ever.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(catalog).toHaveBeenCalledTimes(11);
+      expect(screen.getByTestId('store-panel-discover')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('has no project banner and plain links when the store is opened on its own', async () => {

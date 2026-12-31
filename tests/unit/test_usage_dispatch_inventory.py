@@ -96,6 +96,7 @@ DISPATCH_INVENTORY = {
             "LiteLLMProvider._native_anthropic_stream",
             "stream",
         ): "facade: native transport owns HTTP",
+        ("LiteLLMProvider._stream_harness", "stream"): "facade: harness service owns the RPC",
         ("LiteLLMProvider._refresh_chatgpt_auth_record", "post"): "excluded: OAuth refresh",
         ("LiteLLMProvider._request_chatgpt_device_code", "post"): "excluded: OAuth device flow",
         ("LiteLLMProvider._poll_chatgpt_device_code_once", "post"): "excluded: OAuth device flow",

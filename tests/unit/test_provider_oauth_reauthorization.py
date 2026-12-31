@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from cognis import json_codec as json
+from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm import anthropic_subscription
 from cognis.providers.llm import litellm as litellm_module
 from cognis.providers.llm.errors import ProviderReauthorizationRequired, classify_llm_exception
@@ -22,15 +23,26 @@ TOKEN_SECRET = "llm_oauth_anthropic_claude"
 
 
 class Secrets:
-    """Owner-scoped store with the production user-then-system lookup order."""
+    """Store with the production lookup: the owner's secret, then the one of the system."""
 
     def __init__(self) -> None:
         self.values: dict[tuple[str, str], str] = {}
 
-    async def get_secret(self, name: str, user_id: str, agent_id: str | None = None) -> str:
-        for scope in ("user", "system"):
-            if (user_id, f"{scope}:{name}") in self.values:
-                return self.values[(user_id, f"{scope}:{name}")]
+    async def get_secret(
+        self,
+        name: str,
+        user_id: str,
+        agent_id: str | None = None,
+        *,
+        include_system: bool = True,
+    ) -> str:
+        del agent_id
+        scopes = [(user_id, "user")]
+        if include_system:
+            scopes.append((SYSTEM_USER_EMAIL, "system"))
+        for owner, scope in scopes:
+            if (owner, f"{scope}:{name}") in self.values:
+                return self.values[(owner, f"{scope}:{name}")]
         raise KeyError(name)
 
     async def set_secret(self, name, value, user_id, scope="user", agent_id=None, description=None):
@@ -160,7 +172,6 @@ async def test_rejected_chatgpt_refresh_requires_reauthorization(llm, monkeypatc
         "llm_oauth_chatgpt_codex",
         json.dumps({"access_token": "old", "refresh_token": "rt", "expires_at": 1}),
         OWNER,
-        scope="system",
     )
     requests: list[httpx.Request] = []
 
@@ -184,6 +195,48 @@ async def test_rejected_chatgpt_refresh_requires_reauthorization(llm, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [OWNER, SYSTEM_USER_EMAIL])
+async def test_chatgpt_sign_in_completes_for_personal_and_shared_providers(llm, monkeypatch, owner):
+    provider, secrets, sessions = llm
+    async with sessions() as db:
+        db.add(
+            LLMProvider(
+                provider_id="codex",
+                display_name="ChatGPT Pro",
+                location="controller",
+                backend="litellm",
+                owner_email=owner,
+                config={"preset": "chatgpt"},
+            )
+        )
+        await db.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/usercode"):
+            return httpx.Response(200, json={"device_auth_id": "d", "user_code": "ABCD-EFGH"})
+        if path.endswith("/deviceauth/token"):
+            return httpx.Response(
+                200, json={"authorization_code": "c", "code_challenge": "h", "code_verifier": "v"}
+            )
+        return httpx.Response(
+            200, json={"access_token": "access", "refresh_token": "refresh", "id_token": "id"}
+        )
+
+    monkeypatch.setattr(
+        litellm_module.httpx,
+        "AsyncClient",
+        lambda **kwargs: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert (await provider.start_chatgpt_oauth("codex"))["status"] == "pending"
+    for _ in range(2):  # completed by the first check, stored for the second
+        assert (await provider.get_chatgpt_oauth_status("codex"))["status"] == "authorized"
+    assert await provider.clear_chatgpt_oauth("codex")
+    assert (await provider.get_chatgpt_oauth_status("codex"))["status"] == "not_started"
+    assert secrets.values == {}
+
+
+@pytest.mark.asyncio
 async def test_token_endpoint_outage_stays_transient(llm, monkeypatch):
     provider, secrets, sessions = llm
     await store_expired_token(secrets)
@@ -202,3 +255,46 @@ async def test_never_authorized_provider_names_the_missing_authorization(llm):
     assert str(missing.value) == (
         "Claude Max is not authorized yet. Authorize the provider in Settings > Providers."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", ["anthropic", "chatgpt"])
+async def test_an_echoed_sign_in_token_is_never_shown(llm, preset):
+    provider, secrets, sessions = llm
+    token = "synthetic-subscription-access-token"
+    expires_at = int(time.time()) + 3600
+    record = {"access_token": token, "refresh_token": "rt", "expires_at": expires_at}
+    if preset == "chatgpt":
+        async with sessions() as db:
+            db.add(
+                LLMProvider(
+                    provider_id="codex",
+                    display_name="ChatGPT Pro",
+                    location="controller",
+                    backend="litellm",
+                    owner_email=OWNER,
+                    config={"preset": "chatgpt"},
+                )
+            )
+            await db.commit()
+            row = await db.get(LLMProvider, "codex")
+        # A personal provider's sign-in is the owner's own secret.
+        await secrets.set_secret("llm_oauth_chatgpt_codex", json.dumps(record), OWNER, "user")
+        assert (await provider._chatgpt_codex_auth(row)).access_token == token
+    else:
+        await secrets.set_secret(TOKEN_SECRET, json.dumps(record), OWNER)
+        auth = await provider._anthropic_subscription_auth(await provider_row(sessions))
+        assert auth.access_token == token
+
+    # The service rejects the token it got and repeats it; status and retry timing stay.
+    rejected = httpx.HTTPStatusError(
+        f"Unauthorized: token {token} is not valid",
+        request=httpx.Request("POST", "https://subscription.example.org/v1/messages"),
+        response=httpx.Response(429, headers={"retry-after": "7"}),
+    )
+    payload = classify_llm_exception(rejected)
+
+    assert token not in json.dumps(payload)
+    assert "is not valid" in payload["message"]
+    assert payload["category"] == "rate_limit"
+    assert payload.get("retry_after_seconds") == 7

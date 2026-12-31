@@ -305,7 +305,7 @@ durable monitoring history.
 
 Select a card to open its detail dialog. **Overview** contains resource details
 and runtime diagnostics; **Tools & MCP** contains observed capabilities and tool
-assignments; **Runtime** contains browser, LSP, Office, and channel settings;
+assignments; **Runtime** contains browser, Claude Code and Codex, LSP, Office, and channel settings;
 **Inference** configures local inference; **Settings** edits identity, labels,
 sharing, connection tokens, and removal.
 
@@ -451,6 +451,27 @@ credentials and must not be committed or shared. See
 - confirm the agent is bound to the expected executor or label selector
 - confirm any required secrets or MCP servers are assigned correctly
 - confirm browser automation is enabled if browser tools are expected
+
+## Claude Code and Codex
+
+An executor that a [Claude Code or Codex provider](configuring-providers.md#claude-code-and-codex)
+selects installs the program itself. Other executors download nothing. These
+sessions work also when local inference is off, once the executor is updated. The
+executor setting `harness_runtime` (**Settings → Executors → Runtime**, or
+`manage_executors`) controls this:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `auto_install` | `true` | `false` stops all downloads. |
+| `claude_code_path`, `codex_path` | not set | Uses an existing installation. |
+| `max_sessions` | `8` | Sessions at the same time. |
+| `idle_seconds` | `600` | Closes a session that was idle this long. |
+
+Plan about 150 MB of memory per open session, and 350 MB of disk for each program
+version. A closed session continues from its stored transcript with the next message, so
+a low `max_sessions` costs a short delay, not the conversation. When all sessions are
+answering, a new request waits up to 30 seconds for one to finish. Then Cognis uses another
+matching executor or a fallback model.
 
 ## LSP diagnostics
 
@@ -663,6 +684,187 @@ When the active executor is non-primary (i.e., chosen via
 `switch_executor` or `/executor`), every LLM turn carries a hidden
 reminder noting the routing target so the agent does not lose track. No
 reminder is injected for primary actives.
+
+### Another executor for work that serves others
+
+An agent that you share can do for other people whatever its tools reach from its
+executor. You can let the same agent run somewhere else for them. Open the agent, then
+**Access & delegation** and **When working for others**, and choose an executor or a
+label for each group:
+
+| Group | Name in a rule | Who it is |
+|---|---|---|
+| People it is shared with | `shared` | A person on this Cognis who uses the agent on your executors |
+| People and programs elsewhere | `federated` | A person who uses the agent from their own Cognis, or a program with an access key. Shown while federation is active |
+| Contacts | `contacts` | The other side of a managed channel |
+
+**Same as usual** keeps the agent's normal executors. For the others, the choice replaces
+all of its executors, additional ones included:
+
+- It never falls back. If the executor is offline, the work waits or fails, and never
+  runs on the normal executor.
+- Work that the agent starts for these people stays with them: delegated agents, tasks,
+  schedules and background work. Every primary agent uses its own rules, so set them on
+  each agent that your shared agent puts to work.
+- A change counts at once. An agent that is working gets no further call on an executor
+  that you took out, and its next turn chooses again. A command that already runs there
+  is not stopped.
+- With **Use grantee executor setup**, people use their own executors and your choice
+  does not matter.
+
+Two things stay as they are. The agent keeps the credentials that you allowed it to use,
+because they belong to you and not to the machine; remove those that others must not
+use. And a channel message still goes out through the executor that hosts the channel
+account.
+
+If you run several controller replicas, add rules only after all of them are upgraded.
+An older controller ignores them.
+
+#### Example: an isolated executor for shared agents
+
+The step profile decides which tools the agent has for others, and the executor decides
+what these tools reach. Put the executor in a network that reaches only what these
+people may reach. This example allows the public internet and nothing in your own
+network.
+
+1. In **Settings → Executors**, create a WebSocket executor `Isolated` with the label
+   `zone=isolated`, enable only the tools that shared agents need, and create a token.
+   Do not make it the default executor.
+2. Run it with a network policy. In Kubernetes:
+
+    ```yaml
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: cognis-isolated
+    ---
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: executor-token
+      namespace: cognis-isolated
+    stringData:
+      token: eyJ...
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: executor
+      namespace: cognis-isolated
+    spec:
+      replicas: 1
+      strategy:
+        type: Recreate
+      selector:
+        matchLabels:
+          app: executor
+      template:
+        metadata:
+          labels:
+            app: executor
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+          containers:
+            - name: executor
+              image: ghcr.io/cognisrun/cognis-executor:latest
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              env:
+                - name: COGNIS_CONTROLLER_URL
+                  value: wss://cognis.example.com/api/executor/ws
+                - name: COGNIS_EXECUTOR_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: executor-token
+                      key: token
+              volumeMounts:
+                - name: home
+                  mountPath: /home/cognis
+          volumes:
+            - name: home
+              emptyDir: {}
+    ---
+    apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: executor
+      namespace: cognis-isolated
+    spec:
+      podSelector: {}
+      policyTypes: [Ingress, Egress]
+      ingress: []
+      egress:
+        # Names of hosts.
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+              podSelector:
+                matchLabels:
+                  k8s-app: kube-dns
+          ports:
+            - {port: 53, protocol: UDP}
+            - {port: 53, protocol: TCP}
+        # The public internet, and no private network.
+        - to:
+            - ipBlock:
+                cidr: 0.0.0.0/0
+                except:
+                  - 10.0.0.0/8
+                  - 100.64.0.0/10
+                  - 169.254.0.0/16
+                  - 172.16.0.0/12
+                  - 192.168.0.0/16
+          ports:
+            - {port: 80, protocol: TCP}
+            - {port: 443, protocol: TCP}
+    ```
+
+    If `cognis.example.com` has a private address in your cluster, add one rule for the
+    address and port of its ingress. The network plugin of the cluster has to enforce
+    network policies; some do not. Add other private ranges that you use to `except`.
+3. Check it before you share the agent. A command in the pod must reach a public site
+   and must not reach a private one:
+
+    ```bash
+    kubectl -n cognis-isolated exec deploy/executor -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' https://example.com
+    kubectl -n cognis-isolated exec deploy/executor -- curl -sS -m 5 http://192.168.1.1
+    ```
+
+    The first prints a status code. The second must time out or be refused.
+4. In the agent, choose **Label zone=isolated** for **People and programs elsewhere** and
+   **People it is shared with**. An agent of yours can do the same with `manage_agents`:
+
+    ```json
+    {
+      "action": "settings_update",
+      "agent_id": "gardener",
+      "settings": {
+        "executor_rules": [
+          {
+            "when": {"audience": ["federated", "shared"]},
+            "executor_selector": {"zone": "isolated"}
+          }
+        ]
+      }
+    }
+    ```
+
+    `settings_get` returns the rules and `executor_rule_states`, the executors that each
+    rule matches now with their state. A rule can also name `additional_executors`, which
+    the agent reaches with `switch_executor` or `target_executor`. The editor shows such
+    a rule and keeps it until you choose something else for its group.
+
+All shared agents can use this executor. People who use it through the same agent, or
+through different agents with a shell, can read each other's files there. If that
+matters, use one executor for each agent or allow no shell and file tools.
 
 ## Browser automation
 

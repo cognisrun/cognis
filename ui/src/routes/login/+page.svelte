@@ -9,8 +9,21 @@
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import { api } from '$lib/api/client';
+  import {
+    loadSsoProviders,
+    nativeSsoSignIn,
+    ssoOutcomeMessage,
+    ssoRunsNatively,
+    ssoStartUrl,
+    takeSsoOutcome,
+    type SsoOutcome
+  } from '$lib/auth/sso';
+  import { ensureFederationState } from '$lib/federation';
+  import { homeLoginAvailable, takeHomeOutcome, type HomeOutcome } from '$lib/home-login';
   import { auth } from '$lib/stores/auth';
   import { isCancellation } from '$lib/document-coordination';
+  import type { MfaChallengeResponse, SsoProvider } from '$lib/types/api';
 
   let bootstrapping = true;
   let email = '';
@@ -23,6 +36,12 @@
   let qrDataUrl = '';
   let code = '';
   let recoveryCodes: string[] = [];
+  // The form for the home Cognis takes the place of the password form.
+  let withHome = false;
+  let home = '';
+  let returning = false;
+  // Identity providers people can sign in with here.
+  let providers: SsoProvider[] = [];
 
   function returnTarget(): string {
     const target = $page.url.searchParams.get('returnTo');
@@ -30,11 +49,21 @@
   }
 
   onMount(() => {
+    ensureFederationState();
+    const outcome = takeHomeOutcome();
+    const ssoOutcome = takeSsoOutcome();
+    returning = outcome === 'return' || ssoOutcome?.outcome === 'return';
+    const providersLoaded = loadSsoProviders().then((list) => { providers = list; });
     void (async () => {
       try {
         await auth.bootstrap();
         if (auth.getSnapshot().status === 'authenticated') {
           await goto(returnTarget(), { replaceState: true });
+        } else if (outcome) {
+          await comeBackFromHome(outcome);
+        } else if (ssoOutcome) {
+          await providersLoaded;
+          await comeBackFromProvider(ssoOutcome);
         }
       } catch (caughtError) {
         if (!isCancellation(caughtError)) error = caughtError instanceof Error ? caughtError.message : 'Unable to verify your session.';
@@ -46,11 +75,16 @@
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    await signIn(() => auth.login(email, password));
+  }
+
+  /** Open the workspace, or ask for the second factor first. */
+  async function signIn(firstFactor: () => Promise<MfaChallengeResponse | null>): Promise<void> {
     error = '';
     submitting = true;
 
     try {
-      const challenge = await auth.login(email, password);
+      const challenge = await firstFactor();
       if (!challenge) {
         await goto(returnTarget(), { replaceState: true });
         return;
@@ -72,6 +106,56 @@
     } finally {
       submitting = false;
     }
+  }
+
+  async function openHome(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    error = '';
+    submitting = true;
+    try {
+      const { authorization_url } = await api.auth.startHomeLogin({ home, return_to: returnTarget() });
+      window.location.assign(authorization_url);
+    } catch (caughtError) {
+      error = caughtError instanceof Error ? caughtError.message : 'Unable to open your home Cognis.';
+    } finally {
+      submitting = false;
+    }
+  }
+
+  async function comeBackFromHome(outcome: HomeOutcome): Promise<void> {
+    withHome = true;
+    if (outcome === 'return') {
+      await signIn(() => auth.finishHomeLogin());
+    } else {
+      error = outcome === 'cancelled'
+        ? 'You cancelled the sign-in on your home Cognis.'
+        : 'This sign-in has ended, or it began in another browser. Start again.';
+    }
+  }
+
+  async function comeBackFromProvider(outcome: SsoOutcome): Promise<void> {
+    if (outcome.outcome === 'return') {
+      await signIn(() => auth.finishSso());
+      return;
+    }
+    const provider = providers.find((item) => item.id === outcome.provider);
+    error = ssoOutcomeMessage(outcome, provider?.name ?? null);
+  }
+
+  /** Sign in with an identity provider: the browser leaves for it, the Mac app opens its own session. */
+  async function continueWith(provider: SsoProvider): Promise<void> {
+    if (ssoRunsNatively()) {
+      await signIn(async () => auth.finishSso(await nativeSsoSignIn(provider.id)));
+      return;
+    }
+    error = '';
+    submitting = true;
+    window.location.assign(ssoStartUrl(provider.id, returnTarget()));
+  }
+
+  function choose(way: 'password' | 'home'): void {
+    withHome = way === 'home';
+    error = '';
   }
 
   async function handleMfaSubmit(event: SubmitEvent): Promise<void> {
@@ -103,7 +187,11 @@
 
 <div class="app-fullscreen-safe app-fullscreen-safe--compact flex items-center justify-center overflow-y-auto">
   {#if bootstrapping}
-    <LoadingState label="Loading workspace" description="Restoring your Cognis session and preparing the UI shell." />
+    {#if returning}
+      <LoadingState label="Signing in" description="Confirming who you are." />
+    {:else}
+      <LoadingState label="Loading workspace" description="Restoring your Cognis session and preparing the UI shell." />
+    {/if}
   {:else}
   <Card class="w-full max-w-sm p-8 sm:p-10">
     <div class="space-y-6">
@@ -144,6 +232,22 @@
             {submitting ? 'Verifying…' : setupRequired ? 'Enable and sign in' : 'Verify'}
           </Button>
         </form>
+      {:else if withHome}
+        <form class="space-y-5" onsubmit={openHome} novalidate>
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-foreground" for="home-cognis">Your home Cognis</label>
+            <Input id="home-cognis" name="home-cognis" bind:value={home} disabled={submitting} maxlength={400} placeholder="@name@cognis.example.org"
+              autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="email" aria-describedby="home-cognis-help" />
+            <p id="home-cognis-help" class="text-xs text-muted">Your handle there, or its address.</p>
+          </div>
+          {#if error}
+            <p role="alert" class="rounded-2xl border border-danger-border bg-danger-subtle px-4 py-3 text-sm text-danger">{error}</p>
+          {/if}
+          <div class="space-y-2">
+            <Button class="w-full justify-center" type="submit" disabled={submitting || !home.trim()}>Continue</Button>
+            <Button class="w-full justify-center" variant="secondary" onclick={() => choose('password')}>Use your password</Button>
+          </div>
+        </form>
       {:else}
       <form class="space-y-5" onsubmit={handleSubmit} novalidate>
         <label class="block space-y-2 text-sm font-medium text-foreground">
@@ -162,9 +266,17 @@
           </p>
         {/if}
 
-        <Button class="w-full justify-center" type="submit" disabled={submitting}>
-          {submitting ? 'Signing in…' : 'Sign in'}
-        </Button>
+        <div class="space-y-2">
+          <Button class="w-full justify-center" type="submit" disabled={submitting}>
+            {submitting ? 'Signing in…' : 'Sign in'}
+          </Button>
+          {#each providers as provider (provider.id)}
+            <Button class="w-full justify-center" variant="secondary" disabled={submitting} onclick={() => continueWith(provider)}>Continue with {provider.name}</Button>
+          {/each}
+          {#if $homeLoginAvailable}
+            <Button class="w-full justify-center" variant="secondary" disabled={submitting} onclick={() => choose('home')}>Sign in with your home Cognis</Button>
+          {/if}
+        </div>
       </form>
       {/if}
     </div>

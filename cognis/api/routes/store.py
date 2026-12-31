@@ -19,6 +19,7 @@ from cognis.api.package_models import (
     StoreExportResult,
     StoreInstallRequest,
     StoreListing,
+    StoreOfferRequest,
     StoreProduct,
     StorePublishRequest,
     StorePublishResult,
@@ -98,7 +99,10 @@ async def official_store_publisher_media(request: Request, publisher_id: str) ->
 async def official_store_media(
     request: Request, package_id: str, version: str, name: str
 ) -> Response:
-    """Serve a Cognis Store image through this Cognis; readers never contact the store."""
+    """Serve an image of Cognis Store or of another instance through this Cognis.
+
+    Readers never contact either.
+    """
     user = require_current_user(request)
     media = await _service(request).store_media(user.email, package_id, version, name)
     if media is None:
@@ -154,6 +158,15 @@ async def set_package_visibility(
         )
     )
     return await _own_listing(request, user.email, package_id)
+
+
+@router.patch("/packages/{package_id}/offer", status_code=204)
+async def set_package_offer(request: Request, package_id: str, body: StoreOfferRequest) -> Response:
+    """Offer the package to trusted Cognis instances, or end that (its publisher only)."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    await _call(_packages(request).store.set_offered(user.email, package_id, body.offered))
+    return Response(status_code=204)
 
 
 @router.post("/packages/{package_id}/versions/{version}/withdraw", status_code=204)

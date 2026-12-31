@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack, type Snippet } from 'svelte';
+  import { getContext, onMount, tick, untrack, type Snippet } from 'svelte';
   import { getFeedbackContext } from '$lib/feedback/context';
   import { documentCoordination } from '$lib/document-coordination';
   import { getDocumentPeopleLoader, getDocumentSharing, provideDocumentSharing } from '$lib/document-sharing-context';
@@ -12,8 +12,13 @@
   import { getCommentWorkspace } from '$lib/feedback/comment-workspace';
   import { feedbackApi } from '$lib/feedback/api';
   import { commentStatus, needsReviewer } from '$lib/feedback/thread-status';
+  import { DOCUMENT_WATCH, type DocumentWatcher } from '$lib/components/rich/live-data';
   let presentationGuard = $state<(() => void) | undefined>();
-  let { source, context, children, standalone = false, onBusyChange }: { source: FeedbackSourceRef | null; context?: FeedbackContext; children: Snippet; standalone?: boolean; onBusyChange?: (busy: boolean) => void } = $props();
+  let { source, context, children, standalone = false, live = false, onBusyChange }: {
+    source: FeedbackSourceRef | null; context?: FeedbackContext; children: Snippet; standalone?: boolean;
+    /** The document's own page or window, which shows new comments also while its list is closed. */
+    live?: boolean; onBusyChange?: (busy: boolean) => void;
+  } = $props();
   const origin = getFeedbackContext();
   const parentWorkspace = getCommentWorkspace();
   const workspace = $derived(source?.kind === 'document' ? undefined : parentWorkspace);
@@ -26,6 +31,7 @@
   let mounted = $state(false);
   let commentCount = $state<number | null | undefined>();
   let docked = $state(false);
+  let recount = () => {};
   // Document badges are read independently of the lazy annotation controller.
   // Transcript/work hosts stay lazy: a chat can contain hundreds of them.
   $effect(() => {
@@ -64,10 +70,11 @@
       request++; abort.abort(); commentCount = null;
     });
     const refresh = () => { void refreshCount(); };
+    recount = refresh;
     window.addEventListener('feedback-changed', refresh);
     refresh();
     return () => {
-      request++; abort.abort(); invalidate();
+      request++; abort.abort(); invalidate(); recount = () => {};
       window.removeEventListener('feedback-changed', refresh);
       commentCount = undefined;
     };
@@ -76,6 +83,17 @@
   const loadedThreads = $derived($snapshot?.threads);
   const presenter = $derived(controller?.presenter.state);
   $effect(() => { if (controller) return workspace?.register(controller); });
+  // What others comment shows without a return to the page. A chat can hold many documents, so there it is only the open list.
+  const watchDocument = getContext<DocumentWatcher | undefined>(DOCUMENT_WATCH);
+  const watched = $derived(!standalone && source?.kind === 'document' && (live || $presenter?.surface) ? source.content_ref : null);
+  $effect(() => {
+    const ref = watched;
+    if (!ref || !watchDocument) return;
+    return watchDocument(crypto.randomUUID(), ref, 'follow', event => {
+      if (!event.comments_changed) return;
+      if (controller && $snapshot?.source) void controller.refresh(); else recount();
+    });
+  });
   // A document inside a chat follows the chat's comment mode (comments shown), so its tables and
   // blocks get the crosshair picker without a separate toggle.
   const parentState = parentWorkspace?.state;
@@ -127,7 +145,7 @@
       loadPeople: peopleLoader,
     });
   }
-  $effect(() => { onBusyChange?.(Boolean($snapshot?.saving || $snapshot?.interacting || $snapshot?.draft.length
+  $effect(() => { onBusyChange?.(Boolean($snapshot?.saving || $snapshot?.interacting || $snapshot?.draft.length || Object.keys($snapshot?.reply_drafts ?? {}).length
     || $presenter?.composer || $presenter?.target || $snapshot?.open && $snapshot.view === 'review')); });
   async function open(view: 'threads' | 'review' | 'history' | 'access' = 'threads', commenting?: boolean, whole = false, prepare = false) {
     if (!source) return;

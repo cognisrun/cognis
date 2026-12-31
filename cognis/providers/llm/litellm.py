@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import importlib.metadata
 import io
@@ -32,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis import json_codec as json
+from cognis.core.harness_context import HARNESS_AFTER_COMPACTION_KWARG, HARNESS_COMPACT_KWARG
 from cognis.core.json_utils import extract_json_object, extract_text_from_response
 from cognis.core.observability import record_attributed_llm_request
 from cognis.core.prompt_cache_keepalive import (
@@ -56,7 +58,8 @@ from cognis.models.config import (
 )
 from cognis.models.usage_pricing import configured_untiered_model_info
 from cognis.offline_runtime import configure_offline_runtime
-from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
+from cognis.providers.llm import claude_code_sign_in
 from cognis.providers.llm.anthropic.contracts import (
     CompiledAnthropicToolBundle,
     ResolvedAnthropicRequestContext,
@@ -80,8 +83,10 @@ from cognis.providers.llm.anthropic.transport import (
     pooled_http_client,
 )
 from cognis.providers.llm.anthropic_subscription import (
+    CLAUDE_CODE_TOKEN_SCOPES,
     AnthropicSubscriptionAuth,
     bundled_anthropic_model_entries,
+    exchange_long_lived_token,
     fetch_subscription_models,
 )
 from cognis.providers.llm.anthropic_subscription import (
@@ -112,6 +117,10 @@ from cognis.providers.llm.anthropic_usage import (
     fetch_subscription_usage as _fetch_anthropic_subscription_usage,
 )
 from cognis.providers.llm.anthropic_usage import (
+    harness_rate_limit_usage,
+    rate_limit_snapshot_from_harness,
+)
+from cognis.providers.llm.anthropic_usage import (
     rate_limit_snapshot_from_headers as _anthropic_rate_limit_snapshot_from_headers,
 )
 from cognis.providers.llm.anthropic_usage import (
@@ -140,6 +149,9 @@ from cognis.providers.llm.chatgpt_oauth import (
     oauth_secret_owner as _oauth_secret_owner,
 )
 from cognis.providers.llm.chatgpt_oauth import (
+    oauth_secret_scope as _oauth_secret_scope,
+)
+from cognis.providers.llm.chatgpt_oauth import (
     oauth_token_secret_name as _oauth_token_secret_name,
 )
 from cognis.providers.llm.chatgpt_oauth import (
@@ -157,10 +169,24 @@ from cognis.providers.llm.codex import (
 )
 from cognis.providers.llm.codex_transport import DirectCodexTransport
 from cognis.providers.llm.compatible_transport import (
+    OPENAI_PRESETS,
     compatible_model,
     normalize_compatible_kwargs,
     openai_endpoint,
     proxy_service_root,
+)
+from cognis.providers.llm.credential_policy import (
+    ANTHROPIC_PUBLIC_ENDPOINT,
+    CREDENTIAL_MISSING_MESSAGE,
+    PROVIDER_CREDENTIAL_MISSING_CODE,
+    ProviderCredentialError,
+    expand_instance_references,
+    personal_request_kwargs,
+    personal_wire_model,
+    require_environment_owner,
+    require_runtime_identity,
+    sign_in_only,
+    sign_in_request_kwargs,
 )
 from cognis.providers.llm.errors import (
     FastModeFallbackRequired,
@@ -175,6 +201,32 @@ from cognis.providers.llm.errors import (
     reasoning_summary_rejected,
 )
 from cognis.providers.llm.fast_mode import enrich_fast_mode, prepare_fast_mode
+from cognis.providers.llm.harness.dialect import ToolDialect
+from cognis.providers.llm.harness.request import (
+    check_harness_options,
+    harness_config,
+    leading_system_prompt,
+)
+from cognis.providers.llm.harness.service import HarnessCall, HarnessService
+from cognis.providers.llm.harness.sessions import (
+    HARNESS_API_SCOPE_KWARG,
+    HarnessApiScope,
+    HarnessSessionStore,
+)
+from cognis.providers.llm.harness_check import harness_connection_test
+from cognis.providers.llm.harness_contracts import (
+    HarnessCredential,
+    HarnessKind,
+    HarnessRateLimitEvent,
+)
+from cognis.providers.llm.harness_presets import (
+    catalog_preset,
+    harness_kind_for_preset,
+    harness_model_entries,
+    harness_model_entry,
+    uses_chatgpt_sign_in,
+    uses_claude_code_subscription,
+)
 from cognis.providers.llm.hosted import (
     PROVIDER_BASES,
     PROVIDER_ENV_VARS,
@@ -185,6 +237,13 @@ from cognis.providers.llm.hosted import (
     is_systemone_model,
     systemone_metadata,
     systemone_provider_preset,
+)
+from cognis.providers.llm.inference_router import collect_stream
+from cognis.providers.llm.litellm_environment import (
+    ENVIRONMENT_REFERENCES_KEY,
+    install_literal_litellm_values,
+    is_environment_reference,
+    mark_environment_references,
 )
 from cognis.providers.llm.message_projection import project_messages_for_provider
 from cognis.providers.llm.model_metadata import (
@@ -228,6 +287,7 @@ from cognis.providers.llm.reasoning import (
     looks_like_anthropic_reasoning_model,
     looks_like_embedding_model,
     reasoning_efforts_for_model,
+    remap_reasoning_effort_to_available,
 )
 from cognis.providers.llm.responses_bridge import (
     messages_to_responses_input,
@@ -258,9 +318,15 @@ from cognis.providers.llm.usage_binding import (
 )
 from cognis.providers.llm.usage_capture import UsageCapture, UsageRequest
 from cognis.providers.llm.usage_http import observed_http
+from cognis.providers.secrets.protocol import SystemSecretNotAvailable
+from cognis.sent_credentials import (
+    redact_sent_credentials,
+    remember_request_credentials,
+    remember_sent_credential,
+)
 from cognis.store.models import LLMProvider as LLMProviderRow
-from cognis.store.models import ModelRouting
-from cognis.store.queries import get_model_routing
+from cognis.store.models import ModelRouting, canonical_provider_config
+from cognis.store.queries import get_model_routing, get_user
 
 logger = get_logger(__name__)
 
@@ -324,9 +390,10 @@ CODEX_TRANSPORT_DEFAULT = CODEX_TRANSPORT_DIRECT
 CODEX_TRANSPORTS = {CODEX_TRANSPORT_LITELLM, CODEX_TRANSPORT_DIRECT}
 _CACHE_MISS = object()
 # Preset-to-litellm model prefix mapping.  LiteLLM uses the prefix to
-# determine which provider API to use.  Standard presets (openai, anthropic)
-# are recognised by litellm natively and need no prefix.
+# determine which provider API to use.  It recognises bare names only from its
+# bundled model list, which misses models newer than the pinned release.
 PRESET_TO_MODEL_PREFIX: dict[str, str] = {
+    "anthropic": "anthropic",
     "chatgpt": "chatgpt",
     "gemini": "gemini",
     "bedrock": "bedrock",
@@ -511,6 +578,7 @@ _COUNT_FALLBACK_WARN_INTERVAL_SECONDS = 60.0
 # Hugging Face tokenizers are not bundled; never download them at runtime.
 litellm.disable_hf_tokenizer_download = True
 install_ollama_chat_tool_history()
+install_literal_litellm_values()
 
 
 def _tokenizer_visible_message(message: Mapping[str, Any]) -> dict[str, Any]:
@@ -831,6 +899,8 @@ def _default_text_verbosity(
 
 
 def _sanitize_error_text(text: str) -> str:
+    """Redact credentials from error text, also a sent one echoed in any format."""
+    text = redact_sent_credentials(text)
     text = re.sub(r"sk-[A-Za-z0-9_-]+", "[redacted-api-key]", text)
     text = re.sub(r"key-[A-Za-z0-9_-]+", "[redacted-api-key]", text)
     text = re.sub(r"https?://[^\s:@]+:[^\s@]+@", "https://[redacted]@", text)
@@ -1655,14 +1725,38 @@ def _provider_request_kwarg_value(key: str, value: Any) -> Any | None:
     return value
 
 
-def _provider_request_kwargs_from_config(config: dict[str, Any]) -> dict[str, Any]:
+def _discovery_environment_references(request_kwargs: dict[str, Any]) -> list[str]:
+    """The discovery options (``base_url``, ``api_key``) that the executor resolves itself.
+
+    Discovery sends the endpoint as ``base_url`` whichever request option it came from.
+    """
+
+    marked = request_kwargs.get(ENVIRONMENT_REFERENCES_KEY) or []
+    names = ["api_key"] if "api_key" in marked else []
+    endpoint = "api_base" if request_kwargs.get("api_base") else "base_url"
+    if endpoint in marked:
+        names.append("base_url")
+    return names
+
+
+def _provider_request_kwargs_from_config(
+    config: dict[str, Any], *, instance_owned: bool = False
+) -> dict[str, Any]:
+    """Build request options; ``os.environ/NAME`` of an instance provider resolves first."""
+    raw = {key: config.get(key) for key in SAFE_PROVIDER_KWARGS}
+    if instance_owned:
+        # Before the endpoint is normalized: a version suffix would change the variable's name.
+        raw = expand_instance_references(raw)
     request_kwargs: dict[str, Any] = {}
-    for key in SAFE_PROVIDER_KWARGS:
-        value = _provider_request_kwarg_value(key, config.get(key))
+    for key, raw_value in raw.items():
+        value = _provider_request_kwarg_value(key, raw_value)
         if value is not None:
             request_kwargs[key] = value
     if "base_url" in request_kwargs and "api_base" not in request_kwargs:
         request_kwargs["api_base"] = request_kwargs["base_url"]
+    if is_environment_reference(request_kwargs.get("api_base")):
+        # Resolved later, as it is; the variable holds the complete endpoint.
+        return request_kwargs
     preset = str(config.get("preset", ""))
     if preset in PROVIDER_BASES and not request_kwargs.get("api_base"):
         request_kwargs["api_base"] = PROVIDER_BASES[preset]
@@ -2072,6 +2166,36 @@ def _provider_preset(provider: LLMProviderRow | None) -> str:
 
 def _looks_like_chatgpt_oauth_provider(provider: LLMProviderRow | None) -> bool:
     return _provider_preset(provider) in OAUTH_PROVIDER_PRESETS
+
+
+def _has_chatgpt_sign_in(provider: LLMProviderRow) -> bool:
+    """Whether Cognis keeps a ChatGPT sign-in for this provider."""
+    return _looks_like_chatgpt_oauth_provider(provider) or uses_chatgpt_sign_in(
+        _provider_config(provider)
+    )
+
+
+def _chat_uses_sign_in(provider: LLMProviderRow | None) -> bool:
+    """Whether chat on this provider reaches the transport that carries its own sign-in.
+
+    ChatGPT chat always runs on Codex Responses (direct, or LiteLLM's ChatGPT route inside the
+    provider's token context); an Anthropic subscription only on the native Messages client.
+    """
+    if _looks_like_chatgpt_oauth_provider(provider):
+        return True
+    return _looks_like_anthropic_subscription_provider(provider) and is_anthropic_native_provider(
+        provider
+    )
+
+
+def _require_sign_in_transport(provider: LLMProviderRow, *, use_responses_api: bool) -> None:
+    """Refuse a personal Claude sign-in once a request has left the native Messages client."""
+    if (
+        use_responses_api
+        and _looks_like_anthropic_subscription_provider(provider)
+        and not is_shared_owner_email(provider.owner_email)
+    ):
+        raise sign_in_only(provider.provider_id)
 
 
 def _looks_like_anthropic_subscription_provider(provider: LLMProviderRow | None) -> bool:
@@ -2655,6 +2779,8 @@ class LiteLLMProvider:
             raise RuntimeError(
                 "ChatGPT OAuth is not authorized; complete Cognis provider OAuth first"
             )
+        # LiteLLM's ChatGPT transport sends this token with the request that follows.
+        remember_sent_credential(access_token)
         return access_token, account_id
 
     async def _persist_chatgpt_oauth_auth_file(
@@ -2678,7 +2804,7 @@ class LiteLLMProvider:
                 token_secret_name,
                 value,
                 _oauth_secret_owner(provider),
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 description=_oauth_secret_description(provider),
             )
         return value
@@ -2809,8 +2935,8 @@ class LiteLLMProvider:
             with tempfile.TemporaryDirectory(prefix=f"cognis-{provider_id}-oauth-") as tmpdir:
                 auth_path = Path(tmpdir) / CHATGPT_OAUTH_AUTH_FILE
                 try:
-                    existing = await self._secrets.get_secret(
-                        token_secret_name, _oauth_secret_owner(provider), None
+                    existing = await self._get_owned_secret(
+                        token_secret_name, _oauth_secret_owner(provider)
                     )
                 except KeyError as exc:
                     raise self._reauthorization_required(provider, never_authorized=True) from exc
@@ -2862,8 +2988,8 @@ class LiteLLMProvider:
             self._postgres_advisory_lock(f"llm-oauth:{provider_id}"),
         ):
             try:
-                existing = await self._secrets.get_secret(
-                    token_secret_name, _oauth_secret_owner(provider), None
+                existing = await self._get_owned_secret(
+                    token_secret_name, _oauth_secret_owner(provider)
                 )
             except KeyError as exc:
                 raise self._reauthorization_required(provider, never_authorized=True) from exc
@@ -2882,6 +3008,8 @@ class LiteLLMProvider:
             account_id = auth_record.get("account_id") or _chatgpt_account_id_from_tokens(
                 auth_record.get("id_token"), access_token
             )
+            # Every Codex transport sends this token with the request it is read for.
+            remember_sent_credential(access_token)
             return CodexAuth(access_token=access_token, account_id=account_id)
 
     async def _anthropic_subscription_auth(
@@ -2902,7 +3030,7 @@ class LiteLLMProvider:
         ):
             owner_email = _anthropic_oauth_secret_owner(provider)
             try:
-                existing = await self._secrets.get_secret(token_secret_name, owner_email, None)
+                existing = await self._get_owned_secret(token_secret_name, owner_email)
             except KeyError as exc:
                 raise self._reauthorization_required(provider, never_authorized=True) from exc
             if reauthorization_required(existing):
@@ -2936,6 +3064,8 @@ class LiteLLMProvider:
                     json.dumps(refreshed, ensure_ascii=True, sort_keys=True)
                 )
                 expires_at = _positive_float(auth_record.get("expires_at"), 0.0) or None
+            # Every subscription transport sends this token with the request it is read for.
+            remember_sent_credential(auth_record["access_token"])
             return AnthropicSubscriptionAuth(
                 access_token=auth_record["access_token"],
                 expires_at=expires_at,
@@ -3088,6 +3218,18 @@ class LiteLLMProvider:
         if snapshot is not None:
             self._anthropic_rate_limit_snapshots[provider_id] = snapshot
 
+    def _record_harness_rate_limit(
+        self, provider_id: str, account: str, event: HarnessRateLimitEvent
+    ) -> None:
+        """Add a reported window to those of the same account; another account starts anew."""
+        previous = self._anthropic_rate_limit_snapshots.get(provider_id)
+        if previous is not None and previous.get("account") != account:
+            previous = None
+        self._anthropic_rate_limit_snapshots[provider_id] = {
+            **rate_limit_snapshot_from_harness(previous, event),
+            "account": account,
+        }
+
     async def _native_anthropic_generate(
         self,
         *,
@@ -3109,7 +3251,7 @@ class LiteLLMProvider:
                 request_kwargs=request_kwargs,
                 credential_ref=credential_ref,
             )
-        except AnthropicContinuationRejected:
+        except AnthropicContinuationRejected as exc:
             logger.warning(
                 "Rejected unsafe Anthropic native continuation",
                 extra={
@@ -3117,6 +3259,8 @@ class LiteLLMProvider:
                         "provider_id": provider.provider_id,
                         "model": model,
                         "location": "controller",
+                        "reason": str(exc),
+                        "mismatched_fields": list(exc.mismatched_fields),
                     }
                 },
             )
@@ -3168,6 +3312,7 @@ class LiteLLMProvider:
             {**template.attribution, "cognis_llm_request_id": f"llmr_{uuid.uuid4().hex[:12]}"},
             actor=template.actor,
             model_info=template.model_info,
+            sign_in=_chat_uses_sign_in(template.provider),
         )
         client, _credential_ref = await self._native_anthropic_client(
             template.provider, request_kwargs
@@ -3214,14 +3359,17 @@ class LiteLLMProvider:
                 request_kwargs=request_kwargs,
                 credential_ref=credential_ref,
             )
-        except AnthropicContinuationRejected:
+        except AnthropicContinuationRejected as exc:
             logger.warning(
                 "Rejected unsafe Anthropic native continuation",
                 extra={
                     "extra_data": {
+                        "session_id": prefix_session_id,
                         "provider_id": provider.provider_id,
                         "model": model,
                         "location": "controller",
+                        "reason": str(exc),
+                        "mismatched_fields": list(exc.mismatched_fields),
                     }
                 },
             )
@@ -3343,7 +3491,7 @@ class LiteLLMProvider:
                 _oauth_token_secret_name(provider),
                 mark_reauthorization_required(stored),
                 _oauth_secret_owner(provider),
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 description=_oauth_secret_description(provider),
             )
             raise self._reauthorization_required(provider)
@@ -3370,7 +3518,7 @@ class LiteLLMProvider:
             _oauth_token_secret_name(provider),
             json.dumps(refreshed, ensure_ascii=True, sort_keys=True),
             _oauth_secret_owner(provider),
-            scope="system",
+            scope=_oauth_secret_scope(provider),
             description=_oauth_secret_description(provider),
         )
         return refreshed
@@ -3447,12 +3595,14 @@ class LiteLLMProvider:
                 _oauth_pending_secret_name(provider),
                 json.dumps(pending, ensure_ascii=True, sort_keys=True),
                 owner_email,
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 description=f"Pending {_oauth_secret_description(provider)}",
             )
             return self._chatgpt_oauth_public_status(pending)
 
-    async def get_chatgpt_oauth_status(self, provider_id: str) -> dict[str, Any]:
+    async def get_chatgpt_oauth_status(
+        self, provider_id: str, *, complete_pending: bool = True
+    ) -> dict[str, Any]:
         """Return OAuth status and complete pending device-code authorization if ready."""
 
         provider = await self._get_chatgpt_oauth_provider(provider_id)
@@ -3463,10 +3613,10 @@ class LiteLLMProvider:
             token_secret_name = _oauth_token_secret_name(provider)
             pending_secret_name = _oauth_pending_secret_name(provider)
             try:
-                raw = await self._secrets.get_secret(pending_secret_name, owner_email, None)
+                raw = await self._get_owned_secret(pending_secret_name, owner_email)
             except KeyError:
                 with contextlib.suppress(KeyError):
-                    token_raw = await self._secrets.get_secret(token_secret_name, owner_email, None)
+                    token_raw = await self._get_owned_secret(token_secret_name, owner_email)
                     self._validate_chatgpt_authorized_record(token_raw)
                     if reauthorization_required(token_raw):
                         return {"status": "reauthorization_required", "provider_id": provider_id}
@@ -3486,10 +3636,12 @@ class LiteLLMProvider:
                     pending_secret_name,
                     json.dumps(expired, ensure_ascii=True, sort_keys=True),
                     owner_email,
-                    scope="system",
+                    scope=_oauth_secret_scope(provider),
                     description=_oauth_secret_description(provider),
                 )
                 return self._chatgpt_oauth_public_status(expired)
+            if not complete_pending:
+                return self._chatgpt_oauth_public_status(payload)
             auth_code = await self._poll_chatgpt_device_code_once(payload)
             if auth_code is None:
                 return self._chatgpt_oauth_public_status(payload)
@@ -3499,13 +3651,13 @@ class LiteLLMProvider:
                 token_secret_name,
                 json.dumps(auth_record, ensure_ascii=True, sort_keys=True),
                 owner_email,
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 description=_oauth_secret_description(provider),
             )
             await self._secrets.delete_secret(
                 pending_secret_name,
                 owner_email,
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 agent_id=None,
             )
             return {
@@ -3523,22 +3675,27 @@ class LiteLLMProvider:
             token_deleted = await self._secrets.delete_secret(
                 _oauth_token_secret_name(provider),
                 owner_email,
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 agent_id=None,
             )
             pending_deleted = await self._secrets.delete_secret(
                 _oauth_pending_secret_name(provider),
                 owner_email,
-                scope="system",
+                scope=_oauth_secret_scope(provider),
                 agent_id=None,
             )
             return bool(token_deleted or pending_deleted)
 
     async def start_anthropic_oauth(self, provider_id: str) -> dict[str, Any]:
-        """Start Claude subscription OAuth and persist encrypted pending PKCE state."""
+        """Start Claude subscription OAuth and persist encrypted pending PKCE state.
+
+        A Claude Code provider gets the inference-only sign-in of `claude setup-token`.
+        """
 
         provider = await self._get_anthropic_subscription_provider(provider_id)
         assert self._secrets is not None
+        if uses_claude_code_subscription(_provider_config(provider)):
+            return await self._start_claude_code_sign_in(provider)
         owner_email = _anthropic_oauth_secret_owner(provider)
         lock = await self._oauth_lock_for_provider(provider_id)
         async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider_id}"):
@@ -3559,12 +3716,14 @@ class LiteLLMProvider:
 
         provider = await self._get_anthropic_subscription_provider(provider_id)
         assert self._secrets is not None
+        if uses_claude_code_subscription(_provider_config(provider)):
+            return await self._complete_claude_code_sign_in(provider, callback_input)
         owner_email = _anthropic_oauth_secret_owner(provider)
         lock = await self._oauth_lock_for_provider(provider_id)
         async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider_id}"):
             pending_secret_name = _anthropic_oauth_pending_secret_name(provider)
             try:
-                raw_pending = await self._secrets.get_secret(pending_secret_name, owner_email, None)
+                raw_pending = await self._get_owned_secret(pending_secret_name, owner_email)
             except KeyError as exc:
                 raise RuntimeError("Claude subscription OAuth has not been started") from exc
             try:
@@ -3597,16 +3756,18 @@ class LiteLLMProvider:
     async def get_anthropic_oauth_status(self, provider_id: str) -> dict[str, Any]:
         provider = await self._get_anthropic_subscription_provider(provider_id)
         assert self._secrets is not None
+        if uses_claude_code_subscription(_provider_config(provider)):
+            return await self._claude_code_sign_in_status(provider)
         owner_email = _anthropic_oauth_secret_owner(provider)
         lock = await self._oauth_lock_for_provider(provider_id)
         async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider_id}"):
             pending_secret_name = _anthropic_oauth_pending_secret_name(provider)
             try:
-                raw_pending = await self._secrets.get_secret(pending_secret_name, owner_email, None)
+                raw_pending = await self._get_owned_secret(pending_secret_name, owner_email)
             except KeyError:
                 with contextlib.suppress(KeyError):
-                    token_raw = await self._secrets.get_secret(
-                        _anthropic_oauth_token_secret_name(provider), owner_email, None
+                    token_raw = await self._get_owned_secret(
+                        _anthropic_oauth_token_secret_name(provider), owner_email
                     )
                     _parse_anthropic_authorized_record(token_raw)
                     if reauthorization_required(token_raw):
@@ -3633,6 +3794,8 @@ class LiteLLMProvider:
     async def clear_anthropic_oauth(self, provider_id: str) -> bool:
         provider = await self._get_anthropic_subscription_provider(provider_id)
         assert self._secrets is not None
+        if uses_claude_code_subscription(_provider_config(provider)):
+            return await self._clear_claude_code_sign_in(provider)
         owner_email = _anthropic_oauth_secret_owner(provider)
         lock = await self._oauth_lock_for_provider(provider_id)
         async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider_id}"):
@@ -3660,7 +3823,7 @@ class LiteLLMProvider:
             )
         if provider is None:
             raise ValueError("LLM provider not found")
-        if not _looks_like_chatgpt_oauth_provider(provider):
+        if not _has_chatgpt_sign_in(provider):
             raise ValueError("LLM provider is not configured for ChatGPT OAuth")
         self._ensure_controller_side_oauth_provider(provider)
         return provider
@@ -3675,14 +3838,211 @@ class LiteLLMProvider:
             )
         if provider is None:
             raise ValueError("LLM provider not found")
+        if uses_claude_code_subscription(_provider_config(provider)):
+            return provider
         if not _looks_like_anthropic_subscription_provider(provider):
             raise ValueError("LLM provider is not configured for Claude subscription OAuth")
         self._ensure_controller_side_anthropic_subscription_provider(provider)
         return provider
 
+    async def _start_claude_code_sign_in(self, provider: LLMProviderRow) -> dict[str, Any]:
+        assert self._secrets is not None
+        token_secret = claude_code_sign_in.token_secret_name(provider)
+        await self._refuse_other_sign_in_secret(provider, token_secret)
+        lock = await self._oauth_lock_for_provider(provider.provider_id)
+        async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider.provider_id}"):
+            pending = {
+                **_generate_anthropic_authorization_state(CLAUDE_CODE_TOKEN_SCOPES),
+                # The token goes where the provider pointed when the sign-in started.
+                "token_secret": token_secret,
+            }
+            await self._secrets.set_secret(
+                claude_code_sign_in.pending_secret_name(provider),
+                json.dumps(pending, ensure_ascii=True, sort_keys=True),
+                _oauth_secret_owner(provider),
+                scope=_oauth_secret_scope(provider),
+                description=f"Pending sign-in: {claude_code_sign_in.secret_description(provider)}",
+            )
+            return self._anthropic_oauth_public_status(provider.provider_id, pending)
+
+    async def _complete_claude_code_sign_in(
+        self, provider: LLMProviderRow, callback_input: str
+    ) -> dict[str, Any]:
+        assert self._secrets is not None
+        owner_email = _oauth_secret_owner(provider)
+        scope = _oauth_secret_scope(provider)
+        token_secret = claude_code_sign_in.token_secret_name(provider)
+        lock = await self._oauth_lock_for_provider(provider.provider_id)
+        async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider.provider_id}"):
+            pending_secret = claude_code_sign_in.pending_secret_name(provider)
+            raw_pending = await self._read_sign_in_secret(pending_secret, owner_email)
+            if raw_pending is None:
+                raise RuntimeError("Sign in with Claude has not been started")
+            pending = json.loads(raw_pending)
+            if not isinstance(pending, dict) or pending.get("status") != "pending":
+                raise RuntimeError("The sign-in with Claude is not waiting for a code")
+            if float(pending.get("expires_at") or 0) <= datetime.now(UTC).timestamp():
+                raise RuntimeError("The sign-in with Claude expired; start again")
+            if pending.get("token_secret") != token_secret:
+                raise RuntimeError(
+                    "The provider's credential changed during the sign-in; start again"
+                )
+            await self._refuse_other_sign_in_secret(provider, token_secret)
+            token_record = await exchange_long_lived_token(
+                callback_input=callback_input, pending=pending
+            )
+            # Provider edits do not take this lock; never write where it no longer reads.
+            current = await self._get_anthropic_subscription_provider(provider.provider_id)
+            if (
+                not uses_claude_code_subscription(_provider_config(current))
+                or claude_code_sign_in.token_secret_name(current) != token_secret
+                or _oauth_secret_owner(current) != owner_email
+                or _oauth_secret_scope(current) != scope
+            ):
+                raise RuntimeError(
+                    "The provider's credential changed during the sign-in; start again"
+                )
+            await self._refuse_other_sign_in_secret(current, token_secret)
+            record = claude_code_sign_in.sign_in_record(token_record, token_secret)
+            await self._secrets.set_secret(
+                token_secret,
+                str(token_record["access_token"]),
+                owner_email,
+                scope=scope,
+                description=claude_code_sign_in.secret_description(provider),
+            )
+            await self._secrets.set_secret(
+                claude_code_sign_in.record_secret_name(provider),
+                json.dumps(record, ensure_ascii=True, sort_keys=True),
+                owner_email,
+                scope=scope,
+                description=f"Sign-in record: {claude_code_sign_in.secret_description(provider)}",
+            )
+            await self._secrets.delete_secret(pending_secret, owner_email, scope=scope)
+            return {
+                "status": "authorized",
+                "provider_id": provider.provider_id,
+                "token_expires_at": record["expires_at"],
+            }
+
+    async def _claude_code_sign_in_status(self, provider: LLMProviderRow) -> dict[str, Any]:
+        """A started sign-in, else whether the provider's token is the one a sign-in stored."""
+
+        owner_email = _oauth_secret_owner(provider)
+        now = datetime.now(UTC).timestamp()
+        pending: dict[str, Any] | None = None
+        raw_pending = await self._read_sign_in_secret(
+            claude_code_sign_in.pending_secret_name(provider), owner_email
+        )
+        if raw_pending is not None:
+            raw = json.loads(raw_pending)
+            pending = raw if isinstance(raw, dict) else None
+        if pending is not None and float(pending.get("expires_at") or 0) > now:
+            return self._anthropic_oauth_public_status(provider.provider_id, pending)
+        signed_in = await self._claude_code_signed_in(provider, now=now)
+        if signed_in is not None:
+            return {
+                "status": signed_in[0],
+                "provider_id": provider.provider_id,
+                "token_expires_at": signed_in[1].get("expires_at"),
+            }
+        if pending is not None:
+            return {"status": "expired", "provider_id": provider.provider_id}
+        return {"status": "not_started", "provider_id": provider.provider_id}
+
+    async def _claude_code_signed_in(
+        self, provider: LLMProviderRow, *, now: float
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The status and record of the sign-in whose token the provider still reads."""
+
+        owner_email = _oauth_secret_owner(provider)
+        raw_record = await self._read_sign_in_secret(
+            claude_code_sign_in.record_secret_name(provider), owner_email
+        )
+        record = claude_code_sign_in.parse_sign_in_record(raw_record) if raw_record else None
+        if record is None:
+            return None
+        try:
+            token_secret = claude_code_sign_in.token_secret_name(provider)
+        except ValueError:
+            return None
+        # Exactly where the sign-in wrote it: never a copy elsewhere or a system fallback.
+        token = await self._read_sign_in_secret(token_secret, owner_email)
+        status = claude_code_sign_in.signed_in_status(record, token_secret, token, now=now)
+        return (status, record) if status is not None else None
+
+    async def _read_sign_in_secret(self, name: str, owner_email: str) -> str | None:
+        """Read a secret a sign-in writes, only from the scope it writes to."""
+
+        assert self._secrets is not None
+        try:
+            return str(await self._secrets.get_secret(name, owner_email, None))
+        except (KeyError, SystemSecretNotAvailable):
+            return None
+
+    async def _refuse_other_sign_in_secret(
+        self, provider: LLMProviderRow, token_secret: str
+    ) -> None:
+        """Refuse a target that another provider of the same store uses or signs in with."""
+
+        owner_email = _oauth_secret_owner(provider)
+        async with self.session_factory() as session:
+            rows = (await session.execute(select(LLMProviderRow))).scalars().all()
+        for other in rows:
+            if other.provider_id == provider.provider_id:
+                continue
+            if _oauth_secret_owner(other) != owner_email:
+                continue
+            auth = _provider_config(other).get("auth_config")
+            if not isinstance(auth, dict):
+                continue
+            # Whatever its auth mode or its spelling, none of these may be shared.
+            used = {
+                str(auth.get("secret_name") or ""),
+                _oauth_token_secret_name(other),
+                _oauth_pending_secret_name(other),
+                _anthropic_oauth_token_secret_name(other),
+                _anthropic_oauth_pending_secret_name(other),
+            }
+            if token_secret in used:
+                # A sign-in replaces and a sign-out deletes this secret, so it must be ours alone.
+                raise ValueError(
+                    f"The provider {other.display_name!r} also uses the credential "
+                    f"{token_secret!r}. Choose a separate credential, or leave it empty so "
+                    "the provider gets its own."
+                )
+
+    async def _clear_claude_code_sign_in(self, provider: LLMProviderRow) -> bool:
+        """Remove the token a sign-in stored; a token pasted by hand stays."""
+
+        assert self._secrets is not None
+        owner_email = _oauth_secret_owner(provider)
+        scope = _oauth_secret_scope(provider)
+        lock = await self._oauth_lock_for_provider(provider.provider_id)
+        async with lock, self._postgres_advisory_lock(f"llm-oauth:{provider.provider_id}"):
+            signed_in = await self._claude_code_signed_in(
+                provider, now=datetime.now(UTC).timestamp()
+            )
+            token_deleted = False
+            if signed_in is not None:
+                token_deleted = await self._secrets.delete_secret(
+                    claude_code_sign_in.token_secret_name(provider), owner_email, scope=scope
+                )
+            record_deleted = await self._secrets.delete_secret(
+                claude_code_sign_in.record_secret_name(provider), owner_email, scope=scope
+            )
+            pending_deleted = await self._secrets.delete_secret(
+                claude_code_sign_in.pending_secret_name(provider), owner_email, scope=scope
+            )
+            return bool(token_deleted or record_deleted or pending_deleted)
+
     @staticmethod
     def _ensure_controller_side_oauth_provider(provider: LLMProviderRow) -> None:
-        if provider.location == "executor":
+        require_environment_owner(
+            provider.owner_email, dict(provider.config), provider_id=provider.provider_id
+        )
+        # A harness gets a valid token with each exchange, so the sign-in stays here.
+        if provider.location == "executor" and _looks_like_chatgpt_oauth_provider(provider):
             raise RuntimeError(
                 "ChatGPT OAuth providers must run on the controller; executor-side token "
                 "hydration is not implemented"
@@ -3882,9 +4242,6 @@ class LiteLLMProvider:
                 ).scalar_one_or_none()
             if route is not None:
                 resolved = cast(str, route.model)
-                if task_type == "compaction" and resolved == "__same_session_model__":
-                    await self._set_cached_resolved_model(cache_key, resolved, None)
-                    return resolved, None
                 provider = None
                 if route.provider_id is not None:
                     provider = await session.get(LLMProviderRow, route.provider_id)
@@ -3909,10 +4266,6 @@ class LiteLLMProvider:
                     provider.provider_id if provider is not None else None,
                 )
                 return resolved, provider
-            if task_type == "compaction":
-                resolved = "__same_session_model__"
-                await self._set_cached_resolved_model(cache_key, resolved, None)
-                return resolved, None
             # Try provider marked as default (is_default=True)
             default_provider = (
                 await session.execute(
@@ -4410,6 +4763,12 @@ class LiteLLMProvider:
             raise ValueError(f"No LLM provider found for synthesis model {resolved_model!r}")
         provider_preset = str(dict(provider.config).get("preset", "")).lower()
         wire_model = self._transcription_wire_model(resolved_model, provider_preset)
+        if (
+            provider_preset not in OPENAI_PRESETS
+            and provider_preset != "elevenlabs"
+            and not is_shared_owner_email(provider.owner_email)
+        ):
+            wire_model = self._apply_model_prefix(resolved_model, provider)
         normalized_format = (response_format or "mp3").strip().lower()
         if normalized_format not in {"mp3", "opus", "aac", "flac", "wav", "pcm"}:
             normalized_format = "mp3"
@@ -4671,9 +5030,7 @@ class LiteLLMProvider:
         not yet persisted in the provider's ``auth_config``.
         """
         merged: dict[str, Any] = dict(DEFAULT_MODEL_INFO.model_dump())
-        preset = (
-            str(dict(provider.config).get("preset", "")).lower() if provider is not None else ""
-        )
+        preset = catalog_preset(_provider_preset(provider))
         capability_defaults = self._infer_model_capabilities(model_id, provider)
         merged.update(capability_defaults)
 
@@ -4700,11 +5057,13 @@ class LiteLLMProvider:
         # litellm static data but is itself overridden by user-configured
         # values from the DB.
         if preset == "litellm_proxy" and provider is not None:
-            prov_config = dict(provider.config)
-            proxy_base = prov_config.get("base_url") or prov_config.get("api_base") or ""
-            proxy_key = api_key_override or (await self._resolve_provider_kwargs(provider)).get(
-                "api_key", ""
-            )
+            try:
+                proxy_kwargs = await self._resolve_provider_kwargs(provider)
+            except ProviderCredentialError:
+                # Model listings still work; the first request reports the missing credential.
+                proxy_kwargs = {}
+            proxy_base = str(proxy_kwargs.get("api_base") or proxy_kwargs.get("base_url") or "")
+            proxy_key = api_key_override or str(proxy_kwargs.get("api_key") or "")
             if proxy_base:
                 proxy_info_map = await self._fetch_proxy_model_info(proxy_base, proxy_key)
                 proxy_info = proxy_info_map.get(model_id, {})
@@ -4924,12 +5283,15 @@ class LiteLLMProvider:
         merged["supported_cache_ttls"] = supported_cache_ttls(
             model_id, preset, bool(merged.get("supports_prompt_caching"))
         )
+        harness = harness_kind_for_preset(_provider_preset(provider))
+        if harness is not None:
+            merged = harness_model_entry(harness, merged)
         return ModelInfo.model_validate(merged)
 
     def _infer_model_capabilities(
         self, model_id: str, provider: LLMProviderRow | None
     ) -> dict[str, Any]:
-        model_name = normalize_openai_model_name(self._apply_model_prefix(model_id, provider))
+        model_name = normalize_openai_model_name(self._metadata_wire_model(model_id, provider))
         preset = (
             str(dict(provider.config).get("preset", "")).lower() if provider is not None else ""
         )
@@ -5150,7 +5512,7 @@ class LiteLLMProvider:
             ).inc()
             return False
         return should_use_openai_responses(
-            model=self._apply_model_prefix(model_id, provider),
+            model=self._metadata_wire_model(model_id, provider),
             model_info=model_info,
             rollout_mode=self._responses_rollout_mode(),
         )
@@ -5911,6 +6273,7 @@ class LiteLLMProvider:
         )
         cognis_conversation_id = cast(str | None, kwargs.pop("cognis_conversation_id", None))
         cognis_agent_id = cast(str | None, kwargs.pop("cognis_agent_id", None))
+        api_scope = cast(HarnessApiScope | None, kwargs.pop(HARNESS_API_SCOPE_KWARG, None))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
         acting_user_email = cast(str | None, kwargs.pop("acting_user_email", None))
         resolved_model, provider = await self._resolve_model_target(
@@ -5947,6 +6310,26 @@ class LiteLLMProvider:
                 prefixed_model=prefixed_model,
                 model_info=model_info,
             )
+        harness = harness_kind_for_preset(_provider_preset(provider))
+        if harness is not None:
+            response, _metadata = await collect_stream(
+                self._stream_harness(
+                    harness,
+                    provider,
+                    model_info,
+                    messages,
+                    kwargs,
+                    task_type=task_type,
+                    acting_user_email=acting_user_email,
+                    session_id=cognis_session_id,
+                    fork_source_id=cache_session_id,
+                    conversation_id=cognis_conversation_id,
+                    agent_id=cognis_agent_id,
+                    llm_request_id=llm_request_id,
+                    api_scope=api_scope,
+                )
+            )
+            return response
         request_kwargs = await self._inference_kwargs(
             provider,
             resolved_model,
@@ -5954,6 +6337,7 @@ class LiteLLMProvider:
             kwargs,
             actor=acting_user_email,
             model_info=model_info,
+            sign_in=_chat_uses_sign_in(provider),
         )
         existing_reasoning = normalize_reasoning_level(
             request_kwargs.get("reasoning_effort")
@@ -6047,6 +6431,7 @@ class LiteLLMProvider:
                 reason="cached_broken",
             ).inc()
 
+        _require_sign_in_transport(provider, use_responses_api=use_responses_api)
         if use_responses_api:
             request_kwargs = dict(request_kwargs)
             request_kwargs["cognis_llm_api"] = "responses"
@@ -6482,6 +6867,125 @@ class LiteLLMProvider:
 
         return response_dict
 
+    async def _stream_harness(
+        self,
+        harness: HarnessKind,
+        provider: LLMProviderRow,
+        model_info: ModelInfo,
+        messages: list[dict[str, Any]],
+        options: dict[str, Any],
+        *,
+        task_type: str,
+        acting_user_email: str | None,
+        session_id: str | None,
+        fork_source_id: str | None,
+        conversation_id: str | None,
+        agent_id: str | None,
+        llm_request_id: str | None,
+        api_scope: HarnessApiScope | None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Answer with a session of an agent harness instead of a provider request.
+
+        A ``/v1`` request (``api_scope``) belongs to an API session of its caller; its
+        leading system and developer messages are the system prompt.
+        """
+        check_harness_options(messages, options)
+        if api_scope is not None:
+            messages = leading_system_prompt(messages)
+        config = dict(provider.config)
+        options = await self._inference_kwargs(
+            provider,
+            model_info.model_id,
+            task_type,
+            options,
+            actor=acting_user_email,
+            model_info=model_info,
+        )
+        secret = options.get("api_key")
+        # Cognis refreshes this sign-in, so its account and not its token names the transcript.
+        # The harness reads the account from the same token.
+        identity = (
+            _chatgpt_account_id_from_tokens(secret) if uses_chatgpt_sign_in(config) else secret
+        )
+        if not secret or not identity:
+            message = f"{provider.display_name} has no usable credential"
+            raise LLMStreamProviderError(
+                message,
+                payload={
+                    "category": MidStreamErrorCategory.AUTHENTICATION.value,
+                    "message": message,
+                },
+            )
+        effort = remap_reasoning_effort_to_available(
+            options.get("reasoning_effort"), available_efforts=model_info.reasoning_efforts
+        )
+        # Only the agent loop's own requests continue the session of the chat.
+        belongs_to_session = session_id is not None and HARNESS_AFTER_COMPACTION_KWARG in options
+        dialect = ToolDialect.of(harness)
+        fingerprint = self._harness_fingerprint(
+            provider.provider_id, config["credential_kind"], identity
+        )
+        call = HarnessCall(
+            provider_id=provider.provider_id,
+            provider_owner=provider.owner_email,
+            harness=harness,
+            config=harness_config(
+                messages,
+                options,
+                model=model_info.model_id,
+                effort=None if effort in {"default", "none"} else effort,
+                context_window=model_info.context_window,
+                dialect=dialect,
+            ),
+            credential=HarnessCredential(kind=config["credential_kind"], api_key=secret),
+            credential_fingerprint=fingerprint,
+            messages=messages,
+            inline=functools.partial(
+                self._inline_attachments,
+                owner_email=acting_user_email,
+                conversation_id=conversation_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                llm_request_id=llm_request_id,
+            ),
+            offered_tools=frozenset(
+                tool["function"]["name"] for tool in options.get("tools") or ()
+            ),
+            owner_email=acting_user_email,
+            executor_id=config.get("executor_id"),
+            executor_labels=config.get("executor_labels"),
+            preferred_executor_id=options.get("_cognis_executor_affinity_id"),
+            session_id=session_id if belongs_to_session else None,
+            api=api_scope,
+            fork_source_id=fork_source_id,
+            after_compaction=options.get(HARNESS_AFTER_COMPACTION_KWARG) or (),
+            compact=bool(options.get(HARNESS_COMPACT_KWARG)),
+            usage_binding=options.get(USAGE_BINDING_KEY),
+            on_rate_limit=functools.partial(
+                self._record_harness_rate_limit, provider.provider_id, fingerprint
+            ),
+        )
+        async with aclosing(self._harness_service().stream(call)) as chunks:
+            async for chunk in chunks:
+                yield chunk
+
+    def _harness_service(self) -> HarnessService:
+        if self._artifact_store is None:
+            raise RuntimeError("Harness providers need the controller's artifact store")
+        return HarnessService(
+            self._inference_router, HarnessSessionStore(self.session_factory, self._artifact_store)
+        )
+
+    def _harness_fingerprint(self, provider_id: str, kind: str, identity: str) -> str:
+        """Identify the account of a transcript; the same on every replica."""
+        if self._credentials is None:
+            raise RuntimeError("Harness providers need the controller's credential provider")
+        return str(self._credentials.fingerprint("harness_session", [provider_id, kind, identity]))
+
+    async def rebind_harness_session(self, old_session_id: str, new_session_id: str) -> None:
+        """Move a harness session to the Cognis session that replaced its own."""
+        await self._harness_service().rebind(old_session_id, new_session_id)
+
     async def stream_generate(
         self,
         messages: list[dict[str, Any]],
@@ -6504,6 +7008,7 @@ class LiteLLMProvider:
         )
         cognis_conversation_id = cast(str | None, kwargs.pop("cognis_conversation_id", None))
         cognis_agent_id = cast(str | None, kwargs.pop("cognis_agent_id", None))
+        api_scope = cast(HarnessApiScope | None, kwargs.pop(HARNESS_API_SCOPE_KWARG, None))
         retain_for_keepalive = bool(kwargs.pop(PROMPT_CACHE_KEEPALIVE_KWARG, False))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
         acting_user_email = cast(str | None, kwargs.pop("acting_user_email", None))
@@ -6612,6 +7117,27 @@ class LiteLLMProvider:
                 prefixed_model=prefixed_model,
                 model_info=model_info,
             )
+        harness = harness_kind_for_preset(_provider_preset(provider))
+        if harness is not None:
+            chunks = self._stream_harness(
+                harness,
+                provider,
+                model_info,
+                messages,
+                kwargs,
+                task_type=task_type,
+                acting_user_email=acting_user_email,
+                session_id=cognis_session_id,
+                fork_source_id=cache_session_id,
+                conversation_id=cognis_conversation_id,
+                agent_id=cognis_agent_id,
+                llm_request_id=llm_request_id,
+                api_scope=api_scope,
+            )
+            async with aclosing(chunks) as answer:
+                async for chunk in answer:
+                    yield chunk
+            return
         phase_started_at = monotonic()
         request_kwargs = await self._inference_kwargs(
             provider,
@@ -6620,6 +7146,7 @@ class LiteLLMProvider:
             kwargs,
             actor=acting_user_email,
             model_info=model_info,
+            sign_in=_chat_uses_sign_in(provider),
         )
         _observe_provider_phase(
             llm_request_id=llm_request_id,
@@ -6717,6 +7244,7 @@ class LiteLLMProvider:
             use_responses_api = True
         elif explicit_llm_api in {"chat_completions", "completion", "completions"}:
             use_responses_api = False
+        _require_sign_in_transport(provider, use_responses_api=use_responses_api)
         if use_responses_api:
             request_kwargs = dict(request_kwargs)
             request_kwargs["cognis_llm_api"] = "responses"
@@ -7682,14 +8210,27 @@ class LiteLLMProvider:
         if _looks_like_chatgpt_oauth_provider(provider):
             self._ensure_controller_side_oauth_provider(provider)
 
+        harness = harness_kind_for_preset(_provider_preset(provider))
+        if harness is not None:
+            return harness_model_entries(harness)
+
         config = dict(provider.config)
-        request_kwargs = await self._resolve_provider_kwargs(provider)
+        request_kwargs = await self._resolve_provider_kwargs(
+            provider,
+            # The sign-in's own catalog below.
+            sign_in=provider.location != "executor"
+            and (
+                _looks_like_chatgpt_oauth_provider(provider)
+                or _looks_like_anthropic_subscription_provider(provider)
+            ),
+        )
         api_key = request_kwargs.get("api_key", "")
         base_url = request_kwargs.get("api_base") or request_kwargs.get("base_url") or ""
         preset = str(config.get("preset", ""))
 
         if provider.location == "executor":
             entries = await self._discover_models_via_executor(
+                environment_references=_discovery_environment_references(request_kwargs),
                 preset=preset,
                 base_url=str(base_url),
                 api_key=str(api_key or ""),
@@ -7790,8 +8331,11 @@ class LiteLLMProvider:
                 preset=preset,
                 base_url=base_url,
                 api_key=api_key,
-                executor_id=provider.executor_id,
-                executor_labels=provider.executor_labels,
+                executor_id=str(provider.config.get("executor_id") or "") or None,
+                executor_labels=provider.config.get("executor_labels")
+                if isinstance(provider.config.get("executor_labels"), dict)
+                else None,
+                environment_references=_discovery_environment_references(kwargs),
             )
             return cast(list[dict[str, Any]], result)
         from cognis.providers.llm.elevenlabs import discover_voices
@@ -7817,20 +8361,25 @@ class LiteLLMProvider:
         executor_labels: dict[str, str] | None = None,
         catalog_provider: str | None = None,
         aws_config: dict[str, str] | None = None,
+        owner_email: str | None = None,
     ) -> list[dict[str, Any]]:
         """Discover models without a saved provider (preview mode).
 
         Accepts inline credentials so the user can discover models before
-        saving the provider configuration.
+        saving the provider configuration. ``owner_email`` is the owner the
+        provider will have; without it the instance owns the provider.
         """
-        import contextlib
-
-        resolved_key = api_key or ""
-        if not resolved_key and env_var:
-            resolved_key = os.environ.get(env_var, "")
-        if not resolved_key and secret_name and self._secrets:
-            with contextlib.suppress(Exception):
-                resolved_key = await self._secrets.get_secret(secret_name, "system", None)
+        preset = canonical_provider_config({"preset": preset})["preset"]
+        harness = harness_kind_for_preset(preset)
+        if harness is not None:
+            return harness_model_entries(harness)
+        resolved_key = await self.resolve_preview_api_key(
+            owner_email=owner_email,
+            api_key=api_key,
+            secret_name=secret_name,
+            env_var=env_var,
+        )
+        require_runtime_identity(preset, owner_email=owner_email, location=location)
         if location == "executor":
             return await self._discover_models_via_executor(
                 preset=preset,
@@ -7851,6 +8400,25 @@ class LiteLLMProvider:
             )
         ]
 
+    async def resolve_preview_api_key(
+        self,
+        *,
+        owner_email: str | None,
+        api_key: str | None = None,
+        secret_name: str | None = None,
+        env_var: str | None = None,
+    ) -> str:
+        """Resolve the key of a provider that is not saved, by the rules of its future owner."""
+        if env_var:
+            require_environment_owner(owner_email, {"auth_config": {"mode": "env"}})
+        if api_key:
+            return api_key
+        if env_var and (value := os.environ.get(env_var)):
+            return value
+        if secret_name:
+            return await self._read_provider_secret(secret_name, owner_email) or ""
+        return ""
+
     async def _discover_models_via_executor(
         self,
         *,
@@ -7862,6 +8430,7 @@ class LiteLLMProvider:
         provider_id: str | None = None,
         owner_email: str | None = None,
         aws_config: dict[str, str] | None = None,
+        environment_references: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if preset.strip().lower() not in {
             "ollama",
@@ -7880,6 +8449,9 @@ class LiteLLMProvider:
             provider_id=provider_id,
             owner_email=owner_email,
             **({"aws_config": aws_config} if aws_config else {}),
+            **(
+                {"environment_references": environment_references} if environment_references else {}
+            ),
         )
         if not isinstance(models, list):
             return []
@@ -7945,8 +8517,11 @@ class LiteLLMProvider:
         per provider revision.  Failures leave the catalog values in place.
         """
         config = dict(provider.config)
-        base_url = str(config.get("base_url") or config.get("api_base") or "")
         try:
+            # The endpoint as requests use it, also when it names a variable.
+            request_kwargs = await self._resolve_provider_kwargs(provider)
+            base_url = str(request_kwargs.get("api_base") or request_kwargs.get("base_url") or "")
+            api_key = api_key_override or str(request_kwargs.get("api_key") or "")
             if provider.location == "executor":
                 cache_key = self._discovery_metadata_key(provider)
                 cached = self._discovery_metadata_cache.get(cache_key)
@@ -7956,10 +8531,7 @@ class LiteLLMProvider:
                     entries = await self._discover_models_via_executor(
                         preset="ollama",
                         base_url=base_url,
-                        api_key=api_key_override
-                        or str(
-                            (await self._resolve_provider_kwargs(provider)).get("api_key") or ""
-                        ),
+                        api_key=api_key,
                         executor_id=config.get("executor_id")
                         if isinstance(config.get("executor_id"), str)
                         else None,
@@ -7975,9 +8547,6 @@ class LiteLLMProvider:
                     )
                 info = ollama_model_info_from_discovery(model_id, entries)
             else:
-                api_key = api_key_override or (await self._resolve_provider_kwargs(provider)).get(
-                    "api_key", ""
-                )
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 async with httpx.AsyncClient(timeout=15) as client:
                     show = await fetch_ollama_show(
@@ -8093,7 +8662,7 @@ class LiteLLMProvider:
             provider = await session.get(LLMProviderRow, provider_id)
         if provider is None:
             raise ValueError("LLM provider not found")
-        if not _looks_like_chatgpt_oauth_provider(provider):
+        if not _has_chatgpt_sign_in(provider):
             raise ValueError("Codex usage is only available for ChatGPT OAuth providers")
         auth = await self._chatgpt_codex_auth(provider)
         return await fetch_codex_usage(auth)
@@ -8112,7 +8681,7 @@ class LiteLLMProvider:
             provider = await session.get(LLMProviderRow, provider_id)
         if provider is None:
             raise ValueError("LLM provider not found")
-        if _looks_like_chatgpt_oauth_provider(provider):
+        if _has_chatgpt_sign_in(provider):
             auth = await self._chatgpt_codex_auth(provider)
             return await fetch_codex_usage(auth)
         if str(dict(provider.config).get("preset", "")).lower() == "elevenlabs":
@@ -8126,6 +8695,17 @@ class LiteLLMProvider:
                     "Subscription quota requires controller-hosted ElevenLabs credentials"
                 )
             return await fetch_subscription_usage(await self._resolve_provider_kwargs(provider))
+        if harness_kind_for_preset(_provider_preset(provider)) is HarnessKind.CLAUDE_CODE:
+            snapshot = self._anthropic_rate_limit_snapshots.get(provider_id)
+            secret = (await self._resolve_provider_kwargs(provider)).get("api_key")
+            kind = str(dict(provider.config).get("credential_kind"))
+            # Windows of an earlier credential belong to another account.
+            if not secret or (
+                snapshot is not None
+                and snapshot.get("account") != self._harness_fingerprint(provider_id, kind, secret)
+            ):
+                snapshot = None
+            return harness_rate_limit_usage(snapshot)
         if not is_anthropic_native_provider(provider):
             return _unsupported_provider_usage()
         rate_limits = _anthropic_rate_limit_usage_from_snapshot(
@@ -8202,7 +8782,7 @@ class LiteLLMProvider:
                     logger=logger,
                 )
 
-            if preset == "anthropic" and not base_url:
+            if preset == "anthropic" and base_url.rstrip("/") in {"", ANTHROPIC_PUBLIC_ENDPOINT}:
                 return bundled_anthropic_model_entries()
 
             # litellm_proxy: prefer /model/info for enriched metadata
@@ -8289,6 +8869,30 @@ class LiteLLMProvider:
             details={"model_resolved": resolved_model},
         )
 
+    async def _test_harness_provider(
+        self, provider: LLMProviderRow, harness: HarnessKind, timeout_seconds: int
+    ) -> dict[str, Any]:
+        if self._inference_router is None:
+            raise RuntimeError("Executor inference routing is not configured")
+        started = monotonic()
+        try:
+            kwargs = await self._resolve_provider_kwargs(provider)
+        except ProviderReauthorizationRequired:
+            kwargs = {}
+        result = await harness_connection_test(
+            self._inference_router,
+            self.session_factory,
+            harness,
+            dict(provider.config),
+            provider_owner=provider.owner_email,
+            api_key=kwargs.get("api_key"),
+            timeout=timeout_seconds,
+        )
+        return result | {
+            "latency_ms": int((monotonic() - started) * 1000),
+            "tested_at": datetime.now(UTC),
+        }
+
     async def test_provider(
         self,
         provider_id: str,
@@ -8302,11 +8906,17 @@ class LiteLLMProvider:
             raise ValueError("LLM provider not found")
 
         config = dict(provider.config)
+        if (harness := harness_kind_for_preset(config.get("preset"))) is not None:
+            return await self._test_harness_provider(provider, harness, timeout_seconds)
         default_model = config.get("default_model")
         if not isinstance(default_model, str) or not default_model:
             raise ValueError("Provider default_model is not configured")
 
-        prefixed_model = self._apply_model_prefix(default_model, provider)
+        refusal: ProviderCredentialError | None = None
+        try:
+            prefixed_model = self._apply_model_prefix(default_model, provider)
+        except ProviderCredentialError as exc:
+            prefixed_model, refusal = default_model, exc
         usage_request = (
             controller_request(
                 self.usage_capture,
@@ -8359,6 +8969,13 @@ class LiteLLMProvider:
                     error_detail=self._sanitize_error_detail(exc),
                 )
 
+        try:
+            await self._resolve_provider_kwargs(provider, sign_in=_chat_uses_sign_in(provider))
+        except ProviderCredentialError as exc:
+            refusal = exc
+        if refusal is not None:
+            return _test_result(False, error_type="auth_failed", error_detail=str(refusal))
+
         model_info = await self.get_model_info(default_model, provider_id=provider.provider_id)
         if is_systemone_model(
             default_model, str(config.get("preset", "")), model_info.model_dump()
@@ -8392,6 +9009,7 @@ class LiteLLMProvider:
             "provider_test",
             {USAGE_REQUEST_KEY: usage_request},
             actor=acting_user_email,
+            sign_in=_chat_uses_sign_in(provider),
         )
         configured_timeout = request_kwargs.get("timeout")
         request_kwargs["timeout"] = (
@@ -8469,7 +9087,9 @@ class LiteLLMProvider:
                     )
         except TimeoutError as exc:
             return _test_result(
-                False, error_type="timeout", error_detail=self._sanitize_error_detail(exc)
+                False,
+                error_type="timeout",
+                error_detail=self._sanitize_error_detail(exc),
             )
         except Exception as exc:
             return _test_result(
@@ -8587,6 +9207,20 @@ class LiteLLMProvider:
         preset = dict(provider.config).get("preset", "")
         if preset == "ollama":
             return ollama_chat_wire_model(model)
+        # System One has its own client and a harness its own program; neither needs a route.
+        if (
+            preset not in {"gemini", "bedrock", "systemone"}
+            and harness_kind_for_preset(preset) is None
+            and not is_shared_owner_email(provider.owner_email)
+        ):
+            return personal_wire_model(
+                model,
+                str(preset),
+                has_endpoint=bool(
+                    provider.config.get("api_base") or provider.config.get("base_url")
+                ),
+                provider_id=provider.provider_id,
+            )
         prefix = PRESET_TO_MODEL_PREFIX.get(preset)
         if prefix:
             if model.startswith(f"{prefix}/"):
@@ -8595,6 +9229,17 @@ class LiteLLMProvider:
                 return model
             return f"{prefix}/{model}"
         return model
+
+    @classmethod
+    def _metadata_wire_model(cls, model: str, provider: LLMProviderRow | None) -> str:
+        """The route name for metadata and transport choices, which send nothing.
+
+        Metadata never refuses; a refused route is reported by the request that would use it.
+        """
+        try:
+            return cls._apply_model_prefix(model, provider)
+        except ProviderCredentialError:
+            return model
 
     @classmethod
     def _embedding_wire_model(cls, model: str, provider: LLMProviderRow) -> str:
@@ -8624,105 +9269,147 @@ class LiteLLMProvider:
             if isinstance(err, dict):
                 message = err.get("message")
                 if isinstance(message, str) and message:
-                    return f"{detail}; provider_error={message[:250]}"
+                    # Upstream text can echo the credential it rejected.
+                    return f"{detail}; provider_error={_sanitize_error_text(message)[:250]}"
         return detail
 
-    def _provider_request_kwargs(self, provider: LLMProviderRow | None) -> dict[str, Any]:
-        if provider is None:
-            return {}
-        config = dict(provider.config)
-        request_kwargs = _provider_request_kwargs_from_config(config)
-        extra_headers = config.get("extra_headers")
-        if isinstance(extra_headers, dict):
-            request_kwargs["extra_headers"] = {
-                str(key): str(value) for key, value in extra_headers.items()
-            }
+    async def _read_provider_secret(self, name: str, owner_email: str | None) -> str | None:
+        """Read a stored key, or return None when the provider cannot read it.
 
-        # Resolve API key from auth_config
-        api_key = self._resolve_api_key(config)
-        if api_key:
-            request_kwargs["api_key"] = api_key
+        A key the owner may not use is refused with a message that names it.
+        """
+        if self._secrets is None:
+            return None
+        try:
+            return await self._get_owned_secret(name, owner_email or SYSTEM_USER_EMAIL)
+        except SystemSecretNotAvailable as exc:
+            raise ProviderCredentialError(str(exc), code=PROVIDER_CREDENTIAL_MISSING_CODE) from None
+        except Exception:
+            logger.warning("Failed to read secret for LLM provider auth")
+            return None
+
+    async def _get_owned_secret(self, name: str, owner_email: str) -> str:
+        """Read a secret for a provider of ``owner_email``.
+
+        The owner of a personal provider chooses where the value is sent, so a system secret is
+        read only for an administrator, who manages those secrets.
+        """
+        assert self._secrets is not None
+        try:
+            return str(await self._secrets.get_secret(name, owner_email, None))
+        except SystemSecretNotAvailable:
+            async with self.session_factory() as session:
+                owner = await get_user(session, owner_email)
+            if owner is None or owner.role != "admin" or not owner.is_active:
+                raise
+            return str(await self._secrets.get_secret(name, SYSTEM_USER_EMAIL, None))
+
+    async def _resolve_api_key_async(self, provider: LLMProviderRow) -> str | None:
+        """Resolve the key a provider names in ``auth_config``.
+
+        ``secret`` reads the encrypted secrets store. ``env`` and the vendor variable used
+        without ``auth_config`` read the controller environment, which only a provider of the
+        instance may use.
+        """
+        config = dict(provider.config)
+        require_environment_owner(provider.owner_email, config, provider_id=provider.provider_id)
+        auth_config = config.get("auth_config")
+        if not isinstance(auth_config, dict):
+            env_var = PROVIDER_ENV_VARS.get(str(config.get("preset", "")))
+            if env_var is None or not is_shared_owner_email(provider.owner_email):
+                return None
+            return os.environ.get(env_var)
+
+        mode = auth_config.get("mode")
+        if mode == "secret":
+            secret_name = auth_config.get("secret_name")
+            if not isinstance(secret_name, str) or not secret_name:
+                return None
+            return await self._read_provider_secret(secret_name, provider.owner_email)
+        elif mode == "env":
+            env_var = auth_config.get("env_var")
+            if isinstance(env_var, str) and env_var:
+                return os.environ.get(env_var)
+        return None
+
+    async def _resolve_provider_kwargs(
+        self, provider: LLMProviderRow | None, *, sign_in: bool = False
+    ) -> dict[str, Any]:
+        """Build the request options of a provider, including its credential.
+
+        ``sign_in``: the request goes to the transport of the provider's own sign-in (see
+        ``_chat_uses_sign_in``). A personal sign-in serves no other request.
+        """
+        request_kwargs = await self._provider_kwargs(provider, sign_in=sign_in)
+        # This task's requests carry these now; their error text must never repeat them.
+        remember_request_credentials(request_kwargs)
         return request_kwargs
 
-    def _resolve_api_key(self, config: dict[str, Any]) -> str | None:
-        """Resolve API key from provider auth configuration.
-
-        Supports three modes via config.auth_config:
-        - ``secret``: read from the encrypted secrets store by secret_name
-        - ``env``: read from an environment variable by env_var name
-        - fallback: if auth_config is absent, return None and let LiteLLM
-          use its own standard env-var lookup
-        """
-        auth_config = config.get("auth_config")
-        if not isinstance(auth_config, dict):
-            env_var = PROVIDER_ENV_VARS.get(str(config.get("preset", "")))
-            return os.environ.get(env_var) if env_var else None
-
-        mode = auth_config.get("mode")
-        if mode == "secret":
-            secret_name = auth_config.get("secret_name")
-            if not isinstance(secret_name, str) or not secret_name:
-                return None
-            if self._secrets is None:
-                logger.warning(
-                    "Provider auth_config references secret but secrets provider unavailable"
-                )
-                return None
-            # _resolve_api_key_from_secret is async; callers should use
-            # resolve_provider_kwargs instead for the async path.
-            return None
-        elif mode == "env":
-            env_var = auth_config.get("env_var")
-            if isinstance(env_var, str) and env_var:
-                return os.environ.get(env_var)
-        return None
-
-    async def _resolve_api_key_async(
-        self, config: dict[str, Any], owner_email: str | None = None
-    ) -> str | None:
-        """Async version of API key resolution (supports secrets store)."""
-        auth_config = config.get("auth_config")
-        if not isinstance(auth_config, dict):
-            env_var = PROVIDER_ENV_VARS.get(str(config.get("preset", "")))
-            return os.environ.get(env_var) if env_var else None
-
-        mode = auth_config.get("mode")
-        if mode == "secret":
-            secret_name = auth_config.get("secret_name")
-            if not isinstance(secret_name, str) or not secret_name:
-                return None
-            if self._secrets is None:
-                return None
-            secret_owner = owner_email or SYSTEM_USER_EMAIL
-            try:
-                value = await self._secrets.get_secret(secret_name, secret_owner, None)
-                return str(value)
-            except Exception:
-                logger.warning("Failed to read secret for LLM provider auth")
-                return None
-        elif mode == "env":
-            env_var = auth_config.get("env_var")
-            if isinstance(env_var, str) and env_var:
-                return os.environ.get(env_var)
-        return None
-
-    async def _resolve_provider_kwargs(self, provider: LLMProviderRow | None) -> dict[str, Any]:
-        """Async version of _provider_request_kwargs — resolves secrets."""
+    async def _provider_kwargs(
+        self, provider: LLMProviderRow | None, *, sign_in: bool
+    ) -> dict[str, Any]:
         if provider is None:
             return {}
         config = dict(provider.config)
-        request_kwargs = _provider_request_kwargs_from_config(config)
+        shared = is_shared_owner_email(provider.owner_email)
+        # An executor resolves an instance provider's references from its own environment. A
+        # harness session takes its endpoint and key as given, so those resolve here.
+        on_executor = (
+            provider.location == "executor"
+            and harness_kind_for_preset(_provider_preset(provider)) is None
+        )
+        request_kwargs = _provider_request_kwargs_from_config(
+            config, instance_owned=shared and not on_executor
+        )
         extra_headers = config.get("extra_headers")
         if isinstance(extra_headers, dict):
             request_kwargs["extra_headers"] = {
                 str(key): str(value) for key, value in extra_headers.items()
             }
-        api_key = await self._resolve_api_key_async(
-            config, provider.owner_email or SYSTEM_USER_EMAIL
+        require_runtime_identity(
+            _provider_preset(provider),
+            owner_email=provider.owner_email,
+            location=provider.location,
+            provider_id=provider.provider_id,
+        )
+        api_key = (
+            (await self._chatgpt_codex_auth(provider)).access_token
+            if uses_chatgpt_sign_in(config)
+            else await self._resolve_api_key_async(provider)
         )
         if api_key:
             request_kwargs["api_key"] = api_key
-        return request_kwargs
+        if shared:
+            if on_executor:
+                return mark_environment_references(request_kwargs)
+            # A stored key of the instance may name a variable too.
+            request_kwargs.update(
+                expand_instance_references({"api_key": api_key} if api_key else {})
+            )
+            return request_kwargs
+        if _looks_like_chatgpt_oauth_provider(
+            provider
+        ) or _looks_like_anthropic_subscription_provider(provider):
+            if not sign_in:
+                raise sign_in_only(provider.provider_id)
+            return sign_in_request_kwargs(
+                request_kwargs, preset=_provider_preset(provider), provider_id=provider.provider_id
+            )
+        auth_config = config.get("auth_config")
+        if not api_key and isinstance(auth_config, dict) and auth_config.get("mode") == "secret":
+            # Never continue without the key the owner selected.
+            raise ProviderCredentialError(
+                CREDENTIAL_MISSING_MESSAGE,
+                code=PROVIDER_CREDENTIAL_MISSING_CODE,
+                provider_id=provider.provider_id,
+            )
+        return personal_request_kwargs(
+            request_kwargs,
+            preset=_provider_preset(provider),
+            location=provider.location,
+            keyless=isinstance(auth_config, dict) and auth_config.get("mode") == "none",
+            provider_id=provider.provider_id,
+        )
 
     async def _inference_kwargs(
         self,
@@ -8733,13 +9420,16 @@ class LiteLLMProvider:
         *,
         actor: str | None = None,
         model_info: ModelInfo | None = None,
+        sign_in: bool = False,
     ) -> dict[str, Any]:
         """Carry request-owned correlation to the actual dispatch adapters."""
         from cognis.providers.llm.usage_capture import UsageRequest
 
         overrides = dict(overrides)
         request = overrides.pop(USAGE_REQUEST_KEY, None)
-        merged = _merge_request_kwargs(await self._resolve_provider_kwargs(provider), overrides)
+        merged = _merge_request_kwargs(
+            await self._resolve_provider_kwargs(provider, sign_in=sign_in), overrides
+        )
         if self._usage_capture is not None and provider is not None:
             if model_info is None:
                 # Every operation (embeddings, typed, image, speech) prices from
@@ -9797,7 +10487,8 @@ async def _run_synthesize_local(
         request_kwargs = await LiteLLMProvider._single_executor_attempt(request_kwargs)
         try:
             result = await observed_sdk(aspeech, binding, operation="native")(
-                model=wire_model,
+                # An explicit route: LiteLLM must not pick a vendor, and its key, by base URL.
+                model=f"openai/{wire_model}" if provider_preset in OPENAI_PRESETS else wire_model,
                 input=text,
                 voice=voice,
                 response_format=response_format,

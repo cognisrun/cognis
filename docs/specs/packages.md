@@ -87,6 +87,7 @@ the manifest are relative to that directory. Journal's package root is
     "config": { /* config key -> expression over matched live resources */ }
   },
   "images": [{"name": "hero", "path": "images/hero.webp", "alt": "…"}], // optional, see Images
+  "hooks": [{"name": "capture", "definition": { /* a prompt hook */ }}], // optional, see Hooks
   "resources": [ /* ordered, see Resource kinds */ ],
   "badge": { /* optional "needs you" count, see Apps */ }
 }
@@ -114,6 +115,19 @@ the `cognis-packages` skill for the mechanics and to the app's own skill for its
 instead of repeating them. Examples are synthetic and name no particular setup. The
 authoring skeleton (`cognis/system_skills/packages/templates/package-skeleton/`) starts
 with such a `setup.md`.
+
+### Hooks
+
+`hooks` (at most 16) lists hooks the app brings. Each has a `name` (`^[a-z][a-z0-9-]{0,47}$`,
+unique) and a `definition` in the hook definition format of `docs/guide/agent-hooks.md`.
+An app hook must be a prompt (`action: prompt`); its templates are validated with the
+manifest. It exists as `app:<package id>:<name>` for the owner of a setup of the app
+that is not removed, read from that owner's newest set-up release
+(`PackageVersionRow.manifest`, so resolving it reads no package files), read-only like
+a bundled hook. Setup creates no assignment: the setup guide asks the agent to enable
+the hook for the person's agents (`manage_agents` `hook_assignments_put`), or the person
+turns it on in the agent's settings. Removing the setup stops its hooks; their
+assignments stay until removed. The Journal brings `capture` ("Capture open loops").
 
 ### Expressions
 
@@ -300,8 +314,11 @@ configuration and says so. Trashing stays a Library action.
 
 New tables (Alembic migration + idempotent bootstrap, SQLite and PostgreSQL):
 
-- `package_versions`: `package_id`, `version`, `source` (`bundled`), `manifest`
+- `package_versions`: `package_id`, `version`, `source` (`bundled`, `instance`,
+  `store`, or `federated` for a package of another Cognis instance), `manifest`
   (JSON), `content_hash`, `created_at`. Bootstrap upserts bundled packages.
+  Published and fetched releases: [apps-store.md](apps-store.md); `federated`:
+  [08-federation.md](08-federation.md), section 13.2.
 - `package_configurations`: `configuration_id` (`pcfg_…`), `package_id`,
   `package_version`, `owner_email`, `project_id` (nullable), `title`, `config`
   (JSON), `status` (`active`, `needs_attention`, `removed`), `status_detail`,
@@ -499,7 +516,8 @@ and are mirrored in `ui/src/lib/types/api.ts`; contract coverage in
 ## Controller tools
 
 - `package_list` (read-only): catalog + the caller's configurations, each with its
-  `health_status` and `health_issue_count`.
+  `health_status` and `health_issue_count`, plus what Cognis Store
+  (`store_packages`) and trusted instances (`instance_packages`) offer.
 - `package_get` (read-only): package detail incl. config schema and agent brief,
   or, with `configuration_id`, the configuration detail with its full `health` and
   its `update` (`installed_version`, `available`, `offered_version`, `waiting_for_ok`),

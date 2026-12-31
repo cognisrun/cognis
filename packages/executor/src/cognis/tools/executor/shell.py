@@ -712,11 +712,15 @@ def _background_shell_manager(context: ToolExecutionContext) -> _BackgroundShell
         if context.shared_runtime_metadata is not None
         else context.runtime_metadata
     )
+    return ensure_shell_manager(metadata)
+
+
+def ensure_shell_manager(metadata: dict[str, Any]) -> _BackgroundShellManager:
+    """Return the owner of all background commands of this executor."""
+
     manager = metadata.get(SHELL_MANAGER_KEY)
-    if isinstance(manager, _BackgroundShellManager):
-        return manager
-    manager = _BackgroundShellManager()
-    metadata[SHELL_MANAGER_KEY] = manager
+    if not isinstance(manager, _BackgroundShellManager):
+        manager = metadata[SHELL_MANAGER_KEY] = _BackgroundShellManager()
     return manager
 
 

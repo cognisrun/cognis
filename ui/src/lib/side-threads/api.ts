@@ -11,6 +11,13 @@ export const sideThreadApi = {
     );
   },
 
+  createDocumentSideThread(contentRef: string, payload: CreateExplainRequest): Promise<SideThread> {
+    return request<SideThread>(
+      `/api/v1/documents/${encodeURIComponent(contentRef)}/side-threads`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
   async listSideThreads(conversationId: string, signal?: AbortSignal): Promise<SideThread[]> {
     const response = await request<{ threads: SideThread[] }>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/side-threads`,
@@ -29,4 +36,5 @@ export const sideThreadApi = {
   },
 };
 
-export type SideThreadApi = typeof sideThreadApi;
+/** What a conversation's side-thread store needs; documents start theirs without one. */
+export type SideThreadApi = Omit<typeof sideThreadApi, 'createDocumentSideThread'>;

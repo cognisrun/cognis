@@ -14,8 +14,10 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from cognis.api.executor_runtime import (
     cancel_executor_mcp_retries,
     check_mcp_values_soon,
+    negotiate_ready_capabilities,
     normalize_mcp_revisions,
     persist_executor_call_snapshot,
+    persist_executor_harness_runtimes,
     persist_executor_resource_snapshot,
     reconcile_executor,
     schedule_mcp_credential_reload,
@@ -24,6 +26,7 @@ from cognis.api.mcp_policy import invalid_mcp_config_reason
 from cognis.core.executor_connection_ownership import ExecutorConnectionOwnership
 from cognis.core.executor_policy import is_executor_type_allowed, load_executor_policy
 from cognis.core.executor_token_locks import executor_token_lock
+from cognis.core.harness_executors import normalize_harness_runtimes
 from cognis.core.mcp_credentials import (
     BEARER_VALUE_FIELD,
     binding_needs_fingerprint,
@@ -56,14 +59,9 @@ from cognis.models.executor_resources import (
     ExecutorResourceSnapshot,
     normalize_executor_resource_snapshot,
 )
-from cognis.models.program import PROGRAM_ENVIRONMENTS_PROTOCOL, PROGRAM_FULL_RESULTS_PROTOCOL
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import (
-    BACKGROUND_SHELL_STOP_PROTOCOL,
-    CREDENTIAL_MASKING_PROTOCOL,
-    MCP_CREDENTIAL_BINDING_PROTOCOL,
     MCP_SERVER_IDS_KEY,
-    MCP_SERVER_REPLACE_PROTOCOL,
     ExecutorCapabilities,
     MCPAuthConfig,
     MCPServerConfig,
@@ -72,7 +70,7 @@ from cognis.models.tool import (
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.credentials.external import BUILTIN_SOURCE
 from cognis.providers.executor.websocket import WebSocketExecutorProvider
-from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
+from cognis.providers.llm.harness_contracts import HARNESS_RUNTIMES_KEY
 from cognis.store.queries import (
     get_executor_row,
     get_mcp_server,
@@ -224,6 +222,7 @@ async def handle_executor_websocket(
             resource_snapshot=ready_snapshot,
             mcp_credential_revisions=params.get("mcp_credential_revisions"),
             observed_capabilities=params.get("observed_capabilities"),
+            harness_runtimes=params.get(HARNESS_RUNTIMES_KEY),
             received_at=ready_received_at,
         )
         conn = ws_provider.register_connection(
@@ -309,33 +308,23 @@ async def handle_executor_websocket(
                 connection=conn,
             )
 
-        message_transport = conn.negotiate_message_transport(params.get("message_transport"))
-        from cognis.transfers.models import BINARY_TRANSFER_PROTOCOL
+        async def _harness_runtimes_received(
+            _owner: Any,
+            callback_executor_id: str,
+            payload: dict[str, Any],
+        ) -> None:
+            await persist_executor_harness_runtimes(
+                ws.app,
+                callback_executor_id,
+                payload,
+                connection=conn,
+            )
 
-        conn.capabilities.binary_transfers = (
-            params.get("binary_transfer_protocol") == BINARY_TRANSFER_PROTOCOL
-        )
-        conn.capabilities.durable_tool_receipts = params.get("durable_tool_receipts") is True
-        conn.capabilities.mcp_credential_bindings = (
-            params.get("mcp_credential_binding_protocol") == MCP_CREDENTIAL_BINDING_PROTOCOL
-        )
-        conn.capabilities.program_full_results = (
-            params.get("program_result_protocol") == PROGRAM_FULL_RESULTS_PROTOCOL
-        )
-        conn.capabilities.program_environments = (
-            params.get("program_environment_protocol") == PROGRAM_ENVIRONMENTS_PROTOCOL
-        )
-        conn.capabilities.background_shell_stop = (
-            params.get("background_shell_stop_protocol") == BACKGROUND_SHELL_STOP_PROTOCOL
-        )
-        conn.capabilities.mcp_server_replace = (
-            params.get("mcp_server_replace_protocol") == MCP_SERVER_REPLACE_PROTOCOL
-        )
-        conn.capabilities.credential_masking = (
-            params.get("credential_masking_protocol") == CREDENTIAL_MASKING_PROTOCOL
-        )
-        conn.capabilities.stt_segments_v1 = params.get("stt_protocol") == STT_SEGMENTS_PROTOCOL
+        message_transport = conn.negotiate_message_transport(params.get("message_transport"))
+        for flag, granted in negotiate_ready_capabilities(params).items():
+            setattr(conn.capabilities, flag, granted)
         conn.register_call_snapshot_callback(_call_snapshot_received)
+        conn.register_harness_runtimes_callback(_harness_runtimes_received)
         conn.start_receiver()
 
     # Acknowledge executor.ready before sending executor.configure.
@@ -1032,11 +1021,14 @@ def _ready_runtime_metadata(
     resource_snapshot: ExecutorResourceSnapshot | None,
     mcp_credential_revisions: Any = None,
     observed_capabilities: Any = None,
+    harness_runtimes: Any = None,
     received_at: datetime,
 ) -> dict[str, Any]:
     """Merge authenticated ready metadata without losing prior runtime state."""
 
     metadata = dict(getattr(row, "runtime_metadata", None) or {})
+    # Not merged: an executor that reports nothing hosts nothing.
+    metadata[HARNESS_RUNTIMES_KEY] = normalize_harness_runtimes(harness_runtimes)
     if isinstance(environment, dict):
         metadata["environment"] = {
             key: value[:1024]

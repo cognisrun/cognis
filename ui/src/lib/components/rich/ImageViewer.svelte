@@ -5,6 +5,7 @@
   import { registerOverlay } from '$lib/stores/overlays';
   import Button from '../ui/Button.svelte';
   import type { LightboxImage } from './lightbox';
+  import RegionOutlines from './RegionOutlines.svelte';
 
   export let images: LightboxImage[];
   export let index = 0;
@@ -31,6 +32,7 @@
   let zoomed = false;
   let swipeOffset = 0;
   let naturalWidth = 0;
+  let naturalHeight = 0;
   let canvas: HTMLDivElement;
   let image: HTMLElement;
   let scale = 1;
@@ -282,7 +284,12 @@
               const loaded = event.currentTarget as HTMLImageElement;
               // An SVG image without intrinsic size reports none; use the size it fits to.
               naturalWidth = loaded.naturalWidth || loaded.getBoundingClientRect().width;
+              naturalHeight = loaded.naturalHeight || loaded.getBoundingClientRect().height;
             }} />
+          {#if current.regions?.length && naturalWidth && naturalHeight}
+            <!-- Inside the toggle, so the outlines follow zoom, pan and swipe with the image. -->
+            <RegionOutlines regions={current.regions} width={naturalWidth} height={naturalHeight} />
+          {/if}
         {/if}
       {/key}
     </button>
@@ -340,6 +347,9 @@
     display: grid; place-items: center;
   }
   .image-toggle { display: block; max-width: 100%; min-width: 0; cursor: zoom-in; }
+  /* The outline overlay fills the toggle and centres like the image does. */
+  .image-toggle:has(:global(.region-outlines)) { position: relative; }
+  .image-toggle:has(:global(.region-outlines)) img { margin-inline: auto; }
   img { display: block; max-width: 100%; max-height: calc(100dvh - 120px - var(--image-caption-space, 0px) - env(safe-area-inset-top) - var(--app-safe-area-bottom, 0px)); object-fit: contain; }
   .has-caption { --image-caption-space: 4.5rem; }
   .has-caption .image-canvas { padding-bottom: calc(var(--image-caption-space) + max(12px, var(--app-safe-area-bottom, 0px))); }

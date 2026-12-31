@@ -40,6 +40,11 @@ _TURN_CONTROLLER_AUDIT_SOURCES = frozenset(
 )
 
 
+# Names the provider that produced a Responses output item. In memory only: it is
+# neither recorded nor sent.
+_RESPONSES_ITEM_PROVIDER = "_cognis_provider_id"
+
+
 @dataclass(frozen=True, slots=True)
 class MessageProjectionResult:
     """Provider-projected messages plus safe request diagnostics."""
@@ -60,6 +65,7 @@ def project_messages_for_provider(
     from cognis.providers.llm.codex_artifacts import strip_cognis_artifact_metadata
 
     messages = strip_cognis_artifact_metadata(messages)
+    messages = _responses_items_for_provider(messages, getattr(provider, "provider_id", None))
     policy = resolve_message_projection_policy(provider=provider, llm_api=llm_api)
     if policy == "anthropic_messages":
         return _project_anthropic_messages(messages, preserve_internal_fields)
@@ -68,6 +74,49 @@ def project_messages_for_provider(
     return _unchanged_projection(
         messages, policy=policy, preserve_internal_fields=preserve_internal_fields
     )
+
+
+def responses_items_from_provider(items: list[Any], provider_id: Any) -> list[dict[str, Any]]:
+    """Copy output items and note the provider that produced them, when it is known."""
+
+    producer = (
+        {_RESPONSES_ITEM_PROVIDER: provider_id}
+        if isinstance(provider_id, str) and provider_id
+        else {}
+    )
+    return [{**item, **producer} for item in items if isinstance(item, dict)]
+
+
+def _responses_items_for_provider(
+    messages: list[dict[str, Any]], provider_id: Any
+) -> list[dict[str, Any]]:
+    """Leave out what only another account's organization can decrypt.
+
+    OpenAI rejects a request with encrypted content of another organization
+    (``invalid_encrypted_content``). Text and tool calls are readable by every
+    account. The caller's transcript keeps the complete items, so the account that
+    produced them gets its reasoning again. Items without a known producer stay.
+    """
+
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        items = message.get("_responses_output_items") if isinstance(message, dict) else None
+        if not isinstance(items, list):
+            result.append(message)
+            continue
+        kept: list[Any] = []
+        for item in items:
+            if not isinstance(item, dict) or _RESPONSES_ITEM_PROVIDER not in item:
+                kept.append(item)
+                continue
+            item = dict(item)
+            if item.pop(_RESPONSES_ITEM_PROVIDER) != provider_id:
+                if item.get("type") == "reasoning":
+                    continue
+                item.pop("encrypted_content", None)
+            kept.append(item)
+        result.append({**message, "_responses_output_items": kept})
+    return result
 
 
 def resolve_message_projection_policy(*, provider: Any | None, llm_api: str) -> str:

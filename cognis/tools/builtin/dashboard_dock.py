@@ -17,8 +17,8 @@ _ITEM = {
     "description": (
         "agent:<agent_id> for an agent, app:<app_id> for an app (its package configuration id), "
         "project:<project_id> for a project, conversation:<conversation_id> for a chat. For "
-        "close_open, an item from list_open (conversation:, agent:, task:, schedule:, artifact: "
-        "or deliverable: and its id)."
+        "close_open, an item from list_open (conversation:, agent:, task:, schedule:, artifact:, "
+        "deliverable: or shared: and its id)."
     ),
 }
 

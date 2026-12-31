@@ -364,6 +364,32 @@ failed observations are unknown and fail closed. Cancellation remains owned by
 the turn scheduler, and refresh never retries a delivered tool. Changed executor
 guidance uses the existing append-only context audit/delivery boundary.
 
+Executor rules (`core/executor_rules.py`) replace an agent's executor binding for
+work that serves somebody else. `_resolve_executor_scope` is the only place that
+applies them; ask it for an agent's executors and never read `agent.execution` for
+a turn. It reads the stored rules and derives the audience from controller records
+on each call. Directly before a send, `admit_executor` repeats that decision in its
+own short read, without a lock: before the dispatch binding and again after it. A
+refusal is a synthetic `executor_not_assigned` result, sends nothing, and adds no
+retry or cancellation path; a task descriptor that was already bound becomes
+`not_sent`, and a refused reconnect retry keeps the first attempt's binding and
+result. Malformed rules refuse calls the same way and end the turn at the next
+eligibility refresh, never inside a tool batch. A command that was sent before an
+edit of the rules finishes. The audience of a task or schedule is
+written in the transaction that creates it, into existing JSON columns.
+
+The skill catalog in the system prompt is a recorded prefix entry (`SKILL_CATALOG`
+in `immutable_prefix.py`) like identity and core memories: a session renders the
+catalog it recorded first and gets a current one when it rotates. Do not render live
+skill metadata into the prefix; one skill edit would then rewrite the cached prompt of
+every running session of the agent. The one exception is access: every rendering,
+also a detached one, falls back to the live catalog when a listed skill is no longer
+among the planned skills. Sessions without an entry (older ones, and those that began
+without skills) render the live catalog until they rotate. The catalog travels in the
+`context_snapshot` event itself, not in a message event, because older controllers
+refuse to resume a deferred step with a prefix message they do not know. Instructions
+of auto-loaded skills still come from the live plan, so editing one is a prefix change.
+
 `ContextAssembler` owns the rendered pre-history preamble and append-only
 superseding context updates. Intaris `lifecycle/context_preamble` events are
 the durable representation; `SessionCache` snapshots reconstruct them from
@@ -392,7 +418,20 @@ evidence is projected to a per-phase target (25% at turn start or on a cold cach
 within a turn; the newest results stay verbatim, 3 to 10 within 18% of the
 budget); compaction runs only when a projection leaves the prompt above three quarters of the way
 from its target to the trigger. Do not add pressure modes, secondary
-thresholds or reprojection paths beside it. Cold-cache detection falls back to
+thresholds or reprojection paths beside it. The one exception is decided by
+`ModelInfo.context_owner` of the model that serves the request: a `harness` bounds its
+own context, so its requests carry the whole transcript and Cognis neither projects nor
+compacts them because of size; each fallback candidate follows its own model. The pure
+rules are in `core/harness_context.py`. The final chunk's response ID is recorded
+content-free (`harness_response_id`) on the response's assistant and tool-call events,
+and on a summary event when no preserved event has one; only a harness request shows it.
+A compaction the harness did itself stays on the turn-owned `StepContext` and rotates
+once after the turn is recorded, through `_rotate_after_compaction` with its lease and
+fence. Nothing is written before that rotation commits, so a refused one keeps the
+session and its history; a started one finishes before cancellation propagates. Every
+rotation of a session with a harness response then rebinds the harness session, once and
+best effort, because the service can rebuild it from Intaris. No lock, retry, schema or
+content store is added. Cold-cache detection falls back to
 the Intaris time of the last model response when runtime metadata is missing;
 prompt-token calibration falls back to the content-free ratio recorded on the newest
 response event (`prompt_token_calibration`), estimated for the candidate that served it.
@@ -500,12 +539,13 @@ access context, and the source's Codex cache key (`cognis_affinity_session_id`).
 Authority stays the internal child's: tool calls carry the child's access
 context, a dispatch gate rejects controller tools the internal-child exposure
 would not offer, and `read_only_required` admits only operations declared
-read-only (Bash per command). Anthropic cache breakpoints never pass the fork
-boundary, so a child writes no cache for its own turns. Accepted limits: a
-turn-start projection or `omit_prior_thinking` can make the child match the
-source's next turn instead of its last request; a compacted child caches its own
-turns; Codex caches automatically, so only routing is shared and the no-write
-guarantee does not hold there. The caller owns the fence, cancellation and
+read-only (Bash per command). The child renders the copied system prefix and never
+bootstraps its own. Up to the fork boundary it marks the source's Anthropic cache;
+its own part, which every request of its turn repeats, gets one 5m breakpoint.
+Accepted limits: a turn-start projection or `omit_prior_thinking` can make the child
+match the source's next turn instead of its last request; a compacted child is
+cached like any other session; Codex caches automatically, so only routing is
+shared there. The caller owns the fence, cancellation and
 per-child turn serialization; no schema, lock or content store is added. Hook
 reservations carry `fork_contract`; unmarked fork reservations from earlier
 releases resume with the delegated-child copy, which can be removed once none
@@ -981,7 +1021,7 @@ include:
 - `10-api-spec.md`
 - `13-nfr-operations.md`
 - `14-workflow-engine.md`
-- `18-runtime-contract.md`
+- `17-harness-providers.md`
 - `28-agent-sharing.md`
 - `30-projects-and-revisions.md`
 - `33-orchestration-routing.md`

@@ -14,6 +14,7 @@ from cognis.core.followups import (
     TaskResultFollowUp,
     parse_follow_up_metadata,
 )
+from cognis.core.parked_turns import parked_turn_follow_up_is_current
 from cognis.core.task_execution import assert_task_execution_fence
 from cognis.store.models import (
     Conversation,
@@ -207,12 +208,16 @@ async def pending_task_follow_ups(
                 )
             else:
                 continue
+        follow_up = parse_follow_up_metadata(payload["follow_up"])
+        # Task steps consume intents here, past the scheduler's currency check.
+        if not await parked_turn_follow_up_is_current(db, follow_up):
+            continue
         items.append(
             {
                 "content": "",
                 "system_initiated": True,
                 "source": "task_follow_up",
-                "follow_up": parse_follow_up_metadata(payload["follow_up"]),
+                "follow_up": follow_up,
                 "durable_request_id": row.follow_up_id,
                 "follow_up_id": row.follow_up_id,
                 "conversation_id": row.conversation_id,

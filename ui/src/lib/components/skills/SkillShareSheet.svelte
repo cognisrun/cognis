@@ -28,7 +28,7 @@
   ]);
 
   let choice = $state<Choice>('user');
-  let email = $state('');
+  let person = $state('');
   let projectId = $state('');
   let projects = $state<Project[] | null>(null);
   let projectsFailed = $state(false);
@@ -41,7 +41,7 @@
     if (!open) return;
     const mine = ++generation;
     untrack(() => {
-      choice = 'user'; email = ''; projectId = ''; error = ''; busy = false; projects = null; projectsFailed = false;
+      choice = 'user'; person = ''; projectId = ''; error = ''; busy = false; projects = null; projectsFailed = false;
       api.projects.list({ status: 'active' })
         .then((all) => { if (mine === generation) projects = sharableProjects(all); })
         .catch(() => { if (mine === generation) projectsFailed = true; });
@@ -49,12 +49,12 @@
     return () => { generation += 1; };
   });
 
-  const ready = $derived(choice === 'user' ? email.trim().length > 0 : choice === 'project' ? projectId !== '' : true);
+  const ready = $derived(choice === 'user' ? person.trim().length > 0 : choice === 'project' ? projectId !== '' : true);
 
   async function share(): Promise<void> {
     if (busy || !ready) return;
     const mine = generation;
-    const audience = choice === 'user' ? { audience_type: 'user' as const, audience_id: email.trim().toLowerCase() }
+    const audience = choice === 'user' ? { audience_type: 'user' as const, audience_id: person.trim() }
       : choice === 'project' ? { audience_type: 'project' as const, audience_id: projectId }
         : { audience_type: 'instance' as const };
     busy = true; error = '';
@@ -80,8 +80,8 @@
     <SegmentedControl label="Share with" options={choices} value={choice} disabled={busy} onchange={(next) => { choice = next; error = ''; }} />
 
     {#if choice === 'user'}
-      <label class="block space-y-1 text-secondary">Cognis user email
-        <input type="email" autocomplete="off" bind:value={email} disabled={busy} placeholder="name@example.org"
+      <label class="block space-y-1 text-secondary">Email or username
+        <input type="text" autocomplete="off" autocapitalize="none" spellcheck="false" bind:value={person} disabled={busy} placeholder="name@example.org"
           class="min-h-11 w-full rounded-lg border border-control-border bg-surface px-3 text-foreground" />
       </label>
     {:else if choice === 'project'}

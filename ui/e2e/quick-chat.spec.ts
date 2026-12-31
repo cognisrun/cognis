@@ -23,7 +23,7 @@ const agent = (id: string, name: string) => ({
   is_contact_only: false, shared_via_project_ids: [], profiles: [],
   default_agent_profile_id: 'default', agent_profiles: { default: { enabled: true }, [`${id}-deep`]: { enabled: true } },
 });
-const agents = [agent('agent-alpha', 'Alpha'), agent('agent-beta', 'Beta')];
+const agents = [agent('agent-alpha', 'Alpha'), agent('agent-beta', 'Beta'), agent('agent-gamma', 'Gamma')];
 const projects = [{
   project_id: 'proj-shop', name: 'Webshop', color: '#3b82f6', avatar_url: null, metadata: { icon: 'shopping-cart' }, status: 'active',
   description: null, instructions: null, sources: [], grants: [], workflow_ids: [], is_readonly_for_caller: false,
@@ -47,7 +47,7 @@ async function setup(page: Page, theme: 'dark' | 'light', size = { width: 1440, 
   await page.route('**/api/v1/conversations/route', (route) => {
     seen.routes.push(route.request().postDataJSON());
     return route.fulfill({ json: {
-      agent_id: 'agent-beta', confidence: 0.91, reason: 'classified', alternatives: [{ agent_id: 'agent-alpha', confidence: 0.05 }],
+      agent_id: 'agent-beta', confidence: 0.56, reason: 'classified', alternatives: [{ agent_id: 'agent-alpha', confidence: 0.44 }],
     } });
   });
   await page.route('**/api/v1/conversations', async (route) => {
@@ -104,7 +104,15 @@ test('gibberish in Spotlight still offers a new chat; the agent changes in place
   await expect(chip).toContainText('Beta');
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/spotlight-new-chat-offer-1440-dark.png` });
   await chip.click();
-  const alpha = page.getByTestId('palette-offer-agent-picker').getByRole('button', { name: /Alpha/ });
+  const picker = page.getByTestId('palette-offer-agent-picker');
+  await expect(picker.getByRole('button', { name: /Alpha/ })).toContainText('also fits');
+  // The router's runner-up was close to its own choice; after a pick of another agent it is not marked any more.
+  await picker.getByRole('button', { name: /Gamma/ }).click();
+  await expect(chip).toContainText('Gamma');
+  await chip.click();
+  await expect(picker.getByRole('option', { selected: true })).toContainText('Gamma');
+  await expect(picker.getByText('also fits')).toHaveCount(0);
+  const alpha = picker.getByRole('button', { name: /Alpha/ });
   const avatar = await alpha.locator('xpath=./*[1]').boundingBox();
   const name = await alpha.getByText('Alpha', { exact: true }).boundingBox();
   expect(name!.x - (avatar!.x + avatar!.width), 'the name follows its avatar').toBeLessThan(16);
@@ -219,10 +227,12 @@ test(PHONE_TEST, async ({ page }) => {
   await expect(page.getByTestId('quick-chat-agent-name')).toHaveText('Beta');
   await expect(send).toBeEnabled();
   expect(seen.routes).toEqual([{ text: SENTENCE, project_id: null }]);
-  // The picker is a list sheet: the alternative first, name next to its avatar.
+  // The picker is a list sheet: the chosen agent first and selected, then the close alternative.
   await page.getByTestId('quick-chat-agent').click();
   const picker = page.getByTestId('quick-chat-agent-picker');
-  await expect(picker.getByRole('button').first()).toContainText('Alpha');
+  await expect(picker.getByRole('option', { selected: true })).toContainText('Beta');
+  await expect(picker.getByRole('button').nth(1)).toContainText('Alpha');
+  await expect(picker.getByRole('button').nth(1)).toContainText('also fits');
   await picker.getByRole('button', { name: /Alpha/ }).click();
   await expect(picker).toHaveCount(0);
   await expect(page.getByTestId('quick-chat-agent-name')).toHaveText('Alpha');

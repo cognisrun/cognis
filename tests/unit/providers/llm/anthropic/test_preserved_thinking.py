@@ -42,6 +42,7 @@ from cognis.providers.llm.usage_capture import UsageCapture
 
 OPUS = "claude-opus-5-5"
 OPUS_5 = "claude-opus-5"
+OPUS_5_6 = "claude-opus-5-6"
 SONNET = "claude-sonnet-5-5"
 GATEWAY = "https://gateway.example.test/v1/messages"
 HAIKU = "claude-haiku-5-5"
@@ -104,6 +105,7 @@ class Conversation:
             {"role": "user", "content": "Turn 1"},
         ]
         self.produced_after: dict[str, str | None] = {}
+        self.tools = [TOOL]
         # The agent loop freezes one context and tool bundle per chain and
         # requires the latest native envelope to continue it exactly.
         self.frozen: dict[str, Any] | None = None
@@ -139,7 +141,7 @@ class Conversation:
             model_info=ModelInfo(model_id=model or self.model),
             messages=self.history,
             request_kwargs={
-                "tools": [deepcopy(TOOL)],
+                "tools": deepcopy(self.tools),
                 "thinking": {"type": "adaptive"},
                 **chain,
             },
@@ -436,6 +438,40 @@ def test_switch_from_an_earlier_model_keeps_its_valid_thinking() -> None:
     # and drops only the Opus 5.5 block produced after the change.
     conversation.rewrite_result("call_1")
     assert conversation.sent_thinking(model=OPUS) == ["A1", "A2", "B1", "B2"]
+
+
+@pytest.mark.parametrize("changed", ["system", "tools"])
+def test_a_broken_run_also_loses_its_later_unsealed_thinking(changed: str) -> None:
+    conversation = Conversation(OPUS_5_6)
+    conversation.respond("A1", calls=("call_1",))
+    conversation.tool_result("call_1", "result one")
+    conversation.respond("B1", calls=("call_2",), model=OPUS_5)
+    conversation.tool_result("call_2", "result two")
+    assert conversation.sent_thinking() == ["A1", "B1"]
+
+    if changed == "system":
+        conversation.history[0]["content"] = "Changed instructions"
+    else:
+        conversation.tools = [TOOL, {**TOOL, "function": {**TOOL["function"], "name": "other"}}]
+
+    assert conversation.sent_thinking() == []
+
+    # A block sealed over the shorter wire starts a new run.
+    conversation.respond("C1", calls=("call_3",))
+    conversation.tool_result("call_3", "result three")
+    conversation.respond("D1", calls=("call_4",), model=OPUS_5)
+    conversation.tool_result("call_4", "result four")
+    assert conversation.sent_thinking() == ["C1", "D1"]
+
+
+def test_a_block_that_never_reaches_a_destination_does_not_break_its_run() -> None:
+    conversation = Conversation(OPUS_5_6)
+    conversation.respond("L1", calls=("call_1",), provider_id="anthropic-lumilens")
+    conversation.tool_result("call_1", "result one")
+    conversation.respond("B1", calls=("call_2",), model=OPUS_5)
+    conversation.tool_result("call_2", "result two")
+
+    assert conversation.sent_thinking() == ["B1"]
 
 
 _SAME_AND_NEWER = [(SONNET, SONNET), (OPUS, OPUS), (OPUS_5, OPUS_5), (OPUS_5, OPUS)]

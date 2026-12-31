@@ -25,6 +25,9 @@ def management_dependencies(app: Any) -> service.ExecutorManagementDependencies:
         reconciler = getattr(app.state, "local_model_reconciler", None)
         if reconciler is not None:
             reconciler.trigger(executor_id=executor_id)
+        preparation = getattr(app.state, "harness_preparation", None)
+        if preparation is not None:
+            preparation.executor_changed(executor_id)
 
     websocket = app.state.providers.executor.websocket
     return service.ExecutorManagementDependencies(

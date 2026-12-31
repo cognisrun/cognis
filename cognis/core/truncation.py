@@ -32,12 +32,16 @@ def middle_truncate(
     max_tokens: int | None = None,
     anchors: Sequence[str] | None = None,
     anchors_available: bool | None = None,
+    continuation: str | None = None,
 ) -> tuple[str, bool]:
     """Truncate *text* preserving head and tail, removing the middle.
 
     Returns ``(truncated_text, was_truncated)``.
 
     *head_ratio* controls the split between head and tail (default 50/50).
+    With *continuation* only the head is kept, followed by a partial-view
+    notice that ends with that text (how the producer continues past the cut):
+    for paged output such as a file, a missing middle would mislead.
     If *call_id* is provided, the truncation marker tells the LLM how to
     recover the full output via ``read_tool_output``.
     *anchors* is an optional sequence of real anchor names discovered for
@@ -59,6 +63,7 @@ def middle_truncate(
             head_ratio=head_ratio,
             anchors=anchors,
             anchors_available=anchors_available,
+            continuation=continuation,
         )
 
     return _middle_truncate_chars(
@@ -68,6 +73,7 @@ def middle_truncate(
         head_ratio=head_ratio,
         anchors=anchors,
         anchors_available=anchors_available,
+        continuation=continuation,
     )
 
 
@@ -79,9 +85,18 @@ def _middle_truncate_chars(
     head_ratio: float = 0.5,
     anchors: Sequence[str] | None = None,
     anchors_available: bool | None = None,
+    continuation: str | None = None,
 ) -> tuple[str, bool]:
     """Char-budget middle truncation helper."""
 
+    if continuation is not None:
+        return _head_truncate_chars(
+            text,
+            max_chars,
+            call_id=call_id,
+            anchors=anchors,
+            continuation=continuation,
+        )
     # Reserve space for the marker line
     marker = _build_marker(len(text), call_id, anchors=anchors, anchors_available=anchors_available)
     available = max_chars - len(marker)
@@ -95,6 +110,51 @@ def _middle_truncate_chars(
     # Not text[-tail_size:]: an empty tail (the window's only newline ends the
     # text) would slice the whole text back in.
     return text[:head_size] + marker + text[len(text) - tail_size :], True
+
+
+def _head_truncate_chars(
+    text: str,
+    max_chars: int,
+    *,
+    call_id: str | None,
+    anchors: Sequence[str] | None,
+    continuation: str,
+) -> tuple[str, bool]:
+    # Reserve the notice at its largest (the shown count has at most as many
+    # digits as the total), then cut after the last whole line: the notice
+    # tells the reader to continue at the next line, so a partial last line
+    # would be skipped.
+    reserve = len(_build_head_marker(len(text), len(text), call_id, anchors, continuation))
+    available = max_chars - reserve
+    if available < 100:
+        return text[:max_chars], True
+    newline = text.rfind("\n", 0, available)
+    head_size = newline + 1 if newline >= 0 else available
+    marker = _build_head_marker(head_size, len(text), call_id, anchors, continuation)
+    return text[:head_size] + marker, True
+
+
+def _build_head_marker(
+    shown_chars: int,
+    total_chars: int,
+    call_id: str | None,
+    anchors: Sequence[str] | None,
+    continuation: str,
+) -> str:
+    parts = [
+        f"\n\n[Partial view: the first {shown_chars:,} of {total_chars:,} characters "
+        f"are shown. {continuation}"
+    ]
+    if call_id:
+        anchor_names = _safe_anchors(anchors)
+        parts.append(
+            " "
+            + format_recovery_hint(
+                call_id, anchor_names=anchor_names, anchors_available=bool(anchor_names)
+            )
+        )
+    parts.append("]\n")
+    return "".join(parts)
 
 
 def _snap_head_to_newline(text: str, size: int) -> int:
@@ -124,6 +184,7 @@ def _middle_truncate_by_tokens(
     head_ratio: float,
     anchors: Sequence[str] | None = None,
     anchors_available: bool | None = None,
+    continuation: str | None = None,
 ) -> tuple[str, bool]:
     """Approximate token-budget truncation using iterative char scaling.
 
@@ -140,6 +201,7 @@ def _middle_truncate_by_tokens(
         head_ratio=head_ratio,
         anchors=anchors,
         anchors_available=anchors_available,
+        continuation=continuation,
     )
 
     for _ in range(5):
@@ -158,6 +220,7 @@ def _middle_truncate_by_tokens(
             head_ratio=head_ratio,
             anchors=anchors,
             anchors_available=anchors_available,
+            continuation=continuation,
         )
 
     return truncated, True
@@ -172,15 +235,7 @@ def _build_marker(
 ) -> str:
     parts = [f"\n\n... [middle truncated: {total_chars:,} chars total"]
     if call_id:
-        anchor_names: list[str] = []
-        seen: set[str] = set()
-        for value in anchors or []:
-            if not isinstance(value, str):
-                continue
-            name = _SAFE_ANCHOR_RE.sub("-", value.strip()).strip("-")[:120].rstrip("-")
-            if name and name not in seen:
-                anchor_names.append(name)
-                seen.add(name)
+        anchor_names = _safe_anchors(anchors)
         parts.append(
             ". "
             + format_recovery_hint(
@@ -189,3 +244,16 @@ def _build_marker(
         )
     parts.append("] ...\n\n")
     return "".join(parts)
+
+
+def _safe_anchors(anchors: Sequence[str] | None) -> list[str]:
+    anchor_names: list[str] = []
+    seen: set[str] = set()
+    for value in anchors or []:
+        if not isinstance(value, str):
+            continue
+        name = _SAFE_ANCHOR_RE.sub("-", value.strip()).strip("-")[:120].rstrip("-")
+        if name and name not in seen:
+            anchor_names.append(name)
+            seen.add(name)
+    return anchor_names

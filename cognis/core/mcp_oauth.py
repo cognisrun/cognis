@@ -1044,7 +1044,11 @@ class MCPOAuthService:
                 raise ValueReferenceError(
                     "value_unavailable", "The OAuth client secret cannot be read right now."
                 )
-            value = await self._value_resolver().resolve(reference, owner_email=server.owner_email)
+            value = await self._value_resolver().resolve(
+                reference,
+                owner_email=server.owner_email,
+                instance_config=is_shared_owner_email(server.owner_email),
+            )
             return ConfiguredClientSecret(value=value, owner_email=server.owner_email)
         except ValueReferenceError as exc:
             failure = exc
@@ -1062,7 +1066,10 @@ class MCPOAuthService:
         if self._value_resolver is None:
             raise RuntimeError("MCP OAuth service cannot read stored values")
         return await resolve_mcp_server_values(
-            server, executor_owner_email=user_email, resolver=self._value_resolver()
+            server,
+            executor_owner_email=user_email,
+            resolver=self._value_resolver(),
+            controller_sends=True,
         )
 
     def record_header_values_use(self, values: MCPServerValues) -> None:

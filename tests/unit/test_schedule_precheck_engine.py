@@ -741,6 +741,54 @@ async def test_a_failing_check_is_a_precheck_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "handed_over"),
+    [
+        # data_sql's own proof that another commit came first and nothing was written.
+        ("conflict", True),
+        ("sql_failed", False),
+    ],
+)
+async def test_a_write_that_lost_to_another_commit_is_left_to_the_task(
+    tmp_path, monkeypatch, code, handed_over
+) -> None:
+    from cognis.core.data_sql import sql_error
+
+    class Loop(_DeterministicAgentLoop):
+        async def execute_controller_tool(self, ctx, tool_call):
+            if tool_call.name == "data_sql":
+                return sql_error(code, message='a text that mentions {"code": "conflict"}')
+            return ToolResult(output="{}")
+
+    workflow = _write_workflow()
+    record = workflow.steps[1].model_dump(exclude_none=True)
+    # A step that tolerates errors and maps rows a conflict never has.
+    record["tool_call"]["fail_on_error"] = False
+    record["tool_call"]["outputs"] = {"written": "{{ result.value.rows[0].n }}"}
+    workflow.steps[1] = StepDefinition.model_validate(record)
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path, agent_loop=Loop())
+    _fake_tools(engine, monkeypatch, engine._agent_loop)
+    await _persist_schedule(factory, task, workflow)
+    try:
+        if handed_over:
+            outcome = await _precheck(engine, _fire_task(task), workflow)
+        else:
+            with pytest.raises(PrecheckError) as raised:
+                await _precheck(engine, _fire_task(task), workflow)
+    finally:
+        await db_engine.dispose()
+
+    if handed_over:
+        assert isinstance(outcome, PrecheckWork)
+        state = outcome.workflow_state
+        assert workflow.steps[state.current_step_index].name == "record"
+        assert "record" not in state.step_outputs
+        assert "fetch" in state.step_outputs
+    else:
+        assert raised.value.code == "step_failed"
+
+
+@pytest.mark.asyncio
 async def test_a_notifying_completion_is_left_to_the_task(tmp_path, monkeypatch) -> None:
     db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
     _fake_tools(engine, monkeypatch, engine._agent_loop)

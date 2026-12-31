@@ -13,7 +13,7 @@ from cognis.core.session import SessionManager
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationContext
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Base
+from cognis.store.models import Base, DirectTurnRequestRow
 from cognis.store.queries import (
     create_agent,
     create_conversation,
@@ -633,6 +633,21 @@ def test_session_manager_recover_stale_sessions_publishes_event(tmp_path: Path) 
                 agent_id="agent-1",
             )
             session_row.updated_at = datetime.now(UTC) - timedelta(minutes=10)
+            # The stopped controller was running a turn in this chat.
+            session.add(
+                DirectTurnRequestRow(
+                    conversation_id=conversation.conversation_id,
+                    session_id=session_row.session_id,
+                    agent_id="agent-1",
+                    user_id="user@example.com",
+                    idempotency_scope=conversation.conversation_id,
+                    idempotency_key="turn-1",
+                    admission_hash="hash",
+                    payload_hash="hash",
+                    payload={},
+                    status="running",
+                )
+            )
             await session.commit()
 
         events: list[object] = []

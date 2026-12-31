@@ -101,6 +101,7 @@ async def test_runtime_recovery_releases_failed_attempt_catalogs(
         AsyncMock(return_value=ExecutorPolicy(allow_in_process=False, allow_subprocess=True)),
     )
     monkeypatch.setattr(runtime_support, "_resolve_eligible_executor_config", resolve)
+    monkeypatch.setattr(runtime_support, "load_executor_rules", AsyncMock(return_value=None))
     duration = 0.01 if mode.endswith("deadline") else 10
     now = datetime.now(UTC)
     window = ExecutorRecoveryWindow(

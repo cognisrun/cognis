@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from cognis import json_codec as json
 from cognis.models.captcha import CAPTCHA_SOLVE_RPC_KEY
 from cognis.models.tool import ToolResult
-from cognis.tools.executor.browser import humanizer
+from cognis.tools.executor.browser import humanizer, stored_values
 from cognis.tools.executor.browser.captcha import solve_captcha
 from cognis.tools.executor.browser.challenge import (
     CHALLENGE_WAIT_SECONDS as _CHALLENGE_WAIT_SECONDS,
@@ -43,6 +43,10 @@ from cognis.tools.executor.browser.manager import (
     BrowserSessionOwner,
 )
 from cognis.tools.executor.browser.site_policy import SitePacingError
+from cognis.tools.executor.browser.stored_values import (
+    StoredValueRefusedError,
+    StoredValueSites,
+)
 from cognis.tools.executor.paths import resolve_path
 from cognis.tools.registry import ToolExecutionContext
 
@@ -562,6 +566,19 @@ async def _site_problem_after_action(
 
 
 _ToolHandler = Callable[[dict[str, Any], ToolExecutionContext], Awaitable[ToolResult]]
+
+
+def _refuses_stored_values(handler: _ToolHandler) -> _ToolHandler:
+    """Report a stored value that was not entered as a tool error with its code."""
+
+    @functools.wraps(handler)
+    async def wrapper(arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        try:
+            return await handler(arguments, context)
+        except StoredValueRefusedError as exc:
+            return exc.result()
+
+    return wrapper
 
 
 def _site_paced(handler: _ToolHandler) -> _ToolHandler:
@@ -1362,6 +1379,7 @@ async def handle_browser_query(
     return ToolResult(output=json.dumps({"matches": candidates}, ensure_ascii=False))
 
 
+@_refuses_stored_values
 async def handle_browser_eval(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1370,7 +1388,12 @@ async def handle_browser_eval(
     script = arguments.get("script")
     if not isinstance(script, str) or not script.strip():
         raise ValueError("browser_eval requires a script")
-    args = arguments.get("args") if isinstance(arguments.get("args"), list) else []
+    raw_args = arguments.get("args")
+    args: list[Any] = raw_args if isinstance(raw_args, list) else []
+    sites = StoredValueSites.of_call(context.runtime_metadata)
+    if sites.bound:
+        result = await stored_values.evaluate(session.page, script, args, sites=sites)
+        return ToolResult(output=json.dumps({"result": result, **sites.note()}, ensure_ascii=False))
     # Patchright evaluates in an isolated world by default, which shares the DOM but not
     # the page's globals (e.g. `window.__cognisPreview`). A script without args runs in
     # the page's own world so it can read them. With args it stays isolated: the args
@@ -1391,7 +1414,7 @@ async def handle_browser_eval(
         {"script": script, "args": args},
         **world,
     )
-    return ToolResult(output=json.dumps({"result": result}, ensure_ascii=False))
+    return ToolResult(output=json.dumps({"result": result, **sites.note()}, ensure_ascii=False))
 
 
 async def handle_browser_get_console(
@@ -1524,6 +1547,7 @@ async def handle_browser_click(
     )
 
 
+@_refuses_stored_values
 async def handle_browser_fill(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1543,7 +1567,11 @@ async def handle_browser_fill(
     else:
         raise ValueError("Provide either ref or selector")
     intensity = _resolve_intensity(arguments, manager, session)
-    await humanizer.humanize_fill(session.page, chosen, value, intensity=intensity)
+    sites = StoredValueSites.of_call(context.runtime_metadata)
+    if sites.bound:
+        await stored_values.fill(session.page, chosen, value, sites=sites, intensity=intensity)
+    else:
+        await humanizer.humanize_fill(session.page, chosen, value, intensity=intensity)
     await _wait_after(session.page, arguments)
     return ToolResult(
         output=json.dumps(
@@ -1552,6 +1580,7 @@ async def handle_browser_fill(
                 "source": source,
                 "intensity": intensity,
                 "target": _candidate_summary(info),
+                **sites.note(),
             },
             ensure_ascii=False,
         )
@@ -1583,6 +1612,7 @@ async def handle_browser_focus(
     )
 
 
+@_refuses_stored_values
 async def handle_browser_type(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -1605,7 +1635,12 @@ async def handle_browser_type(
         raise ValueError("Provide either ref or selector")
     intensity = _resolve_intensity(arguments, manager, session)
     delay = int(arguments.get("delay_ms", 0) or 0)
-    if intensity == "off":
+    sites = StoredValueSites.of_call(context.runtime_metadata)
+    if sites.bound:
+        await stored_values.type_into(
+            session.page, chosen, text, sites=sites, intensity=intensity, delay_ms=delay
+        )
+    elif intensity == "off":
         # Preserve the legacy behaviour exactly when humanization is off so
         # existing callers using ``delay_ms`` keep working.
         await chosen.focus()
@@ -1623,6 +1658,7 @@ async def handle_browser_type(
                 "source": source,
                 "intensity": intensity,
                 "target": _candidate_summary(info),
+                **sites.note(),
             },
             ensure_ascii=False,
         )
@@ -2150,6 +2186,7 @@ async def handle_browser_pointer(
 
 
 @_site_paced
+@_refuses_stored_values
 async def handle_browser_press(
     arguments: dict[str, Any], context: ToolExecutionContext
 ) -> ToolResult:
@@ -2162,10 +2199,23 @@ async def handle_browser_press(
     if isinstance(text, str):
         intensity = _resolve_intensity(arguments, manager, session)
         delay = int(arguments.get("delay_ms", 0) or 0)
-        await _type_focused_text(session.page, text, delay_ms=delay, intensity=intensity)
+        sites = StoredValueSites.of_call(context.runtime_metadata)
+        if sites.bound:
+            await stored_values.type_focused(
+                session.page, text, sites=sites, intensity=intensity, delay_ms=delay
+            )
+        else:
+            await _type_focused_text(session.page, text, delay_ms=delay, intensity=intensity)
         await _wait_after(session.page, arguments)
         return ToolResult(
-            output=json.dumps({"action": "type", "source": "focused", "intensity": intensity})
+            output=json.dumps(
+                {
+                    "action": "type",
+                    "source": "focused",
+                    "intensity": intensity,
+                    **sites.note(),
+                }
+            )
         )
     if not isinstance(key, str) or not key:
         raise ValueError("browser_press requires key or text")

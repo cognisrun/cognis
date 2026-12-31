@@ -53,6 +53,23 @@ including same-agent targets. Only existing allow/deny policy clauses cross that
 boundary, not the controller's evaluation selection. Access restrictions and
 managed-depth enforcement are unchanged.
 
+### Agents of other instances
+
+An agent that somebody on another instance shared with the user, and that the
+user accepted, is a target of `agent_conversation_create` like the user's own
+primary agents ([Federation](08-federation.md), section 11.4). The link, joins,
+notices, depth limits and recovery are the ones of every managed conversation.
+An agent of a project on another instance is one too, for its members (section 12.3 there).
+Three things differ:
+
+- the turn sends the message and waits, so no model here runs in it;
+- the target gets only the message and `artifact_ids`. Profiles, projects,
+  feedback and forks are refused with `remote_agent_unsupported`, and nothing
+  can start a turn in it but such a message;
+- its answer reaches the controller only as the result of a tool, inside the
+  frame for untrusted content. `last_result_summary`, completion notices and the
+  background status hold a fixed sentence instead.
+
 ### Task outcomes
 
 The workflow engine owns terminal routing; channel delivery owns external
@@ -257,6 +274,17 @@ Respondents answer from context, task instructions, or user preferences, and
 ask the user rather than guess when uncertain. The delivery destination of a
 scheduled/API task is not itself decision authority.
 
+Two kinds of questions cross an instance boundary
+([Federation](08-federation.md), sections 11.3 and 11.4). A question of an agent here
+to a person on another instance is an `agent_question` without
+`question_routing`: no conversation here is responsible, so nobody here sees it or
+can answer it, and `configure_remote_people` tells the A2A task about it. The answer
+is marked `answered_by.kind = "remote_person"` and reaches the agent inside the frame
+for untrusted content. A question of a remote agent is an ordinary question of the
+turn that waits for it, asked by `system:remote`, so the routing above applies. No
+execution here waits for its answer; the worker for remote tasks passes it on. Its
+text is untrusted and framed in the follow-up that brings it to an agent.
+
 Question follow-ups carry required controller-authored origin references:
 conversation, session, agent, tool call, and tool name; task, step, and source
 references accompany task questions. Task-created questions use the originating
@@ -327,6 +355,51 @@ the notice is published after the request is committed, without its own recovery
 scan, so a crash in between loses the notice (the request itself stays visible to
 the person); replicas older than this change admit the notice without the
 currency check.
+
+### Managed work parked on a limit
+
+The turn scheduler parks a managed turn whose provider asks for a later retry: its
+`direct_turn_requests` row is `recoverable`, with the resume time in
+`next_attempt_at` and the cause in `outcome`. `core/parked_turns.py` derives the
+reason, the resume time and the recommended action from that row on every read.
+Nothing is copied to the link, so every replica gives the same answer and it ends
+with the wait. `agent_conversation_get`, `_list`, `_wait` and the background work
+status show it (`waiting` and `recommended_action`): wait, or
+`agent_conversation_interrupt`, `_set_profile`, `_send`.
+
+A wait of more than five minutes, counted from when the turn was parked and not from
+when it is read, also reaches a controller that is not looking:
+
+- A joined wait returns early with `wait_yield_reason="worker_parked"`. It hands
+  completion to the durable follow-up, like a timed-out join; joins of sibling
+  workers go on. In a chat, waiting again returns at once while the turn stays
+  parked. In a task step, which no follow-up can wake, waiting again joins the turn.
+- When no tool call has joined the turn, the controller gets one `other` follow-up
+  (`parked_turn_id` and `parked_attempt` in its metadata). It is written in the
+  transaction that parks the turn, which locks the link after the turn row. It
+  describes one park of the turn: a currency check, also applied when a task step
+  reads its follow-ups, drops it once that wait has ended. A turn that parks again
+  gets another notice only when the controller has read none. Follow-up recovery
+  publishes a notice whose request was lost. A join lost in a restart sends the
+  notice when it is recovered, unless its tool result was recorded.
+- `agent_conversation_interrupt` ends a parked turn at once and reports it in its own
+  result, so the scheduler takes back that turn's completion notification in a short
+  transaction after the cancellation. A turn that still runs keeps it.
+
+Channel links, closed links and board-controlled work get no notice. Parking, retry,
+cancellation, settlement and completion notification keep their owners. Shorter waits
+neither end a join nor send a notice. Accepted limit: replicas older than this change
+admit the notice without the currency check.
+
+### Joins of a replica that died
+
+A joined wait whose tool result is missing is lost only when no live controller owns the
+turn that made it: that turn has ended, or its lease (direct turn, task or schedule) has
+expired. Startup and the periodic follow-up recovery then hand the result to the durable
+follow-up. They read the lease and claim the join in one transaction, which keeps an
+expired lease locked, so nobody resumes the turn meanwhile. A running turn gives up its
+own joins without this check. A wait that finds its join claimed returns without the
+worker's answer, because the follow-up delivers it.
 
 ## Fine-tuning point
 

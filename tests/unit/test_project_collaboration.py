@@ -101,7 +101,7 @@ def test_native_project_sharing_readback_and_retry_safety(tmp_path: Path) -> Non
         recipients = await handlers["find_project_share_recipients"](
             {"project_id": "proj_home", "query": "wife"}, context
         )
-        assert recipients == [{"email": WIFE, "name": "wife"}]
+        assert recipients == [{"email": WIFE, "name": "wife", "username": "wife"}]
         assert (
             await handlers["find_project_share_recipients"](
                 {"project_id": "proj_home", "query": "%%%"}, context

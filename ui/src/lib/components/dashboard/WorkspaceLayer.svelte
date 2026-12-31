@@ -10,11 +10,13 @@
   import { focusedAttentionAction } from '$lib/components/attention/focused-definition';
   import DashboardEntityModal from './DashboardEntityModal.svelte';
   import DashboardDocument from './DashboardDocument.svelte';
+  import DashboardSharedDocument from './DashboardSharedDocument.svelte';
   import WorkspaceDock from './WorkspaceDock.svelte';
   import WorkspaceWindow from './WorkspaceWindow.svelte';
   import WorkspaceVeil from './WorkspaceVeil.svelte';
   import WindowSwitcher from './WindowSwitcher.svelte';
   import {
+    isDocumentKind,
     workspaceDeviceClass,
     visibleWindowLimit,
     workspaceSafeRectFromContent,
@@ -73,7 +75,7 @@
   // state. A desktop parks only windows that start minimized; once opened, a
   // body stays mounted, so restoring it never reloads it.
   function parkable(windowState: WorkspaceWindowState): boolean {
-    return windowState.kind === 'conversation' || windowState.kind === 'artifact' || windowState.kind === 'deliverable';
+    return windowState.kind === 'conversation' || isDocumentKind(windowState.kind);
   }
 
   let measuredDevice = $state<'desktop' | 'tablet' | 'phone'>('desktop');
@@ -111,7 +113,7 @@
     if (device !== 'phone') mountedOnLargerScreen = new Set($manager.map((window: WorkspaceWindowState) => window.key));
   });
   const mountedWindows = $derived(device === 'phone'
-    ? $manager.filter((window: WorkspaceWindowState) => (window.kind === 'artifact' || window.kind === 'deliverable') && mountedOnLargerScreen.has(window.key))
+    ? $manager.filter((window: WorkspaceWindowState) => isDocumentKind(window.kind) && mountedOnLargerScreen.has(window.key))
     : $manager);
 
   function closeWindow(key: string): void {
@@ -131,7 +133,7 @@
   // A document window's panel is its sidebar. The window state holds it, so it follows the window through
   // revisions; the document reports its own default on mount.
   function isDocumentWindow(windowState: WorkspaceWindowState): boolean {
-    return windowState.kind === 'artifact' || windowState.kind === 'deliverable';
+    return isDocumentKind(windowState.kind);
   }
 
   // Every window opens with its sidebar collapsed; the choice is kept by that window only, and a chat window
@@ -507,6 +509,11 @@
                 sidebarOpen={workspaceWindow.sidebarOpen}
                 onSidebarChange={(open) => setInspectorOpen(workspaceWindow.key, open)}
               />
+            </div>
+          {:else if workspaceWindow.kind === 'shared'}
+            <div class="contents" use:documentPanels={workspaceWindow.key}>
+              <DashboardSharedDocument bind:this={entityRefs[workspaceWindow.key]} itemId={workspaceWindow.entityId} {manager} windowKey={workspaceWindow.key}
+                sidebarOpen={workspaceWindow.sidebarOpen} onSidebarChange={(open) => setInspectorOpen(workspaceWindow.key, open)} />
             </div>
           {:else}
             <DashboardEntityModal

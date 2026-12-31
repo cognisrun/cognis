@@ -23,6 +23,8 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.federation.grants import revoke_grants_of_owner
+from cognis.core.federation.incoming import decline_items_of_deleted_user
 from cognis.core.recordings.service import lock_recording, retire_recording
 from cognis.store.feedback_models import (
     FeedbackGrantRow,
@@ -61,6 +63,7 @@ from cognis.store.queries import (
     _queue_deliverable_payload_delete,
     lock_user,
 )
+from cognis.store.usernames import retire_username
 from cognis.store.work_live_invalidation import forget_live_work_owner
 
 # User columns without a foreign key whose rows belong to the user.
@@ -112,6 +115,8 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("package_audiences", "audience_ref"),
         ("package_claims", "owner_email"),
         ("package_configurations", "owner_email"),
+        # What a publisher offers to trusted instances ends with the publisher.
+        ("package_offers", "offered_by"),
         ("package_plans", "owner_email"),
         ("rich_work_starts", "owner_email"),
         ("secrets", "user_email"),
@@ -144,6 +149,8 @@ KEPT_ATTRIBUTION_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("content_trash", "restored_by"),
         ("deliverable_action_runs", "triggered_by"),
         ("deliverables", "author_email"),
+        # Names whose grant ended to the instance that it was for.
+        ("federation_grants", "owner_username"),
         ("feedback_anchors", "created_by"),
         ("feedback_audit", "actor_id"),
         ("feedback_captures", "actor_id"),
@@ -168,6 +175,8 @@ KEPT_ATTRIBUTION_COLUMNS: frozenset[tuple[str, str]] = frozenset(
 ATTRIBUTION_FOREIGN_KEYS: frozenset[tuple[str, str]] = frozenset(
     {
         ("agent_grants", "granted_by"),
+        # Ended first. The row stays, so the person's instance can still read that.
+        ("federation_grants", "owner_email"),
         ("knowledgebase_grants", "granted_by"),
         ("project_agents", "added_by"),
         ("project_grants", "granted_by"),
@@ -177,10 +186,24 @@ ATTRIBUTION_FOREIGN_KEYS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
+# Columns that look like a user but name a person elsewhere, who has no account by it: on
+# another instance, or at an identity provider (its row goes with its user's account).
+REMOTE_PERSON_COLUMNS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("a2a_tasks", "principal_id"),
+        ("app_channel_deliveries", "recipient_principal_id"),
+        ("federated_principals", "principal_id"),
+        ("federation_grants", "principal_id"),
+        ("federation_user_blocks", "principal_id"),
+        ("user_sso_identities", "provider_email"),
+    }
+)
+
 # Access rows: deleting them with the user's resource is the point, so they never
 # count as other people's records (active grants are reported separately).
 ACCESS_TABLES: frozenset[str] = frozenset(
     {
+        "agent_access_keys",
         "agent_grants",
         "artifact_grants",
         "document_user_grants",
@@ -447,6 +470,9 @@ async def delete_user_data(
             {"blocking": blocking},
         )
     await _end_package_audiences(session, email)
+    await revoke_grants_of_owner(session, email)
+    await decline_items_of_deleted_user(session, user)
+    await retire_username(session, user)
     # Recordings first: tombstoning the family stops playback links and fences writers.
     for recording_id in list(
         await session.scalars(

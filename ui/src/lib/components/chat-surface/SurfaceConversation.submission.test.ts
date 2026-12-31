@@ -74,6 +74,18 @@ describe('compact durable submission', () => {
     });
   });
 
+  it('sends what looks like a command to an agent of another instance as a message', async () => {
+    const agent = { agent_id: 'fed_fit_1', name: 'Travel', remote_agent: { agent_id: 'fed_fit_1', item_id: 'fit_1',
+      name: 'Travel', owner_name: 'Alice Example', owner_handle: '@alice@cognis.example.org', instance: 'cognis.example.org' } };
+    vi.spyOn(attachmentUploads, 'prepare').mockResolvedValue([]);
+    render(SurfaceConversation, { conversationId: crypto.randomUUID(), agent: agent as never });
+    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: '/plan three days' } });
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    const body = mocks.send.mock.calls[0][2] as { content: string; chat_mode?: string | null };
+    expect([body.content, body.chat_mode ?? null]).toEqual(['/plan three days', null]);
+  });
+
   it('sends an attachment from dashboard with an untouched pinned composer open', async () => {
     const conversationId = crypto.randomUUID();
     const dashboard = render(SurfaceConversation, { conversationId });

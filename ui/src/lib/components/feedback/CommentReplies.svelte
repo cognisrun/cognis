@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { FeedbackThread } from '$lib/feedback/types';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
@@ -7,26 +8,35 @@
   /**
    * Replies under a comment, kept quiet: the latest reply is shown, older ones fold behind a
    * count, and "Reply" opens one small input. Agent replies are marked so answers are easy to
-   * spot.
+   * spot. With `showReplies={false}` it is only the input, for a list that shows the replies itself.
    */
-  let { thread, onReply, disabled = false }: {
+  let { thread, onReply, draft: body = $bindable(''), disabled = false, showReplies = true }: {
     thread: FeedbackThread;
     onReply?: (body: string) => Promise<void>;
+    /** What is written and not sent yet. Bind it where the text must outlive this view. */
+    draft?: string;
     disabled?: boolean;
+    showReplies?: boolean;
   } = $props();
   const replies = $derived(thread.entries.slice(1));
-  let expanded = $state(false), writing = $state(false), body = $state(''), busy = $state(false), error = $state('');
+  let expanded = $state(false), writing = $state(untrack(() => !!body)), busy = $state(false), error = $state('');
   const visible = $derived(expanded ? replies : replies.slice(-1));
   async function send() {
     if (!onReply || !body.trim() || busy) return;
     busy = true; error = '';
-    try { await onReply(body.trim()); body = ''; writing = false; expanded = true; }
+    const sent = body.trim();
+    try {
+      await onReply(sent);
+      // A bound draft may have changed in another view meanwhile.
+      if (body.trim() === sent) body = '';
+      writing = false; expanded = true;
+    }
     catch (caught) { error = caught instanceof Error ? caught.message : 'The reply could not be sent.'; }
     finally { busy = false; }
   }
 </script>
 
-{#if replies.length}
+{#if showReplies && replies.length}
   <div class="mt-2 space-y-2" aria-label="Replies">
     {#if replies.length > 1 && !expanded}
       <button type="button" class="text-xs text-muted hover:text-foreground" onclick={() => expanded = true}>
@@ -49,14 +59,15 @@
 {/if}
 {#if onReply}
   {#if writing}
-    <div class="mt-1.5">
+    <!-- The list around it scrolls, and would cut the focus ring off at the sides. -->
+    <div class="mt-1.5 px-1">
       <label class="block"><span class="sr-only">Reply</span>
         <textarea class="w-full rounded-md border border-separator bg-canvas p-2 text-sm text-foreground focus:border-accent focus:outline-none" rows="2" maxlength="16384"
           placeholder="Reply…" bind:value={body} disabled={busy}
           onkeydown={(event) => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void send(); } if (event.key === 'Escape') { event.stopPropagation(); writing = false; } }}></textarea>
       </label>
       {#if error}<p role="alert" class="text-xs text-danger">{error}</p>{/if}
-      <div class="flex justify-end gap-1">
+      <div class="mt-2 flex justify-end gap-2">
         <button type="button" class="feedback-action text-muted" onclick={() => { writing = false; body = ''; }}>Cancel</button>
         <button type="button" class="feedback-primary" disabled={busy || !body.trim()} onclick={send}>Reply</button>
       </div>

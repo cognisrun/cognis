@@ -5,6 +5,7 @@
  * tested directly.
  */
 
+import { isWebContextType } from '$lib/chat/remote-agents';
 import {
   dashboardConversationWaitingReason,
   isDashboardConversationActive,
@@ -213,7 +214,7 @@ const NON_HOME_KINDS = new Set([
  */
 export function isHomeConversation(conversation: Conversation): boolean {
   const context = conversation.context;
-  if ((context?.type ?? '').trim().toLowerCase() !== 'web') return false;
+  if (!isWebContextType(context?.type)) return false;
   if (conversation.managed_agent) return false;
   if (conversation.root_controller_conversation_id) return false;
   if (conversation.conversation_state?.task) return false;

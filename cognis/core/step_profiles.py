@@ -193,12 +193,20 @@ _SEED_DEFERRED_BUILTINS = (
     "web_map",
     # Rarely used and large (recursive rule conditions); found through search_tools.
     "artifact_lifecycle_rule",
+    # The largest schema of all, for occasional usage and cost questions.
+    "query_usage",
     # Changing the person's dashboard dock is occasional.
     "dashboard_dock",
     # Dismissing dashboard notices is occasional.
     "dashboard_notices",
     # Changing the person's app keyboard shortcuts is occasional.
     "app_keymap",
+    # So is answering shares from other instances and changing one's profile.
+    "my_profile",
+    "incoming_shares",
+    "federation_blocks",
+    "document_people",
+    "external_agents",
     # Relabelling, revoking or deleting a stored credential is rare.
     "change_credential",
     # Testing a document's actions and custom views is occasional work.
@@ -383,6 +391,30 @@ SEED_STEP_PROFILES: dict[str, StepProfileDefinition] = {
                     "document_revise",
                     "data_sql",
                     "artifact_write",
+                ],
+                exclude=[],
+            ),
+            allow_tool_search=False,
+        ),
+        is_system=True,
+    ),
+    # The default bound of an agent's turns for people on other instances. It names each tool,
+    # because a group can grow, also by what an executor or an MCP server brings.
+    "system:federation": StepProfileDefinition(
+        profile_id="system:federation",
+        name="Federation",
+        description="Turns for people on other Cognis instances: read the web and the clock, nothing else.",
+        mode=StepProfileMode.HARD,
+        config=StepProfileConfig(
+            matrix={},
+            tool_overrides=StepToolOverrides(
+                include=[
+                    "builtin:get_current_datetime",
+                    "builtin:convert_timezone",
+                    "builtin:date_arithmetic",
+                    "builtin:format_datetime",
+                    "builtin:web_search",
+                    "builtin:web_fetch",
                 ],
                 exclude=[],
             ),
@@ -753,7 +785,8 @@ def channel_grant_admission(tool_name: str, profile: ResolvedStepProfile) -> boo
     The two child controls are part of every channel grant, so no other profile
     of the target agent can remove them. Grantable execution-contract tools
     (``write_deliverable``, ``attach_artifact``) are outside step profiles
-    elsewhere; in a channel they exist only when granted.
+    elsewhere; in a channel they exist only when granted. The same holds for a turn for a
+    person on another instance, where the agent's owner allows them or not.
     """
 
     from cognis.core.external_managed_policy import (
@@ -767,7 +800,9 @@ def channel_grant_admission(tool_name: str, profile: ResolvedStepProfile) -> boo
         and tool_name not in MANAGED_CHANNEL_GRANTABLE_CONTROLLER_TOOLS
     ):
         return None
-    channels = [boundary for boundary in profile.boundaries if boundary.level == "channel"]
+    channels = [
+        boundary for boundary in profile.boundaries if boundary.level in {"channel", "federation"}
+    ]
     if not channels:
         return None
     return all(tool_id in boundary.config.tool_overrides.include for boundary in channels)

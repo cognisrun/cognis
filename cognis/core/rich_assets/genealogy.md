@@ -155,7 +155,7 @@ reference first with that region. The full input contract is in the guide
 
 | Field | Required | Meaning |
 |---|---|---|
-| `people` | yes | Rows: `id` (text or integer, unique), `name`, optional `birth`, `death` (display text such as `1890` or `asi 1890`; the first 3–4 digit number orders siblings), `gender` (`M`, `F`, anything else is unknown), `photo` (`art_…` or null), `photo_crop` (see above), `living` (boolean). |
+| `people` | yes | Rows: `id` (text or integer, unique), `name`, optional `birth`, `death` (display text such as `1890` or `asi 1890`; the first 3–4 digit number orders siblings), `gender` (`M`, `F`, anything else is unknown), `photo` (`art_…` or null), `photo_crop` (see above), `living` (boolean), `evidence` (of the person's parentage claim, see [Evidence chips](#evidence-chips)). |
 | `parents` | yes | Rows `child`, `parent` (person ids) and optional `relation`: `birth`, `adopted`, `step`, `foster` or `unknown`. A missing or null `relation` is `birth`, so rows without the column keep working. Any other value fails the block. Order of rows does not matter; fathers draw left of mothers. The same child and parent in several rows (one per Gramps family) keep the strongest relation, in the order birth, unknown, adopted, step, foster. |
 | `partners` | no | Rows `a`, `b` (person ids). Parents of a child in the same relation (both birth, both adoptive, ...) are partners even without a row. |
 | `home` | no | `{"query": …}` returning at most one row `id`: whom the tree centres on while `focus` is empty; `$viewer_email` is bound here only (see above). |
@@ -164,6 +164,7 @@ reference first with that region. The full input contract is in the guide
 | `ancestors` | no | Generations above the focus, 1–8, default 3. |
 | `descendants` | no | Generations below the focus, 0–6, default 2. |
 | `fill` / `height` | no | `fill: true` uses the viewport below the page bar; or a `height` of 240–2000 px (default 560). |
+| `views` | no | Views the reader switches between, the first opens: `tree` (cards), `fan` (ancestor sunburst), `descendants` (descendant sunburst). Omitted offers all three; one view hides the switch. |
 | `image_purpose`, `title`, `fallback` | no | Photo grant; accessible title; Markdown for PDF/HTML/Markdown exports. |
 
 ### How the tree draws a family
@@ -197,6 +198,28 @@ reference first with that region. The full input contract is in the guide
   buttons sit in a bar above the tree, the tree is at least 440 px tall, and it
   opens with the focus and its parents in view at a readable size.
 
+### Fan views
+
+The same rows also draw two sunbursts, chosen in the block's view switch (cs:
+Strom, Předci, Potomci). Both centre on the focus and need no other data.
+
+- **Předci / Ancestors (`fan`).** Every ring is one generation, up to 8: the
+  father's line fills the left half, the mother's the right, each person's
+  father before the mother going clockwise from the bottom. Each person's own
+  parents continue the line (birth, else the strongest group). From the
+  great-grandparents outwards every line has its own colour, fading towards the
+  edge. An unknown parent of a known person is an empty slot, named ("otec
+  neuveden" / "father unknown") when the other parent is known.
+- **Potomci / Descendants (`descendants`).** Children in rings, up to 6
+  generations, oldest first; each child's share of the circle follows the
+  number of people at the end of its line, and each child's line has its own
+  colour.
+
+Text runs along wide wedges and along the radius in narrow ones; wedges too
+small for text show the name on hover; zoom in to read the outer rings. A click on a wedge acts like
+a click on a card (opens the profile, else refocuses); "Zobrazit ve stromu",
+the search and the house button refocus the fan.
+
 Cards show the photo (or silhouette), name and life span. Readers drag or use the arrow keys to pan, pinch, Ctrl/⌘ +
 wheel or the buttons to zoom, and find anyone by name (accent-insensitive). The
 crosshair on a card and "Zobrazit ve stromu" in a profile refocus with an
@@ -216,8 +239,8 @@ row costs about 100 bytes: 1,000 people are about 100 KB.
 | `param` | yes | Declared text param with the shown person id. |
 | `person` | yes | At most one row: `id`, `name`, optional `birth`, `death`, `gender`, `photo`, `photo_crop`, `birth_text`, `birth_place`, `death_text`, `death_place`, `subtitle`. No row while `param` is empty is normal. |
 | `facts` | no | `label`, `value` (also `id` for row actions). |
-| `events` | no | `label`, optional `date`, `place`, `description`, `id`. Order them yourself (by a sortable date). |
-| `relatives` | no | `relation` (`parent`, `partner`, `sibling`, `child`), `id`, `name`, optional `birth`, `death`, `gender`, `photo`, `photo_crop`, `note` (e.g. "adopted"). Clicking one opens their card. |
+| `events` | no | `label`, optional `date`, `place`, `description`, `id`, `evidence` (see [Evidence chips](#evidence-chips)). Order them yourself (by a sortable date). |
+| `relatives` | no | `relation` (`parent`, `partner`, `sibling`, `child`), `id`, `name`, optional `birth`, `death`, `gender`, `photo`, `photo_crop`, `note` (e.g. "adopted"), `evidence` (see [Evidence chips](#evidence-chips)). Clicking one opens their card. |
 | `photos` | no | `photo` (`art_…`), optional `caption`, `id`, `photo_crop` and any columns row actions map (e.g. `primary`). Opens the shared lightbox. |
 | `documents` | no | `id` (string or integer), `artifact` (`art_…`), `title`, optional `date`, `kind` (e.g. "matrika", "oddací list", "dopis"), `mime_type`. Needs `document_purpose`. |
 | `document_purpose` | with `documents` | Artifact purpose of the documents (not `action_input`); the grant described above. |
@@ -260,6 +283,26 @@ Keep each profile query keyed on `$person`, so opening a card evaluates only tha
 person's rows. The card shows the name and photo the tree already loaded at once,
 then fills in when the data arrives.
 
+## Evidence chips
+
+The optional `evidence` column says how well a fact is supported and shows as a
+small chip, labelled in the document `language`:
+
+| Value | cs | en |
+|---|---|---|
+| `documented` | doloženo | documented |
+| `probable` | pravděpodobné | probable |
+| `family` | rodinné podání | family account |
+| `other_tree` | cizí strom | other tree |
+| `unknown` | neznámé | unknown |
+
+On a `family_tree.people` row it rates that person's parentage claim and sits on
+their card. On `person_profile.events` and `relatives` rows it rates that event
+or relationship and sits in the row. Chips appear only on tree cards and profile
+rows: the fan views (ancestors, descendants) do not show evidence. A missing or
+null value shows nothing, so `unknown` is only for a fact whose support you want
+to flag as unknown. Any other value fails the block.
+
 ## person_grid
 
 `people` rows: `id`, `name`, optional `birth`, `death`, `gender`, `photo`,
@@ -276,6 +319,14 @@ a "show all" button, so a thousand people stay fast.
 `person_name`. Repeat a photo once per pictured person: the grid shows it once
 and lists every person as a link that opens their profile (with `open_param`).
 Search covers captions, dates and names.
+
+## Marking an entry on a register scan
+
+A query `gallery` (not `photo_grid` or profile documents) can outline where an
+entry is on a scan: rows `image` (art_ ID), `title`, optional `caption` and
+`regions`, a list of `[x1, y1, x2, y2]` rectangles in percent of the image. Give
+it the scans' `image_purpose` (raster images only, no PDFs). The full gallery
+contract is in `data-dashboard.md`.
 
 ## Person links in tables
 
@@ -295,7 +346,7 @@ column (any column name). Use it for families, places and data-quality lists:
 
 Rows are checked when the document is published and on every evaluation:
 `people` ids must be unique, required columns present, `photo` must be an
-artifact ID or null, `photo_crop` four numbers in percent or null, `relation` one of the four values, `person` at most one row,
+artifact ID or null, `photo_crop` four numbers in percent or null, `relation` one of the four values, `evidence` one of its five values or null, `person` at most one row,
 and every `documents` row needs an `id`, an `artifact` ID and a non-empty `title`.
 A violation fails only that block (and publication, where every block is
 evaluated). PDF, HTML and Markdown exports show each block's `fallback` (or a

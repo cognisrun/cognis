@@ -36,6 +36,35 @@ describe('AgentForm sections', () => {
     }
     expect(execution).toHaveProperty('step_agent_overrides');
   });
+  it('lets the owner choose where the agent runs when it works for others', async () => {
+    const stored = {
+      when: { audience: ['federated'] }, executor_id: 'exec-isolated',
+      additional_executors: [{ executor_id: 'exec-home' }]
+    };
+    const form = createReactiveAgentForm();
+    Object.assign(form, agentToFormState({
+      agent_id: 'research', name: 'Research', agent_type: 'primary',
+      execution: { executor_id: 'exec-home', executor_rules: [stored] }
+    } as never));
+    const onSave = vi.fn();
+    const executors = [
+      { executor_id: 'exec-home', name: 'Home', executor_type: 'websocket', labels: {}, available: true },
+      { executor_id: 'exec-isolated', name: 'Isolated', executor_type: 'websocket', labels: {}, available: true }
+    ] as never;
+    const view = render(AgentForm, { form, mode: 'edit', tools: [], workflows: [], providers: [], agents: [], executors, onSave });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Access & delegation' }));
+    const section = within(screen.getByRole('region', { name: 'When working for others' }));
+    const shared = section.getByRole('combobox', { name: 'Executor for people it is shared with' });
+    expect(shared).toHaveDisplayValue('Same as usual');
+    expect(section.getByRole('combobox', { name: 'Executor for people and programs elsewhere' })).toHaveDisplayValue('Isolated + 1 more');
+    await fireEvent.change(shared, { target: { value: 'executor:exec-isolated' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(onSave.mock.calls[0][0].execution.executor_rules).toEqual([
+      stored, { when: { audience: ['shared'] }, executor_id: 'exec-isolated' }
+    ]);
+    await view.rerender({ readonly: true });
+    expect(screen.queryByRole('region', { name: 'When working for others' })).not.toBeInTheDocument();
+  });
   const routeResult = { routes: [{
     route_id: 'chat-route', reference: 'cognis/chat', revision: 1,
     config: { name: 'chat', targets: [{ provider_id: 'anthropic', model: 'claude', priority: 0 }] }

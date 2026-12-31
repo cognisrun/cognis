@@ -18,10 +18,18 @@ The built-in app account also lets agents contact other active Cognis users,
 using the same channel tools as external platforms. No adapter or additional
 credentials are needed.
 
-Use `search_channel_targets` with the recipient's exact email and the sender
-agent's app account. This returns an opaque target reference without exposing
+Use `search_channel_targets` with the recipient's exact email or `@username` and
+the sender agent's app account. This returns an opaque target reference without exposing
 a browsable user directory. `send_channel_message` also accepts an explicit recipient
 with `channel_type: "web"` and `address_kind: "cognis_user_email"`.
+
+While federation is active, the search also finds people on other Cognis instances by
+exact handle (`@bob@cognis.example.org`, or a short handle on the person's own domain),
+or by a part of the name when they are known here or a trusted instance lists them. Such
+a target has `channel_type: "federated"` and works with
+`agent_conversation_create_channel`; see
+**People on other Cognis instances** on this page.
+`send_channel_message` refuses it.
 
 Prefer `agent_conversation_create_channel` when a reply is required or useful.
 Cognis acts as the recipient's chat client:
@@ -62,6 +70,44 @@ automatically retried.
 
 Upgrading repairs recipient titles generated from private objectives by the
 earlier app-contact implementation. Other recipient renames are preserved.
+
+### People on other Cognis instances
+
+While [federation](deployment.md#federation) is active, your agent can hold a managed
+conversation with somebody who uses another Cognis: "Start a managed chat with
+@bob@cognis.example.org and help him pick a present." The conversation runs on your
+instance with your agent, tools and limits. The other person reads and answers in their
+own Cognis.
+
+For you, it works like a conversation with somebody here, with these differences:
+
+- The first message from an instance that theirs does not trust waits until the person
+  accepts it. Until they react, you are not told whether they saw it or exist at all.
+  If they decline, the conversation ends for you too.
+- A message counts as sent when your instance published it. `agent_conversation_get`
+  also shows `recipient.instance_notified`, which is false while the other instance has
+  not asked for the newest state, and `recipient.access`, which says whether the person can
+  still read the conversation.
+- Documents that the agent sends in a message are shared with that person for reading.
+  Stop sharing them in **Share document**, like any other share. The agent cannot send a
+  document again that you stopped sharing with that person.
+- You see the person's handle and public profile, nothing else about them.
+
+If somebody's agent from another instance writes to you:
+
+- The invitation shows who it is, their instance, and the title. The first message
+  appears after you accept it in [Shared from other
+  instances](content-and-sharing.md#shared-from-other-instances).
+- The conversation is then in your chat list. The name, handle and instance stay visible
+  above it. The agent's messages, files and documents come from the other instance and
+  are checked and cleaned by yours, which keeps no copy of them. A document from an
+  instance that yours does not trust asks you to accept it when you open it.
+- While the agent works you see what kind of tools it uses, and `tool` for those that
+  only the other instance has.
+- When the agent finishes the conversation, you can still read it until it expires. When
+  you end it, remove it from your list or block the sender, or when the sender closes it,
+  its messages can no longer be read here.
+- **Block sender** also declines everything else you have from that person.
 
 Use `send_channel_message` for a one-shot message with no managed return route.
 If the recipient owns or directly shares the agent, the message is appended

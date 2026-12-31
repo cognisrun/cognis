@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -44,6 +45,24 @@ def schedule_fire_id(schedule_id: str, scheduled_fire_at: datetime) -> str:
 def schedule_lease_key(schedule_id: str) -> str:
     """Coordination lease a controller holds while it fires a schedule or runs its precheck."""
     return f"schedule:{schedule_id}"
+
+
+async def schedules_with_claimed_fire(
+    session: AsyncSession, schedule_ids: Sequence[str]
+) -> set[str]:
+    """Return schedules with a fire a controller claimed and has not settled yet."""
+    if not schedule_ids:
+        return set()
+    return set(
+        await session.scalars(
+            select(ScheduleFireRow.schedule_id)
+            .where(
+                ScheduleFireRow.schedule_id.in_(sorted(set(schedule_ids))),
+                ScheduleFireRow.status == "claimed",
+            )
+            .distinct()
+        )
+    )
 
 
 async def get_task_schedule_trigger_context(

@@ -13,12 +13,12 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.core.credential_grants import grant_credential_to_agent
 from cognis.core.credential_search import credential_matches_site
+from cognis.login_binding import website_metadata
 from cognis.models.credential import (
     CredentialAccessError,
     CredentialGrantError,
@@ -84,19 +84,11 @@ class CredentialLinkRequest:
 def link_metadata(item: ExternalItem) -> dict[str, str]:
     """The only metadata a linked row keeps, from the first website of the item.
 
-    ``uri_origins`` holds ``scheme://host[:port]`` or, for a stored bare host, ``host[:port]``.
-    The first one always decides: a scheme origin gives ``origin`` and ``domain``, a bare host
-    only ``domain`` (no scheme is invented).
+    It names the credential's site in listings. Where the value may be sent is decided by all
+    websites the item has at that time (``CredentialsProvider.site_bindings``).
     """
 
-    if not item.uri_origins:
-        return {}
-    first = item.uri_origins[0]
-    has_scheme = "://" in first
-    host = urlsplit(first if has_scheme else f"//{first}").hostname
-    if not host:
-        return {}
-    return {"origin": first, "domain": host} if has_scheme else {"domain": host}
+    return website_metadata(item.uri_origins[0]) if item.uri_origins else {}
 
 
 def request_argument_errors(arguments: dict[str, Any]) -> list[str]:
@@ -350,7 +342,9 @@ def _linked_credential_id(plan: CredentialLinkRequest) -> str:
     return f"{slug or 'vault-item'}-{hashlib.sha256(locator).hexdigest()[:8]}"
 
 
-def _item_matches_site(item: ExternalItem, site: str) -> bool:
+def item_matches_site(item: ExternalItem, site: str) -> bool:
+    """Whether one of the item's websites is this site or belongs to it."""
+
     return any(credential_matches_site({"domain": origin}, site) for origin in item.uri_origins)
 
 
@@ -409,7 +403,7 @@ async def list_store_items(
         (item, link)
         for item, link in listing.items
         if (wanted_ids is None or wanted_ids.intersection(item.collection_ids))
-        and (not domain or _item_matches_site(item, str(domain)))
+        and (not domain or item_matches_site(item, str(domain)))
     ]
     entries: list[dict[str, Any]] = []
     for item, link in matching[:MAX_LISTED_ITEMS]:
@@ -434,7 +428,11 @@ async def list_store_items(
             entry["operator_mode"] = mode
         entries.append(entry)
     result: dict[str, Any] = {
-        "store": {"connection_id": store.connection_id, "name": store.name},
+        "store": {
+            "connection_id": store.connection_id,
+            "name": store.name,
+            "read_only": store.read_only,
+        },
         "items": entries,
         "collections": [
             {"id": collection_id, "name": name} for collection_id, name in names.items()

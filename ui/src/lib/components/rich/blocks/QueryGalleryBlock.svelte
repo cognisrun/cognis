@@ -5,6 +5,8 @@
     blockTitle, richMediaDisplayUrl, type RichBlock, type RichGalleryFallbackImage, type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
   import { statusTone } from '$lib/rich-value-tone';
+  import { cropRegion, type Crop } from '../image-crop';
+  import RegionOutlines from '../RegionOutlines.svelte';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner, type LightboxImage } from '../lightbox';
   import { getLiveContext, linkTarget } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
@@ -21,7 +23,7 @@
 
   type Card = {
     title: string; caption: string; badges: { label: string; tone: string | null }[];
-    src: string; target: string | number | null; image: LightboxImage | null;
+    src: string; target: string | number | null; image: LightboxImage | null; regions: Crop[];
   };
   const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
   const czech = $derived((viewer?.language() ?? '').toLowerCase().startsWith('cs'));
@@ -45,15 +47,24 @@
     const caption = text(values.caption);
     const target = link && typeof link.param === 'string' && typeof link.value === 'string'
       ? linkTarget($liveState, link.param, values[link.value]) : null;
+    const regions = (Array.isArray(values.regions) ? values.regions : [])
+      .map(cropRegion).filter(region => region !== null);
     return [{
-      title: name, caption, src, target,
+      title: name, caption, src, target, regions,
       badges: (Array.isArray(values.badges) ? values.badges : [{ label: values.badge, tone: values.tone }])
         .map(b => ({ label: text(b?.label), tone: statusTone(b?.tone) })).filter(b => b.label),
-      image: src ? { src, alt: name, caption: caption ? `${name} · ${caption}` : name } : null,
+      image: src ? { src, alt: name, caption: caption ? `${name} · ${caption}` : name, regions } : null,
     }];
   }));
   const images = $derived(cards.flatMap(card => card.image ? [card.image] : []));
   let failed = $state<Record<string, true>>({});
+  // Natural sizes of the loaded pictures. Kept for every picture, not only those with regions:
+  // a live update can add regions to an image that stays in place and so loads no more.
+  let sizes = $state<Record<string, [number, number]>>({});
+  function measure(src: string, event: Event) {
+    const { naturalWidth, naturalHeight } = event.currentTarget as HTMLImageElement;
+    if (naturalWidth && naturalHeight) sizes[src] = [naturalWidth, naturalHeight];
+  }
   let previewError = $state('');
   const label = (card: Card) => [card.title, ...card.badges.map(b => b.label), card.caption].filter(Boolean).join(', ');
 
@@ -78,8 +89,14 @@
 {#snippet face(card: Card)}
   <span class="qg-frame">
     {#if card.src && !failed[card.src]}
+      <!-- A picture with regions is shown whole, so cropping never hides an outline. -->
       <img src={richMediaDisplayUrl(card.src, 960)} alt="" loading="lazy" decoding="async"
+        class:whole={card.regions.length > 0}
+        onload={(event) => measure(card.src, event)}
         onerror={() => failed = { ...failed, [card.src]: true }} />
+      {#if card.regions.length && sizes[card.src]}
+        <RegionOutlines regions={card.regions} width={sizes[card.src][0]} height={sizes[card.src][1]} />
+      {/if}
     {:else if fallbackSrc && !failed[fallbackSrc]}
       <img src={richMediaDisplayUrl(fallbackSrc, 960)} alt="" loading="lazy" decoding="async" data-gallery-fallback
         onerror={() => failed = { ...failed, [fallbackSrc]: true }} />
@@ -150,6 +167,7 @@
   /* A fixed 4:3 frame, so pictures loading in never move the layout. */
   .qg-frame { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; background: var(--rich-surface-wash); }
   .qg-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .qg-frame img.whole { object-fit: contain; }
   .hero .qg-grid { grid-template-columns: minmax(0, 1fr); }
   .hero .qg-frame { max-height: 480px; }
   .hero .qg-frame:has(img) { aspect-ratio: auto; }

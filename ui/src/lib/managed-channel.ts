@@ -3,6 +3,8 @@ import type { Conversation, MessageMetadata } from '$lib/types/api';
 export interface ManagedChannelIdentity {
   channelType: string;
   channelLabel: string;
+  /** What the conversation is, before the participant's name. */
+  description: string;
   participant: string;
 }
 
@@ -13,22 +15,41 @@ export function isDocumentChat(
   return conversation?.context?.platform_data?.kind === 'document_chat';
 }
 
+/** A person on another Cognis instance talks to the owner's agent: read-only for the owner. */
+export function isRemotePersonChat(
+  conversation: Partial<Pick<Conversation, 'context'>> | null | undefined,
+): boolean {
+  return conversation?.context?.type === 'a2a';
+}
+
+/** A program outside Cognis that uses the agent with an access key. It is no person. */
+function isProgramChat(metadata: Record<string, unknown> | undefined): boolean {
+  const caller = metadata?.a2a as { principal_id?: unknown } | undefined;
+  return typeof caller?.principal_id === 'string' && caller.principal_id.startsWith('fak_');
+}
+
 /**
  * The other side of a conversation the agent holds on the owner's behalf: a managed
- * channel's participant, or a document chat's reader (same identity fields).
+ * channel's participant, a document chat's reader or a person on another instance (same
+ * identity fields).
  */
 export function managedChannelIdentity(
   conversation: Pick<Conversation, 'context' | 'managed_agent'> | null | undefined,
 ): ManagedChannelIdentity | null {
   const metadata = conversation?.context?.platform_data;
-  if (conversation?.managed_agent?.kind !== 'channel' && !isDocumentChat(conversation) &&
+  const remotePerson = isRemotePersonChat(conversation);
+  if (conversation?.managed_agent?.kind !== 'channel' && !isDocumentChat(conversation) && !remotePerson &&
       metadata?.managed_conversation_kind !== 'channel') return null;
   const channelType = typeof metadata?.channel_type === 'string' ? metadata.channel_type : '';
   const participant = typeof metadata?.participant === 'string' ? metadata.participant : '';
-  const label = channelType.replace(/[-_]/g, ' ');
+  const label = channelType === 'federated' ? 'another Cognis' : channelType.replace(/[-_]/g, ' ');
+  const channelLabel = remotePerson
+    ? isProgramChat(metadata) ? 'External program' : 'Remote person'
+    : label ? label[0].toUpperCase() + label.slice(1) : 'Channel';
   return {
     channelType,
-    channelLabel: label ? label[0].toUpperCase() + label.slice(1) : 'Channel',
+    channelLabel,
+    description: remotePerson ? channelLabel : `${channelLabel} channel`,
     participant: participant.trim() || 'Remote participant',
   };
 }

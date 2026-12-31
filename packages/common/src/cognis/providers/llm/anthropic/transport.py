@@ -587,7 +587,7 @@ class AnthropicStreamDecoder:
                         {
                             "index": 0,
                             "delta": {},
-                            "finish_reason": _map_stop_reason(self.stop_reason),
+                            "finish_reason": map_stop_reason(self.stop_reason),
                         }
                     ]
                 }
@@ -600,7 +600,7 @@ class AnthropicStreamDecoder:
                     "Anthropic message stopped with incomplete content blocks"
                 )
             self.stopped = True
-            return [{"usage": _compat_usage(self.usage), "anthropic_native_events": [dict(event)]}]
+            return [{"usage": compat_usage(self.usage), "anthropic_native_events": [dict(event)]}]
         # Anthropic explicitly permits additions; only known required semantics are strict.
         return [{"anthropic_native_events": [dict(event)]}]
 
@@ -856,7 +856,9 @@ def _index(event: Mapping[str, Any]) -> int:
     return value
 
 
-def _map_stop_reason(reason: str | None) -> str:
+def map_stop_reason(reason: str | None) -> str:
+    """Return the finish reason the agent loop knows for an Anthropic stop reason."""
+
     if reason == "tool_use":
         return "tool_calls"
     if reason in {"max_tokens", "model_context_window_exceeded"}:
@@ -894,7 +896,9 @@ def _validate_stream_tool_search_result(
             raise AnthropicTransportError("Malformed or unknown Anthropic tool search reference")
 
 
-def _compat_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+def compat_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Add the OpenAI-style token totals to an Anthropic usage object."""
+
     result = dict(usage)
     input_tokens = usage.get("input_tokens")
     output_tokens = usage.get("output_tokens")
@@ -1345,9 +1349,9 @@ def _chat_response(
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": _map_stop_reason(envelope.stop_reason),
+                "finish_reason": map_stop_reason(envelope.stop_reason),
             }
         ],
-        "usage": _compat_usage(envelope.usage),
+        "usage": compat_usage(envelope.usage),
         "anthropic_native_envelope": envelope.to_dict(),
     }

@@ -1,6 +1,13 @@
 <script lang="ts">
   import Clock from 'lucide-svelte/icons/clock';
-  import { onMount } from 'svelte';
+  import Sparkles from 'lucide-svelte/icons/sparkles';
+  import LoaderCircle from 'lucide-svelte/icons/loader-circle';
+  import { onMount, untrack } from 'svelte';
+  import Button from './ui/Button.svelte';
+  import type { TimelineScope } from '$lib/chat-v2/types';
+  import { canDescribe, describeCommand, lacksDescription, loadDescriptions, withDescription } from '$lib/command-descriptions.svelte';
+  import { isCancellation } from '$lib/document-coordination';
+  import { addToast } from '$lib/stores/toasts';
   import LiveDots from './LiveDots.svelte';
   import { isActiveToolStatus, type ToolCallTimelineItem } from '$lib/timeline-render-model';
   import {
@@ -9,10 +16,12 @@
   import { shouldShowPatchPreparationProgress } from '$lib/tool-call-progress';
 
   let {
-    item, expanded = false, controlsId, onclick, density = 'default',
+    item: call, scope, expanded = false, controlsId, onclick, density = 'default',
     summaryMode = 'default', compactLabelMode, now, busy = false, focusOnMount = false,
   } = $props<{
     item: ToolCallTimelineItem;
+    /** Where the call is shown; without it a missing description cannot be generated. */
+    scope?: TimelineScope;
     expanded?: boolean;
     controlsId: string;
     onclick: (event: MouseEvent) => void;
@@ -25,6 +34,24 @@
   }>();
   let button: HTMLButtonElement;
   let localNow = $state(Date.now());
+  let describing = $state(false);
+  const item = $derived(withDescription(call, scope));
+  const describable = $derived(canDescribe(item, scope));
+  const undescribed = $derived(lacksDescription(item));
+  $effect(() => {
+    if (undescribed && scope) { const target = scope; untrack(() => void loadDescriptions(target)); }
+  });
+  async function describe(): Promise<void> {
+    if (describing || !scope) return;
+    describing = true;
+    try {
+      await describeCommand(call, scope);
+    } catch (error) {
+      if (!isCancellation(error)) addToast('The command could not be described. Try again.', 'error');
+    } finally {
+      describing = false;
+    }
+  }
   const subtitle = $derived(toolCallSubtitle(item));
   const duration = $derived(toolHeaderDuration(item, now ?? localNow));
   const command = $derived(typeof item.arguments?.command === 'string' ? item.arguments.command : item.toolName);
@@ -48,8 +75,9 @@
   });
 </script>
 
+<div class="relative flex min-w-0 items-center transition hover:bg-surface-hover">
 <button bind:this={button}
-  class={`flex min-w-0 w-full text-left transition hover:bg-surface-hover ${density === 'compact' ? 'items-center gap-2 px-3 py-2' : 'items-start gap-3 px-4 py-3 sm:items-center'}`}
+  class={`flex min-w-0 flex-1 text-left ${density === 'compact' ? 'items-center gap-2 px-3 py-2' : 'items-start gap-3 px-4 py-3 sm:items-center'}`}
   {onclick} type="button" aria-expanded={expanded} aria-controls={controlsId} aria-busy={busy}>
   <span class={`legacy-quiet shrink-0 text-quiet ${density === 'compact' ? 'text-[10px]' : 'text-xs'}`}>{expanded ? '\u25BC' : '\u25B6'}</span>
   {#if summaryMode === 'command' || compactLabelMode}
@@ -83,6 +111,14 @@
     {#if duration}<span class="legacy-quiet text-quiet">{duration}</span>{/if}
   </span>
 </button>
+{#if describable}
+  <!-- On a phone it sits under the status, beside the command; elsewhere at the end of the row. -->
+  <Button variant="ghost" size="glyph" class={density === 'compact' ? '-my-2' : 'absolute bottom-0 right-1 sm:static sm:mr-1'}
+    aria-label="Describe command" title="Describe command" aria-busy={describing} disabled={describing} onclick={() => void describe()}>
+    {#if describing}<LoaderCircle class="h-4 w-4 animate-spin" aria-hidden="true" />{:else}<Sparkles class="h-4 w-4" aria-hidden="true" />{/if}
+  </Button>
+{/if}
+</div>
 
 <style>
   .command-scroll { scrollbar-width: none; }

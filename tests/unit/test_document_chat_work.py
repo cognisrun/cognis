@@ -364,7 +364,7 @@ async def test_only_the_owner_gets_the_work_tool(board, chat) -> None:  # noqa: 
     started = await call(service, mine, my_turn, "document_work", **START)
     calls = len(board.turns.calls)
 
-    readers = [await _bound_conversation(h, client, row, _as(OTHER))]
+    readers = [await _bound_conversation(h, client, row, _as(OTHER), surface="project")]
     guest, exchange = await share_headers(h, client, row, allow_actions=True, guest=True)
     sent = await client.post(
         f"/api/v1/public/feedback/chat/messages?deliverable_id={row.deliverable_id}",
@@ -409,7 +409,7 @@ async def guest_turn(h: Any, row: Any, reader_key: str) -> tuple[str, str]:
     from cognis.core.document_chat import conversation_id_for
     from cognis.store.models import DirectTurnRequestRow
 
-    conversation_id = conversation_id_for(row.lineage_id, reader_key, h.agent_id)
+    conversation_id = conversation_id_for(row.lineage_id, reader_key, h.agent_id, surface="link")
     async with h.factory() as db:
         turn_id = await db.scalar(
             select(DirectTurnRequestRow.turn_id).where(
@@ -485,7 +485,7 @@ async def test_a_turn_that_ended_work_opened_reads_and_changes_nothing(
     other = await follow_up_turn(h, mine, {"metadata": {}})
     refused = await call(service, mine, other, "document_read")
     assert (refused["refused"], refused["code"]) == (True, "not_document_chat")
-    theirs, _ = await _bound_conversation(h, client, row, _as(OTHER))
+    theirs, _ = await _bound_conversation(h, client, row, _as(OTHER), surface="project")
     told = await follow_up_turn(h, theirs, {"metadata": {"document_work_ended": True}})
     refused = await call(service, theirs, told, "document_read")
     assert (refused["refused"], refused["code"]) == (True, "not_document_chat")

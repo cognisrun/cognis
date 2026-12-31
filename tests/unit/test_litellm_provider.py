@@ -185,15 +185,27 @@ def test_llm_latency_histograms_cover_long_provider_requests() -> None:
 
 
 class _MemorySecrets:
+    """Store with the production lookup: the owner's secret, then the one of the system."""
+
     def __init__(self) -> None:
         self.values: dict[tuple[str, str, str], str] = {}
 
-    async def get_secret(self, name: str, user_id: str, agent_id: str | None = None) -> str:
+    async def get_secret(
+        self,
+        name: str,
+        user_id: str,
+        agent_id: str | None = None,
+        *,
+        include_system: bool = True,
+    ) -> str:
         del agent_id
-        key = (user_id, "system", name)
-        if key not in self.values:
-            raise KeyError(name)
-        return self.values[key]
+        keys = [(user_id, "user", name)]
+        if include_system:
+            keys.append((SYSTEM_USER_EMAIL, "system", name))
+        for key in keys:
+            if key in self.values:
+                return self.values[key]
+        raise KeyError(name)
 
     async def set_secret(
         self,
@@ -1743,7 +1755,7 @@ async def test_chatgpt_oauth_context_uses_user_owned_secret_scope(
         secret_name,
         json.dumps({"access_token": "old", "refresh_token": "refresh"}),
         "owner@example.com",
-        scope="system",
+        scope="user",
     )
 
     from litellm.llms.chatgpt.authenticator import Authenticator
@@ -1765,7 +1777,7 @@ async def test_chatgpt_oauth_context_uses_user_owned_secret_scope(
         pass
 
     assert (
-        json.loads(secrets.values[("owner@example.com", "system", secret_name)])["access_token"]
+        json.loads(secrets.values[("owner@example.com", "user", secret_name)])["access_token"]
         == "new"
     )
     assert (SYSTEM_USER_EMAIL, "system", secret_name) not in secrets.values
@@ -2234,7 +2246,7 @@ async def test_chatgpt_oauth_start_uses_user_owned_secret_scope(
         row = await session.get(LLMProvider, "chatgpt-user")
     assert row is not None
     pending_secret_name = f"{_oauth_token_secret_name(row)}_pending"
-    assert ("owner@example.com", "system", pending_secret_name) in secrets.values
+    assert ("owner@example.com", "user", pending_secret_name) in secrets.values
     assert (SYSTEM_USER_EMAIL, "system", pending_secret_name) not in secrets.values
     await engine.dispose()
 
@@ -2253,6 +2265,7 @@ async def test_user_owned_provider_secret_auth_uses_provider_owner_scope(
             owner_email="owner@example.com",
             config={
                 "preset": "openai_compatible",
+                "base_url": "https://compatible.example.org/v1",
                 "auth_config": {"mode": "secret", "secret_name": "provider-api-key"},
             },
             status="active",
@@ -2262,7 +2275,7 @@ async def test_user_owned_provider_secret_auth_uses_provider_owner_scope(
 
     secrets = _MemorySecrets()
     await secrets.set_secret("provider-api-key", "system-key", SYSTEM_USER_EMAIL, scope="system")
-    await secrets.set_secret("provider-api-key", "owner-key", "owner@example.com", scope="system")
+    await secrets.set_secret("provider-api-key", "owner-key", "owner@example.com", scope="user")
     provider = LiteLLMProvider(session_factory, secrets_provider=secrets)
 
     async with session_factory() as session:
@@ -7667,7 +7680,7 @@ async def test_litellm_provider_discover_models_routes_ollama_to_executor(
         {
             "preset": "ollama",
             "base_url": "http://localhost:11434",
-            "api_key": "",
+            "api_key": "not-needed",
             "executor_id": "fixture-mac",
             "executor_labels": None,
             "provider_id": "ollama",
@@ -7833,12 +7846,13 @@ def test_apply_model_prefix_no_prefix_for_standard_openai() -> None:
     assert LiteLLMProvider._apply_model_prefix("gpt-4o", provider) == "gpt-4o"
 
 
-def test_apply_model_prefix_no_prefix_for_anthropic() -> None:
+def test_apply_model_prefix_anthropic_routes_models_litellm_does_not_know() -> None:
+    import litellm
+
     provider = _make_provider_row("anthropic")
-    assert (
-        LiteLLMProvider._apply_model_prefix("claude-sonnet-4-20250514", provider)
-        == "claude-sonnet-4-20250514"
-    )
+    wire_model = LiteLLMProvider._apply_model_prefix("claude-synthetic-99", provider)
+    assert litellm.get_llm_provider(wire_model)[:2] == ("claude-synthetic-99", "anthropic")
+    assert LiteLLMProvider._apply_model_prefix(wire_model, provider) == wire_model
 
 
 def test_apply_model_prefix_no_prefix_for_unknown_preset() -> None:

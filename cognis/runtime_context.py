@@ -44,6 +44,22 @@ class RuntimeAccessContext:
         )
 
     @property
+    def runs_own_agent(self) -> bool:
+        """Whether the acting user's own primary agent runs, in a chat or a task of theirs.
+
+        Whoever takes part in the conversation is another question (see
+        ``cognis.core.external_managed_policy`` for channels).
+        """
+
+        return (
+            bool(self.user_email)
+            and self.user_email == self.agent_owner_email
+            and self.agent_type == "primary"
+            and self.parent_session_id is None
+            and not self.delegation_mode
+        )
+
+    @property
     def is_interactive_root_chat(self) -> bool:
         """Return true when controller-only tools may manage peer conversations."""
 
@@ -72,6 +88,15 @@ current_executor_environment: ContextVar[object | None] = ContextVar(
 current_runtime_access_context: ContextVar[RuntimeAccessContext | None] = ContextVar(
     "current_runtime_access_context", default=None
 )
+# The Mnemory user when it is not ``current_user_email`` (see core/memory_subject.py).
+current_memory_subject: ContextVar[str | None] = ContextVar("current_memory_subject", default=None)
+
+
+class _Inherit:
+    """Marks an argument that was not given, where None has a meaning."""
+
+
+_INHERIT = _Inherit()
 
 
 @contextmanager
@@ -84,8 +109,14 @@ def scoped_runtime_context(
     effective_working_directory: str | None = None,
     executor_environment: object | None = None,
     access_context: RuntimeAccessContext | None = None,
+    memory_subject: str | None | _Inherit = _INHERIT,
 ) -> Iterator[None]:
-    """Temporarily override request-scoped runtime context variables."""
+    """Temporarily override request-scoped runtime context variables.
+
+    An omitted ``memory_subject`` keeps the surrounding one, also when ``user_email``
+    is given: scopes nested in a turn name its acting user only. None says that the
+    memories belong to the acting user; a turn's entry point always passes one of both.
+    """
 
     user_token = current_user_email.set(user_email) if user_email is not None else None
     agent_token = current_agent_id.set(agent_id) if agent_id is not None else None
@@ -108,9 +139,14 @@ def scoped_runtime_context(
     access_token = (
         current_runtime_access_context.set(access_context) if access_context is not None else None
     )
+    subject_token = (
+        None if isinstance(memory_subject, _Inherit) else current_memory_subject.set(memory_subject)
+    )
     try:
         yield
     finally:
+        if subject_token is not None:
+            current_memory_subject.reset(subject_token)
         if access_token is not None:
             current_runtime_access_context.reset(access_token)
         if executor_env_token is not None:

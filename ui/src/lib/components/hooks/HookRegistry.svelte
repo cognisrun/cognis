@@ -6,7 +6,7 @@
   import Zap from 'lucide-svelte/icons/zap';
   import RotateCcw from 'lucide-svelte/icons/rotate-ccw';
   import { api, asApiError } from '$lib/api/client';
-  import { hookModeLabels, hookTriggerSummary, type AgentHook, type HookRun } from '$lib/hooks';
+  import { hookModeLabels, hookSourceLabel, hookTriggerSummary, isReadonlyHook, type AgentHook, type HookRun } from '$lib/hooks';
   import { auth } from '$lib/stores/auth';
   import Button from '$lib/components/ui/Button.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
@@ -26,7 +26,7 @@
   let dialogOpen = $state(false);
   const readonly = $derived($auth.user?.role === 'viewer');
   const filtered = $derived(hooks.filter(hook =>
-    (filter === 'all' || (filter === 'bundled') === hook.bundled) &&
+    (filter === 'all' || (filter === 'bundled') === isReadonlyHook(hook)) &&
     `${hook.name} ${hook.description} ${hookTriggerSummary(hook)} ${hookModeLabels[hook.mode]}`
       .toLowerCase().includes(search.trim().toLowerCase())
   ));
@@ -67,7 +67,7 @@
     </div>
     <select aria-label="Hook source" bind:value={filter}
       class="rounded-lg border border-control-border bg-raised px-3 py-2 text-sm text-foreground focus:border-accent focus:outline-none">
-      <option value="all">All hooks</option><option value="bundled">Bundled</option><option value="custom">Custom</option>
+      <option value="all">All hooks</option><option value="bundled">Bundled and apps</option><option value="custom">Custom</option>
     </select>
     <span class="text-sm text-quiet">{filtered.length} {filtered.length === 1 ? 'hook' : 'hooks'}</span>
     <Button size="sm" variant="ghost" disabled={loading} onclick={load}><RotateCcw class="mr-1 h-4 w-4" /> Refresh</Button>
@@ -91,7 +91,7 @@
               <div class="flex flex-wrap items-center gap-2">
                 <Zap class="h-4 w-4 shrink-0 text-muted" />
                 <span class="break-words font-medium text-foreground">{hook.name}</span>
-                <Badge class={hook.bundled ? 'border-accent/30 bg-accent-subtle text-accent' : ''}>{hook.bundled ? 'Bundled' : 'Custom'}</Badge>
+                <Badge class={isReadonlyHook(hook) ? 'border-accent/30 bg-accent-subtle text-accent' : ''}>{hookSourceLabel(hook)}</Badge>
               </div>
               <p class="mt-1 break-words text-sm text-muted">{hook.description || 'No description.'}</p>
             </div>

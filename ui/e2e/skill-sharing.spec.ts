@@ -81,7 +81,7 @@ test('a refused share explains itself in the sheet', async ({ page }) => {
   const sharing = await openReleaseNotes(page);
   await sharing.getByRole('button', { name: 'Share', exact: true }).click();
   const sheet = page.getByRole('dialog', { name: 'Share Release notes' });
-  await sheet.getByLabel('Cognis user email').fill('bob@example.org');
+  await sheet.getByLabel('Email or username').fill('bob@example.org');
   await sheet.getByRole('button', { name: 'Share', exact: true }).click();
   await expect(sheet.getByRole('alert')).toHaveText('Only the person who owns this skill can share it.');
   await expect(sheet).toBeVisible();

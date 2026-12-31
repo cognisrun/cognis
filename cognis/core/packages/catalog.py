@@ -1,4 +1,7 @@
-"""Store projections of bundled, instance and Cognis Store packages and the caller's configurations."""
+"""Store projections of bundled, instance and fetched packages and the caller's configurations.
+
+Fetched ones come from Cognis Store or from another Cognis instance.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, time
 from typing import Any, Literal, NamedTuple, get_args
 
 import sqlalchemy as sa
@@ -26,21 +30,31 @@ from cognis.api.package_models import (
     StoreGot,
     StoreGrowthItem,
     StoreInformation,
+    StoreInstallBlocked,
+    StoreInstance,
     StoreListing,
     StoreProduct,
     StorePublisher,
     StorePublisherVisibility,
+    StoreRemoteSource,
     StoreResource,
     StoreScreenshot,
     StoreUpdatePreview,
     StoreVersion,
 )
+from cognis.core.federation.identity import origin_authority
 from cognis.core.packages.audiences import (
     capabilities_grew,
     capability_growth,
     manages_audience,
 )
 from cognis.core.packages.expressions import Evaluator
+from cognis.core.packages.federated_release import RemoteSource, is_federated
+from cognis.core.packages.instance_catalogs import (
+    InspectedRelease,
+    InstanceCatalogs,
+    RemotePackage,
+)
 from cognis.core.packages.locales import (
     ListingText,
     listing_text,
@@ -51,6 +65,7 @@ from cognis.core.packages.manifest import (
     LoadedPackage,
     ManifestError,
     PackageManifest,
+    PackageSource,
     StoreCategoryId,
     StoreSpec,
     WorkflowSpec,
@@ -69,6 +84,7 @@ from cognis.core.packages.store_client import (
     IndexI18n,
     IndexPackage,
     IndexVersion,
+    MediaKind,
     StoreIndex,
     check_media_name,
     check_package_id,
@@ -81,6 +97,7 @@ from cognis.models.skill import SkillToolSpec
 from cognis.models.workflow import normalize_program_tool_id
 from cognis.store.models import PackageAudienceRow, PackageVersionRow, ProjectRow, User
 from cognis.store.queries import list_projects_for_user
+from cognis.store.usernames import usernames_by_email
 from cognis.tools.skill_tool_file import derive_program_tool_specs
 
 _CAPABILITY_LABELS: dict[StoreCapabilityCode, str] = {
@@ -124,10 +141,11 @@ def _listing(
     configs: list[PackageConfigurationSummary],
     *,
     publisher: StorePublisher,
-    source: Literal["bundled", "instance", "store"],
+    source: PackageSource,
     installed_version: str | None,
     update_available: bool,
     available_for: list[str] | None = None,
+    remote: StoreRemoteSource | None = None,
 ) -> StoreListing:
     return StoreListing(
         package_id=manifest.id,
@@ -147,6 +165,7 @@ def _listing(
         configuration_count=len(configs),
         health_status=_health(configs),
         available_for=available_for or [],
+        remote=remote,
     )
 
 
@@ -166,6 +185,11 @@ def _index_publisher(index: StoreIndex, entry: IndexPackage) -> StorePublisher:
     )
 
 
+def _remote_publisher(name: str, handle: str) -> StorePublisher:
+    """A person on another instance. Nobody here can say more about them."""
+    return StorePublisher(id=handle, name=name, verified=False)
+
+
 def _store_listing(
     index: StoreIndex,
     entry: IndexPackage,
@@ -174,8 +198,49 @@ def _store_listing(
     available_for: list[str],
     wanted: str | None = None,
 ) -> StoreListing:
-    """A listing from the verified index: the newest installable version, else the newest,
-    in the viewer's language (``wanted``) when the version has it."""
+    """A listing from the verified index."""
+    return _offered_listing(
+        entry, _index_publisher(index, entry), "store", configs, got, available_for, wanted
+    )
+
+
+def _remote_listing(
+    package: RemotePackage,
+    configs: list[PackageConfigurationSummary],
+    got: PackageAudienceRow | None,
+    available_for: list[str],
+    wanted: str | None = None,
+) -> StoreListing:
+    """A listing of another instance. There is no update while it does not answer."""
+    listing = _offered_listing(
+        package.entry,
+        _remote_publisher(package.publisher_name, package.publisher_handle),
+        "federated",
+        configs,
+        got,
+        available_for,
+        wanted,
+    )
+    listing.remote = StoreRemoteSource(
+        instance=package.instance, publisher_handle=package.publisher_handle, offered=True
+    )
+    if not package.answering:
+        listing.update_available = False
+        listing.install_blocked = "instance_unreachable"
+    return listing
+
+
+def _offered_listing(
+    entry: IndexPackage,
+    publisher: StorePublisher,
+    source: Literal["store", "federated"],
+    configs: list[PackageConfigurationSummary],
+    got: PackageAudienceRow | None,
+    available_for: list[str],
+    wanted: str | None,
+) -> StoreListing:
+    """The newest installable version, else the newest, in the viewer's language
+    (``wanted``) when the version has it."""
     shown = entry.shown
     installable = shown if shown.install_blocked is None else None
     listing = StoreListing(
@@ -185,12 +250,12 @@ def _store_listing(
         category=shown.store.category,
         keywords=shown.store.keywords,
         kind=entry.kind,
-        publisher=_index_publisher(index, entry),
+        publisher=publisher,
         icon_url=store_media_url(entry.id, shown.version, shown.store.icon),
         banner_url=store_media_url(entry.id, shown.version, shown.store.banner)
         if shown.store.banner is not None
         else None,
-        source="store",
+        source=source,
         latest_version=shown.version,
         installed_version=got.version if got is not None else None,
         # Only a version still in the offer can be updated to or accepted.
@@ -235,6 +300,94 @@ def _offer_row(entry: IndexPackage, version: IndexVersion) -> PackageVersionRow:
         withdrawn_at=None,
         capabilities=[item.model_dump(mode="json") for item in version.capabilities],
         executable=version.executable,
+    )
+
+
+def _unread_row(package: RemotePackage, version: IndexVersion) -> PackageVersionRow:
+    """An unsaved release row of another instance. Nobody read what it can do."""
+    return PackageVersionRow(
+        package_id=package.entry.id,
+        version=version.version,
+        source="federated",
+        manifest={},
+        content_hash="",
+        published_by=None,
+        visibility="everyone",
+        visibility_targets=[],
+        withdrawn_at=None,
+        capabilities=[],
+        executable=False,
+        released_at=datetime.combine(version.released_at, time(), UTC)
+        if version.released_at is not None
+        else None,
+    )
+
+
+def _inspected_row(
+    package: RemotePackage, version: IndexVersion, inspected: InspectedRelease
+) -> PackageVersionRow:
+    """The row that installing the release would write, as far as the page needs it."""
+    row = _unread_row(package, version)
+    row.release_digest = inspected.release_digest
+    row.capabilities = inspected.capabilities
+    row.executable = inspected.executable
+    return row
+
+
+def _offered_product(
+    listing: StoreListing,
+    entry: IndexPackage,
+    text: IndexI18n | None,
+    *,
+    source_label: str,
+    versions: list[StoreVersion],
+    capabilities: list[StoreCapability],
+    executable: bool,
+    configurations: list[PackageConfigurationSummary],
+    got: PackageAudienceRow | None,
+    audiences: list[StoreAudience],
+    can_install: list[StoreAudienceRef],
+) -> StoreProduct:
+    """The product page of a package from its index entry, in the language of ``text``."""
+    shown = entry.shown
+    return StoreProduct(
+        **listing.model_dump(),
+        description_md=text.description_md
+        if text is not None and text.description_md is not None
+        else shown.description_md,
+        screenshots=_captions(
+            [
+                StoreScreenshot(
+                    url=store_media_url(entry.id, shown.version, image.src),
+                    caption=image.caption,
+                )
+                for image in shown.store.screenshots
+            ],
+            text,
+        ),
+        versions=versions,
+        capabilities=capabilities,
+        information=StoreInformation(
+            size_bytes=shown.archive.size if shown.archive is not None else None,
+            license=shown.license,
+            requires_cognis=listing.requires_cognis,
+            homepage=shown.store.homepage,
+            support=shown.store.support,
+            source_code=shown.store.source,
+            publisher_name=listing.publisher.name,
+            source_label=source_label,
+            languages=list(shown.i18n),
+        ),
+        resources=[],
+        configurations=configurations,
+        executable=executable,
+        got=StoreGot(version=got.version, pending_version=got.pending_version)
+        if got is not None
+        else None,
+        audiences=audiences,
+        can_install=can_install,
+        publisher_can_manage=False,
+        publisher_visibility=None,
     )
 
 
@@ -476,7 +629,7 @@ def _capabilities(package: LoadedPackage) -> list[StoreCapability]:
 def _screenshots(
     manifest: PackageManifest,
     store: StoreSpec,
-    source: Literal["bundled", "instance", "store"] = "bundled",
+    source: PackageSource = "bundled",
 ) -> list[StoreScreenshot]:
     return [
         StoreScreenshot(url=media_url(manifest, source, image.src), caption=image.caption)
@@ -548,6 +701,7 @@ def _product(
             requires_cognis=manifest.requires_cognis,
             homepage=store.homepage,
             support=store.support,
+            source_code=store.source,
             publisher_name=listing.publisher.name,
             source_label="Included with Cognis",
             languages=_languages(package),
@@ -571,6 +725,15 @@ class StoreMedia(NamedTuple):
     immutable: bool
 
 
+async def _checked_media(name: str, kinds: tuple[MediaKind, ...], raw: bytes) -> StoreMedia:
+    """A fetched picture. One that is listed in several roles must pass the checks of each."""
+    checked = await asyncio.to_thread(
+        lambda: [check_store_media(name, kind, raw) for kind in kinds]
+    )
+    content, content_type = checked[0]
+    return StoreMedia(content, content_type, immutable=False)
+
+
 @dataclass
 class _InstancePackage:
     """What the caller sees of one instance package."""
@@ -581,8 +744,16 @@ class _InstancePackage:
     publisher: StorePublisher
     # Names of the projects the caller can view that the package was made available to.
     available_for: list[str] = field(default_factory=list)
-    # False for a store package outside the current offer: no Get and no Update.
+    source: PackageSource = "instance"
+    # False for a fetched package outside the current offer: no Get and no Update.
     offered: bool = True
+    remote: StoreRemoteSource | None = None
+
+
+def _source_label(found: _InstancePackage) -> str:
+    if found.remote is not None:
+        return found.remote.instance
+    return "Cognis Store" if found.source == "store" else "Shared in this Cognis"
 
 
 class ConfigurationUpdate(NamedTuple):
@@ -602,12 +773,13 @@ def _audience_ref(row: PackageAudienceRow) -> StoreAudienceRef:
 
 
 class StoreCatalogService:
-    """Read the Store: bundled packages, the instance packages the caller can see, and
-    the current offer of Cognis Store."""
+    """Read the Store: bundled packages, the instance packages the caller can see, the
+    current offer of Cognis Store, and what trusted instances offer."""
 
     def __init__(self, packages: PackageService) -> None:
         self.packages = packages
         self.official_store = packages.store.official_store
+        self.instances: InstanceCatalogs = packages.store.instances
 
     async def _configs(self, owner: str) -> defaultdict[str, list[PackageConfigurationSummary]]:
         configs: defaultdict[str, list[PackageConfigurationSummary]] = defaultdict(list)
@@ -657,11 +829,11 @@ class StoreCatalogService:
         db: Any,
         owner: str,
         package_id: str | None = None,
-        source: Literal["instance", "store"] = "instance",
+        source: PackageSource = "instance",
     ) -> dict[str, _InstancePackage]:
         """The instance packages the caller can see, or has got, by package ID (B4 visibility).
 
-        With ``source="store"``: the store releases this instance fetched, outside the
+        With another ``source``: the releases this instance fetched from there, outside the
         current offer (no Get, no Update).
         """
         statement = sa.select(PackageVersionRow).where(PackageVersionRow.source == source)
@@ -682,6 +854,22 @@ class StoreCatalogService:
             shown = next((row for row in visible if row.withdrawn_at is None), None)
             if shown is None:
                 continue
+            if source == "federated":
+                origin = RemoteSource.model_validate(shown.remote_source)
+                found[pid] = _InstancePackage(
+                    visible,
+                    shown,
+                    got,
+                    _remote_publisher(origin.publisher_name, origin.publisher_handle),
+                    source=source,
+                    offered=False,
+                    remote=StoreRemoteSource(
+                        instance=origin_authority(origin.origin),
+                        publisher_handle=origin.publisher_handle,
+                        offered=False,
+                    ),
+                )
+                continue
             publisher = await db.get(User, shown.published_by) if shown.published_by else None
             manifest = PackageManifest.model_validate(shown.manifest)
             found[pid] = _InstancePackage(
@@ -693,6 +881,7 @@ class StoreCatalogService:
                     name=(publisher.name if publisher is not None else None) or manifest.publisher,
                     verified=False,
                 ),
+                source=source,
                 offered=source == "instance",
             )
         for pid, names in (await self._available_for(db, owner, list(found))).items():
@@ -712,7 +901,7 @@ class StoreCatalogService:
             manifest.store,
             configs,
             publisher=found.publisher,
-            source="instance" if found.offered else "store",
+            source=found.source,
             installed_version=got.version if got is not None else None,
             update_available=found.offered
             and got is not None
@@ -721,6 +910,7 @@ class StoreCatalogService:
                 or version_key(found.shown.version) > version_key(got.version)
             ),
             available_for=found.available_for,
+            remote=found.remote,
         )
 
     async def _release_text(
@@ -758,8 +948,9 @@ class StoreCatalogService:
         return await asyncio.to_thread(listing_text, package.manifest, package.files, wanted)
 
     async def catalog(self, owner: str) -> StoreCatalog:
-        """List the bundled packages, the instance packages the caller can see and the
-        current offer of Cognis Store (merged by package ID in that order)."""
+        """List the bundled packages, the instance packages the caller can see, the current
+        offer of Cognis Store (merged by package ID in that order) and the packages of
+        trusted instances, whose IDs nobody else has."""
         installed = await self.packages.installed_bundled_packages()
         configs = await self._configs(owner)
         status, index = await self.official_store.status()
@@ -801,6 +992,7 @@ class StoreCatalogService:
                 )
                 for entry in offered
             )
+        instances, remote = await self._remote_listings(owner, configs, wanted)
         hero = index.featured.hero if index is not None and index.featured else None
         featured = next((listing for listing in listings if listing.package_id == hero), None)
         if featured is None:
@@ -813,6 +1005,8 @@ class StoreCatalogService:
             featured = next(
                 (listing for listing in listings if listing.banner_url is not None), None
             )
+        # Added last: Cognis never features a package of another instance.
+        listings.extend(remote)
         newest = sorted(
             (entry for entry in offered if entry.versions[0].released_at is not None),
             key=lambda entry: (entry.versions[0].released_at, entry.id),
@@ -828,7 +1022,49 @@ class StoreCatalogService:
             store_status=status,
             new_on_store=[entry.id for entry in newest[:8]],
             heroes=_heroes(index, listings),
+            instances=instances,
         )
+
+    async def _remote_listings(
+        self,
+        owner: str,
+        configs: Mapping[str, list[PackageConfigurationSummary]],
+        wanted: str | None,
+    ) -> tuple[list[StoreInstance], list[StoreListing]]:
+        """What trusted instances offer, and what the caller has from one that does not any more.
+
+        Reads copies only, so no other instance delays the Store.
+        """
+        catalogs = await self.instances.catalogs()
+        offered = {item.entry.id: item for catalog in catalogs for item in catalog.packages}
+        async with self.packages.factory() as db:
+            fetched = await self._instance_packages(db, owner, source="federated")
+            got = await self._got_rows(db, owner, list(offered))
+            available_for = await self._available_for(db, owner, list(offered))
+        listings = [
+            _remote_listing(
+                package,
+                configs.get(package_id, []),
+                got.get(package_id),
+                available_for[package_id],
+                wanted,
+            )
+            for package_id, package in offered.items()
+        ]
+        for package_id, found in sorted(fetched.items()):
+            if package_id in offered or (
+                found.got is None and not found.available_for and not configs.get(package_id)
+            ):
+                continue
+            listing = self._instance_listing(found, configs.get(package_id, []))
+            if listing is not None:
+                listings.append(_localized(listing, await self._release_text(found, wanted)))
+        return [
+            StoreInstance(
+                instance=origin_authority(item.origin), status=item.status, asking=item.asking
+            )
+            for item in catalogs
+        ], listings
 
     async def listing(self, owner: str, package_id: str) -> StoreListing | None:
         """The caller's listing of one instance package, if they can see it."""
@@ -895,6 +1131,11 @@ class StoreCatalogService:
             _status, index = await self.official_store.status()
             wanted = await person_language(self.packages.factory, owner)
             return await asyncio.to_thread(_product, package, store, configs, index, wanted)
+        if is_federated(package_id):
+            offered = await self.instances.package(package_id)
+            if offered is not None:
+                return await self._remote_product(owner, offered, configs)
+            return await self._instance_product(owner, package_id, configs, source="federated")
         if not await self.packages.store.from_store(package_id):
             return await self._instance_product(owner, package_id, configs)
         _status, index = await self.official_store.status()
@@ -958,43 +1199,153 @@ class StoreCatalogService:
             )
             for position, item in enumerate(ascending)
         ]
-        return StoreProduct(
-            **listing.model_dump(),
-            description_md=text.description_md
-            if text is not None and text.description_md is not None
-            else shown.description_md,
-            screenshots=_captions(
-                [
-                    StoreScreenshot(
-                        url=store_media_url(entry.id, shown.version, image.src),
-                        caption=image.caption,
-                    )
-                    for image in shown.store.screenshots
-                ],
-                text,
-            ),
+        return _offered_product(
+            listing,
+            entry,
+            text,
+            source_label="Cognis Store",
             versions=list(reversed(versions)),
             capabilities=list(shown.capabilities),
-            information=StoreInformation(
-                size_bytes=shown.archive.size if shown.archive is not None else None,
-                license=shown.license,
-                requires_cognis=shown.requires_cognis,
-                homepage=shown.store.homepage,
-                support=shown.store.support,
-                publisher_name=listing.publisher.name,
-                source_label="Cognis Store",
-                languages=list(shown.i18n),
-            ),
-            resources=[],
-            configurations=configs,
             executable=shown.executable,
-            got=StoreGot(version=got.version, pending_version=got.pending_version)
-            if got is not None
-            else None,
+            configurations=configs,
+            got=got,
             audiences=audiences,
             can_install=can_install,
-            publisher_can_manage=False,
-            publisher_visibility=None,
+        )
+
+    async def _remote_product(
+        self,
+        owner: str,
+        package: RemotePackage,
+        configs: list[PackageConfigurationSummary],
+        *,
+        ask_again: bool = True,
+    ) -> StoreProduct | None:
+        """The product page of a package that a trusted instance offers.
+
+        What it can do is read from its archive, which is downloaded for this page unless
+        this instance fetched or read it before. Without that nobody can get it. Whoever
+        has the app already then sees the release that they have.
+        """
+        entry, shown = package.entry, package.entry.shown
+        assert shown.archive is not None
+        listed = {item.version: item for item in entry.versions}
+        async with self.packages.factory() as db:
+            fetched = {
+                row.version: row
+                for row in await db.scalars(
+                    sa.select(PackageVersionRow).where(PackageVersionRow.package_id == entry.id)
+                )
+            }
+        known = fetched.get(shown.version)
+        blocked: StoreInstallBlocked | None = shown.install_blocked
+        requires_cognis = shown.requires_cognis
+        if not package.answering:
+            blocked = "instance_unreachable"
+        elif known is not None:
+            source = RemoteSource.model_validate(known.remote_source)
+            if source.release_digest != shown.archive.sha256:
+                blocked = "not_usable"
+            elif known.withdrawn_at is not None:
+                # Nobody used it for a while. Getting it reads the archive again, so does this.
+                known = None
+        if known is None and blocked is None:
+            try:
+                inspected = await self.instances.inspect(package, shown)
+            except PackageError as exc:
+                if exc.code == "not_offered" and ask_again:
+                    await asyncio.shield(self.instances.ask(package.origin))
+                    fresh = await self.instances.package(entry.id)
+                    if fresh is not None:
+                        return await self._remote_product(owner, fresh, configs, ask_again=False)
+                    return await self._instance_product(
+                        owner, entry.id, configs, source="federated"
+                    )
+                blocked = (
+                    "instance_unreachable" if exc.code == "instance_unavailable" else "not_usable"
+                )
+            else:
+                blocked, requires_cognis = inspected.install_blocked, inspected.requires_cognis
+                known = _inspected_row(package, shown, inspected)
+        if blocked in {"instance_unreachable", "not_usable"}:
+            mine = await self._instance_product(owner, entry.id, configs, source="federated")
+            if mine is not None:
+                return mine.model_copy(update={"install_blocked": blocked})
+        async with self.packages.factory() as db:
+            got = (await self._got_rows(db, owner, [entry.id])).get(entry.id)
+            available_for = (await self._available_for(db, owner, [entry.id]))[entry.id]
+            held = set(
+                await db.scalars(
+                    sa.select(PackageAudienceRow.version).where(
+                        PackageAudienceRow.package_id == entry.id,
+                        PackageAudienceRow.removed_at.is_(None),
+                    )
+                )
+            )
+            # What this instance knows from archives: the offered releases that it read, and
+            # those that people here have.
+            releases = {
+                version: row
+                for version, row in fetched.items()
+                if version in listed or version in held
+            }
+            if known is not None:
+                releases[shown.version] = known
+            newest_first = sorted(
+                releases.values(), key=lambda row: version_key(row.version), reverse=True
+            )
+            found = _InstancePackage(
+                newest_first,
+                known or _unread_row(package, shown),
+                got,
+                _remote_publisher(package.publisher_name, package.publisher_handle),
+                available_for,
+                source="federated",
+                offered=blocked is None,
+            )
+            user = await db.get(User, owner)
+            read_only = user is None or not user.is_active or user.role == "viewer"
+            audiences, installed = await self._audiences(
+                db, owner, entry.id, found, read_only=read_only
+            )
+            can_install = (
+                await self._can_install(db, owner, found, installed) if blocked is None else []
+            )
+        wanted = await person_language(self.packages.factory, owner)
+        listing = _remote_listing(package, configs, got, available_for, wanted)
+        listing.install_blocked, listing.requires_cognis = blocked, requires_cognis
+        if blocked is not None:
+            listing.update_available = False
+        ascending = list(reversed(newest_first))
+        versions = [
+            StoreVersion(
+                version=row.version,
+                released_at=row.released_at.date() if row.released_at else None,
+                notes_md=listed[row.version].notes_md if row.version in listed else "",
+                capabilities=[
+                    StoreCapability.model_validate(item) for item in row.capabilities or []
+                ],
+                capabilities_grew=index > 0 and capabilities_grew(ascending[index - 1], row),
+                withdrawn=False,
+                executable=row.executable,
+                release_digest=row.release_digest,
+            )
+            for index, row in enumerate(ascending)
+        ]
+        return _offered_product(
+            listing,
+            entry,
+            shown.listing_in(wanted),
+            source_label=package.instance,
+            versions=list(reversed(versions)),
+            capabilities=[
+                StoreCapability.model_validate(item) for item in found.shown.capabilities or []
+            ],
+            executable=bool(found.shown.executable),
+            configurations=configs,
+            got=got,
+            audiences=audiences,
+            can_install=can_install,
         )
 
     @staticmethod
@@ -1121,12 +1472,12 @@ class StoreCatalogService:
         owner: str,
         package_id: str,
         configs: list[PackageConfigurationSummary],
-        source: Literal["instance", "store"] = "instance",
+        source: PackageSource = "instance",
     ) -> StoreProduct | None:
-        """The product page of an instance package, or of a store package outside the
+        """The product page of an instance package, or of a fetched package outside the
         current offer, built from its releases in package storage.
 
-        A store package outside the offer (delisted, store off or unreachable) has a
+        A fetched package outside the offer (delisted, its source off or unreachable) has a
         page only for callers with an audience or setup of it, without Get or Update.
         """
         async with self.packages.factory() as db:
@@ -1150,6 +1501,11 @@ class StoreCatalogService:
                         PackageVersionRow.published_by == owner,
                     )
                 )
+            )
+            target_usernames = (
+                await usernames_by_email(db, found.shown.visibility_targets or [])
+                if published_by_owner and found.shown.visibility == "people"
+                else {}
             )
         listing = self._instance_listing(found, configs)
         if listing is None:
@@ -1191,9 +1547,7 @@ class StoreCatalogService:
         return StoreProduct(
             **listing.model_dump(),
             description_md=_description(package, text),
-            screenshots=_captions(
-                _screenshots(manifest, store, "instance" if found.offered else "store"), text
-            ),
+            screenshots=_captions(_screenshots(manifest, store, found.source), text),
             versions=list(reversed(versions)),
             capabilities=[
                 StoreCapability.model_validate(item) for item in shown.capabilities or []
@@ -1204,8 +1558,9 @@ class StoreCatalogService:
                 requires_cognis=manifest.requires_cognis,
                 homepage=store.homepage,
                 support=store.support,
+                source_code=store.source,
                 publisher_name=listing.publisher.name,
-                source_label="Shared in this Cognis" if found.offered else "Cognis Store",
+                source_label=_source_label(found),
                 languages=await asyncio.to_thread(_languages, package),
             ),
             resources=_resources(manifest),
@@ -1220,8 +1575,12 @@ class StoreCatalogService:
             publisher_visibility=StorePublisherVisibility(
                 visibility=shown.visibility,
                 targets=list(shown.visibility_targets or []),
+                target_usernames=target_usernames,
             )
             if published_by_owner
+            else None,
+            offered_to_instances=await self.packages.store.offers.is_offered(package_id)
+            if published_by_owner and await self.packages.store.offers.available()
             else None,
         )
 
@@ -1272,17 +1631,19 @@ class StoreCatalogService:
     async def store_media(
         self, owner: str, package_id: str, version: str, name: str
     ) -> StoreMedia | None:
-        """One media file of a Cognis Store package version (C3).
+        """One media file of a package version from Cognis Store (C3) or another instance.
 
         Offered versions: only names the verified index lists for that version, fetched
         within the kind's limit and checked against the index digest before decoding,
         then the package media checks. A fetched release outside the current offer is
         served from package storage to callers with an audience or setup of it. Never
-        cached on the server.
+        stored on the server.
         """
         try:
             check_package_id(package_id)
             check_version(version)
+            if is_federated(package_id):
+                return await self._remote_media(owner, package_id, version, name)
             check_media_name(name)
         except PackageError:
             return None
@@ -1297,15 +1658,30 @@ class StoreCatalogService:
                 return None
             try:
                 raw = await self.official_store.media(entry, offered, name, kinds)
-                # A file listed in several roles must pass the checks of each.
-                checked = await asyncio.to_thread(
-                    lambda: [check_store_media(name, kind, raw) for kind in kinds]
-                )
+                return await _checked_media(name, kinds, raw)
             except (PackageError, ManifestError):
                 return None
-            content, content_type = checked[0]
-            return StoreMedia(content, content_type, immutable=False)
-        return await self._fetched_store_media(owner, package_id, version, name)
+        return await self._fetched_store_media(owner, package_id, version, name, "store")
+
+    async def _remote_media(
+        self, owner: str, package_id: str, version: str, name: str
+    ) -> StoreMedia | None:
+        """A picture that another instance lists, or one of the release that people here have.
+
+        The listing names pictures by their digest and an archive by its own file names, so
+        a name cannot mean both.
+        """
+        package = await self.instances.package(package_id)
+        offered = package.entry.version(version) if package is not None else None
+        if package is not None and offered is not None:
+            kinds = offered.store.media_kinds(name)
+            if kinds:
+                try:
+                    raw = await self.instances.media(package, offered, name, kinds)
+                    return await _checked_media(name, kinds, raw)
+                except (PackageError, ManifestError):
+                    return None
+        return await self._fetched_store_media(owner, package_id, version, name, "federated")
 
     async def publisher_avatar(self, publisher_id: str) -> StoreMedia | None:
         """The GitHub avatar of a publisher in the verified Cognis Store index (C3).
@@ -1330,7 +1706,12 @@ class StoreCatalogService:
         return StoreMedia(content, content_type, immutable=False)
 
     async def _fetched_store_media(
-        self, owner: str, package_id: str, version: str, name: str
+        self,
+        owner: str,
+        package_id: str,
+        version: str,
+        name: str,
+        source: Literal["store", "federated"],
     ) -> StoreMedia | None:
         configs = [
             item
@@ -1338,7 +1719,7 @@ class StoreCatalogService:
             if item.package_id == package_id
         ]
         async with self.packages.factory() as db:
-            found = (await self._instance_packages(db, owner, package_id, "store")).get(package_id)
+            found = (await self._instance_packages(db, owner, package_id, source)).get(package_id)
             if found is None or not any(row.version == version for row in found.releases):
                 return None
             if not configs:

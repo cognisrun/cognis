@@ -37,6 +37,7 @@ from cognis.core.executor_pool import (
     ExecutorPool,
     ResolvedExecutorTarget,
 )
+from cognis.core.executor_rules import pin_source
 from cognis.logging import get_logger
 
 logger = get_logger(__name__)
@@ -208,7 +209,10 @@ async def perform_executor_switch(
             expires_at = secondary_pin_expires_at(
                 ttl_seconds=settings["ttl_seconds"], assigned_at=assigned_at
             )
-        persisted_source = "explicit_primary" if target.is_primary else "additional"
+        persisted_source = pin_source(
+            "explicit_primary" if target.is_primary else "additional",
+            rule_bound=pool.rule_bound,
+        )
         if task_id and hasattr(session, "execute"):
             ok, _generation = await switch_task_and_conversation_active_executor(
                 session,

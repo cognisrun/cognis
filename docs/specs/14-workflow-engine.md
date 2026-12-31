@@ -40,13 +40,8 @@ when the agent explicitly signals completion via a controller tool. This
 prevents premature advancement and makes the completion contract machine-
 verifiable.
 
-For external runtimes such as `claude_code`, the runtime adapter may translate
-native runtime completion into the controller's structured `StepOutput`
-without requiring the external runtime to literally call the native
-`step_complete` tool. The controller still decides whether the step is done.
-
-The authoritative lifecycle and capability contract for runtime-backed step
-execution is defined in `18-runtime-contract.md`.
+This also holds for [harness providers](17-harness-providers.md): a harness that
+stops has not completed a step.
 
 ### 4. Evaluation is semantic, not mechanical
 
@@ -755,13 +750,6 @@ For direct chat, the pause is transient: it blocks only new user turns in the
 same conversation while the question is live. If the controller restarts, the
 pending direct-chat question is marked orphaned rather than being resumed.
 
-Exception for managed external runtimes:
-
-- if the direct-chat turn is backed by a durable external runtime lease
-  (`runtime_runs`), the pending question may be resumed after controller
-  restart using the persisted runtime run state
-- otherwise the question remains transient and is orphaned on restart
-
 This is intended mainly for planning and research steps where ambiguity may
 appear during execution. Formal approvals should still be modeled as gate
 steps between workflow steps.
@@ -1212,20 +1200,9 @@ When a step's evaluator returns "revise", the controller:
 
 This is bounded by `completion.max_attempts`.
 
-Runtime-specific attempt semantics:
-
-- `native` runtime may either continue the same underlying session or start a
-  fresh one depending on step/session policy
-- `claude_code` runtime continues the same managed external runtime session for
-  in-step revision attempts unless the runtime adapter explicitly declares the
-  session unrecoverable and rotates to a new one
-
-Clarification:
-
-- creating a new `StepRun` record for a new attempt does **not** require a new
-  underlying Intaris or external runtime session
-- `StepRun` tracks Cognis attempt metadata; runtime/session reuse is governed
-  by the runtime adapter and step retry policy
+Creating a new `StepRun` record for a new attempt does **not** require a new
+underlying Intaris session. `StepRun` tracks Cognis attempt metadata; session
+reuse is governed by the step and session retry policy.
 
 ## Intaris Session Mapping
 

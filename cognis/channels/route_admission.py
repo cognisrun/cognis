@@ -9,7 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.channels.constants import (
     ACTIVE_CHANNEL_TOOL_DELIVERY_STATES,
+    APP_CHANNEL,
     EXPLICIT_CHANNEL_DELIVERY_SOURCES,
+    FEDERATED_CHANNEL,
+    app_like_channel,
 )
 from cognis.store.models import (
     ChannelAccountRow,
@@ -80,7 +83,7 @@ def route_exclusive_channel(channel_type: str) -> bool:
     binding, so several may run toward one participant beside one-shot
     deliveries to the main or contact chat.
     """
-    return channel_type != "web"
+    return not app_like_channel(channel_type)
 
 
 async def active_managed_binding_id(
@@ -102,7 +105,7 @@ async def active_managed_binding_id(
                 ManagedChannelBinding.account_id == account_id,
                 ManagedChannelBinding.chat_id == chat_id,
                 ManagedChannelBinding.thread_key == (thread_id or ""),
-                ManagedChannelBinding.channel_type != "web",
+                ManagedChannelBinding.channel_type.not_in((APP_CHANNEL, FEDERATED_CHANNEL)),
                 ManagedChannelBinding.active_route_key.is_not(None),
             )
         )

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.harness.request import check_harness_options
 from cognis.providers.llm.recovery import InferenceCandidate, InferencePlan
 from cognis.providers.llm.recovery_policy import RecoveryPolicy, RouteTarget
 from cognis.providers.llm.route_store import InferenceRouteStore
@@ -36,6 +37,8 @@ def validate_request_compatibility(
     """Required features are never silently dropped to make a fallback fit."""
     from cognis.providers.llm.recovery import IncompatibleCandidate
 
+    if info.context_owner == "harness":
+        check_harness_options(messages, kwargs)
     if kwargs.get("tools") and not info.supports_tools:
         raise IncompatibleCandidate("Candidate does not support required tools")
     response_format = kwargs.get("response_format")

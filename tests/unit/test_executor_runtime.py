@@ -13,12 +13,13 @@ from cognis.api import executor_runtime
 from cognis.api.executor_ws import _resolve_executor_mcp_payload
 from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.mcp_values import ExecutorMCPRuntime
+from cognis.executor.runner import ExecutorRunner
 from cognis.models.executor_inference import (
     executor_local_inference_config_confirmed,
     resolve_executor_local_inference_config,
 )
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
-from cognis.models.tool import ExecutorCapabilities
+from cognis.models.tool import ExecutorCapabilities, ExecutorConfig
 
 
 def test_fast_path_local_inference_requires_matching_generation_flags_and_endpoint() -> None:
@@ -601,6 +602,22 @@ async def test_fast_resume_advertises_the_stored_catalog_names_over_stale_metada
     assert capabilities["tools"] == ["read", "write"]
 
 
+# What cognis.api.executor_ws sets from the executor.ready message alone.
+READY_ONLY_FLAGS = (
+    "durable_tool_receipts",
+    "program_full_results",
+    "program_environments",
+    "background_shell_stop",
+    "mcp_server_replace",
+    "credential_masking",
+    "credential_sites",
+    "stt_segments_v1",
+    "harness_v1",
+    "harness_without_local_inference",
+    "environment_references",
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fast_path", [False, True])
 @pytest.mark.parametrize("negotiated", [False, True])
@@ -620,7 +637,7 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
                 "tools": ["read"],
                 "binary_transfers": not negotiated,
                 "mcp_credential_bindings": not negotiated,
-                "program_full_results": not negotiated,
+                **dict.fromkeys(READY_ONLY_FLAGS, not negotiated),
             }
         },
     )
@@ -629,7 +646,7 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
         capabilities=ExecutorCapabilities(
             binary_transfers=negotiated,
             mcp_credential_bindings=negotiated,
-            program_full_results=negotiated,
+            **dict.fromkeys(READY_ONLY_FLAGS, negotiated),
         ),
         rpc_call=AsyncMock(
             return_value={
@@ -677,17 +694,67 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
         persisted.await_args.kwargs["runtime_metadata"]["capabilities"]["mcp_credential_bindings"]
         is expected
     )
-    # Full program results are negotiated only at executor.ready, so configure
-    # neither grants nor revokes them.
-    assert capabilities.program_full_results is negotiated
-    assert (
-        persisted.await_args.kwargs["runtime_metadata"]["capabilities"]["program_full_results"]
-        is negotiated
-    )
+    # Negotiated only at executor.ready, so configure neither grants nor revokes them.
+    for name in READY_ONLY_FLAGS:
+        assert getattr(capabilities, name) is negotiated
+        assert persisted.await_args.kwargs["runtime_metadata"]["capabilities"][name] is negotiated
     if fast_path:
         connection.rpc_call.assert_not_awaited()
     else:
         connection.rpc_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("negotiated", [False, True])
+async def test_mcp_server_change_keeps_negotiated_protocol_capabilities(
+    monkeypatch: pytest.MonkeyPatch, negotiated: bool
+) -> None:
+    # Everything a current executor offers at executor.ready, or nothing.
+    runner = ExecutorRunner(ExecutorConfig(executor_id="exec-1", controller_token="unused"))
+    offered = runner._build_ready_params(None, RuntimeCapabilityReport.unknown())
+    offered["durable_tool_receipts"] = True
+    live = ExecutorCapabilities()
+    for flag, granted in executor_runtime.negotiate_ready_capabilities(
+        offered if negotiated else {}
+    ).items():
+        setattr(live, flag, granted)
+    flags = [
+        name
+        for name, value in ExecutorCapabilities().model_dump().items()
+        if isinstance(value, bool)
+        and executor_runtime.negotiate_ready_capabilities(offered).get(name) is True
+    ]
+    assert {*READY_ONLY_FLAGS, "binary_transfers", "mcp_credential_bindings"} <= set(flags)
+    # The stored copy disagrees with the connection, as one written for an earlier connection.
+    row = _executor_row(
+        applied_config_version=2,
+        runtime_state="active",
+        runtime_metadata={"capabilities": dict.fromkeys(flags, not negotiated)},
+    )
+    connection = SimpleNamespace(connected=True, capabilities=live)
+    app = _app_with_ws_connection(connection)
+    ready = Mock(return_value=True)
+    app.state.providers.executor.websocket.mark_ready = ready
+    persisted = AsyncMock(return_value=row)
+    monkeypatch.setattr(executor_runtime, "_persist_runtime_state", persisted)
+    monkeypatch.setattr(
+        executor_runtime, "_connection_ownership_is_current", AsyncMock(return_value=True)
+    )
+
+    assert await executor_runtime.publish_mcp_runtime_change(
+        app,
+        row,
+        connection,
+        {"runtime_state": "active", "observed_tools": [{"name": "read"}]},
+        runtime_metadata={},
+        version=2,
+    )
+
+    capabilities = ready.call_args.args[1]
+    stored = persisted.await_args.kwargs["runtime_metadata"]["capabilities"]
+    for name in flags:
+        assert getattr(capabilities, name) is negotiated, name
+        assert stored[name] is negotiated, name
 
 
 @pytest.mark.asyncio

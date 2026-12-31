@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -203,7 +203,8 @@ def _log_failures(
         )
 
 
-def _bound_blocks(payload: dict[str, Any], page: str | None = None) -> dict[str, dict[str, Any]]:
+def bound_blocks(payload: dict[str, Any], page: str | None = None) -> dict[str, dict[str, Any]]:
+    """The blocks that are evaluated, by their path."""
     result = {}
 
     def visit(items: list[dict[str, Any]], path: str) -> None:
@@ -799,7 +800,7 @@ class RichDataService:
             self.evict(row.deliverable_id)
             unavailable = {
                 path: BlockData(status="unavailable", error="source_unavailable")
-                for path in _bound_blocks(payload, page)
+                for path in bound_blocks(payload, page)
             }
             # The path names the declared source alias; the source is not resolved.
             _log_failures(
@@ -1034,7 +1035,7 @@ class RichDataService:
                 if isinstance(outcome, EvaluationError):
                     results = {
                         path: {"status": "failed", "error": str(outcome)}
-                        for path in _bound_blocks(payload, current)
+                        for path in bound_blocks(payload, current)
                     }
                 else:
                     results = outcome["blocks"]
@@ -1201,7 +1202,7 @@ class RichDataService:
                 # any reader's candidate may locate the selection; its rows stay per reader.
                 previous = self._good.get(_key([row.deliverable_id, canonical, page, viewer]))
             blocks = {}
-            for path in _bound_blocks(payload, page):
+            for path in bound_blocks(payload, page):
                 last = (
                     previous[2].blocks.get(path)
                     if previous and monotonic() - previous[0] < 300
@@ -1237,7 +1238,7 @@ class RichDataService:
             self.evict(row.deliverable_id)
             unavailable = {
                 path: BlockData(status="unavailable", error="source_unavailable")
-                for path in _bound_blocks(payload, page)
+                for path in bound_blocks(payload, page)
             }
             _log_failures(
                 row.deliverable_id,
@@ -1281,10 +1282,14 @@ class RichDataService:
             )
 
 
+# What an entry has besides its author. Nothing else of it leaves this instance.
+_NOTE_KEYS = ("id", "text", "at", "edited")
+
+
 def _reads_viewer(payload: Any) -> bool:
     return isinstance(payload, dict) and any(
         block.get("type") == "family_tree" and "home" in block
-        for block in _bound_blocks(payload).values()
+        for block in bound_blocks(payload).values()
     )
 
 
@@ -1299,12 +1304,38 @@ def _note_columns(block: dict[str, Any]) -> dict[str, Any] | None:
 def has_item_notes(payload: Any) -> bool:
     """Whether a document keeps notes on its items."""
     return isinstance(payload, dict) and any(
-        _note_columns(block) for block in _bound_blocks(payload).values()
+        _note_columns(block) for block in bound_blocks(payload).values()
     )
 
 
+def _note_entries(cell: Any) -> list[dict[str, Any]] | None:
+    """One row's notes, or None when it has no list of them."""
+    entries = json.loads(cell) if isinstance(cell, str) and cell else cell
+    if not isinstance(entries, list):
+        return None
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def item_note_authors(payload: Any, response: DeliverableDataResponse) -> set[str]:
+    """Who wrote the notes in the evaluated data, as it is stored with them."""
+    return {
+        str(entry["author"])
+        for path, block in (bound_blocks(payload) if isinstance(payload, dict) else {}).items()
+        if (notes := _note_columns(block)) and (data := response.blocks.get(path)) is not None
+        for row in data.fields.get("rows") or ()
+        if isinstance(row, dict)
+        for entry in _note_entries(row.get(notes["list_column"])) or ()
+        if entry.get("author")
+    }
+
+
 def item_notes_for(
-    payload: Any, response: DeliverableDataResponse, reader: str | None
+    payload: Any,
+    response: DeliverableDataResponse,
+    reader: str | None,
+    names: Mapping[str, tuple[str, str]] | None = None,
+    *,
+    outside: bool = False,
 ) -> DeliverableDataResponse:
     """The evaluated data with item notes as ``reader`` may have them.
 
@@ -1312,9 +1343,25 @@ def item_notes_for(
     email only for its owner or a project member, whose own notes are then marked
     ``mine``. For everyone else (None) the notes and their search text are left out.
     The evaluation may be shared with other readers, so it is never changed in place.
+
+    ``names`` has the name and handle of stored authors (``core/item_notes.py``). A project
+    member on another instance is ``outside``: an author without a name stays unknown there,
+    because what is stored is an email address.
     """
+    names = names or {}
+
+    def shown(entry: dict[str, Any]) -> dict[str, Any]:
+        author = str(entry.get("author") or "")
+        named = names.get(author, ("Someone", "") if outside else None)
+        kept = {key: entry.get(key) for key in _NOTE_KEYS} if outside else entry
+        return {
+            **kept,
+            **({"author": named[0], "author_handle": named[1]} if named else {}),
+            "mine": author == reader,
+        }
+
     changed: dict[str, Any] = {}
-    for path, block in _bound_blocks(payload).items() if isinstance(payload, dict) else ():
+    for path, block in bound_blocks(payload).items() if isinstance(payload, dict) else ():
         notes = _note_columns(block)
         data = response.blocks.get(path)
         if notes is None or data is None or not isinstance(data.fields.get("rows"), list):
@@ -1326,17 +1373,10 @@ def item_notes_for(
         ) -> dict[str, Any]:
             if reader is None:
                 return {name: None for name in (listed, searched) if name in row}
-            value = row.get(listed)
-            entries = json.loads(value) if isinstance(value, str) and value else value
-            if not isinstance(entries, list):
-                return {}
-            return {
-                listed: [
-                    {**entry, "mine": entry.get("author") == reader}
-                    for entry in entries
-                    if isinstance(entry, dict)
-                ]
-            }
+            entries = _note_entries(row.get(listed))
+            if entries is None:
+                return {listed: None} if outside and listed in row else {}
+            return {listed: [shown(entry) for entry in entries]}
 
         rows = [
             {**row, **cells(row)} if isinstance(row, dict) else row for row in data.fields["rows"]
@@ -1356,7 +1396,7 @@ def evaluated_payload(
     # A copy leaves the document, so it never carries its items' notes.
     response = item_notes_for(payload, response, None)
     result = copy.deepcopy(payload)
-    bound = _bound_blocks(result)
+    bound = bound_blocks(result)
     # Top-level blocks a query `when` hid, by identity: page filtering below moves addresses.
     hidden = {
         id(block)

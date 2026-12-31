@@ -11,7 +11,8 @@ export function preferredNewChatAgentId(
   currentAgentIds: (string | null | undefined)[] = [],
   fallbackAgentId?: string,
 ): string {
-  const primary = agents.filter((agent) => agent.agent_type === 'primary' && agent.status === 'active');
+  // An agent of another instance is only ever the person's own choice: a message to it leaves this one.
+  const primary = agents.filter((agent) => agent.agent_type === 'primary' && agent.status === 'active' && !agent.remote_agent);
   const eligible = new Set(primary.map((agent) => agent.agent_id));
   const current = currentAgentIds.find((id) => id && eligible.has(id));
   if (current) return current;

@@ -135,7 +135,10 @@ PACKAGE_LIST_TOOL = ToolDefinition(
     description=(
         "List the installed packages (apps such as the Journal) and the user's own "
         "configurations of them with their status, plus the apps Cognis Store offers "
-        "(store_packages, listing metadata only; store_status says if the store could be read)."
+        "(store_packages, listing metadata only; store_status says if the store could be read) "
+        "and the apps that people on trusted Cognis instances offer (instance_packages; "
+        "instances says which ones answered). offered_to_instances names the user's own apps "
+        "that are offered there."
     ),
     parameters={"type": "object", "properties": {}, "required": []},
     source=_SOURCE,
@@ -153,7 +156,9 @@ PACKAGE_GET_TOOL = ToolDefinition(
         "is on offer as offered_version, and waiting_for_ok when that update needs the "
         "user's OK first). A Cognis Store app the user has not got yet reads as its "
         "store listing: versions with release_digest, capabilities and whether this "
-        "Cognis can install them."
+        "Cognis can install them. An app from another Cognis instance reads as its listing "
+        "with inspected: what its newest version can do, read from its archive here. Cognis "
+        "Store did not review such an app."
     ),
     parameters={
         "type": "object",
@@ -356,8 +361,12 @@ PACKAGE_PUBLISH_TOOL = ToolDefinition(
         "errors, warnings, capabilities) without publishing; fix every error and check "
         "again. Publishing returns the same report and the new listing; a version can "
         "be published only once. visibility: private (only the publisher), projects or "
-        "people (with targets: project IDs or user emails) or everyone. Publishing "
-        "does not install it for anyone."
+        "people (with targets: project IDs or user emails or usernames) or everyone. Publishing "
+        "does not install it for anyone. offer_to_instances offers the app to the Cognis "
+        "instances that this one trusts, or ends that; people there then get their own copy. "
+        "Give it with an archive, or with package_id alone for an app that is published "
+        "already. It needs a release with visibility everyone, and offering only works in the "
+        "user's own chat when they asked for it."
     ),
     parameters={
         "type": "object",
@@ -365,6 +374,14 @@ PACKAGE_PUBLISH_TOOL = ToolDefinition(
             "archive_artifact_id": {
                 "type": "string",
                 "description": "The artifact (art_...) holding the package archive.",
+            },
+            "package_id": {
+                **_PACKAGE_ID,
+                "description": "Without an archive: the user's published app to change the offer of.",
+            },
+            "offer_to_instances": {
+                "type": "boolean",
+                "description": "Offer the app to trusted Cognis instances (true) or stop (false).",
             },
             "visibility": {
                 "type": "string",
@@ -374,14 +391,14 @@ PACKAGE_PUBLISH_TOOL = ToolDefinition(
             "targets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Project IDs (projects) or user emails (people).",
+                "description": "Project IDs (projects) or user emails or usernames (people).",
             },
             "validate_only": {
                 "type": "boolean",
                 "description": "Check the archive and publish nothing.",
             },
         },
-        "required": ["archive_artifact_id"],
+        "required": [],
         "additionalProperties": False,
     },
     source=_SOURCE,
@@ -389,7 +406,10 @@ PACKAGE_PUBLISH_TOOL = ToolDefinition(
     profile_group="system",
     read_only=False,
     mutation_kind="create",
-    side_effects=["Publishes a package release in this Cognis (validate_only does not)."],
+    side_effects=[
+        "Publishes a package release in this Cognis (validate_only does not).",
+        "With offer_to_instances: lets people on trusted Cognis instances get the app.",
+    ],
 )
 PACKAGE_EXPORT_TOOL = ToolDefinition(
     name="package_export",
@@ -398,7 +418,8 @@ PACKAGE_EXPORT_TOOL = ToolDefinition(
         "file (a .cognispkg archive: the package directory zipped) with its artifact_id "
         "and version; the newest version unless version is given. For the user's own app "
         "it is the app's source file itself. Edit it anywhere and import it again with "
-        "package_release (source_artifact_id). Cognis Store apps are not exported."
+        "package_release (source_artifact_id). Apps from Cognis Store or another Cognis "
+        "instance are not exported."
     ),
     parameters={
         "type": "object",
@@ -420,8 +441,8 @@ PACKAGE_INSTALL_TOOL = ToolDefinition(
         "skills and programs run for the user, so it only works in the user's own chat "
         "when they asked for it; otherwise it returns consent_required and the user "
         "gets it in the Store. Installing does not set anything up: use package_plan "
-        "and package_apply for that. Cognis Store apps install the same way, from a "
-        "version the store currently offers."
+        "and package_apply for that. Apps from Cognis Store or another Cognis instance "
+        "install the same way, from a version that is offered now."
     ),
     parameters={
         "type": "object",
@@ -2508,7 +2529,11 @@ REQUEST_CREDENTIAL_TOOL = ToolDefinition(
         "you are an operator of that vault connection (list_credentials shows operator_mode): "
         "then the link is made at once, without approval or a pause, and the result says "
         "approval: operator. When a similar credential already exists, nobody is asked and the "
-        "result lists it."
+        "result lists it. To keep a new value in the user's vault instead, pass 'store' with the "
+        "vault: the user types the value, Cognis creates the item there and links it. For a "
+        "credential that is linked already, the new value goes into its vault item; name the "
+        "fields to change in required_fields (default: the password). Both need a vault "
+        "connection that its owner opened for changes."
     ),
     parameters={
         "type": "object",
@@ -2534,10 +2559,13 @@ REQUEST_CREDENTIAL_TOOL = ToolDefinition(
             "scope": {"type": "string", "description": "Credential scope (default: user)"},
             "store": {
                 "type": "string",
-                "enum": ["credentials", "secrets"],
+                "minLength": 1,
                 "description": (
-                    "'secrets' keeps the value as a secret named credential_id instead; only with "
-                    "the manage_credentials tool."
+                    "Where to keep the value: 'credentials' (default) in Cognis; 'secrets' as a "
+                    "secret named credential_id, only with the manage_credentials tool; or a vault "
+                    "connection name or ID ('vault' means the only one), for the kinds "
+                    "username_password, token and text. A vault item is named after the label and "
+                    "takes its website from metadata."
                 ),
             },
             "allow_similar": {

@@ -3,22 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import importlib.util
 import io
+import json
 import mimetypes
-import multiprocessing
-import os
-import pickle
 import re
-import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import yaml
 
 from cognis.core.attachment_compat import normalize_mime_type
+from cognis.rendering.render_worker import WORKER_OUTAGES, RenderWorkerError, run_render_worker
 
 
 @dataclass(slots=True)
@@ -122,7 +119,7 @@ _MAX_FRONTMATTER_BYTES = 32 * 1024
 _MAX_FRONTMATTER_KEYS = 64
 _MAX_FRONTMATTER_DEPTH = 4
 _MAX_FRONTMATTER_LIST_ITEMS = 100
-_heavy_extraction_semaphore = asyncio.Semaphore(2)
+heavy_extraction_slots = asyncio.Semaphore(2)
 
 
 class KnowledgebaseExtractionLimitExceeded(RuntimeError):
@@ -131,6 +128,10 @@ class KnowledgebaseExtractionLimitExceeded(RuntimeError):
 
 class KnowledgebaseExtractionTimeout(RuntimeError):
     pass
+
+
+class KnowledgebaseExtractionUnavailable(RuntimeError):
+    """No worker could run the extraction; the same request can succeed later."""
 
 
 class KnowledgebaseMetadataEnvelopeError(RuntimeError):
@@ -195,35 +196,16 @@ def _is_heavy_type(*, filename: str, mime_type: str) -> bool:
     )
 
 
-def _extract_document_worker(
-    content: bytes, filename: str, mime_type: str, result_path: str
-) -> None:
-    with contextlib.suppress(ImportError, ValueError, OSError):
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
-        memory_limit = 512 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
-    result: tuple[str, ExtractedDocument | None]
-    try:
-        result = (
-            "ok",
-            extract_artifact_bytes(content, filename=filename, mime_type=mime_type),
-        )
-    except BaseException:
-        result = ("error", None)
-    with open(result_path, "wb") as output:
-        pickle.dump(result, output)
+def extract_artifact_json(content: bytes, *, filename: str, mime_type: str) -> bytes:
+    """Extract in the render child and return the document for the calling process."""
+    document = extract_artifact_bytes(content, filename=filename, mime_type=mime_type)
+    return json.dumps(asdict(document)).encode()
 
 
-async def _stop_extraction_process(process: Any) -> None:
-    if not process.is_alive():
-        return
-    process.terminate()
-    await asyncio.to_thread(process.join, 5)
-    if process.is_alive() and hasattr(process, "kill"):
-        process.kill()
-        await asyncio.to_thread(process.join, 5)
+def _document_from_json(body: bytes) -> ExtractedDocument:
+    fields = json.loads(body)
+    spans = [SourceSpan(**span) for span in fields.pop("spans")]
+    return ExtractedDocument(spans=spans, **fields)
 
 
 async def extract_artifact_bytes_bounded(
@@ -237,36 +219,31 @@ async def extract_artifact_bytes_bounded(
 
     if not _is_heavy_type(filename=filename, mime_type=mime_type):
         return extract_artifact_bytes(content, filename=filename, mime_type=mime_type)
-    async with _heavy_extraction_semaphore:
-        context = multiprocessing.get_context("spawn")
-        descriptor, result_path = tempfile.mkstemp(prefix="cognis-kb-extract-")
-        os.close(descriptor)
-        process = context.Process(
-            target=_extract_document_worker,
-            args=(content, filename, mime_type, result_path),
-            daemon=True,
-        )
-        started = False
-        try:
-            process.start()
-            started = True
-            await asyncio.to_thread(process.join, timeout_seconds)
-            if process.is_alive():
-                await _stop_extraction_process(process)
-                raise KnowledgebaseExtractionTimeout("document extraction timed out")
-            try:
-                with open(result_path, "rb") as result_file:
-                    status, document = pickle.load(result_file)
-            except (OSError, EOFError, pickle.PickleError) as exc:
-                raise RuntimeError("document extraction failed") from exc
-            if status != "ok" or not isinstance(document, ExtractedDocument):
-                raise RuntimeError("document extraction failed")
-            return document
-        finally:
-            if started:
-                await _stop_extraction_process(process)
-            with contextlib.suppress(OSError):
-                os.unlink(result_path)
+    try:
+        # The slot is held outside the helper's deadline, so the timeout bounds one
+        # extraction and not the queue for it.
+        async with heavy_extraction_slots:
+            _, (body,) = await run_render_worker(
+                "document_text",
+                content,
+                timeout=timeout_seconds,
+                slot=asyncio.Semaphore(1),
+                # Only the extension of the name matters, and the child bounds its header line.
+                options={"filename": filename[-16:], "mime_type": mime_type},
+            )
+    except TimeoutError as exc:
+        raise KnowledgebaseExtractionTimeout("document extraction timed out") from exc
+    except RenderWorkerError as exc:
+        if exc.category in WORKER_OUTAGES:
+            raise KnowledgebaseExtractionUnavailable(
+                "document extraction is unavailable right now; try again"
+            ) from exc
+        raise RuntimeError("document extraction failed") from exc
+    try:
+        return await asyncio.to_thread(_document_from_json, body)
+    except ValueError as exc:
+        # A child that dies while writing leaves a truncated result.
+        raise RuntimeError("document extraction failed") from exc
 
 
 def _timestamp_ms(raw: str) -> int:

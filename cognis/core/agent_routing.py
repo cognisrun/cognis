@@ -28,6 +28,12 @@ from cognis.store.queries import list_visible_agents
 
 MAX_ROUTING_TEXT_CHARS = 2000
 MAX_ALTERNATIVES = 3
+# An alternative is offered only when it scored close to the chosen agent.
+MIN_ALTERNATIVE_SCORE = 0.25
+MAX_ALTERNATIVE_GAP = 0.15
+# The classifier made a choice. A rejected low-confidence or tied pick, or a failure,
+# keeps the default without any suggestion: the scores carry no usable ranking.
+_DECIDED_REASONS = frozenset({"classified", "default"})
 _MAX_CANDIDATES = 50
 _DESCRIPTION_CHARS = 600
 USAGE_PURPOSE = "agent_routing"
@@ -161,16 +167,38 @@ async def route_agent(
         for key, score in outcome.probabilities.items()
     }
     chosen = outcome.selected or default.agent_id
-    ranked = sorted(
-        ((agent_id, score) for agent_id, score in scores.items() if agent_id != chosen and score),
-        key=lambda item: (-item[1], item[0]),
-    )
+    chosen_score = scores.get(chosen)
     return AgentRoutingDecision(
         chosen,
         outcome.reason,
-        scores.get(chosen),
-        ranked[:MAX_ALTERNATIVES],
+        chosen_score,
+        _close_alternatives(scores, chosen, chosen_score)
+        if outcome.reason in _DECIDED_REASONS
+        else [],
     )
+
+
+def _close_alternatives(
+    scores: dict[str, float], chosen: str, chosen_score: float | None
+) -> list[tuple[str, float]]:
+    """Agents that scored nearly as well as the chosen one, best first.
+
+    Classifier probabilities spread over every candidate, so a small remainder is
+    noise, not a suggestion.
+    """
+    top = chosen_score or 0.0
+    ranked = sorted(
+        (
+            (agent_id, score)
+            for agent_id, score in scores.items()
+            if agent_id != chosen
+            and score >= MIN_ALTERNATIVE_SCORE
+            # The tolerance only absorbs float subtraction (0.4 - 0.25 > 0.15).
+            and top - score <= MAX_ALTERNATIVE_GAP + 1e-9
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    return ranked[:MAX_ALTERNATIVES]
 
 
 def _attribution(user_email: str) -> UsageAttribution:

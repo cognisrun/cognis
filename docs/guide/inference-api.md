@@ -211,6 +211,51 @@ model/route identifiers, and `scopes.operations` containing `chat` and/or
 `embeddings`. An omitted list is unrestricted; an empty list denies all.
 Revoke the key to stop new requests immediately.
 
+### Claude Code and Codex models
+
+Models of a [Claude Code or Codex provider](configuring-providers.md#claude-code-and-codex)
+work here like any other model. Your client sends the whole conversation and runs its
+own tools; tool calls come back under the names your client offered.
+
+Behind the API, Cognis keeps a lasting Claude Code or Codex session for each of your
+conversations, like the session of a Cognis chat. A request continues a session when
+everything before its last assistant message is exactly what that session has seen, and
+that assistant message is the answer the session gave. Only the new part (your tool
+results or your next message) goes to the session. Inside one session the model keeps
+its own thinking and the provider's prompt cache keeps working.
+
+Cognis starts a new session from the whole conversation when it cannot prove a
+continuation:
+
+- you repeat a request, also after it failed, or edit an earlier message;
+- your client replaces the history with its own summary;
+- the system prompt, the tools or the model change (a different reasoning effort does
+  not);
+- two requests continue the same answer at the same time (the one that arrives first
+  keeps the session);
+- the session's transcript was lost.
+
+A new session answers correctly, but starts without earlier thinking and with a cold
+prompt cache, so it costs more. The old session stays and can still be continued from
+its own last answer. Sessions belong to you and, when you use an API key, to that key;
+nobody else can continue them, even with the same history. A header `x-session-id`,
+`x-opencode-session` or `x-session-affinity` helps Cognis tell your conversations apart,
+but it is never enough to continue one.
+
+Your leading `system` and `developer` messages are the system prompt of the session.
+Later `system` and `developer` messages reach the model as notices from the system
+inside the conversation, at the place where you sent them, not as part of the system
+prompt.
+
+A session uses one of the executor's session slots while it answers. An idle session
+closes after a while and reopens from its stored transcript on the next request, also on
+another executor. Sessions unused for 30 days are removed.
+
+Forced `tool_choice`, `stop`, `parallel_tool_calls: false`, and audio or file input are
+rejected with an error that names the option. `temperature` and `top_p` are dropped, as
+for other reasoning models. Codex has no output limit, so `max_tokens` has no effect
+there.
+
 ## Managed Intaris and Mnemory
 
 Configure **Settings → Routing → Companion services** as an administrator:

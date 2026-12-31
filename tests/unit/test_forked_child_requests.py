@@ -59,7 +59,7 @@ from cognis.tools.builtin.memory import MEMORY_ADD_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_hooks import factory  # noqa: F401
 from tests.unit.test_agent_loop import _NoopEventBus, _NoopRememberQueue, _NoopSessionManager
-from tests.unit.test_context_assembler import _Memory, _SessionManager
+from tests.unit.test_context_assembler import _agent_planning, _Memory, _SessionManager
 from tests.unit.test_forked_children import _Streams
 
 OWNER = "owner@hooks.test"
@@ -156,7 +156,9 @@ class _ScriptedLLM:
                 ).messages,
                 "tools": kwargs.get("tools"),
                 "tool_choice": kwargs.get("tool_choice"),
-                "breakpoints": [int(point["index"]) for point in kwargs["cache_breakpoint_index"]],
+                "breakpoints": {
+                    int(point["index"]): point["ttl"] for point in kwargs["cache_breakpoint_index"]
+                },
                 "raw_count": len(messages),
                 # Dispatch resolves the selection the same way the assembler did.
                 "served": await self.resolve_model_target(
@@ -278,6 +280,7 @@ async def _source_turn_then_fork(
     model: str = "fork-model",
     after_boundary: dict[str, Any] | None = None,
     agent_tools: dict[str, Any] | None = None,
+    agent_skills: dict[str, Any] | None = None,
     fork_before_final_answer: bool = False,
 ):
     streams = _IntarisStreams()
@@ -338,6 +341,7 @@ async def _source_turn_then_fork(
         name="Hooks",
         llm_config=AgentLLMConfig(model=model),
         tools=agent_tools or {},
+        skills=agent_skills or {},
     )
     conversation = ConversationModel(
         conversation_id="conv-hooks",
@@ -538,7 +542,7 @@ async def test_forked_child_assembles_and_dispatches_on_the_target_its_source_us
 
 
 @pytest.mark.asyncio
-async def test_forked_child_extends_the_source_request_and_never_caches_its_own_turns(
+async def test_forked_child_extends_the_source_request_and_caches_its_own_part_briefly(
     factory,  # noqa: F811
 ) -> None:
     setup = await _source_turn_then_fork(
@@ -571,10 +575,41 @@ async def test_forked_child_extends_the_source_request_and_never_caches_its_own_
         assert max(source_last["breakpoints"]) == source_last["raw_count"] - 1
         for request in child_requests:
             assert request["messages"][: len(prefix)] == prefix
-            # No breakpoint past the source's final answer, which is the last
-            # message the source's own next turn caches as well.
-            assert max(request["breakpoints"]) == source_last["raw_count"]
             assert request["raw_count"] > source_last["raw_count"] + 1
+            # Up to the source's final answer, which the source's own next turn
+            # caches as well, then the child's part for its next request.
+            source_end, own_end = sorted(request["breakpoints"])[-2:]
+            assert source_end == source_last["raw_count"]
+            assert own_end == request["raw_count"] - 1
+            assert request["breakpoints"][own_end] == "5m"
+            # Anthropic allows four; the tool schemas carry the fourth.
+            assert len(request["breakpoints"]) <= 3
+    finally:
+        await setup.cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_skill_edit_after_the_source_turn_keeps_the_fork_on_the_source_prefix(
+    factory,  # noqa: F811
+) -> None:
+    """Another session's skill edit must not cost the fork the source's cache."""
+
+    def catalog(description: str) -> dict[str, Any]:
+        skills = _agent_planning({"release": description}).skills
+        assert skills is not None
+        return skills
+
+    setup = await _source_turn_then_fork(
+        factory, ["Source answer.", "Child answer."], agent_skills=catalog("Drafts releases")
+    )
+    try:
+        setup.agent = setup.agent.model_copy(update={"skills": catalog("Publishes releases")})
+        await _child_turn(setup, "Explain the change.")
+
+        source_last, child = setup.llm.requests
+        prefix = source_last["messages"]
+        assert "Drafts releases" in json.dumps(prefix[0])
+        assert child["messages"][: len(prefix)] == prefix
     finally:
         await setup.cache.aclose()
 

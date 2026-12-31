@@ -4096,7 +4096,7 @@ async def test_executor_command_no_arg_shows_status(monkeypatch) -> None:
         ],
     )
 
-    async def _fake_pool(self, agent, user_email):  # type: ignore[no-untyped-def]
+    async def _fake_pool(self, agent, user_email, conversation):  # type: ignore[no-untyped-def]
         return pool
 
     monkeypatch.setattr(
@@ -4159,7 +4159,7 @@ async def test_executor_command_switch_succeeds(monkeypatch) -> None:
         ]
     )
 
-    async def _fake_pool(self, agent, user_email):  # type: ignore[no-untyped-def]
+    async def _fake_pool(self, agent, user_email, conversation):  # type: ignore[no-untyped-def]
         return pool
 
     monkeypatch.setattr(
@@ -4228,7 +4228,7 @@ async def test_executor_command_switch_to_unassigned_errors(monkeypatch) -> None
         ]
     )
 
-    async def _fake_pool(self, agent, user_email):  # type: ignore[no-untyped-def]
+    async def _fake_pool(self, agent, user_email, conversation):  # type: ignore[no-untyped-def]
         return pool
 
     monkeypatch.setattr(
@@ -4292,7 +4292,7 @@ async def test_executor_command_in_task_conversation_propagates_to_task_pin(
         ]
     )
 
-    async def _fake_pool(self, agent, user_email):  # type: ignore[no-untyped-def]
+    async def _fake_pool(self, agent, user_email, conversation):  # type: ignore[no-untyped-def]
         return pool
 
     monkeypatch.setattr(

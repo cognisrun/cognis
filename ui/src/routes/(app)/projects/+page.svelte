@@ -3,7 +3,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { auth } from '$lib/stores/auth';
-  import { lastProjectUrl } from '$lib/projects/navigation';
+  import { lastProjectId, lastProjectUrl } from '$lib/projects/navigation';
   import Clock from 'lucide-svelte/icons/clock';
   import ExternalLink from 'lucide-svelte/icons/external-link';
   import { openProjectWindow } from '$lib/projects/window';
@@ -17,9 +17,17 @@
   import Input from '$lib/components/ui/Input.svelte';
   import { scheduleListProjectUrl, taskBoardProjectUrl } from '$lib/tasks';
   import type { Project } from '$lib/types/api';
+  import InstanceLabel from '$lib/components/shared-projects/InstanceLabel.svelte';
+  import { federationAvailable } from '$lib/federation';
+  import { onSharesChanged } from '$lib/components/federation/shares-changed';
+  import { isSharedProjectId, loadSharedProjects, type ListedProject } from '$lib/projects/shared';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
 
-  let projects = $state<Project[]>([]);
+  let here = $state<Project[]>([]);
+  // Projects of other instances. They come with a request of their own, which holds up nothing here.
+  let elsewhere = $state<ListedProject[]>([]);
+  let askingElsewhere = $state(false);
+  const projects = $derived<ListedProject[]>([...here, ...elsewhere]);
   let alive = true;
   let resumePending = true;
   let loading = $state(true);
@@ -43,7 +51,10 @@
     const requestedUrl = page.url.href;
     const email = auth.getSnapshot().user?.email;
     try {
-      projects = await api.projects.list();
+      here = await api.projects.list();
+      // Only somebody who had such a project open waits for it.
+      const wanted = page.url.searchParams.get('view') !== 'all' && isSharedProjectId(lastProjectId(email) ?? '');
+      if (wanted) elsewhere = await loadSharedProjects();
       if (alive && resumePending && page.url.href === requestedUrl && email === auth.getSnapshot().user?.email) {
         resumePending = false;
         if (page.url.searchParams.get('view') !== 'all') {
@@ -82,6 +93,15 @@
       void load();
     });
   });
+  $effect(() => {
+    if (!$federationAvailable) { elsewhere = []; return; }
+    const refresh = async () => {
+      askingElsewhere = true;
+      try { elsewhere = await loadSharedProjects(); } finally { askingElsewhere = false; }
+    };
+    void refresh();
+    return onSharesChanged(() => void refresh());
+  });
   onDestroy(() => { alive = false; });
 </script>
 
@@ -99,7 +119,7 @@
 
   {#if error && !showCreate}<p class="rounded-xl border border-danger-border bg-danger-subtle p-3 text-sm text-danger">{error}</p>{/if}
 
-  {#if loading || (loadError && net.hideErrors && projects.length === 0)}
+  {#if loading || (askingElsewhere && projects.length === 0) || (loadError && net.hideErrors && projects.length === 0)}
     <p class="text-sm text-muted">Loading projects…</p>
   {:else if projects.length === 0}
     <Card class="p-8 text-center text-muted">No projects yet. Create one to bind workflows and source hints.</Card>
@@ -108,13 +128,18 @@
       {#each projects as project}
         <div class="group rounded-2xl border border-separator bg-surface/70 p-4 transition hover:border-accent/60 hover:bg-surface">
           <div class="flex items-start gap-3">
+            {#if project.elsewhere}
+              <ProjectAvatar name={project.name} class="h-12 w-12 rounded-xl" />
+            {:else}
             <button type="button" class="shrink-0 cursor-pointer" onclick={() => { profileProject = project; }} aria-label={`Show ${project.name} profile`}>
               <ProjectAvatar name={project.name} avatarUrl={project.avatar_url} icon={project.metadata?.icon} color={project.color} class="h-12 w-12 rounded-xl" />
             </button>
+            {/if}
             <div class="min-w-0 flex-1">
               <div class="flex min-w-0 items-start justify-between gap-2">
-                <a class="min-w-0 break-words text-lg font-semibold text-strong hover:text-accent-hover lg:truncate lg:group-hover:whitespace-normal lg:group-focus-within:whitespace-normal" href={`/projects/${project.project_id}`} title={project.name}>{project.name}</a>
+                <a class="min-w-0 break-words text-lg font-semibold text-strong hover:text-accent-hover lg:truncate lg:group-hover:whitespace-normal lg:group-focus-within:whitespace-normal" href={`/projects/${project.project_id}`} title={project.name} data-sveltekit-preload-data={project.elsewhere ? 'off' : undefined}><bdi>{project.name}</bdi></a>
                 <div class="flex shrink-0 gap-1">
+                  {#if !project.elsewhere}
                   <a
                     class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-control-border bg-canvas/70 text-muted transition hover:border-accent/60 hover:text-accent-hover"
                     href={taskBoardProjectUrl(project.project_id)}
@@ -131,6 +156,7 @@
                   >
                     <Clock class="h-4 w-4" aria-hidden="true" />
                   </a>
+                  {/if}
                   <Button
                     variant="secondary"
                     size="icon"
@@ -143,14 +169,23 @@
                   </Button>
                 </div>
               </div>
-              <p class="mt-1 line-clamp-2 text-sm text-muted">{project.description || 'No description'}</p>
+              {#if project.elsewhere}
+                <InstanceLabel instance={project.elsewhere.instance} class="mt-1" />
+              {:else}
+                <p class="mt-1 line-clamp-2 text-sm text-muted">{project.description || 'No description'}</p>
+              {/if}
             </div>
           </div>
-          <div class="mt-4 flex gap-2 text-xs text-quiet">
+          <div class="mt-4 flex flex-wrap gap-2 text-xs text-quiet">
+            {#if project.elsewhere}
+              <span>Owned by <bdi>{project.elsewhere.owner.display_name}</bdi></span>
+              {#if !project.elsewhere.available}<span>Not available right now</span>{/if}
+            {:else}
             <span>{project.sources.length} sources</span>
             <span>{project.workflow_ids.length} workflows</span>
             <span>{project.active_schedule_count} schedules</span>
             {#if (project.agents ?? []).length > 0}<span>{(project.agents ?? []).length} agents</span>{/if}
+            {/if}
             {#if project.is_shared_with_me}<span class="text-warning">shared with you · {project.caller_role ?? 'member'}</span>{:else if (project.grants ?? []).some((grant) => !grant.revoked_at)}<span class="text-success">shared</span>{/if}
           </div>
         </div>

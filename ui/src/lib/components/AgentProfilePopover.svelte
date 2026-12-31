@@ -36,7 +36,9 @@
     {/if}
     <div class="min-w-0">
       <p class="truncate text-sm font-semibold text-foreground">{agent.display_name ?? agent.name}</p>
-      {#if agent.agent_type}
+      {#if agent.remote_agent}
+        <p class="text-xs text-quiet">{agent.remote_agent.is_external ? 'External agent' : 'Agent'} on {agent.remote_agent.instance}</p>
+      {:else if agent.agent_type}
         <p class="text-xs text-quiet">{agent.agent_type}</p>
       {/if}
     </div>

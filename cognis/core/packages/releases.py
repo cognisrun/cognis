@@ -16,13 +16,14 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from datetime import UTC, date, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from cognis.core.packages.federated_release import RemoteSource
 from cognis.core.packages.files import MAX_PACKAGE_BYTES, ZipPackageFiles
 from cognis.core.packages.manifest import LoadedPackage, load_release_files
 from cognis.core.packages.planner import PackageError
@@ -33,23 +34,29 @@ from cognis.store.models import (
     ArtifactRecordRow,
     PackageAudienceRow,
     PackageConfigurationRow,
+    PackageOfferRow,
     PackagePlanRow,
     PackagePublisherRow,
     PackageVersionRow,
     User,
 )
 from cognis.store.package_fences import lock_package
+from cognis.store.usernames import RemotePersonError, person_email
 
 if TYPE_CHECKING:
     # validate imports the catalog, which imports the package service.
     from cognis.api.package_models import ValidationReport
+    from cognis.core.packages.instance_catalogs import InstanceCatalogs, RemoteOffer
     from cognis.core.packages.store_client import OfficialStoreClient, StoreOffer
 
 logger = logging.getLogger(__name__)
 
 RELEASE_NAMESPACE = "packages"
-# Release rows with an archive in package storage: published here, or fetched from the store.
-RELEASE_SOURCES = ("instance", "store")
+# Release rows with an archive in package storage: published here, or fetched from Cognis
+# Store or from another Cognis instance.
+RELEASE_SOURCES = ("instance", "store", "federated")
+# How many releases one other instance can add here in a day, whoever asks for them.
+MAX_DAILY_IMPORTS = 50
 VISIBILITIES = ("private", "projects", "people", "everyone")
 _CACHE_ENTRIES = 16
 _cache: OrderedDict[str, LoadedPackage] = OrderedDict()
@@ -99,12 +106,12 @@ async def verified_archive(artifact_store: Any, row: PackageVersionRow) -> bytes
 async def load_release(
     session_factory: Any, artifact_store: Any, package_id: str, version: str
 ) -> tuple[LoadedPackage, PackageVersionRow]:
-    """One instance or fetched store release, its bytes verified on every cold read."""
+    """One release published or fetched here, its bytes verified on every cold read."""
     async with session_factory() as db:
         row: PackageVersionRow | None = await db.get(PackageVersionRow, (package_id, version))
     if row is None or row.source not in RELEASE_SOURCES:
         raise PackageError(404, "package_not_found", "This app is not available.")
-    source: Literal["instance", "store"] = "store" if row.source == "store" else "instance"
+    source = cast(Literal["instance", "store", "federated"], row.source)
     cached = _cache.get(row.release_digest or "") if row.storage_ref is not None else None
     if cached is not None:
         _cache.move_to_end(cached.content_hash)
@@ -216,6 +223,11 @@ async def _check_targets(db: Any, actor: str, visibility: str, targets: list[str
         return []
     if not targets:
         raise PackageError(422, "invalid_visibility", "Choose at least one project or person.")
+    if visibility == "people":
+        try:
+            targets = [await person_email(db, target) for target in targets]
+        except RemotePersonError as exc:
+            raise PackageError(exc.status, exc.code, str(exc)) from exc
     clean = sorted(set(targets))
     for target in clean:
         if visibility == "projects" and not await _member(db, target, actor):
@@ -364,19 +376,23 @@ async def _store_release_payload(
 # -- store releases --------------------------------------------------------------------
 
 
-async def _check_store_package_id(db: Any, package_id: str) -> None:
-    """A store package may not take the ID of a bundled or instance package."""
+async def _check_store_package_id(db: Any, package_id: str, source: str = "store") -> None:
+    """A fetched package may not take the ID of a package from any other source."""
     from cognis.core.packages.manifest import bundled_packages
 
     taken = package_id in await asyncio.to_thread(bundled_packages) or await db.scalar(
         sa.select(PackageVersionRow.version)
-        .where(PackageVersionRow.package_id == package_id, PackageVersionRow.source != "store")
+        .where(PackageVersionRow.package_id == package_id, PackageVersionRow.source != source)
         .limit(1)
     )
     if taken:
         raise PackageError(
             409, "package_id_taken", "Another app in this Cognis already uses this app's ID."
         )
+
+
+def _release_date(listed: date | None) -> datetime:
+    return _now() if listed is None else datetime(listed.year, listed.month, listed.day, tzinfo=UTC)
 
 
 def _store_mismatch(details: dict[str, Any] | None = None) -> PackageError:
@@ -480,16 +496,7 @@ async def import_store_release(
                 details={"report": own.model_dump(mode="json")},
             )
         raise _store_mismatch({"report": report.model_dump(mode="json")})
-    released_at = (
-        datetime(
-            offer.version.released_at.year,
-            offer.version.released_at.month,
-            offer.version.released_at.day,
-            tzinfo=UTC,
-        )
-        if offer.version.released_at is not None
-        else _now()
-    )
+    released_at = _release_date(offer.version.released_at)
     manifest = await asyncio.to_thread(_manifest_raw, data)
 
     async def record(object_id: str) -> str | None:
@@ -524,6 +531,170 @@ async def import_store_release(
             return object_id
 
     await _store_release_payload(session_factory, artifact_store, package_id, version, data, record)
+    async with session_factory() as db:
+        row: PackageVersionRow | None = await db.get(PackageVersionRow, (package_id, version))
+    assert row is not None
+    return row
+
+
+# -- releases of other instances --------------------------------------------------------
+
+
+def _check_remote_reuse(row: PackageVersionRow, offer: RemoteOffer) -> None:
+    """A fetched release serves the offer only when it was made from the offered archive."""
+    if row.source != "federated" or row.remote_source is None:
+        raise offer.mismatch()
+    source = RemoteSource.model_validate(row.remote_source)
+    if (source.origin, source.package_id, source.release_digest) != (
+        offer.package.origin,
+        offer.package.remote_id,
+        offer.archive.sha256,
+    ):
+        raise offer.mismatch()
+
+
+async def fetched_remote_release(session_factory: Any, offer: RemoteOffer) -> PackageVersionRow:
+    """The release of an offered version that this instance already fetched.
+
+    For accepting a waiting update, with the rules of :func:`fetched_store_release`.
+    """
+    async with session_factory() as db:
+        row: PackageVersionRow | None = await db.get(
+            PackageVersionRow, (offer.package.entry.id, offer.version.version)
+        )
+    if row is None:
+        raise PackageError(
+            409, "pending_changed", "The update waiting for your OK changed. Look again."
+        )
+    _check_remote_reuse(row, offer)
+    return row
+
+
+async def _check_import_limit(db: Any, offer: RemoteOffer) -> None:
+    """Refuse more than a day's worth of releases from one instance.
+
+    Whoever may update an app here can fetch one release after the other, and an agent can
+    do it without anybody looking. Each leaves its skills behind, also when it is never
+    accepted. A number bounds all of that, because an archive is limited both packed and
+    unpacked, while a small one can hold much more than its size.
+    """
+    fetched = await db.scalar(
+        sa.select(sa.func.count()).where(
+            PackageVersionRow.source == "federated",
+            PackageVersionRow.created_at > _now() - timedelta(days=1),
+            PackageVersionRow.remote_source["origin"].as_string() == offer.package.origin,
+        )
+    )
+    if fetched >= MAX_DAILY_IMPORTS:
+        logger.warning("import limit reached instance=%s", offer.package.origin)
+        raise PackageError(
+            409,
+            "import_limit",
+            f"Too much was added from {offer.package.instance} today. Try again tomorrow.",
+            details={"instance": offer.package.instance},
+        )
+
+
+def _release_unavailable() -> PackageError:
+    return PackageError(409, "release_unavailable", "This version can't be added right now.")
+
+
+async def import_remote_release(
+    session_factory: Any,
+    artifact_store: Any,
+    client: InstanceCatalogs,
+    offer: RemoteOffer,
+    *,
+    release_digest: str | None = None,
+) -> PackageVersionRow:
+    """Fetch a release that another instance offers, or reuse the fetched one (spec 08, 13.2).
+
+    The order of :func:`import_store_release`: after authorization, consent and the offer
+    check, before the package fence. The archive is checked against the listing, adapted
+    to its ID here and validated; nothing is written on any refusal. The row's
+    ``release_digest`` covers what is stored, and ``remote_source`` keeps the digest of what
+    was sent. ``release_digest``, when given, is the release that the person was shown;
+    another one is 409 ``pending_changed``.
+    """
+    from cognis.core.invariants.package_releases import reap_withdrawn_payload
+
+    package_id, version = offer.package.entry.id, offer.version.version
+    async with session_factory() as db:
+        await _check_store_package_id(db, package_id, "federated")
+        await lock_package(db, package_id)
+        existing: PackageVersionRow | None = await db.get(PackageVersionRow, (package_id, version))
+        if existing is not None:
+            _check_remote_reuse(existing, offer)
+            if existing.withdrawn_at is None:
+                # Unused releases go away after a while (``reap_unused_remote_releases``).
+                existing.created_at = _now()
+                await db.commit()
+                return existing
+        leaving = existing.storage_ref if existing is not None else None
+        await _check_import_limit(db, offer)
+        await db.rollback()
+    # An archive on the way out has to be gone before the row can name a new one.
+    if leaving is not None and not await reap_withdrawn_payload(
+        session_factory, artifact_store, package_id, version, leaving
+    ):
+        raise _release_unavailable()
+    release = await client.fetch(offer)
+    digest = await asyncio.to_thread(lambda: hashlib.sha256(release.data).hexdigest())
+    if release_digest is not None and release_digest != digest:
+        raise PackageError(
+            409, "pending_changed", "This app changed since you looked at it. Look again."
+        )
+    source = RemoteSource(
+        origin=offer.package.origin,
+        package_id=offer.package.remote_id,
+        release_digest=offer.archive.sha256,
+        publisher_name=offer.package.publisher_name,
+        publisher_handle=offer.package.publisher_handle,
+    )
+
+    async def record(object_id: str) -> str | None:
+        async with session_factory() as db:
+            await lock_package(db, package_id)
+            await _check_store_package_id(db, package_id, "federated")
+            row = await db.get(PackageVersionRow, (package_id, version))
+            if row is None or row.withdrawn_at is not None:
+                # Again, for those that waited for the download together.
+                await _check_import_limit(db, offer)
+            if row is None:
+                row = PackageVersionRow(
+                    package_id=package_id,
+                    version=version,
+                    source="federated",
+                    published_by=None,
+                    visibility="everyone",
+                    visibility_targets=[],
+                )
+                db.add(row)
+            else:
+                _check_remote_reuse(row, offer)
+                if row.withdrawn_at is None:
+                    # A concurrent import of the same release won.
+                    return str(row.storage_ref)
+                if row.storage_ref is not None:
+                    raise _release_unavailable()
+                # Nobody used it for a while. A newer Cognis may write the same archive
+                # differently, so all that came from it is new too.
+                row.withdrawn_at = None
+            row.manifest = release.manifest
+            row.content_hash = row.release_digest = digest
+            row.created_at = _now()
+            row.storage_ref = object_id
+            row.size_bytes = len(release.data)
+            row.released_at = _release_date(offer.version.released_at)
+            row.capabilities = [item.model_dump(mode="json") for item in release.capabilities]
+            row.executable = release.executable
+            row.remote_source = source.model_dump(mode="json")
+            await db.commit()
+            return object_id
+
+    await _store_release_payload(
+        session_factory, artifact_store, package_id, version, release.data, record
+    )
     async with session_factory() as db:
         row: PackageVersionRow | None = await db.get(PackageVersionRow, (package_id, version))
     assert row is not None
@@ -910,8 +1081,33 @@ async def set_visibility(
             row.visibility = visibility
             row.visibility_targets = checked
         changed = [str(row.version) for row in rows]
+        await end_empty_offer(db, package_id)
         await db.commit()
         return changed
+
+
+def offerable() -> list[sa.ColumnElement[bool]]:
+    """Match the releases that may be offered to other instances: made here, and hidden from
+    nobody here (spec 08, 13.2)."""
+    return [
+        PackageVersionRow.source == "instance",
+        PackageVersionRow.visibility == "everyone",
+        PackageVersionRow.withdrawn_at.is_(None),
+    ]
+
+
+async def end_empty_offer(db: Any, package_id: str) -> None:
+    """End the offer of a package that not everyone here can see any more.
+
+    Runs under the package fence, in the transaction of the change that took a release away.
+    Showing the package to everyone again later does not offer it again.
+    """
+    await db.flush()
+    left = await db.scalar(
+        sa.select(sa.func.count()).where(PackageVersionRow.package_id == package_id, *offerable())
+    )
+    if not left:
+        await db.execute(sa.delete(PackageOfferRow).where(PackageOfferRow.package_id == package_id))
 
 
 async def withdraw(session_factory: Any, actor: str, package_id: str, version: str) -> None:
@@ -965,6 +1161,7 @@ async def withdraw(session_factory: Any, actor: str, package_id: str, version: s
                 },
             )
         row.withdrawn_at = now
+        await end_empty_offer(db, package_id)
         await db.commit()
 
 
@@ -994,7 +1191,8 @@ async def export(
                 sa.select(PackageVersionRow).where(
                     PackageVersionRow.package_id == package_id,
                     *([PackageVersionRow.version == version] if version is not None else []),
-                    # Store releases are the store's to distribute, not this instance's (C3).
+                    # Fetched releases are for Cognis Store or the instance they came from to
+                    # distribute, not for this one (C3).
                     PackageVersionRow.source == "instance",
                 )
             )

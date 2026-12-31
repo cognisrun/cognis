@@ -30,7 +30,6 @@ from cognis.store.queries import (
     upsert_setting,
 )
 
-SAME_SESSION_MODEL_SENTINEL = "__same_session_model__"
 _REVISION_KEY = "internal.system_routing_revision"
 
 
@@ -98,7 +97,7 @@ def routing_entry_from_row(task_type: str, row: Any | None) -> dict[str, str | N
     if model == INHERIT_COMPANION_MODEL and task_type in COMPANION_ROUTES:
         model = None
     provider_id = getattr(row, "provider_id", None)
-    if model and provider_id and model != SAME_SESSION_MODEL_SENTINEL:
+    if model and provider_id:
         model = f"{provider_id}/{model}"
     return {"model": model, "reasoning_effort": effort}
 
@@ -162,15 +161,6 @@ async def put_bindings(
                 422, "validation_error", f"{task_type} requires a configured parent model"
             )
         reference = effective.strip()
-        if reference == SAME_SESSION_MODEL_SENTINEL:
-            if task_type != "compaction" or entry.reasoning_effort not in {None, "", "default"}:
-                raise api_exception(
-                    422,
-                    "validation_error",
-                    f"{task_type} cannot use the same-session model sentinel with reasoning_effort",
-                )
-            prepared[task_type] = (reference, None, None)
-            continue
         try:
             if hasattr(llm, "resolve_model_reference"):
                 model, provider_id = await llm.resolve_model_reference(

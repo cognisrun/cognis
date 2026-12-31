@@ -264,6 +264,10 @@ INVARIANTS: tuple[tuple[str, str], ...] = (
         "content_trash_entries_without_rows",
         "Restorable Trash entries that hold no trashed row.",
     ),
+    (
+        "federation_grants_without_resource",
+        "Active grants to people on other instances whose resource no longer exists.",
+    ),
 )
 
 
@@ -361,6 +365,10 @@ async def _count_violations(
             ),
         }
         return await checks[category](session)
+    if category == "federation_grants_without_resource":
+        from cognis.core.invariants.federation import count_grants_without_resource
+
+        return await count_grants_without_resource(session)
     return 0
 
 
@@ -385,6 +393,10 @@ async def _reconcile_category(
             now=now,
             recover_restart_stale_managed_turns=recover_restart_stale_managed_turns,
         )
+    if category == "federation_grants_without_resource":
+        from cognis.core.invariants.federation import revoke_grants_without_resource
+
+        return await revoke_grants_without_resource(session)
     return 0
 
 

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from cognis.core.a2a_remote import REMOTE_AGENT_ID
 from cognis.core.events import Event, EventType
 from cognis.core.title_policy import can_generate_title, sync_intaris_title
 from cognis.core.turn_scheduler import TurnScheduler
@@ -40,6 +41,9 @@ def test_only_empty_unset_non_direct_titles_are_eligible() -> None:
     assert can_generate_title(_conversation(title=" "))
     assert not can_generate_title(_conversation(title="Existing"))
     assert not can_generate_title(_conversation(platform_data={"kind": "agent_direct"}))
+    # No model here works for an agent of another instance.
+    remote = _conversation().model_copy(update={"agent_id": REMOTE_AGENT_ID})
+    assert not can_generate_title(remote)
 
 
 @pytest.mark.asyncio

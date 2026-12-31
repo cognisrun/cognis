@@ -392,7 +392,7 @@ async def test_a_change_is_honored_by_the_very_next_use_without_any_clock_advanc
     source = VaultwardenCredentialSource(connections)
     ref = {"connection_id": CONNECTION, "item_id": env.item_id}
     assert isinstance(connections, VaultwardenConnections)
-    assert await source.resolve(ref, "password", user_email=ALICE) == PASSWORD_VALUE
+    assert (await source.resolve(ref, "password", user_email=ALICE)).value == PASSWORD_VALUE
     old = connections._connections[CONNECTION].client
     calls = env.server.token_calls + env.server.api_calls
 
@@ -402,7 +402,7 @@ async def test_a_change_is_honored_by_the_very_next_use_without_any_clock_advanc
     assert _is_dropped(old) and env.server.token_calls + env.server.api_calls == calls
 
     await _set(env, enabled=True, revision=3)
-    assert await source.resolve(ref, "password", user_email=ALICE) == PASSWORD_VALUE
+    assert (await source.resolve(ref, "password", user_email=ALICE)).value == PASSWORD_VALUE
     second = connections._connections[CONNECTION].client
     await provider.upsert_credential(
         credential_id=f"account-{CONNECTION}",
@@ -413,7 +413,7 @@ async def test_a_change_is_honored_by_the_very_next_use_without_any_clock_advanc
         user_managed=True,
     )
     built = len(env.built)
-    assert await source.resolve(ref, "password", user_email=ALICE) == PASSWORD_VALUE
+    assert (await source.resolve(ref, "password", user_email=ALICE)).value == PASSWORD_VALUE
     assert len(env.built) == built + 1 and _is_dropped(second)
 
     async with env.factory() as session:
@@ -1010,7 +1010,7 @@ async def test_a_snapshot_past_max_stale_is_refused_on_every_read_inside_the_che
     manager = env.make_manager(max_stale=timedelta(seconds=100))
     source = VaultwardenCredentialSource(manager)
     ref = {"connection_id": CONNECTION, "item_id": env.item_id}
-    assert await source.resolve(ref, "password", user_email=ALICE) == PASSWORD_VALUE
+    assert (await source.resolve(ref, "password", user_email=ALICE)).value == PASSWORD_VALUE
 
     offset[0] = 101.0  # one second past the limit; the manager's check window has not lapsed
     with pytest.raises(VaultwardenSnapshotExpiredError):
@@ -1024,7 +1024,7 @@ async def test_a_snapshot_past_max_stale_is_refused_on_every_read_inside_the_che
     assert manager.health()[0].error_code == "snapshot_expired"
 
     env.clock[0] += 31  # the next use verifies again and recovers
-    assert await source.resolve(ref, "password", user_email=ALICE) == PASSWORD_VALUE
+    assert (await source.resolve(ref, "password", user_email=ALICE)).value == PASSWORD_VALUE
 
 
 # -- persisted status ---------------------------------------------------------------------------

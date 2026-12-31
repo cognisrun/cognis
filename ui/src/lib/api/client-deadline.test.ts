@@ -59,6 +59,22 @@ describe('typed JSON operation deadline', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  // A frozen vault: the server waits 30 s for the write and then asks for up to 20 s what became of it.
+  it.each([
+    ['a request', () => api.notifications.resolve('synthetic-request', { decision: 'approve' })],
+    ['an action', () => api.attentionActions.resolve('synthetic-action', { expected_revision: 1, submission_id: 'synthetic', action: 'approve' })],
+  ])('waits for what a slow vault did with the answer to %s', async (_name, answer) => {
+    const refusal = { error: { code: 'validation_error', message: 'It may or may not have been saved.' } };
+    vi.stubGlobal('fetch', vi.fn((_url, options) => new Promise<Response>((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      setTimeout(() => resolve(new Response(JSON.stringify(refusal), { status: 400, headers })), 55_000);
+    })));
+    const rejected = expect(answer()).rejects.toMatchObject({ status: 400, message: refusal.error.message });
+    await vi.advanceTimersByTimeAsync(55_001);
+    await rejected;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('bounds a pre-fetch lease wait and never sends after a late grant', async () => {
     let grant!: () => void;
     validate.mockImplementation(() => new Promise<void>(resolve => { grant = resolve; }));
@@ -125,7 +141,7 @@ describe('typed JSON operation deadline', () => {
     vi.spyOn(auth, 'recoverSession').mockImplementation(() => new Promise(resolve => { recover = resolve; }));
     const request = api.notifications.resolve('synthetic-mutation', { decision: 'continue' });
     const rejected = expect(request).rejects.toMatchObject({ code: 'request_timeout' });
-    await vi.advanceTimersByTimeAsync(30_001);
+    await vi.advanceTimersByTimeAsync(120_001);
     await rejected;
     recover('valid');
     await vi.advanceTimersByTimeAsync(0);

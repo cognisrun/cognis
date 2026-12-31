@@ -27,6 +27,10 @@ from cognis.providers.executor.forwarding import (
     ForwardedDeliveryError,
     ForwardedExecutorConnection,
 )
+from cognis.providers.llm.inference_router import InferenceRouter
+from cognis.providers.llm.usage_binding import USAGE_BINDING_KEY, UsageBinding
+from tests.unit.test_usage_capture_runtime import Sink
+from tests.unit.test_usage_capture_runtime import request as usage_request
 
 _REQUEST_BYTES = 512 * 1024
 _RESULT_BYTES = 2 * 1024 * 1024
@@ -512,7 +516,10 @@ async def _stalling_owner(
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, small_buffer)
         sock.setblocking(False)
         await asyncio.get_running_loop().sock_connect(sock, address)
-        ws = await real_connect(uri, sock=sock, **kwargs)
+        # Uncompressed, so the bytes that back up are the frames' own size. Deflate
+        # halves the hex payloads, and macOS loopback buffers then absorb the rest
+        # of a stalled frame, so no write would ever block there.
+        ws = await real_connect(uri, sock=sock, **{**kwargs, "compression": None})
         owner.requester_sockets.append(ws)
         return ws
 
@@ -552,8 +559,9 @@ async def test_stalled_cleanup_write_drops_the_connection(
             ]
             await _until(lambda: bool(owner.requester_sockets))
             stalled = owner.requester_sockets[0]
-            # The owner stopped reading, so a call frame is stuck in the transport.
-            await _until(lambda: stalled.transport.get_write_buffer_size() > 256 * 1024)
+            # The owner stopped reading, so a call frame is stuck in the transport,
+            # far above its 32 KiB high-water mark (about 220 KiB stays on macOS).
+            await _until(lambda: stalled.transport.get_write_buffer_size() > 128 * 1024)
             for call in calls:
                 call.cancel()
             outcomes = await asyncio.gather(*calls, return_exceptions=True)
@@ -1422,3 +1430,43 @@ async def test_executor_stream_end_frees_the_slot_before_it_is_read(
     finally:
         await stream.aclose()
         await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_leaving_an_answer_cancels_the_inference_on_the_owning_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An accounted stream asks the executor for the usage of what it cancels. The
+    # forwarded connection had no such call, so stopping an answer raised.
+    bridge = _Bridge(monkeypatch)
+    handle = SimpleNamespace(
+        executor_id=bridge.connection.executor_id,
+        metadata={"shared": True},
+        capabilities=SimpleNamespace(local_inference=True),
+    )
+
+    async def handles() -> list[Any]:
+        return [handle]
+
+    async def connection(_handle: Any) -> ForwardedExecutorConnection:
+        return bridge.connection
+
+    router = InferenceRouter(SimpleNamespace(list_active=handles, get_executor=connection))
+    sink = Sink()
+    stream = router.route_stream(
+        messages=[],
+        model="slow",
+        executor_id=handle.executor_id,
+        request_kwargs={
+            USAGE_BINDING_KEY: UsageBinding(usage_request(sink), "provider-test", "slow")
+        },
+    )
+    try:
+        assert (await anext(stream))["choices"][0]["delta"]["content"] == "partial"
+        closing = asyncio.create_task(stream.aclose())
+        await _until(lambda: closing.done() or bool(bridge.seen("llm.cancel")))
+        assert not closing.done(), closing.exception()
+        closing.cancel()
+        await asyncio.gather(closing, return_exceptions=True)
+    finally:
+        await bridge.connection.close()

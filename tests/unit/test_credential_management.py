@@ -35,6 +35,7 @@ from cognis.models.tool import EvaluationResult, ToolCall, ToolResult
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.secrets.encrypted_db import EncryptedDBSecretsProvider
 from cognis.runtime_context import RuntimeAccessContext
+from cognis.store.federation_models import ExternalAgentRow
 from cognis.store.models import (
     Agent,
     AuditLog,
@@ -337,6 +338,30 @@ async def test_get_lists_every_saved_place_that_uses_a_credential(tools: _Tools)
                 credential_ref="$credential:weather.token",
             )
         )
+        now = datetime.now(UTC)
+        for name, credential, removed_at in (
+            ("fxa_uses", "$credential:weather.password", None),
+            ("fxa_other", "$credential:weather-old.password", None),
+            ("fxa_removed", "$credential:weather.password", now),
+        ):
+            session.add(
+                ExternalAgentRow(
+                    external_agent_id=name,
+                    owner_email=OWNER,
+                    origin="https://agent.example.net",
+                    card_target="/card",
+                    card={"name": "Forecaster"},
+                    card_read_at=now,
+                    access={
+                        "offer": {"kind": "oauth2"},
+                        "credential": credential,
+                        "client_id": credential.replace("password", "username"),
+                    },
+                    removed_at=removed_at,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
         await session.commit()
 
     answer = await tools.manage("credentials_get", credential_id="weather")
@@ -356,11 +381,13 @@ async def test_get_lists_every_saved_place_that_uses_a_credential(tools: _Tools)
         ("workflow", "workflow-1"),
         ("schedule", "schedule-1"),
         ("project_source", "source-1"),
+        ("external_agent", "fxa_uses"),
     }
     listed = await tools.manage("credentials_list")
     by_id = {item["credential_id"]: item for item in listed["credentials"]}
     assert by_id["weather-old"]["used_by"] == [
         "agent: Stranger",
+        "external_agent: Forecaster",
         "mcp_server: Other",
         "skill: skill-other",
     ]

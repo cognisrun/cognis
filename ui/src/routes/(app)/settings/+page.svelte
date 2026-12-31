@@ -26,11 +26,15 @@
     linkedConnectionName,
     type VaultAgent
   } from '$lib/credential-store';
-  import { applyProviderPresetDefaults, PROVIDER_PRESETS, collectModelOptions, createProviderForm, deriveProviderId, isChatModel, isSpeechModelForRoute, modelEntryFromMetadata, parseExecutorSelector, presetHasBaseUrl, presetNeedsAuth, PRESET_LABELS, providerExecutorTargetError, providerFormToPayload, providerFormToUpdatePayload, providerRequiresExecutorLocation, type ProviderFormState, type ProviderModelOption, type ProviderPreset } from '$lib/providers';
+  import { allowsEnvironmentAuth, applyHarnessCredentialKind, applyProviderOwnerScope, applyProviderPresetDefaults, presetAllowsNoKey, PROVIDER_PRESETS, collectModelOptions, createProviderForm, deriveProviderId, isChatModel, isSpeechModelForRoute, modelEntryFromMetadata, parseExecutorSelector, presetHasBaseUrl, presetNeedsAuth, PRESET_LABELS, providerExecutorTargetError, providerFormToPayload, providerFormToUpdatePayload, providerRequiresExecutorLocation, type ProviderFormState, type ProviderModelOption, type ProviderPreset } from '$lib/providers';
   import { defaultModelEntry, type LocalModelDeployment, type LocalModelTargetStatus, type ModelEntry } from '$lib/types/api';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import ProviderStatusBadge from '$lib/components/ProviderStatusBadge.svelte';
   import ProviderHealthLine from '$lib/components/ProviderHealthLine.svelte';
+  import HarnessExecutorStatus from '$lib/components/executors/HarnessExecutorStatus.svelte';
+  import ClaudeCodeSignIn from '$lib/components/settings/ClaudeCodeSignIn.svelte';
+  import HarnessRuntimeSettings from '$lib/components/executors/HarnessRuntimeSettings.svelte';
+  import { HARNESS_TEXT, harnessForPreset, offeredPresets, selectedHarnessExecutors } from '$lib/harness-providers';
   import { invalidateProviderMonitor, loadProviderMonitor, providerMonitoring } from '$lib/provider-monitor';
   import EnvVarEditor from '$lib/components/settings/EnvVarEditor.svelte';
   import McpValueIssues from '$lib/components/settings/McpValueIssues.svelte';
@@ -44,9 +48,15 @@
   import LocalInferenceSettings from '$lib/components/executors/LocalInferenceSettings.svelte';
   import ModelCard from '$lib/components/settings/ModelCard.svelte';
   import CompanionRouting from '$lib/components/settings/CompanionRouting.svelte';
+  import ModelListDisclosure from '$lib/components/settings/ModelListDisclosure.svelte';
   import ModelRegistryDrift from '$lib/components/settings/ModelRegistryDrift.svelte';
   import ModelEditModal from '$lib/components/settings/ModelEditModal.svelte';
+  import HomeIdentitySettings from '$lib/components/settings/HomeIdentitySettings.svelte';
+  import SsoAccountSettings from '$lib/components/settings/SsoAccountSettings.svelte';
+  import { loadSsoProviders } from '$lib/auth/sso';
   import MfaSettings from '$lib/components/settings/MfaSettings.svelte';
+  import ProfileSettings from '$lib/components/settings/ProfileSettings.svelte';
+  import { usernameHandle } from '$lib/user-identity';
   import ModelDiscoveryModal from '$lib/components/settings/ModelDiscoveryModal.svelte';
   import SystemSettingsEditor from '$lib/components/settings/SystemSettingsEditor.svelte';
   import WebBackendEditModal from '$lib/components/settings/WebBackendEditModal.svelte';
@@ -59,7 +69,8 @@
   import DeleteUserDataDialog from '$lib/components/settings/DeleteUserDataDialog.svelte';
   import InferenceRoutes from '$lib/components/settings/InferenceRoutes.svelte';
   import VideoSettings from '$lib/components/settings/VideoSettings.svelte';
-  import type { InferenceRoute } from '$lib/inference-routes';
+  import FederationSettings from '$lib/components/settings/FederationSettings.svelte';
+  import { unknownRoutingModels, type InferenceRoute } from '$lib/inference-routes';
   import OfflineDataCard from '$lib/components/OfflineDataCard.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import { buildLinkedServiceUrl, openUrlInNewTab } from '$lib/config';
@@ -129,6 +140,7 @@
     type ExecutorDraftPatch
   } from '$lib/executors';
   import type {
+    SsoIdentity,
     ApiKeyCreateResponse,
     ApiKeyMetadata,
     CredentialMetadata,
@@ -219,12 +231,12 @@
     tools: 'tools',
     executors: 'executors',
     users: 'users',
+    federation: 'federation',
     system: 'system',
     account: 'account'
   };
-  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative', 'speech_to_text', 'recording_transcription', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'captcha_solving', 'embedding'] as const;
-  const TEXT_ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative'] as const;
-  const SAME_SESSION_MODEL_SENTINEL = '__same_session_model__';
+  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'evaluator', 'audio_narrative', 'speech_to_text', 'recording_transcription', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'captcha_solving', 'embedding'] as const;
+  const TEXT_ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'evaluator', 'audio_narrative'] as const;
   type RoutingKey = (typeof ROUTING_KEYS)[number];
   type RoutingFormEntry = { model: string; reasoningEffort: string };
   const ROUTING_METADATA: Array<{
@@ -235,8 +247,7 @@
   }> = [
     { key: 'default', label: 'default', description: 'Main chat and task execution.', supportsThinking: true },
     { key: 'classifier', label: 'classifier', description: 'Typed tool classification and skill-tool selection. Supports chat models and native System One / Jev decision models.', supportsThinking: true },
-    { key: 'auxiliary_generation', label: 'auxiliary_generation', description: 'Conversation recaps, workflow composition, and skill decomposition. Requires a chat model; falls back to default when unset.', supportsThinking: true },
-    { key: 'compaction', label: 'compaction', description: 'Context compaction summaries. Defaults to the same model as the active agent session.', supportsThinking: true },
+    { key: 'auxiliary_generation', label: 'auxiliary_generation', description: 'Conversation recaps and summaries, workflow composition, and skill decomposition. Requires a chat model; falls back to default when unset.', supportsThinking: true },
     { key: 'evaluator', label: 'evaluator', description: 'Workflow step evaluation. Falls back to default if not set.', supportsThinking: true },
     { key: 'speech_to_text', label: 'speech_to_text', description: 'Voice-note transcription. Use models like gpt-4o-transcribe, gpt-4o-mini-transcribe, or whisper.', supportsThinking: false },
     { key: 'recording_transcription', label: 'Recordings (recording_transcription)', description: 'Background transcription of recordings with timestamps and speakers. Falls back to speech_to_text when unset.', supportsThinking: false },
@@ -260,7 +271,6 @@
       default: { model: null, reasoning_effort: null },
       classifier: { model: null, reasoning_effort: null },
       auxiliary_generation: { model: null, reasoning_effort: null },
-      compaction: { model: null, reasoning_effort: null },
       evaluator: { model: null, reasoning_effort: null },
       speech_to_text: { model: null, reasoning_effort: null },
       recording_transcription: { model: null, reasoning_effort: null },
@@ -281,7 +291,6 @@
       default: emptyRoutingEntry(),
       classifier: emptyRoutingEntry(),
       auxiliary_generation: emptyRoutingEntry(),
-      compaction: emptyRoutingEntry(),
       evaluator: emptyRoutingEntry(),
       speech_to_text: emptyRoutingEntry(),
       recording_transcription: emptyRoutingEntry(),
@@ -532,11 +541,16 @@
   let showDisabledUsers = $state(false);
   let editingUser = $state<UserDetail | null>(null);
   let userCreateForm = $state({ email: '', name: '', password: '', confirm_password: '', role: 'user' as UserRole, avatar_image_id: null as string | null, avatar_url: null as string | null });
+  // With single sign-on an account may have no password: it signs in through an identity provider.
+  let ssoAvailable = $state(false);
+  const userCreatePasswordReady = $derived(
+    userCreateForm.password === userCreateForm.confirm_password
+      && (userCreateForm.password.length >= 8 || (ssoAvailable && userCreateForm.password.length === 0))
+  );
   // `avatar_image_id: undefined` keeps the user's current avatar; null removes it.
-  let userEditForm = $state({ name: '', role: 'user' as UserRole, password: '', confirm_password: '', avatar_image_id: undefined as string | null | undefined, avatar_url: null as string | null });
+  let userEditForm = $state({ name: '', username: '', role: 'user' as UserRole, password: '', confirm_password: '', avatar_image_id: undefined as string | null | undefined, avatar_url: null as string | null });
   let userAvatarPending = $state(false);
-  let accountNameForm = $state('');
-  let accountNameDirty = $state(false);
+  let profileDirty = $state(false);
   let selectedExecutorId = $state<string | null>(null);
   type ExecutorDetailTab = 'overview' | 'tools' | 'runtime' | 'inference' | 'settings';
   let executorDetailTab = $state<ExecutorDetailTab>('overview');
@@ -699,6 +713,8 @@
     new_password: '',
     confirm_password: ''
   });
+  // False for an account that signs in through single sign-on only: it has no password to change.
+  let accountHasPassword = $state(true);
 
   function credentialPayloadTemplate(kind: string): string {
     return CREDENTIAL_PAYLOAD_TEMPLATES[(kind as CredentialKind)] ?? '{}';
@@ -739,7 +755,7 @@
   function isDirty(): boolean {
     if (loading || !baselineReady) return false;
     return systemSettingsDirty
-      || (activeTab === 'account' && accountNameForm !== (auth.getSnapshot().user?.name ?? ''))
+      || (activeTab === 'account' && profileDirty)
       || (secretDialogOpen && JSON.stringify(secretForm) !== storedFormBaseline)
       || (credentialDialogOpen && JSON.stringify(credentialForm) !== storedFormBaseline)
       || snapshotState() !== initialSnapshot;
@@ -931,9 +947,6 @@
     if (explicitModel) {
       return explicitModel;
     }
-    if (routeKey === 'compaction') {
-      return SAME_SESSION_MODEL_SENTINEL;
-    }
     if (routeKey !== 'default') {
       const inheritedDefaultRouteModel = routingForm.default.model.trim();
       if (inheritedDefaultRouteModel) {
@@ -948,9 +961,6 @@
       return [];
     }
     const modelId = effectiveRouteModelId(routeKey);
-    if (modelId === SAME_SESSION_MODEL_SENTINEL) {
-      return [];
-    }
     const modelEntry = findModelEntry(modelId, preferredProviderIdForModel(modelId));
     const explicitEfforts = (modelEntry?.reasoning_efforts ?? []).filter((value) => value !== 'default');
     return explicitEfforts.length > 0 ? explicitEfforts : inferredReasoningEfforts(modelId, modelEntry);
@@ -997,17 +1007,6 @@
       const speechRoute = routeKey === 'text_to_speech' ? 'text_to_speech' : 'speech_to_text';
       return options.filter(option => isSpeechModelForRoute(speechRoute, findModelEntry(option.value), option.value));
     }
-    if (routeKey === 'compaction') {
-      return [
-        {
-          value: SAME_SESSION_MODEL_SENTINEL,
-          label: 'Same model as agent session',
-          providerId: '',
-          preferred: true
-        },
-        ...options.filter((option) => isChatModel(findModelEntry(option.value) ?? { model_id: option.value }))
-      ];
-    }
     return options.filter((option) => {
       const entry = findModelEntry(option.value);
       return (routeKey === 'classifier' && entry?.model_mode === 'systemone') ||
@@ -1028,9 +1027,6 @@
     if (!available.includes(entry.reasoningEffort)) {
       routingForm[routeKey].reasoningEffort = '';
     }
-    if (effectiveRouteModelId(routeKey) === SAME_SESSION_MODEL_SENTINEL) {
-      routingForm[routeKey].reasoningEffort = '';
-    }
   }
 
   function executorSelectorFor(labels: Record<string, string> | null | undefined): string {
@@ -1041,11 +1037,53 @@
     return providerExecutorTargetError(providerForm);
   }
 
+  const providerHarness = $derived(harnessForPreset(providerForm.preset));
+  const providerHarnessSubscription = $derived(providerHarness !== null && providerForm.credential_kind === 'subscription_token');
+  /** The sign-in writes the saved provider's credential, so a changed credential choice has to be saved first. */
+  const claudeCodeSignInProviderId = $derived.by(() => {
+    const saved = providers.find((provider) => provider.provider_id === selectedProviderId);
+    if (!saved) return '';
+    const form = createProviderForm(saved);
+    // The owner decides whose credential store the name refers to.
+    const unchanged = form.preset === providerForm.preset
+      && form.owner_scope === providerForm.owner_scope
+      && form.credential_kind === providerForm.credential_kind
+      && form.auth_mode === providerForm.auth_mode
+      && form.auth_secret_name === providerForm.auth_secret_name;
+    return unchanged ? saved.provider_id : '';
+  });
+  let harnessPreparing = $state(false);
+
+  /** The installation follows the saved selection, so a changed form has to be saved first. */
+  function canRetryHarness(): boolean {
+    const saved = selectedProvider();
+    if (!saved || !canManageProvider(saved)) return false;
+    const form = createProviderForm(saved);
+    return form.preset === providerForm.preset && form.executor_id === providerForm.executor_id
+      && form.executor_selector === providerForm.executor_selector;
+  }
+
+  async function prepareHarness(): Promise<void> {
+    if (!selectedProviderId) return;
+    harnessPreparing = true;
+    try {
+      await api.llmProviders.prepareHarness(selectedProviderId);
+      executorRefreshPending = true;
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to start the installation');
+    } finally {
+      harnessPreparing = false;
+    }
+  }
+
   function localInferenceExecutorOptions(): ExecutorConfig[] {
+    // Every executor is listed for a harness, because its state says what is missing.
+    if (providerHarness) return executorConfigs.filter((executor) => executor.executor_type === 'websocket' && !executorUnavailable(executor));
     return providerInferenceExecutors(executorConfigs, providerForm.executor_id);
   }
 
   function selectedProviderExecutorWarning(): string | null {
+    if (providerHarness) return null;
     return providerSelectorCapabilityWarning(
       executorConfigs,
       providerForm.executor_id,
@@ -1059,6 +1097,11 @@
       return selectedProvider()?.owner_email
         ? 'You can only edit providers owned by your account.'
         : 'Shared system providers can only be edited by an admin.';
+    }
+    // A Claude subscription may be saved first and signed in afterwards; the server names its credential.
+    const signsInLater = providerForm.preset === 'claude_code' && providerHarnessSubscription;
+    if (providerHarness && providerForm.auth_mode === 'secret' && !providerForm.auth_secret_name && !signsInLater) {
+      return 'Select or create a credential.';
     }
     return selectedProviderExecutorError();
   }
@@ -1081,12 +1124,9 @@
   }
 
   function routingWarnings(): string[] {
-    const knownModels = new Set(modelOptions().map((item) => item.value));
-    return ROUTING_KEYS.map((key) => routingForm[key].model)
-      .filter(Boolean)
-      .filter((model) => model !== SAME_SESSION_MODEL_SENTINEL)
-      .filter((model) => !knownModels.has(model))
-      .map((model) => `Model '${model}' is not present in configured providers.`);
+    const selected = ROUTING_KEYS.map((key) => routingForm[key].model);
+    return unknownRoutingModels(selected, modelOptions().map((item) => item.value), inferenceRoutes)
+      .map((model) => `Model '${model}' is not present in configured providers or named routes.`);
   }
 
   function codexWindowDuration(window: CodexUsageWindow): string {
@@ -1187,8 +1227,35 @@
     }
   }
 
-  function handleProviderPresetChange(): void {
+  /** A new Claude Code or Codex provider starts with the current models of the catalog. */
+  async function loadHarnessModels(preset: ProviderPreset): Promise<void> {
+    try {
+      const { models, default_model } = await api.llmProviders.discoverModelsPreview({
+        preset, base_url: '', location: 'executor'
+      });
+      // The type can have changed, or models been added by hand, while the catalog was loading.
+      if (selectedProviderId || providerForm.preset !== preset || providerForm.models.length > 0) return;
+      providerForm.models = models.map(modelEntryFromMetadata);
+      providerForm.default_model = default_model ?? '';
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to load the models');
+    }
+  }
+
+  function changeProviderPreset(preset: ProviderPreset): void {
+    const leftHarness = providerHarness !== null && !harnessForPreset(preset);
+    providerForm.preset = preset;
     applyProviderPresetDefaults(providerForm);
+    if (!selectedProviderId && (leftHarness || harnessForPreset(preset))) {
+      providerForm.models = [];
+      providerForm.default_model = '';
+      if (harnessForPreset(preset)) void loadHarnessModels(preset);
+    }
+    if (leftHarness) {
+      providerForm.location = 'controller';
+      providerForm.executor_id = '';
+      providerForm.executor_selector = '';
+    }
     if (providerForm.preset === 'chatgpt') {
       providerForm.auth_mode = 'oauth';
       providerForm.use_responses_api = true;
@@ -1197,8 +1264,8 @@
       providerForm.executor_id = '';
       providerForm.executor_selector = '';
       providerForm.backend = 'litellm';
-    } else if (providerForm.auth_mode === 'oauth') {
-      providerForm.auth_mode = providerForm.preset === 'ollama' ? 'none' : 'env';
+    } else if (providerForm.auth_mode === 'oauth' && !providerHarness) {
+      providerForm.auth_mode = providerForm.preset === 'ollama' ? 'none' : allowsEnvironmentAuth(providerForm) ? 'env' : 'secret';
       providerForm.codex_transport = 'direct';
       providerForm.backend = 'litellm';
     }
@@ -1220,19 +1287,25 @@
     return providerForm.preset === 'anthropic' && providerForm.auth_mode === 'oauth';
   }
 
+  function usesChatgptSignIn(): boolean {
+    return providerForm.preset === 'chatgpt' || (providerForm.preset === 'codex_cli' && providerHarnessSubscription);
+  }
+
   function providerUsageSupported(): boolean {
-    if (providerForm.preset === 'chatgpt') return providerForm.auth_mode === 'oauth';
+    if (usesChatgptSignIn()) return providerForm.auth_mode === 'oauth';
+    if (providerHarness) return providerForm.preset === 'claude_code' && providerHarnessSubscription;
     return providerForm.preset === 'anthropic';
   }
 
   function providerUsageTitle(): string {
-    if (providerForm.preset === 'chatgpt') return 'Codex usage and limits';
-    if (isAnthropicSubscriptionOAuth()) return 'Claude subscription usage and limits';
+    if (usesChatgptSignIn()) return 'Codex usage and limits';
+    if (isAnthropicSubscriptionOAuth() || providerHarness) return 'Claude subscription usage and limits';
     return 'Anthropic API rate limits';
   }
 
   function providerUsageHint(): string {
-    if (providerForm.preset === 'chatgpt') {
+    if (providerForm.preset === 'claude_code') return 'Limits appear after the first answer, as Claude Code reports them.';
+    if (usesChatgptSignIn()) {
       return 'Fetches the same Codex usage windows used by the Codex client. Exact remaining messages are not exposed.';
     }
     if (isAnthropicSubscriptionOAuth()) {
@@ -1261,13 +1334,22 @@
       form.provider_id, form.preset, form.location, form.base_url, form.backend,
       form.executor_id, form.executor_selector, form.auth_mode, form.auth_env_var,
       form.auth_secret_name, form.auth_secret_value, form.advanced_settings,
-      form.aws_region_name, form.aws_profile_name,
+      form.aws_region_name, form.aws_profile_name, form.owner_scope,
     ]);
   }
 
   const registryCurrent = $derived(registrySnapshot?.scope === discoveryScope());
   function registryModel(id: string): ModelEntry | null {
     return registryCurrent ? registrySnapshot?.models.find((m) => m.model_id === id) || null : null;
+  }
+
+  function modelDetailsFailed(model: ModelEntry): boolean {
+    return model.provider_metadata?.catalog_status === 'enrichment_failed';
+  }
+
+  /** A model whose details failed to load, or that the last discovery did not return. */
+  function modelHasError(model: ModelEntry): boolean {
+    return modelDetailsFailed(model) || (registryCurrent && !registryModel(model.model_id));
   }
 
   async function discoverModels(): Promise<void> {
@@ -1277,7 +1359,7 @@
     const scope = discoveryScope();
     try {
       let models: ModelEntry[];
-      const useCurrentFormForDiscovery = providerForm.location === 'executor' && providerForm.preset === 'ollama';
+      const useCurrentFormForDiscovery = providerForm.location === 'executor' && (providerForm.preset === 'ollama' || providerHarness !== null);
       if (selectedProviderId && !useCurrentFormForDiscovery) {
         const saved = selectedProvider();
         if (saved && scope !== discoveryScope(createProviderForm(saved))) {
@@ -1290,6 +1372,7 @@
         const result = await api.llmProviders.discoverModelsPreview({
           ...(selectedProviderId ? { provider_id: selectedProviderId } : {}),
           preset: providerForm.preset,
+          owner_scope: providerForm.owner_scope,
           base_url: providerForm.base_url,
           ...(providerForm.preset === 'bedrock' ? {
             aws_region_name: providerForm.aws_region_name,
@@ -1366,6 +1449,7 @@
       } else {
         const result = await api.llmProviders.enrichModelsPreview({
           preset: providerForm.preset,
+          owner_scope: providerForm.owner_scope,
           base_url: providerForm.base_url,
           model_ids: [mid],
           catalog_provider: providerForm.advanced_settings.find((item) => item.key === 'catalog_provider')?.value,
@@ -1404,8 +1488,31 @@
     }
   }
 
+  /**
+   * The credentials the provider can read. A shared one runs as the system, not as its admin. For a personal one
+   * the first scope that has the name wins, even when that credential is revoked.
+   */
+  const providerSecrets = $derived.by(() => {
+    const byName = new Map<string, SecretMetadata>();
+    for (const scope of providerForm.owner_scope === 'user' ? ['user', 'system', 'global'] : ['system']) {
+      for (const secret of secrets) {
+        if (secret.scope === scope && !byName.has(secret.name)) byName.set(secret.name, secret);
+      }
+    }
+    return [...byName.values()].filter((secret) => !secret.revoked);
+  });
+
+  function handleProviderOwnerChange(): void {
+    applyProviderOwnerScope(providerForm);
+    const name = providerForm.auth_secret_name;
+    if (secrets.some((secret) => secret.name === name) && !providerSecrets.some((secret) => secret.name === name)) {
+      providerForm.auth_secret_name = '';
+    }
+  }
+
   function openSecretModal(): void {
-    secretModalName = providerForm.auth_secret_name || `${providerForm.preset}_api_key`;
+    secretModalName = providerForm.auth_secret_name
+      || `${providerForm.preset}_${providerHarnessSubscription ? 'token' : 'api_key'}`;
     secretModalValue = '';
     showSecretModal = true;
   }
@@ -1547,9 +1654,10 @@
       await api.secrets.upsert({
         name: secretModalName,
         value: secretModalValue,
-        scope: 'system',
+        // A shared provider reads system secrets, a personal one those of its owner.
+        scope: providerForm.owner_scope,
         agent_id: null,
-        description: `API key for provider ${providerForm.display_name || providerForm.provider_id}`
+        description: `${providerHarnessSubscription ? 'Token' : 'API key'} for provider ${providerForm.display_name || providerForm.provider_id}`
       });
       providerForm.auth_secret_name = secretModalName;
       secretModalValue = '';
@@ -1583,7 +1691,7 @@
     }
   }
 
-  const presetOptions = PROVIDER_PRESETS;
+  const presetOptions = $derived(offeredPresets(PROVIDER_PRESETS, executorConfigs, providerForm.preset));
 
   async function refreshPageState(): Promise<void> {
     isAdmin = auth.getSnapshot().user?.role === 'admin';
@@ -1633,8 +1741,6 @@
         break;
       case 'account':
         apiKeys = await api.auth.listApiKeys();
-        accountNameForm = auth.getSnapshot().user?.name ?? '';
-        accountNameDirty = false;
         break;
       case 'notifications':
         await loadUserPreferences(auth.getSnapshot().user?.email);
@@ -1666,10 +1772,6 @@
       auxiliary_generation: {
         model: modelRouting.auxiliary_generation.model ?? '',
         reasoningEffort: modelRouting.auxiliary_generation.reasoning_effort ?? ''
-      },
-      compaction: {
-        model: modelRouting.compaction.model ?? '',
-        reasoningEffort: modelRouting.compaction.reasoning_effort ?? ''
       },
       evaluator: {
         model: modelRouting.evaluator.model ?? '',
@@ -2190,8 +2292,13 @@
     notice = '';
     try {
       const result = await api.llmProviders.test(providerId);
-      providerTestResult = result;
-      await refreshPageState();
+      try {
+        await refreshPageState();
+      } catch (caughtError) {
+        addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to reload the providers');
+      }
+      // The refresh may have reached a controller that did not run this test.
+      if (selectedProviderId === providerId) providerTestResult = result;
       notice = result.ok ? 'Provider test succeeded.' : 'Provider test failed.';
       addToast(notice, result.ok ? 'success' : 'warning');
     } catch (caughtError) {
@@ -2352,7 +2459,6 @@
     busy = true;
     error = '';
     try {
-      const compactionModel = routingForm.compaction.model || SAME_SESSION_MODEL_SENTINEL;
       modelRouting = await api.modelRouting.update({
         ...modelRouting,
         default: {
@@ -2366,12 +2472,6 @@
         auxiliary_generation: {
           model: routingForm.auxiliary_generation.model || (routingForm.auxiliary_generation.reasoningEffort ? effectiveRouteModelId('auxiliary_generation') : '') || null,
           reasoning_effort: routingForm.auxiliary_generation.reasoningEffort || null
-        },
-        compaction: {
-          model: compactionModel,
-          reasoning_effort: compactionModel === SAME_SESSION_MODEL_SENTINEL
-            ? null
-            : (routingForm.compaction.reasoningEffort || null)
         },
         evaluator: {
           model: routingForm.evaluator.model || (routingForm.evaluator.reasoningEffort ? effectiveRouteModelId('evaluator') : '') || null,
@@ -2864,11 +2964,12 @@
   function openCreateUserModal(): void {
     userCreateForm = { email: '', name: '', password: '', confirm_password: '', role: 'user', avatar_image_id: null, avatar_url: null };
     showUserCreateModal = true;
+    void loadSsoProviders().then((providers) => { ssoAvailable = providers.length > 0; });
   }
 
   function openEditUserModal(user: UserDetail): void {
     editingUser = user;
-    userEditForm = { name: user.name ?? '', role: user.role, password: '', confirm_password: '', avatar_image_id: undefined, avatar_url: user.avatar_url ?? null };
+    userEditForm = { name: user.name ?? '', username: user.username ?? '', role: user.role, password: '', confirm_password: '', avatar_image_id: undefined, avatar_url: user.avatar_url ?? null };
     showUserEditModal = true;
   }
 
@@ -2883,7 +2984,7 @@
       await api.users.create({
         email: userCreateForm.email,
         name: userCreateForm.name || undefined,
-        password: userCreateForm.password,
+        password: userCreateForm.password || undefined,
         role: userCreateForm.role,
         avatar_image_id: userCreateForm.avatar_image_id
       });
@@ -2915,6 +3016,8 @@
     try {
       await api.users.update(editingUser.email, {
         name: userEditForm.name || undefined,
+        // Only a change is sent: a system account has none, and an older name may be reserved by now.
+        ...(userEditForm.username.trim() && userEditForm.username.trim() !== editingUser.username ? { username: userEditForm.username.trim() } : {}),
         role: userEditForm.role,
         password: userEditForm.password || undefined,
         ...(userEditForm.avatar_image_id === undefined ? {} : { avatar_image_id: userEditForm.avatar_image_id })
@@ -2926,6 +3029,48 @@
     } catch (caughtError) {
       error = asApiError(caughtError).message;
       addToast(error, 'error', 4_000, 'Unable to update user');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function unlinkUserHome(user: UserDetail): Promise<void> {
+    const confirmed = await confirmAction({
+      title: 'Unlink the home Cognis?',
+      message: `${user.email} will sign in with their password instead of ${user.home_identity}. This signs them out everywhere.`,
+      confirmLabel: 'Unlink'
+    });
+    if (!confirmed) return;
+    busy = true;
+    try {
+      const updated = await api.users.update(user.email, { home_identity: null });
+      if (editingUser?.email === updated.email) editingUser = updated;
+      await loadUsers();
+      addToast('Home Cognis unlinked.', 'success');
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to unlink the home Cognis');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function unlinkUserSso(user: UserDetail, identity: SsoIdentity): Promise<void> {
+    const confirmed = await confirmAction({
+      title: `Unlink ${identity.provider_name}?`,
+      message: user.has_password
+        ? `${user.email} will no longer sign in with ${identity.provider_name}. This signs them out everywhere.`
+        : `This signs ${user.email} out everywhere. Their next sign-in with a verified email links an account again.`,
+      confirmLabel: 'Unlink'
+    });
+    if (!confirmed) return;
+    busy = true;
+    try {
+      const updated = await api.users.unlinkSso(user.email, identity.provider);
+      if (editingUser?.email === updated.email) editingUser = updated;
+      await loadUsers();
+      addToast(`${identity.provider_name} unlinked.`, 'success');
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, `Unable to unlink ${identity.provider_name}`);
     } finally {
       busy = false;
     }
@@ -2974,22 +3119,6 @@
       addToast(imageId ? 'Avatar updated.' : 'Avatar removed.', 'success');
     } catch (caughtError) {
       addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to update avatar');
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function saveAccountName(): Promise<void> {
-    busy = true;
-    error = '';
-    try {
-      const updated = await api.auth.updateProfile({ name: accountNameForm || null });
-      auth.updateUser(updated);
-      accountNameDirty = false;
-      addToast('Name updated.', 'success');
-    } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to update name');
     } finally {
       busy = false;
     }
@@ -3064,8 +3193,11 @@
     activeTabButton?.scrollIntoView({ inline: 'center', block: 'nearest' });
   });
 
+  // The provider form shows the installation on its executors, so it follows them as well.
+  const followsExecutors = $derived(activeTab === 'executors' || (activeTab === 'providers' && providerHarness !== null));
+
   $effect(() => {
-    if (activeTab !== 'executors') return;
+    if (!followsExecutors) return;
     const release = wsClient.acquireExecutorMonitor();
     const visibilityChanged = () => { executorMonitorVisible = !document.hidden; };
     visibilityChanged();
@@ -3102,7 +3234,7 @@
   });
 
   $effect(() => {
-    if (activeTab !== 'executors' || !executorMonitorVisible || !executorRefreshPending
+    if (!followsExecutors || !executorMonitorVisible || !executorRefreshPending
       || executorRefreshInFlight || savingExecutorIds.length > 0 || executorDraftSavingId !== null) return;
     untrack(() => { void refreshExecutorsOnly(); });
   });
@@ -3223,7 +3355,7 @@
             {/if}
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Provider type</span>
-              <select bind:value={providerForm.preset} onchange={handleProviderPresetChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+              <select bind:value={() => providerForm.preset, changeProviderPreset} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
                 {#each presetOptions as preset}
                   <option value={preset}>{PRESET_LABELS[preset]}</option>
                 {/each}
@@ -3232,7 +3364,7 @@
             {#if isAdmin}
               <label class="space-y-2 text-sm font-medium text-foreground">
                 <span>Ownership</span>
-                <select bind:value={providerForm.owner_scope} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground disabled:opacity-60">
+                <select bind:value={providerForm.owner_scope} onchange={handleProviderOwnerChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground disabled:opacity-60">
                   <option value="user">Personal provider</option>
                   <option value="system">Shared system provider</option>
                 </select>
@@ -3244,20 +3376,22 @@
                 <div class="rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">Personal provider</div>
               </div>
             {/if}
-            <label class="space-y-2 text-sm font-medium text-foreground">
-              <span>Execution location</span>
-              <select bind:value={providerForm.location} onchange={handleProviderLocationChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
-                <option value="controller" disabled={providerRequiresExecutorLocation(providerForm.preset)}>Controller</option>
-                {#if providerForm.preset !== 'chatgpt' && !isAnthropicSubscriptionOAuth()}
-                  <option value="executor">Via executor</option>
+            {#if !providerRequiresExecutorLocation(providerForm.preset)}
+              <label class="space-y-2 text-sm font-medium text-foreground">
+                <span>Execution location</span>
+                <select bind:value={providerForm.location} onchange={handleProviderLocationChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                  <option value="controller">Controller</option>
+                  {#if providerForm.preset !== 'chatgpt' && !isAnthropicSubscriptionOAuth()}
+                    <option value="executor">Via executor</option>
+                  {/if}
+                </select>
+                {#if providerForm.preset === 'chatgpt'}
+                  <span class="block text-xs text-muted">ChatGPT OAuth tokens are hydrated on the controller, so executor routing is disabled for this preset.</span>
+                {:else if isAnthropicSubscriptionOAuth()}
+                  <span class="block text-xs text-muted">Claude subscription OAuth tokens are managed on the controller, so executor routing is disabled for this auth mode.</span>
                 {/if}
-              </select>
-              {#if providerForm.preset === 'chatgpt'}
-                <span class="block text-xs text-muted">ChatGPT OAuth tokens are hydrated on the controller, so executor routing is disabled for this preset.</span>
-              {:else if isAnthropicSubscriptionOAuth()}
-                <span class="block text-xs text-muted">Claude subscription OAuth tokens are managed on the controller, so executor routing is disabled for this auth mode.</span>
-              {/if}
-            </label>
+              </label>
+            {/if}
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Status</span>
               <select bind:value={providerForm.status} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
@@ -3271,17 +3405,22 @@
             <div class="rounded-2xl border border-accent/20 bg-accent-subtle p-4 space-y-3">
               <div>
                 <p class="text-xs uppercase tracking-[0.25em] text-accent/80">Executor routing</p>
-                <p class="mt-2 text-sm text-secondary">This provider stays configured normally, but requests are executed from a matching remote executor instead of the controller.</p>
+                <p class="mt-2 text-sm text-secondary">{providerHarness
+                  ? `${HARNESS_TEXT[providerHarness].name} runs on the executor you choose and keeps a session per chat. Cognis installs it there.`
+                  : 'This provider stays configured normally, but requests are executed from a matching remote executor instead of the controller.'}</p>
+                {#if providerHarness}
+                  <p class="mt-2 text-sm text-secondary">{HARNESS_TEXT[providerHarness].program}</p>
+                {/if}
               </div>
               <label class="space-y-2 text-sm font-medium text-foreground block">
                 <span>Executor</span>
                 <select bind:value={providerForm.executor_id} onchange={handleProviderExecutorIdChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
                   <option value="">Use label selector</option>
                   {#each localInferenceExecutorOptions() as executor}
-                    <option value={executor.executor_id}>{executor.name} ({executor.executor_id}){executor.local_inference_enabled ? '' : ' — local inference disabled'}</option>
+                    <option value={executor.executor_id}>{executor.name} ({executor.executor_id}){executor.local_inference_enabled || providerHarness ? '' : ' — local inference disabled'}</option>
                   {/each}
                 </select>
-                <span class="block text-xs text-muted">Choose a concrete executor when this provider depends on executor-local auth or runtime state.</span>
+                {#if !providerHarness}<span class="block text-xs text-muted">Choose a concrete executor when this provider depends on executor-local auth or runtime state.</span>{/if}
               </label>
               <label class="space-y-2 text-sm font-medium text-foreground block">
                 <span>Executor selector (key=value, comma-separated)</span>
@@ -3293,10 +3432,16 @@
               {#if selectedProviderExecutorWarning()}
                 <p class="rounded-xl border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning">{selectedProviderExecutorWarning()}</p>
               {/if}
-              {#if executorConfigs.length > 0}
+              {#if providerHarness && !selectedProviderExecutorError()}
+                <HarnessExecutorStatus executors={selectedHarnessExecutors(executorConfigs, providerForm)} harness={providerHarness}
+                  sharedProvider={providerForm.owner_scope === 'system'}
+                  retrying={harnessPreparing}
+                  onretry={canRetryHarness() ? prepareHarness : null} />
+              {/if}
+              {#if executorConfigs.length > 0 && !(providerHarness && providerForm.executor_id)}
                 <div class="flex flex-wrap gap-2">
                   <span class="text-xs text-muted self-center">Use labels from:</span>
-                  {#each executorConfigs.filter((executor) => executor.executor_type === 'websocket' && executor.local_inference_enabled) as executor}
+                  {#each executorConfigs.filter((executor) => executor.executor_type === 'websocket' && (executor.local_inference_enabled || (providerHarness && executor.runtime_metadata?.capabilities?.harness_without_local_inference))) as executor}
                     <Button size="sm" variant="secondary" onclick={() => { providerForm.executor_id = ''; providerForm.executor_selector = executorSelectorFor(executor.labels); }} disabled={Object.keys(executor.labels || {}).length === 0}>{executor.name}</Button>
                   {/each}
                 </div>
@@ -3309,6 +3454,9 @@
             <div class="rounded-2xl border border-separator bg-surface/60 p-4 space-y-3">
               <p class="text-xs uppercase tracking-[0.25em] text-muted">AWS IAM credentials</p>
               <p class="text-sm text-secondary">Uses the AWS credential chain on the selected controller or executor: environment, shared profiles, or an IAM workload role. S3 credentials can be reused only if their IAM policy also grants Bedrock access. No keys are stored in provider configuration.</p>
+              {#if !allowsEnvironmentAuth(providerForm) && providerForm.location !== 'executor'}
+                <p class="rounded-xl border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning">A personal provider cannot use the AWS identity of the controller. Select an executor as the execution location.</p>
+              {/if}
               <div class="grid gap-3 md:grid-cols-2">
                 <label class="space-y-2 text-sm font-medium text-foreground">
                   <span>AWS region</span>
@@ -3325,16 +3473,33 @@
             <div class="rounded-2xl border border-separator bg-surface/60 p-4">
               <p class="text-xs uppercase tracking-[0.25em] text-muted">Credentials</p>
               <div class="mt-3 grid gap-3 md:grid-cols-2">
-                <label class="space-y-2 text-sm font-medium text-foreground">
-                  <span>Auth mode</span>
-                  <select bind:value={providerForm.auth_mode} onchange={handleProviderAuthModeChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
-                    <option value="env">Environment variable</option>
-                    <option value="secret">Credential store</option>
-                    {#if providerForm.preset === 'chatgpt' || providerForm.preset === 'anthropic'}
-                      <option value="oauth">{providerForm.preset === 'chatgpt' ? 'OAuth device flow' : 'Claude subscription OAuth'}</option>
-                    {/if}
-                  </select>
-                </label>
+                {#if providerHarness}
+                  <label class="space-y-2 text-sm font-medium text-foreground">
+                    <span>Credential type</span>
+                    <select bind:value={providerForm.credential_kind} onchange={() => { applyHarnessCredentialKind(providerForm); providerForm.auth_secret_name = ''; }} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                      <option value="subscription_token">{HARNESS_TEXT[providerHarness].subscription}</option>
+                      <option value="api_key">API key</option>
+                    </select>
+                  </label>
+                {:else}
+                  <label class="space-y-2 text-sm font-medium text-foreground">
+                    <span>Auth mode</span>
+                    <select bind:value={providerForm.auth_mode} onchange={handleProviderAuthModeChange} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                      {#if allowsEnvironmentAuth(providerForm)}
+                        <option value="env">Environment variable</option>
+                      {:else if providerForm.auth_mode === 'env'}
+                        <option value="env" disabled>Environment variable (shared providers only)</option>
+                      {/if}
+                      <option value="secret">Credential store</option>
+                      {#if presetAllowsNoKey(providerForm.preset) || providerForm.auth_mode === 'none'}
+                        <option value="none">No key</option>
+                      {/if}
+                      {#if providerForm.preset === 'chatgpt' || providerForm.preset === 'anthropic'}
+                        <option value="oauth">{providerForm.preset === 'chatgpt' ? 'OAuth device flow' : 'Claude subscription OAuth'}</option>
+                      {/if}
+                    </select>
+                  </label>
+                {/if}
 
                 {#if providerForm.auth_mode === 'oauth'}
                   <div class="space-y-2 text-sm text-secondary">
@@ -3346,6 +3511,8 @@
                         Use it only with an account where this risk is acceptable.
                       </div>
                       <p class="text-xs text-muted">Tokens are stored in the encrypted Cognis secrets table and used only by controller-side Anthropic Messages calls.</p>
+                    {:else if providerHarness}
+                      <p class="text-xs text-muted">Cognis keeps the ChatGPT sign-in encrypted and renews it.</p>
                     {:else}
                       <p class="text-xs text-muted">Tokens are stored in the encrypted Cognis secrets table. LiteLLM token files are temporary per request.</p>
                     {/if}
@@ -3391,6 +3558,23 @@
                       <p class="text-xs text-accent">Create the provider first, then start OAuth.</p>
                     {/if}
                   </div>
+                {:else if providerForm.preset === 'claude_code' && providerHarnessSubscription && providerForm.auth_mode === 'secret'}
+                  <div class="space-y-3 md:col-span-2">
+                    <ClaudeCodeSignIn providerId={claudeCodeSignInProviderId}
+                      readOnly={$auth.user?.role === 'viewer'}
+                      onchange={() => { invalidateProviderMonitor(selectedProviderId); void loadProviderMonitor(selectedProviderId); }} />
+                    <details class="text-sm" open={Boolean(selectedProviderId && providerForm.auth_secret_name && !providerForm.auth_secret_name.startsWith('claude_code_token_'))}>
+                      <summary class="cursor-pointer text-secondary">Use a token from <code>claude setup-token</code></summary>
+                      <div class="mt-3 space-y-2">
+                        <p class="text-secondary">Run <code>claude setup-token</code> on your computer, choose New and paste the result.</p>
+                        {@render credentialPicker()}
+                      </div>
+                    </details>
+                  </div>
+                {:else if providerForm.auth_mode === 'none'}
+                  <p class="text-xs text-muted">Requests are sent without a key.</p>
+                {:else if providerForm.auth_mode === 'env' && !allowsEnvironmentAuth(providerForm)}
+                  <p class="text-xs text-danger" role="alert">A personal provider cannot use the environment of the Cognis controller, so requests to it are refused. Store the key as a credential and select Credential store.</p>
                 {:else if providerForm.auth_mode === 'env'}
                   <label class="space-y-2 text-sm font-medium text-foreground">
                     <span>Env variable name</span>
@@ -3398,12 +3582,15 @@
                     <span class="block text-xs text-muted">Must be set before starting Cognis.</span>
                   </label>
                 {:else}
+                  {@render credentialPicker()}
+                {/if}
+                {#snippet credentialPicker()}
                   <div class="space-y-2 text-sm font-medium text-foreground">
                     <span>Credential</span>
                     <div class="flex gap-2">
                       <select bind:value={providerForm.auth_secret_name} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
                         <option value="">Select credential...</option>
-                        {#each secrets.filter((s) => !s.revoked && (s.scope === 'global' || s.scope === 'user')) as secret}
+                        {#each providerSecrets as secret}
                           <option value={secret.name}>{secret.name}{secret.description ? ` — ${secret.description}` : ''}</option>
                         {/each}
                       </select>
@@ -3415,8 +3602,17 @@
                       <span class="block text-xs text-accent">No credential selected. Create or select one.</span>
                     {/if}
                   </div>
-                {/if}
+                {/snippet}
               </div>
+              {#if providerHarness && providerForm.owner_scope === 'system'}
+                <p class="mt-4 rounded-xl border border-warning-border bg-warning-subtle px-3 py-2.5 text-sm text-warning" data-testid="harness-shared-note">{providerHarnessSubscription
+                  ? HARNESS_TEXT[providerHarness].sharedSubscription : HARNESS_TEXT[providerHarness].sharedApiKey}</p>
+              {/if}
+              {#if providerHarness && providerHarnessSubscription}
+                <p class="mt-3 text-sm text-secondary" data-testid="harness-api-note">{HARNESS_TEXT[providerHarness].apiUse}</p>
+              {:else if isAnthropicSubscriptionOAuth()}
+                <p class="mt-3 text-sm text-secondary">{HARNESS_TEXT.claude_code.apiUse}</p>
+              {/if}
             </div>
           {/if}
 
@@ -3457,7 +3653,7 @@
                         {#if providerUsage.plan_type}
                           <p>Plan: <span class="font-mono text-foreground">{providerUsage.plan_type}</span></p>
                         {:else}
-                          <p class="text-muted">{providerUsage.source === 'anthropic_rate_limit_headers' ? 'Per-minute rate limits' : 'Rolling usage windows'}</p>
+                          <p class="text-muted">{providerUsage.source === 'anthropic_rate_limit_headers' && !providerHarness ? 'Per-minute rate limits' : 'Rolling usage windows'}</p>
                         {/if}
                         {#if providerUsage.limit_reached}
                           <span class="rounded-full bg-danger-subtle px-2 py-0.5 text-danger">Limit reached</span>
@@ -3540,7 +3736,7 @@
                         </details>
                       {/if}
                       {#if !providerUsage.ok && providerUsage.unavailable_reason === 'no_requests_observed'}
-                        <p class="text-muted">No Anthropic responses observed on this controller replica yet. Rate-limit headers appear after the first request.</p>
+                        <p class="text-muted">{providerHarness ? providerUsageHint() : 'No Anthropic responses observed on this controller replica yet. Rate-limit headers appear after the first request.'}</p>
                       {/if}
                     </div>
                   {:else if providerUsageError}
@@ -3664,7 +3860,7 @@
                   size="sm"
                   variant="secondary"
                   onclick={discoverModels}
-                  disabled={busy || (providerForm.location === 'executor' && (providerForm.preset !== 'ollama' || providerExecutorTargetError(providerForm) !== null))}
+                  disabled={busy || (providerForm.location === 'executor' && !providerHarness && (providerForm.preset !== 'ollama' || providerExecutorTargetError(providerForm) !== null))}
                 >
                   Discover
                 </Button>
@@ -3672,7 +3868,7 @@
             </div>
             {#if providerForm.location === 'executor' && providerForm.preset === 'ollama'}
               <p class="mt-3 text-xs text-muted">Ollama discovery runs on the selected executor and uses that executor's view of the base URL, so <code>localhost:11434</code> means Ollama on the executor host.</p>
-            {:else if providerForm.location === 'executor'}
+            {:else if providerForm.location === 'executor' && !providerHarness}
               <p class="mt-3 text-xs text-muted">Executor-routed discovery is currently available for Ollama providers only; add other executor-routed models manually.</p>
             {/if}
 
@@ -3690,15 +3886,27 @@
               </div>
             {/if}
 
-            <!-- Model cards -->
-            <p class="mt-3 text-xs text-muted">
-              {#if registryCurrent}
-                Registry comparison is available below. Discovery can use a bundled catalog or return partial metadata.
-                Differences are not automatically errors. Resets affect only this draft until Save provider.
-              {:else}
-                Click Discover to compare configured models with the provider registry. No comparison is available for the current connection.
-              {/if}
-            </p>
+            {#if providerHarness}
+              {#key `${selectedProviderId}:${providerHarness}`}
+                <ModelListDisclosure count={providerForm.models.length} hasError={providerForm.models.some(modelHasError)}>
+                  {@render modelList()}
+                </ModelListDisclosure>
+              {/key}
+            {:else}
+              {@render modelList()}
+            {/if}
+
+            {#snippet modelList()}
+            {#if registryCurrent || !providerHarness}
+              <p class="mt-3 text-xs text-muted">
+                {#if registryCurrent}
+                  Registry comparison is available below. Discovery can use a bundled catalog or return partial metadata.
+                  Differences are not automatically errors. Resets affect only this draft until Save provider.
+                {:else}
+                  Click Discover to compare configured models with the provider registry. No comparison is available for the current connection.
+                {/if}
+              </p>
+            {/if}
             <div class="mt-3 space-y-2">
               {#each providerForm.models as model (model.model_id)}
                 <ModelCard
@@ -3707,6 +3915,11 @@
                   onedit={() => (editingModel = { ...model })}
                   onremove={() => handleRemoveModel(model.model_id)}
                 />
+                {#if providerHarness && modelDetailsFailed(model)}
+                  <p class="rounded-lg border border-danger-border p-2 text-xs text-danger">
+                    The details of this model could not be loaded, so it has default values. Check them with Edit, or remove the model and add it again.
+                  </p>
+                {/if}
                 {#if registryCurrent}
                   <ModelRegistryDrift {model} registry={registryModel(model.model_id)} onreset={handleSaveModelEdit} />
                 {/if}
@@ -3722,6 +3935,7 @@
               <Input bind:value={addModelId} placeholder="Add model by ID..." onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && handleAddManualModel()} />
               <Button size="sm" variant="secondary" onclick={handleAddManualModel} disabled={busy || !addModelId.trim()}>Add</Button>
             </div>
+            {/snippet}
           </div>
 
           <!-- Advanced settings -->
@@ -3773,7 +3987,11 @@
           {#if providerTestResult}
             <div class={`rounded-2xl border px-4 py-3 text-sm ${providerTestResult.ok ? 'border-success-border bg-success-subtle text-success' : 'border-danger-border bg-danger-subtle text-danger'}`}>
               {#if providerTestResult.ok}
-                <p>Resolved model: {providerTestResult.model_resolved}</p>
+                {#if providerTestResult.message}
+                  <p>{providerTestResult.message}</p>
+                {:else}
+                  <p>Resolved model: {providerTestResult.model_resolved}</p>
+                {/if}
                 <p class="mt-1">Latency: {providerTestResult.latency_ms} ms</p>
                 {#if providerTestResult.executor_routed}
                   <p class="mt-1">Executor: {providerTestResult.executor_id || 'selected by labels'} · Backend: {providerTestResult.executor_backend}</p>
@@ -3815,17 +4033,13 @@
               {#if route.supportsThinking}
                 <div class="space-y-2">
                   <span>Thinking effort</span>
-                  <select bind:value={routingForm[route.key].reasoningEffort} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={routeThinkingEffortOptions(route.key).length === 0 || effectiveRouteModelId(route.key) === SAME_SESSION_MODEL_SENTINEL}>
+                  <select bind:value={routingForm[route.key].reasoningEffort} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={routeThinkingEffortOptions(route.key).length === 0}>
                     <option value="">Default</option>
                     {#each routeThinkingEffortOptions(route.key) as value}
                       <option value={value}>{thinkingEffortLabel(value)}</option>
                     {/each}
                   </select>
-                  {#if effectiveRouteModelId(route.key) === SAME_SESSION_MODEL_SENTINEL}
-                    <span class="block text-xs text-quiet">
-                      Uses the active agent session's Thinking effort.
-                    </span>
-                  {:else if routeThinkingEffortOptions(route.key).length === 0}
+                  {#if routeThinkingEffortOptions(route.key).length === 0}
                     <span class="block text-xs text-quiet">
                       Select or resolve a model first to choose a Thinking effort.
                     </span>
@@ -4967,6 +5181,10 @@
                 Tool calls made from Python still go through the agent's tool permissions and Intaris.
               </p>
             </Card>
+            {#if exec.executor_type === 'websocket'}
+              <HarnessRuntimeSettings executor={exec}
+                onchange={(harness_runtime) => stageExecutorChange(exec, { config: { ...(exec.config || {}), harness_runtime } })} />
+            {/if}
             <!-- LSP Diagnostics settings -->
             {@const lspConfig = exec.config || {}}
             {@const lspEnabled = lspConfig.lsp_enabled !== false}
@@ -5724,6 +5942,8 @@
           </Card>
         {/if}
       </div>
+    {:else if activeTab === 'federation' && isAdmin}
+      <FederationSettings />
     {:else if activeTab === 'system'}
       <div class="space-y-5">
         {#if diagnostics}
@@ -6221,13 +6441,22 @@
                       <span class="rounded-full border border-success-border bg-success-subtle px-2 py-0.5 text-xs text-success">you</span>
                     {/if}
                   </div>
-                  <p class="text-sm text-muted">{user.name ?? ''}</p>
+                  <p class="text-sm text-muted">{[user.name, user.username && usernameHandle(user.username)].filter(Boolean).join(' · ')}</p>
                   <div class="mt-1 flex flex-wrap gap-3 text-xs text-quiet">
                     <span>Role: <span class="text-secondary">{user.role}</span></span>
                     <span>Last login: {user.last_login_at ? new Date(user.last_login_at).toLocaleDateString() : 'never'}</span>
                     <span>Created: {user.created_at ? new Date(user.created_at).toLocaleDateString() : ''}</span>
                     {#if user.disabled_by}
                       <span>Disabled by: {user.disabled_by}</span>
+                    {/if}
+                    {#if user.home_identity}
+                      <span class="[overflow-wrap:anywhere]">Home Cognis: <bdi class="text-secondary">{user.home_identity}</bdi></span>
+                    {/if}
+                    {#if user.sso_identities?.length}
+                      <span>Single sign-on: <span class="text-secondary">{user.sso_identities.map((item) => item.provider_name).join(', ')}</span></span>
+                    {/if}
+                    {#if user.has_password === false}
+                      <span>No password</span>
                     {/if}
                   </div>
                 </div>
@@ -6255,32 +6484,30 @@
           <div class="space-y-4">
             <div>
               <p class="text-xs uppercase tracking-[0.25em] text-muted">Account</p>
-              <h2 class="mt-1 text-lg font-semibold text-strong">{auth.getSnapshot().user?.name ?? auth.getSnapshot().user?.email}</h2>
+              <h2 class="mt-1 text-lg font-semibold text-strong">{$auth.user?.name || $auth.user?.email}</h2>
               <p class="text-sm text-muted">{auth.getSnapshot().user?.email}</p>
             </div>
             {#if $auth.user?.role !== 'viewer'}
               <AvatarField name={$auth.user?.name || $auth.user?.email || ''} avatarUrl={$auth.user?.avatar_url ?? null} disabled={busy}
                 onChange={(imageId) => saveAccountAvatar(imageId)} onError={(message) => addToast(message, 'error', 4_000, 'Unable to upload avatar')} />
             {/if}
-            <label class="space-y-2 text-sm font-medium text-foreground">
-              <span>Display name</span>
-              <Input bind:value={accountNameForm} oninput={() => (accountNameDirty = true)} placeholder="Your name" />
-            </label>
-            {#if accountNameDirty}
-              <Button onclick={saveAccountName} disabled={busy}>Save name</Button>
+            <ProfileSettings bind:dirty={profileDirty} />
+            {#if accountHasPassword}
+              <div class="grid gap-4 md:grid-cols-2">
+                <label class="space-y-2 text-sm font-medium text-foreground"><span>Current password</span><Input bind:value={passwordForm.current_password} type="password" /></label>
+                <label class="space-y-2 text-sm font-medium text-foreground"><span>New password</span><Input bind:value={passwordForm.new_password} type="password" /></label>
+                <label class="space-y-2 text-sm font-medium text-foreground md:col-span-2"><span>Confirm new password</span><Input bind:value={passwordForm.confirm_password} type="password" /></label>
+              </div>
             {/if}
-            <div class="grid gap-4 md:grid-cols-2">
-              <label class="space-y-2 text-sm font-medium text-foreground"><span>Current password</span><Input bind:value={passwordForm.current_password} type="password" /></label>
-              <label class="space-y-2 text-sm font-medium text-foreground"><span>New password</span><Input bind:value={passwordForm.new_password} type="password" /></label>
-              <label class="space-y-2 text-sm font-medium text-foreground md:col-span-2"><span>Confirm new password</span><Input bind:value={passwordForm.confirm_password} type="password" /></label>
-            </div>
             <div class="flex flex-wrap gap-2">
-              <Button onclick={changePassword} disabled={busy}>Change password</Button>
+              {#if accountHasPassword}<Button onclick={changePassword} disabled={busy}>Change password</Button>{/if}
               <Button variant="secondary" onclick={() => openTargetUi('intaris')}>Open Intaris</Button>
               <Button variant="secondary" onclick={() => openTargetUi('mnemory')}>Open Mnemory</Button>
               <Button variant="danger" onclick={async () => { await auth.logout(); await goto('/login'); }}>Sign out</Button>
             </div>
-            <MfaSettings />
+            {#if accountHasPassword}<MfaSettings />{/if}
+            <HomeIdentitySettings />
+            <SsoAccountSettings bind:hasPassword={accountHasPassword} />
             <VideoSettings />
           </div>
         </Card>
@@ -6416,7 +6643,7 @@
       <div class="flex items-start justify-between gap-3">
         <div>
           <p class="text-xs uppercase tracking-[0.25em] text-muted">New credential</p>
-          <h3 class="mt-1 text-lg font-semibold text-strong" id="secret-modal-title">Create API key secret</h3>
+          <h3 class="mt-1 text-lg font-semibold text-strong" id="secret-modal-title">{providerHarnessSubscription ? 'Save the token' : 'Create API key secret'}</h3>
         </div>
         <Button aria-label="Close credential dialog" size="icon" variant="secondary" onclick={() => (showSecretModal = false)}>&times;</Button>
       </div>
@@ -6429,8 +6656,8 @@
           <Input bind:value={secretModalName} placeholder="openai_api_key" />
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
-          <span>API key value</span>
-          <Input bind:value={secretModalValue} type="password" placeholder="sk-..." />
+          <span>{providerHarnessSubscription ? 'Token' : 'API key value'}</span>
+          <Input bind:value={secretModalValue} type="password" placeholder={providerHarnessSubscription ? 'Output of claude setup-token' : 'sk-...'} />
         </label>
       </div>
     {/snippet}
@@ -6480,8 +6707,11 @@
           </select>
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
-          <span>Password</span>
+          <span>{ssoAvailable ? 'Password (optional)' : 'Password'}</span>
           <Input bind:value={userCreateForm.password} type="password" />
+          {#if ssoAvailable}
+            <span class="block text-xs font-normal text-muted">Without one, the person signs in through single sign-on with a verified email.</span>
+          {/if}
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
           <span>Confirm password</span>
@@ -6493,7 +6723,7 @@
     {#snippet footer()}
       <div class="flex justify-end gap-2">
         <Button variant="secondary" onclick={() => (showUserCreateModal = false)}>Cancel</Button>
-        <Button onclick={createUserSubmit} disabled={busy || userAvatarPending || !userCreateForm.email.trim() || userCreateForm.password.length < 8 || userCreateForm.password !== userCreateForm.confirm_password}>Create user</Button>
+        <Button onclick={createUserSubmit} disabled={busy || userAvatarPending || !userCreateForm.email.trim() || !userCreatePasswordReady}>Create user</Button>
       </div>
     {/snippet}
   </BlockingDialog>
@@ -6505,7 +6735,7 @@
 
 <!-- User edit modal -->
 {#if showUserEditModal && editingUser}
-  <BlockingDialog label="Edit user" onClose={() => { showUserEditModal = false; editingUser = null; }} titleId="user-edit-title" dismissible={!busy} backdropDismissible={userEditForm.name === (editingUser.name ?? '') && userEditForm.role === editingUser.role && !userEditForm.password && !userEditForm.confirm_password && userEditForm.avatar_image_id === undefined}>
+  <BlockingDialog label="Edit user" onClose={() => { showUserEditModal = false; editingUser = null; }} titleId="user-edit-title" dismissible={!busy} backdropDismissible={userEditForm.name === (editingUser.name ?? '') && userEditForm.username === (editingUser.username ?? '') && userEditForm.role === editingUser.role && !userEditForm.password && !userEditForm.confirm_password && userEditForm.avatar_image_id === undefined}>
     {#snippet header()}
       <div class="flex items-start justify-between gap-3">
         <div>
@@ -6527,6 +6757,13 @@
           <Input bind:value={userEditForm.name} placeholder="Display name" />
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
+          <span>Username</span>
+          <Input bind:value={userEditForm.username} disabled={!!editingUser?.username_locked_at} maxlength={32} autocomplete="off" autocapitalize="none" spellcheck="false" />
+          {#if editingUser?.username_locked_at}
+            <span class="block text-xs font-normal text-muted">This username can no longer be changed, because people on other servers already know it.</span>
+          {/if}
+        </label>
+        <label class="space-y-2 text-sm font-medium text-foreground">
           <span>Role</span>
           <select bind:value={userEditForm.role} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
             <option value="user">user</option>
@@ -6545,6 +6782,22 @@
             <Input bind:value={userEditForm.confirm_password} type="password" autocomplete="new-password" placeholder="Repeat new password" />
           </label>
         </div>
+        {#if editingUser?.home_identity}
+          {@const user = editingUser}
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <p class="min-w-0 text-sm text-secondary [overflow-wrap:anywhere]">Signs in with <bdi class="font-medium text-foreground">{user.home_identity}</bdi></p>
+            <Button variant="danger" size="sm" disabled={busy} onclick={() => unlinkUserHome(user)}>Unlink</Button>
+          </div>
+        {/if}
+        {#each editingUser?.sso_identities ?? [] as identity (identity.provider)}
+          {@const user = editingUser}
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <p class="min-w-0 text-sm text-secondary [overflow-wrap:anywhere]">
+              Signs in with <span class="font-medium text-foreground">{identity.provider_name}</span>{#if identity.provider_email} as <bdi class="font-medium text-foreground">{identity.provider_email}</bdi>{/if}
+            </p>
+            {#if user}<Button variant="danger" size="sm" disabled={busy} onclick={() => unlinkUserSso(user, identity)}>Unlink</Button>{/if}
+          </div>
+        {/each}
       </div>
     {/snippet}
 

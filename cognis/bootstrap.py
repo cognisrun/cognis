@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import tempfile
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from cognis.config import CognisConfig
+from cognis.core.federation.keys import FederationKeySet
 from cognis.core.system_skills import SYSTEM_SKILL_DEFAULTS, get_system_skill_default
 from cognis.logging import get_logger
 from cognis.ownership import SYSTEM_USER_EMAIL
@@ -26,7 +28,11 @@ from cognis.settings_schema import DEFAULT_SETTINGS
 from cognis.store.audio_schema import ensure_audio_job_plans, ensure_audio_job_warnings
 from cognis.store.binary_transfer_schema import ensure_binary_transfer_schema
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.hook_schema import ensure_hook_activation_boundary, ensure_hook_handoff
+from cognis.store.hook_schema import (
+    ensure_hook_activation_boundary,
+    ensure_hook_handoff,
+    ensure_hook_run_separately,
+)
 from cognis.store.migrations.compat import normalize_legacy_profile_override_revision
 from cognis.store.models import Base, Setting
 from cognis.store.queries import (
@@ -38,6 +44,8 @@ from cognis.store.queries import (
     set_current_version,
 )
 from cognis.store.schema import validate_schema
+from cognis.store.user_profiles_schema import ensure_user_profiles
+from cognis.store.usernames import assign_username
 from cognis.store.video_schema import ensure_video_error_message
 from cognis.tools.skill_parser import compute_content_hash
 
@@ -92,6 +100,21 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
     except OSError:
         logger.warning("Could not set file permissions", extra={"extra_data": {"path": str(path)}})
     tmp_path.replace(path)
+
+
+def _create_private_file(path: Path, data: bytes) -> None:
+    """Create a complete file that only its owner can read, or raise ``OSError``.
+
+    The hard link publishes it in one step and fails when the file exists, so two
+    controllers that start together agree on the first one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.") as temporary:
+        temporary.write(data)
+        temporary.flush()
+        # A file that a crash left empty would count as broken and stay that way.
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, path)
 
 
 def ensure_data_dir(config: CognisConfig) -> None:
@@ -158,6 +181,27 @@ def ensure_secrets_key(config: CognisConfig) -> None:
     _write_bytes_atomic(config.secrets_key_path, base64.urlsafe_b64encode(os.urandom(32)))
 
 
+def ensure_federation_keys(config: CognisConfig) -> None:
+    """Generate the federation key set if missing.
+
+    Unlike the other keys, a missing key set never stops startup: federation then
+    stays unavailable. That also covers an upgrade of a deployment that mounts its
+    keys read-only without ``require_external_crypto``.
+    """
+    path = config.federation_keys_path
+    try:
+        if path.exists() or config.require_external_crypto:
+            return
+        _create_private_file(path, FederationKeySet.generate().to_json())
+    except FileExistsError:
+        return
+    except OSError as exc:
+        logger.warning(
+            "Could not create the federation key set; federation stays unavailable",
+            extra={"extra_data": {"path": str(path), "error": type(exc).__name__}},
+        )
+
+
 async def run_schema_bootstrap(engine: AsyncEngine) -> None:
     """Create schema directly for MVP before/alongside Alembic use."""
 
@@ -178,6 +222,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(ensure_audio_job_plans)
         await conn.run_sync(ensure_hook_activation_boundary)
         await conn.run_sync(ensure_hook_handoff)
+        await conn.run_sync(ensure_hook_run_separately)
         await conn.run_sync(_ensure_session_lifecycle_columns)
         await conn.run_sync(_ensure_delegate_lineage_column)
         await conn.run_sync(_ensure_session_compaction_columns)
@@ -193,6 +238,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_step_run_conversation_id_column)
         await conn.run_sync(_ensure_agent_type_columns)
         await conn.run_sync(_ensure_user_management_columns)
+        await conn.run_sync(ensure_user_profiles)
         await conn.run_sync(_ensure_conversation_last_read_at)
         await conn.run_sync(_ensure_conversation_active_executor_id)
         await conn.run_sync(_ensure_task_active_executor_id)
@@ -262,6 +308,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_mfa_tables)
         await conn.run_sync(_ensure_user_auth_version)
         await conn.run_sync(_ensure_session_auth_versions)
+        await conn.run_sync(_ensure_user_sso_identities_table)
         await conn.run_sync(_ensure_push_subscriptions_table)
         await conn.run_sync(_ensure_channel_preferred_delivery_column)
         await conn.run_sync(_ensure_projects_tables)
@@ -337,7 +384,9 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_controller_instance_role_column)
         await conn.run_sync(_ensure_credential_source_columns)
         await conn.run_sync(_ensure_credential_store_connections_table)
+        await conn.run_sync(_ensure_credential_store_write_columns)
         await conn.run_sync(_ensure_credential_store_operators_table)
+        await conn.run_sync(_ensure_harness_sessions_table)
         from cognis.store.credential_grant_cleanup import remove_orphaned_credential_grants
 
         await conn.run_sync(remove_orphaned_credential_grants)
@@ -369,6 +418,35 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         from cognis.store.conversation_drivers_schema import ensure_conversation_drivers
 
         await conn.run_sync(ensure_conversation_drivers)
+        from cognis.store.federation_schema import (
+            ensure_external_agents,
+            ensure_federation_a2a,
+            ensure_federation_a2a_client,
+            ensure_federation_a2a_questions,
+            ensure_federation_channels,
+            ensure_federation_core,
+            ensure_federation_directory,
+            ensure_federation_home_login,
+            ensure_federation_item_choices,
+            ensure_federation_packages,
+            ensure_federation_projects,
+            ensure_federation_retention,
+            ensure_federation_sharing,
+        )
+
+        await conn.run_sync(ensure_federation_core)
+        await conn.run_sync(ensure_federation_sharing)
+        await conn.run_sync(ensure_federation_retention)
+        await conn.run_sync(ensure_federation_a2a)
+        await conn.run_sync(ensure_federation_directory)
+        await conn.run_sync(ensure_federation_channels)
+        await conn.run_sync(ensure_federation_a2a_client)
+        await conn.run_sync(ensure_federation_home_login)
+        await conn.run_sync(ensure_federation_item_choices)
+        await conn.run_sync(ensure_federation_packages)
+        await conn.run_sync(ensure_federation_a2a_questions)
+        await conn.run_sync(ensure_federation_projects)
+        await conn.run_sync(ensure_external_agents)
         await conn.run_sync(_remove_retired_settings)
         if not is_postgresql:
             await conn.run_sync(_ensure_work_load_indexes)
@@ -496,12 +574,42 @@ def _ensure_credential_store_connections_table(sync_conn: object) -> None:
     cast(Any, CredentialStoreConnectionRow.__table__).create(bind=sync_conn, checkfirst=True)
 
 
+def _ensure_credential_store_write_columns(sync_conn: object) -> None:
+    """Add the write settings of vault connections; existing ones stay read-only (235)."""
+
+    connection = cast(Any, sync_conn)
+    existing = {
+        column["name"] for column in inspect(connection).get_columns("credential_store_connections")
+    }
+    true_default = "TRUE" if connection.dialect.name == "postgresql" else "1"
+    for name, definition in (
+        ("read_only", f"BOOLEAN NOT NULL DEFAULT {true_default}"),
+        ("new_items_collection_id", "VARCHAR"),
+        ("writes", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in existing:
+            connection.execute(
+                text(f"ALTER TABLE credential_store_connections ADD COLUMN {name} {definition}")
+            )
+
+
 def _ensure_credential_store_operators_table(sync_conn: object) -> None:
     """Create the vault connection operators table (migration 232)."""
 
     from cognis.store.models import CredentialStoreOperatorRow
 
     cast(Any, CredentialStoreOperatorRow.__table__).create(bind=sync_conn, checkfirst=True)
+
+
+def _ensure_harness_sessions_table(sync_conn: object) -> None:
+    """Create the harness session metadata table (migrations 252 to 254)."""
+
+    from cognis.store.harness_schema import ensure_api_sessions, ensure_transcript_binding
+    from cognis.store.models import HarnessSessionRow
+
+    cast(Any, HarnessSessionRow.__table__).create(bind=sync_conn, checkfirst=True)
+    ensure_transcript_binding(cast(Any, sync_conn))
+    ensure_api_sessions(cast(Any, sync_conn))
 
 
 def _ensure_direct_turn_requests_table(sync_conn: object) -> None:
@@ -2038,6 +2146,14 @@ def _ensure_user_auth_version(sync_conn: object) -> None:
         sync_conn.execute(  # type: ignore[attr-defined]
             text("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0")
         )
+
+
+def _ensure_user_sso_identities_table(sync_conn: object) -> None:
+    """Create the table of accounts at identity providers that users sign in with."""
+
+    from cognis.store.models import UserSsoIdentity
+
+    _create_model_table(UserSsoIdentity, sync_conn)
 
 
 def _ensure_session_auth_versions(sync_conn: object) -> None:
@@ -3747,6 +3863,8 @@ async def seed_system_agents(session: AsyncSession) -> None:
         row.system_prompt = agent_def.system_prompt
         row.tools = agent_def.tools if isinstance(agent_def.tools, dict) else None
         row.agent_type = agent_def.agent_type
+        if "capabilities" in agent_def.model_fields_set:
+            row.capabilities = agent_def.capabilities.model_dump(mode="json", exclude_unset=True)
         row.is_system = True
         row.hidden = agent_def.hidden
         row.status = "active"
@@ -3893,7 +4011,7 @@ async def maybe_seed_initial_admin(
     from cognis.store.models import User
 
     now = datetime.now(UTC)
-    await insert_row_if_absent(
+    seeded = await insert_row_if_absent(
         session,
         _model_table(User),
         {
@@ -3907,6 +4025,8 @@ async def maybe_seed_initial_admin(
         },
         index_elements=["email"],
     )
+    if seeded:
+        await assign_username(session, config.initial_admin_email)
     os.environ.pop("COGNIS_INITIAL_ADMIN_PASSWORD", None)
     return replace(config, initial_admin_password=None)
 
@@ -3929,6 +4049,7 @@ async def bootstrap_runtime(
     ensure_data_dir(config)
     ensure_jwt_keypair(config)
     ensure_secrets_key(config)
+    ensure_federation_keys(config)
 
     engine = create_engine(
         config.database_url,
@@ -3943,6 +4064,10 @@ async def bootstrap_runtime(
             schema_status = await validate_schema(engine)
             if not schema_status.compatible:
                 raise RuntimeError(schema_status.error or "Database schema is incompatible")
+            from cognis.store.user_profiles_schema import assign_missing_usernames
+
+            async with engine.begin() as conn:
+                await conn.run_sync(assign_missing_usernames)
 
         from cognis.store.step_profiles import seed_step_profiles
 

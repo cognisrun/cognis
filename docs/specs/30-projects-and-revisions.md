@@ -45,7 +45,8 @@ data model.
 ## Non-goals
 
 - Group/team grantees beyond schema reservation (mirrors `28-agent-sharing.md`).
-- Public project discovery or federation.
+- Public project discovery. People on other instances take part as described in
+  [Federation](08-federation.md), section 12.
 - Server-side validation of `local_path` existence.
 - Storing repository credentials inside Project rows. Credentials remain
   per-agent; projects only reference labels/IDs as a clue.
@@ -63,7 +64,8 @@ transitions and workflow authorization. Grant changes recheck owner access under
 the existing resource-share lock and stage notifications in the same transaction.
 Identical create/update/revoke retries do not create additional inbox entries.
 Recipient lookup is owner-only, bounded to 20 active, non-system accounts, and
-returns only name/email after a nonempty name query or exact email match.
+returns only name/email/username after a nonempty name query or an exact email or
+username match.
 
 `get_project` and `list_project_grants` expose persisted grants rather than an
 unpopulated response default. Non-owners see only active membership.

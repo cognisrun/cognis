@@ -5,12 +5,20 @@ import json
 import math
 import re
 import secrets
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
+
+STARTED = time.monotonic()
+# Article checks end this long after the start; the step's limit is 300 s.
+NEWS_SECONDS = 200
+# The plain fetch gets 40 % of this; a long page takes over 5 s on a busy machine.
+ARTICLE_SECONDS = 45
+ARTICLE_MIN_SECONDS = 15
 
 
 def text(value, limit):
@@ -103,7 +111,10 @@ def articles(page):
 
 async def fetch(url):
     page = await cognis.tools.web_fetch(url=url, format="html", include_media="none", timeout=10)
-    return page.text.partition("\n\n")[2] if page.text.startswith("[[page:") else page.text
+    # Newer executors put a [[backend]] section before the page.
+    if not re.match(r"\[\[(?:backend|metadata|page:1)\]\]\n", page.text):
+        return page.text
+    return page.text.partition("[[page:1]]\n")[2].partition("\n\n")[2]
 
 
 async def read_source(report, name, request):
@@ -292,8 +303,6 @@ async def gather(fire, zone):
         for stamp, title in sorted(agenda)[:12]
     ]
     summary = actions[0] if actions else ""
-    if not summary and selected:
-        summary = selected[0][1] + " [1]"
     readers = [key for key in ("calendar", "mail") if key in enabled]
     if "news" in enabled and options.get("interests", "").strip():
         readers.append("web_search")
@@ -339,10 +348,15 @@ def article_url(url):
 
 
 async def verify_article(url, story, known, fire):
+    left = int(STARTED + NEWS_SECONDS - time.monotonic())
+    if left < ARTICLE_MIN_SECONDS:
+        return None, None
     page = await read_source(
         {},
         "article",
-        cognis.tools.web_fetch(url=url, include_media="metadata", media_limit=1, timeout=12),
+        cognis.tools.web_fetch(
+            url=url, include_media="metadata", media_limit=1, timeout=min(ARTICLE_SECONDS, left)
+        ),
     )
     if not page:
         return None, None
@@ -454,14 +468,12 @@ def settled_conflict(exc):
 PUBLISH_BASIS = ("summary", "events", "sources", "facts", "readers", "limit", "exclude")
 
 
-async def keep_candidates(receipt, stories):
-    """Store this run's prepared stories for its publish step, which cannot take them all
-    as arguments. Returns their key prefix; another run of the same day keeps its own set."""
-    prefix = f"candidate:{receipt}:{secrets.token_hex(8)}:"
-    # Sets of earlier days are left over only by runs that never published. Keys sort
-    # by ISO day after the setup, so a late run of an earlier day never drops a newer set.
-    statements = ["DELETE FROM b.meta WHERE starts_with(key, 'candidate:') AND key < $day"]
-    params = {"day": "candidate:" + receipt.rsplit(":", 1)[0] + ":"}
+async def keep_rows(kind, before, rows, commit):
+    """Add meta rows within the argument budget and drop this kind's rows from before `before`,
+    left over only by runs that never published. Keys sort by ISO day after the setup, so a
+    late run of an earlier day never drops a newer set."""
+    statements = [f"DELETE FROM b.meta WHERE starts_with(key, '{kind}:') AND key < $day"]
+    params = {"day": f"{kind}:{before}:"}
 
     async def write():
         # New keys only, so a write that lost a concurrent commit is simply repeated.
@@ -471,20 +483,28 @@ async def keep_candidates(receipt, stories):
                     sources={"b": inputs["ledger"]},
                     sql="; ".join(statements),
                     params=params,
-                    commit="My Day candidates",
+                    commit=commit,
                 )
             except Exception as exc:
                 if attempt == WRITE_ATTEMPTS - 1 or not settled_conflict(exc):
                     raise
 
-    for i, story in enumerate(stories):
-        row = {f"k{i}": prefix + story[3], f"v{i}": json.dumps(story, ensure_ascii=False)}
+    for i, (key, value) in enumerate(rows):
+        row = {f"k{i}": key, f"v{i}": value}
         if params and len(json.dumps([statements, params, row])) > ARGS_BUDGET:
             await write()
             statements, params = [], {}
         statements.append(f"INSERT INTO b.meta VALUES ($k{i}, $v{i})")
         params.update(row)
     await write()
+
+
+async def keep_candidates(receipt, stories):
+    """Store this run's prepared stories for its publish step, which cannot take them all
+    as arguments. Returns their key prefix; another run of the same day keeps its own set."""
+    prefix = f"candidate:{receipt}:{secrets.token_hex(8)}:"
+    rows = [(prefix + story[3], json.dumps(story, ensure_ascii=False)) for story in stories]
+    await keep_rows("candidate", receipt.rsplit(":", 1)[0], rows, "My Day candidates")
     return prefix
 
 
@@ -524,35 +544,12 @@ async def keep_draft(receipt, value):
     parts = [body[i : i + DRAFT_PART] for i in range(0, len(body), DRAFT_PART)]
     if len(parts) > DRAFT_PARTS:
         raise ValueError("The edition is too large to keep")
-    # Drafts from before yesterday are left over only by runs that never published. Yesterday's
-    # stay: a late run of yesterday's evening may still publish after this morning prepares.
+    # Yesterday's drafts stay: a late run of yesterday's evening may still publish after
+    # this morning prepares.
     setup, day, _ = receipt.rsplit(":", 2)
     before = (datetime.fromisoformat(day) - timedelta(days=1)).date().isoformat()
-    statements = ["DELETE FROM b.meta WHERE starts_with(key, 'draft:') AND key < $day"]
-    params = {"day": f"draft:{setup}:{before}:"}
-
-    async def write():
-        # New keys only, so a write that lost a concurrent commit is simply repeated.
-        for attempt in range(WRITE_ATTEMPTS):
-            try:
-                return await cognis.tools.data_sql(
-                    sources={"b": inputs["ledger"]},
-                    sql="; ".join(statements),
-                    params=params,
-                    commit="My Day draft",
-                )
-            except Exception as exc:
-                if attempt == WRITE_ATTEMPTS - 1 or not settled_conflict(exc):
-                    raise
-
-    for i, part in enumerate(parts):
-        row = {f"k{i}": f"{prefix}{i:02d}", f"v{i}": part}
-        if params and len(json.dumps([statements, params, row])) > ARGS_BUDGET:
-            await write()
-            statements, params = [], {}
-        statements.append(f"INSERT INTO b.meta VALUES ($k{i}, $v{i})")
-        params.update(row)
-    await write()
+    rows = [(f"{prefix}{i:02d}", part) for i, part in enumerate(parts)]
+    await keep_rows("draft", f"{setup}:{before}", rows, "My Day draft")
     return {"key": prefix, "parts": len(parts), "sha256": hashlib.sha256(body.encode()).hexdigest()}
 
 
@@ -637,8 +634,6 @@ async def edited_morning(fire, evidence, proposal, sections):
             continue
         canonical, page = await verify_article(url, story, url in by_url, fire)
         if not canonical:
-            if story[4] and url not in by_url:
-                raise ValueError(f"No verified stories match for edition.stories[{i}]")
             continue
         headline = text(pick.get("headline"), 150)
         if not headline:
@@ -661,10 +656,10 @@ async def edited_morning(fire, evidence, proposal, sections):
         selected[canonical] = [headline, *story[1:], story[0]]
         if len(selected) == evidence["limit"]:
             break
-    if (evidence["candidates"] or proposal.get("stories")) and not selected:
-        raise ValueError("No verified stories in selection")
+    if evidence["candidates"] and not proposal.get("stories"):
+        raise ValueError("edition.stories is empty")
     if not (agenda or selected or mail or sections or evidence["facts"] or evidence["summary"]):
-        raise ValueError(f"No usable morning evidence. {evidence['sources']}")
+        raise ValueError(f"No verified stories or other evidence. {evidence['sources']}")
     return sorted(selected.values(), key=lambda row: not row[6]), agenda
 
 
@@ -908,10 +903,8 @@ EDITION_INSERT = """
     VALUES ($receipt, $setup, $day, $phase, $fire, $zone, 'published',
             14, $decision, $recap, $reflection)
 """
-SECTION_INSERTS = (
-    "; INSERT INTO b.meta VALUES ('sections:' || $receipt, $sections)"
-    "; INSERT INTO b.meta VALUES ('refused:' || $receipt, $refused)"
-)
+SECTIONS_INSERT = "; INSERT INTO b.meta VALUES ('sections:' || $receipt, $sections)"
+REFUSED_INSERT = "; INSERT INTO b.meta VALUES ('refused:' || $receipt, $refused)"
 
 
 def section_writes(params, receipt, sections, refused, write):
@@ -920,7 +913,7 @@ def section_writes(params, receipt, sections, refused, write):
     while True:
         params["sections"] = json.dumps(rows, ensure_ascii=False)
         params["refused"] = str(refused)
-        call = {**write, "sql": write["sql"] + SECTION_INSERTS, "params": params}
+        call = {**write, "sql": write["sql"] + SECTIONS_INSERT + REFUSED_INSERT, "params": params}
         size = len(json.dumps(call, separators=(",", ":")))
         if size <= ARGS_BUDGET or not rows:
             break
@@ -928,12 +921,12 @@ def section_writes(params, receipt, sections, refused, write):
         refused += 1
     sql = ""
     if rows:
-        sql += "; INSERT INTO b.meta VALUES ('sections:' || $receipt, $sections)"
+        sql += SECTIONS_INSERT
     else:
         params.pop("sections")
     if refused:
         params["refused"] = str(refused)
-        sql += "; INSERT INTO b.meta VALUES ('refused:' || $receipt, $refused)"
+        sql += REFUSED_INSERT
     else:
         params.pop("refused")
     return sql
@@ -950,10 +943,10 @@ def event_line(event, zone, cs):
     return f"{stamp:%H:%M} {event['title']}"
 
 
-def first_event(events, zone):
-    """The first timed event, else the first all-day one."""
+def first_event(events, zone, cs):
+    """The line of the first timed event, else of the first all-day one, if any."""
     timed = [e for e in events if not whole_day(e, zone)]
-    return (timed or events)[:1]
+    return event_line((timed or events)[0], zone, cs) if events else ""
 
 
 async def attention_counts():
@@ -972,9 +965,8 @@ async def attention_counts():
                    FROM j.v_attention""",
         ),
     )
-    if counts is None or not counts.data["rows"][0]["you"]:
-        return None
-    return counts.data["rows"][0]
+    row = counts and counts.data["rows"][0]
+    return row if row and row["you"] else None
 
 
 async def on_you(cs):
@@ -994,18 +986,24 @@ async def short_message(phase, cs, zone, edition):
     """A few lines for the owner's chat or channel: the gist and a link to the app."""
     if phase == "morning":
         lines = [f"{'Můj den · ráno' if cs else 'My Day · morning'}: {edition['decision']}"]
-        upcoming = first_event(edition["events"], zone)
+        upcoming = first_event(edition["events"], zone, cs)
         if upcoming:
-            lines.append(f"{'Další' if cs else 'Next'}: {event_line(upcoming[0], zone, cs)}")
+            lines.append(f"{'Další' if cs else 'Next'}: {upcoming}")
         lines.append(await on_you(cs))
         if edition["stories"]:
             lines.append(f"{'Zpráva' if cs else 'Top story'}: {edition['stories'][0][0]}")
+        elif edition["news_missing"]:
+            lines.append(
+                "Zprávy chybí: žádný článek se nepodařilo ověřit."
+                if cs
+                else "News is missing: no story could be verified."
+            )
     else:
         lines = [f"{'Můj den · večer' if cs else 'My Day · evening'}: {edition['narrative']}"]
         if edition["decision"]:
             lines.append(f"{'Zítra začni' if cs else 'Start tomorrow with'}: {edition['decision']}")
-        if edition["tomorrow"]:
-            first = event_line(first_event(edition["tomorrow"], zone)[0], zone, cs)
+        first = first_event(edition["tomorrow"], zone, cs)
+        if first:
             lines.append(f"{'Zítra první' if cs else 'First tomorrow'}: {first}")
     # A Markdown link, not a bare path: chat shows it as an app chip, and channel
     # delivery rewrites it to an absolute URL with the app's name.
@@ -1016,18 +1014,14 @@ async def short_message(phase, cs, zone, edition):
 def status_line(phase, cs, zone, edition, you):
     """The one line the dashboard shows: the phase, what is on the owner and what comes next."""
     if phase == "morning":
-        upcoming = first_event(edition["events"], zone)
         parts = ["Ráno" if cs else "Morning"]
         if you:
             parts.append(f"{you} na tobě" if cs else f"{you} on you")
-        parts.append(event_line(upcoming[0], zone, cs) if upcoming else edition["decision"])
+        parts.append(first_event(edition["events"], zone, cs) or edition["decision"])
     else:
         parts = ["Večer" if cs else "Evening"]
-        if edition["tomorrow"]:
-            first = event_line(first_event(edition["tomorrow"], zone)[0], zone, cs)
-            parts.append(f"{'zítra' if cs else 'tomorrow'} {first}")
-        else:
-            parts.append(edition["decision"])
+        first = first_event(edition["tomorrow"], zone, cs)
+        parts.append(f"{'zítra' if cs else 'tomorrow'} {first}" if first else edition["decision"])
     line = " · ".join(part for part in parts if part)
     return line if len(line) <= 80 else line[:79].rstrip() + "…"
 
@@ -1139,6 +1133,7 @@ async def publish():
             status = "ready"
             if not (
                 evidence["summary"]
+                or evidence["stories"]
                 or evidence["events"]
                 or evidence["facts"]
                 or evidence["untrusted_feed_sections"]
@@ -1186,7 +1181,15 @@ async def publish():
                 params.update(zip(keys, story, strict=True))
                 values = ", ".join("$" + key for key in keys)
                 children += f"; INSERT INTO b.stories VALUES ($receipt, {rank}, {rank}=1, {values})"
-            edition = {"decision": summary, "events": events, "stories": stories}
+            missing = bool(proposal.get("stories")) and not stories
+            if missing:
+                children += "; INSERT INTO b.meta VALUES ('news_missing:' || $receipt, 'true')"
+            edition = {
+                "decision": summary,
+                "events": events,
+                "stories": stories,
+                "news_missing": missing,
+            }
             if basis["candidates"]:
                 params["candidates"] = basis["candidates"]
                 children += "; DELETE FROM b.meta WHERE starts_with(key, $candidates)"

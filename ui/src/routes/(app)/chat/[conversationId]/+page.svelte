@@ -53,6 +53,8 @@ import X from 'lucide-svelte/icons/x';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { appContactBindingId, shouldReplaceAgentSidebarConversation } from '$lib/app-contacts';
   import { openQuickChat } from '$lib/chat/quick-chat';
+  import { agentPlaceholder, isWebContextType, remoteAgent } from '$lib/chat/remote-agents';
+  import RemoteAgentLabel from '$lib/components/federation/RemoteAgentLabel.svelte';
   import { handoffChat } from '$lib/chat/quick-chat-entries';
   import { quickChatShortcutLabel } from '$lib/palette/shortcuts';
   import { DOCUMENT_CHAT_CHANNEL, TASKS_CHANNEL, channelDisplayLabel, initialSelectedChannels, parseStoredMultiFilter } from '$lib/chat-page';
@@ -94,6 +96,15 @@ import X from 'lucide-svelte/icons/x';
   import { backgroundWork as backgroundWorkStore, publishBackgroundWork } from '$lib/stores/backgroundWork';
   import { chatTaskWork, chatWork } from '$lib/stores/chatWork';
   import { confirmAction } from '$lib/stores/confirm';
+  import {
+    contextUsageProfileLabel,
+    conversationChannelLabel,
+    conversationTaskId,
+    isManagedConversation,
+    moveConversationToProject,
+    setConversationStepProfile,
+    setConversationVisibility,
+  } from '$lib/conversation-settings';
   import { mobileNavOpen as mobileNavOpenStore, requestOpenMobileNav } from '$lib/stores/mobileNav';
   import { INSPECTOR_MIN_WIDTH, conversationInfoDrawer, restoredInspectorOpen, type ConversationInfoTab } from '$lib/stores/conversationInfo.svelte';
   import { registerOverlay } from '$lib/stores/overlays';
@@ -1548,12 +1559,6 @@ import X from 'lucide-svelte/icons/x';
     return CONTEXT_DONUT_CIRCUMFERENCE * (1 - percentage / 100);
   }
 
-  function contextUsageProfileLabel(usage: ContextUsage | null): string | null {
-    if (!usage?.agent_profile_id) return null;
-    if (usage.agent_profile_synthetic || usage.agent_profile_id === 'default') return null;
-    return usage.agent_profile_id;
-  }
-
   function activeAgentProfileLabel(): string | null {
     const profileId = currentConversation?.agent_profile_id;
     if (profileId) return profileId;
@@ -1931,18 +1936,13 @@ import X from 'lucide-svelte/icons/x';
     return llmDetails.includes('no llm model configured') || llmDetails.includes('not configured');
   }
 
+  // A model here has no part in what an agent of another instance answers.
+  const composerBlocked = $derived(isLlmUnavailableForSetup() && !currentConversation?.remote_agent);
+
   function isWebConversation(conversation: Conversation | null): boolean {
-    return conversation?.context?.type?.toLowerCase() === 'web';
+    return isWebContextType(conversation?.context?.type);
   }
 
-  function isManagedConversation(conversation: Conversation | null): boolean {
-    const contextType = String(conversation?.context?.type ?? '').toLowerCase();
-    const managedChannel = String(conversation?.managed_agent?.channel ?? '');
-    return contextType === 'agent_work'
-      || contextType === 'managed_agent_conversation'
-      || managedChannel === 'agent_work'
-      || managedChannel === 'managed_agent_conversation';
-  }
 
   function managedConversationState(conversation: Conversation | null): string {
     return conversation?.managed_agent?.conversation_state ?? 'open';
@@ -2053,6 +2053,10 @@ import X from 'lucide-svelte/icons/x';
 
   async function startNewConversationFromBlockedSession(): Promise<void> {
     if (!currentConversation || isReadOnly(currentConversation)) return;
+    if (currentConversation.remote_agent) {
+      openQuickChat({ agentId: currentConversation.remote_agent.agent_id, projectId: null });
+      return;
+    }
     error = '';
     awaitingAssistantStart = false;
     turnInProgress = false;
@@ -2319,19 +2323,6 @@ import X from 'lucide-svelte/icons/x';
   let isPreSessionConversation = $derived.by(() =>
     isPreSessionChatConversation(currentConversation, sessions.length)
   );
-
-  function contextTypeBadge(conversation: Conversation): string {
-    if (isManagedConversation(conversation)) return 'Agent-managed';
-    const t = conversation.context?.type ?? 'unknown';
-    return t.charAt(0).toUpperCase() + t.slice(1).toLowerCase();
-  }
-
-  function conversationTaskId(conversation: Conversation | null): string | null {
-    if (!conversation || conversation.context?.type !== 'task') return null;
-    return typeof conversation.context?.ref === 'string' && conversation.context.ref.length > 0
-      ? conversation.context.ref
-      : null;
-  }
 
   function socketErrorMessage(event: import('$lib/types/api').WebSocketErrorEvent): string {
     if (event.code === 'provider_unreachable:guardrails') {
@@ -3780,11 +3771,13 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function conversationAgent(conversation: Conversation): Agent | undefined {
+    if (conversation.remote_agent) return remoteAgent(conversation.remote_agent);
     return agents.find((agent) => agent.agent_id === conversation.agent_id);
   }
 
   function conversationAgentForDisplay(conversation: Conversation): Agent {
-    return conversationAgent(conversation) ?? fallbackAgentForConversation(conversation);
+    return conversationAgent(conversation)
+      ?? agentPlaceholder(conversation.agent_id || 'agent', undefined, conversation.user_email);
   }
 
   async function refreshCurrentConversationMetadata(): Promise<void> {
@@ -5523,7 +5516,15 @@ import X from 'lucide-svelte/icons/x';
     deletingConversation = true;
     try {
       const deletedConversationId = currentConversation.conversation_id;
-      await api.conversations.remove(deletedConversationId);
+      try {
+        await api.conversations.remove(deletedConversationId);
+      } catch (caughtError) {
+        const problem = asApiError(caughtError);
+        if (problem.code !== 'still_shared_elsewhere') throw caughtError;
+        const onlyHere = await confirmAction({ title: 'Delete it only here?', message: problem.message, confirmLabel: 'Delete only here' });
+        if (!onlyHere) return;
+        await api.conversations.remove(deletedConversationId, true);
+      }
       clearLastOpenedConversation(deletedConversationId);
       selectedConversationStatus = 'active';
       await replaceConversationStatusUrl('active');
@@ -6204,47 +6205,25 @@ import X from 'lucide-svelte/icons/x';
   }
 
   async function changeConversationProject(projectId: string | null): Promise<void> {
-    if (!currentConversation) return;
-    const target = projects.find((project) => project.project_id === projectId) ?? null;
-    const targetShared = target
-      && (target.is_shared_with_me || (target.grants ?? []).some((grant) => !grant.revoked_at));
-    const conversationId = currentConversation.conversation_id;
-    // A chat without a project becomes shared when it is added to one. Use the
-    // in-app dialog: the native app's web view answers window.confirm with "no".
-    if (
-      targetShared
-      && (!currentConversation.project_id || currentConversation.visibility !== 'private')
-      && !(await confirmAction({
-        title: `Share with ${target.name}?`,
-        message: `"${target.name}" is shared. Project members will be able to read this chat.`,
-        confirmLabel: 'Move and share',
-        variant: 'primary',
-      }))
-    ) {
-      return;
-    }
-    if (currentConversation?.conversation_id !== conversationId) return;
+    const conversation = currentConversation;
+    if (!conversation) return;
     projectChangeBusy = true;
     try {
-      const updated = await api.conversations.update(conversationId, { project_id: projectId });
-      patchCurrentConversation(updated);
-      addToast(target ? `Moved to ${target.name}.` : 'Removed from project.', 'success');
-    } catch (caughtError) {
-      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to change project');
+      const updated = await moveConversationToProject(conversation, projects, projectId,
+        () => currentConversation?.conversation_id === conversation.conversation_id);
+      if (updated) patchCurrentConversation(updated);
     } finally {
       projectChangeBusy = false;
     }
   }
 
   async function changeConversationVisibility(visibility: ResourceVisibility): Promise<void> {
-    if (!currentConversation) return;
+    const conversation = currentConversation;
+    if (!conversation) return;
     projectChangeBusy = true;
     try {
-      const updated = await api.conversations.update(currentConversation.conversation_id, { visibility });
-      patchCurrentConversation(updated);
-      addToast(visibility === 'private' ? 'Chat is now private.' : 'Chat is shared with the project.', 'success');
-    } catch (caughtError) {
-      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to change visibility');
+      const updated = await setConversationVisibility(conversation, visibility);
+      if (updated) patchCurrentConversation(updated);
     } finally {
       projectChangeBusy = false;
     }
@@ -6256,18 +6235,17 @@ import X from 'lucide-svelte/icons/x';
     if (!currentConversation) return;
     stepProfileChangeBusy = true;
     try {
-      const updated = await api.conversations.update(currentConversation.conversation_id, { step_profile_id: stepProfileId });
-      patchCurrentConversation(updated);
-      addToast('Tool profile applies from the next message.', 'success');
-    } catch (caughtError) {
-      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to change the tool profile');
+      const updated = await setConversationStepProfile(currentConversation.conversation_id, stepProfileId);
+      if (updated) patchCurrentConversation(updated);
     } finally {
       stepProfileChangeBusy = false;
     }
   }
 
   function sharedConversationAuthor(conversation: Conversation | null): string | null {
-    return conversation?.is_readonly_for_caller ? conversation.user_email : null;
+    if (!conversation?.is_readonly_for_caller) return null;
+    // A member on another instance wrote it. It is kept under the owner of the agent, who did not.
+    return conversation.author ? `${conversation.author.display_name} (${conversation.author.handle})` : conversation.user_email;
   }
 
   function canContinueSharedConversation(conversation: Conversation | null): boolean {
@@ -6734,6 +6712,12 @@ import X from 'lucide-svelte/icons/x';
     {@const profileLabel = activeAgentProfileLabel() ?? runtime.model}
     <div class="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted" data-testid="conversation-metadata">
       {@render agentIdentity('header')}
+      {#if currentConversation.remote_agent}
+        <RemoteAgentLabel remote={currentConversation.remote_agent} named={false} />
+        {#if currentConversation.remote_agent.project_id}
+          <a class="min-w-0 rounded-full hover:underline" href={`/projects/${encodeURIComponent(currentConversation.remote_agent.project_id)}`} data-sveltekit-preload-data="off" data-testid="conversation-project-chip"><Badge class="max-w-[14rem] py-0.5"><bdi class="truncate">{currentConversation.remote_agent.project_name}</bdi></Badge></a>
+        {/if}
+      {:else}
       {#if profileLabel}
         <Tooltip text={runtimeProfileDetails(runtime)} placement="bottom">
           <Button variant="link" size="inline" aria-label={`Agent profile ${profileLabel}`} onclick={(event) => { if (!headerInfoOpen) toggleHeaderInfo(event); }}
@@ -6750,6 +6734,7 @@ import X from 'lucide-svelte/icons/x';
       {#if currentConversation.step_profile_id}
         {@render stepProfileControl()}
       {/if}
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -6762,18 +6747,24 @@ import X from 'lucide-svelte/icons/x';
       <ConversationDetails
         sessionId={conversation.active_session_id} {sessionIdCopied}
         backingSessions={backingSessionBadge} profileLabel={activeAgentProfileLabel()}
-        runtime={activeRuntimeModel()} channelLabel={contextTypeBadge(conversation)}
+        runtime={activeRuntimeModel()} channelLabel={conversationChannelLabel(conversation)}
         taskId={conversationTaskId(conversation)} oncopySessionId={() => void copySessionId()}
       >
         {#snippet identity()}{@render agentIdentity('sidebar')}{/snippet}
         {#snippet project()}
+          {#if conversation.remote_agent}
+            {#await import('$lib/components/shared-projects/ProjectChatVisibility.svelte') then { default: ProjectChatVisibility }}
+              <ProjectChatVisibility {conversation} busy={projectChangeBusy} onchange={(visibility) => void changeConversationVisibility(visibility)} />
+            {/await}
+          {:else}
           <ConversationProjectControl
             {conversation} {projects} busy={projectChangeBusy}
             onchangeProject={(projectId) => void changeConversationProject(projectId)}
             onchangeVisibility={(visibility) => void changeConversationVisibility(visibility)}
           />
+          {/if}
         {/snippet}
-        {#snippet tools()}{@render stepProfileControl()}{/snippet}
+        {#snippet tools()}{#if conversation.remote_agent}On {conversation.remote_agent.instance}{:else}{@render stepProfileControl()}{/if}{/snippet}
       </ConversationDetails>
     {/await}
   {/if}
@@ -7253,7 +7244,7 @@ import X from 'lucide-svelte/icons/x';
                       starBusy={starringConversationId === conversation.conversation_id}
                       todoProgress={conversationTodoProgressTodos(conversation)}
                       showTodoProgress={shouldShowConversationTodoProgress(conversation)}
-                      contextBadge={(conversation.context?.type ?? 'web').toLowerCase() === 'web' ? null : contextTypeBadge(conversation)}
+                      contextBadge={isWebContextType(conversation.context?.type ?? 'web') ? null : conversationChannelLabel(conversation)}
                       onNavigate={closeMobileList}
                       onToggleStar={(event) => { event.preventDefault(); event.stopPropagation(); void toggleConversationStar(conversation); }}
                       onOpenAttention={openSidebarAttention}
@@ -7290,7 +7281,7 @@ import X from 'lucide-svelte/icons/x';
                       starBusy={starringConversationId === conversation.conversation_id}
                       todoProgress={conversationTodoProgressTodos(conversation)}
                       showTodoProgress={shouldShowConversationTodoProgress(conversation)}
-                      contextBadge={(conversation.context?.type ?? 'web').toLowerCase() === 'web' ? null : contextTypeBadge(conversation)}
+                      contextBadge={isWebContextType(conversation.context?.type ?? 'web') ? null : conversationChannelLabel(conversation)}
                       onNavigate={closeMobileList}
                       onToggleStar={(event) => { event.preventDefault(); event.stopPropagation(); void toggleConversationStar(conversation); }}
                       onOpenAttention={openSidebarAttention}
@@ -7326,7 +7317,7 @@ import X from 'lucide-svelte/icons/x';
                     starBusy={starringConversationId === conversation.conversation_id}
                     todoProgress={conversationTodoProgressTodos(conversation)}
                     showTodoProgress={shouldShowConversationTodoProgress(conversation)}
-                    contextBadge={(conversation.context?.type ?? 'web').toLowerCase() === 'web' ? null : contextTypeBadge(conversation)}
+                    contextBadge={isWebContextType(conversation.context?.type ?? 'web') ? null : conversationChannelLabel(conversation)}
                     onNavigate={closeMobileList}
                     onToggleStar={(event) => { event.preventDefault(); event.stopPropagation(); void toggleConversationStar(conversation); }}
                     onOpenAttention={openSidebarAttention}
@@ -7528,7 +7519,10 @@ import X from 'lucide-svelte/icons/x';
                     {currentConversation ? conversationTitle(currentConversation) : 'Conversation'}
                   </button>
                   </h1>
-                  {#if currentConversation}<ManagedChannelBadge conversation={currentConversation} />{/if}
+                  {#if currentConversation?.remote_agent}
+                    <!-- Wider headers name it in the row below. -->
+                    <span class="min-w-0 sm:hidden"><RemoteAgentLabel remote={currentConversation.remote_agent} /></span>
+                  {:else if currentConversation}<ManagedChannelBadge conversation={currentConversation} />{/if}
                   {#if currentConversation}
                     <span
                       class="truncate text-[10px] font-medium uppercase leading-4 tracking-[0.12em] text-quiet sm:hidden"
@@ -7571,27 +7565,15 @@ import X from 'lucide-svelte/icons/x';
               open: async () => await timelineSurface?.openFind() ?? null,
             }}>
             {#if isTaskControlMode && !isStandalonePwa}
-              <button
-                class="touch-target-compact inline-flex items-center justify-center rounded-lg border border-control-border text-muted transition hover:bg-surface-hover hover:text-foreground"
-                onclick={requestTaskAgentDockMinimize}
-                type="button"
-                title="Return to task"
-                aria-label="Return to task"
-              >
-                <X class="h-4 w-4" />
-              </button>
+              <Button variant="ghost" size="glyph" onclick={requestTaskAgentDockMinimize} title="Return to task" aria-label="Return to task">
+                <X />
+              </Button>
             {/if}
             {#if !isWindowMode && canOpenAuxiliaryWindow}
-              <button
-                class="touch-target-compact hidden items-center justify-center rounded-lg border border-control-border text-muted transition hover:bg-surface-hover hover:text-foreground sm:inline-flex"
-                onclick={openCurrentConversationInSeparateWindow}
-                type="button"
-                title="Open in separate window"
-                aria-label="Open conversation in separate window"
-                disabled={!currentConversation}
-              >
-                <ExternalLink class="h-4 w-4" />
-              </button>
+              <Button variant="ghost" size="glyph" class="hidden sm:inline-flex" onclick={openCurrentConversationInSeparateWindow}
+                title="Open in separate window" aria-label="Open conversation in separate window" disabled={!currentConversation}>
+                <ExternalLink />
+              </Button>
             {/if}
             <ChatHeaderActions conversation={currentConversation} keepInDock={!isTaskControlMode}
               origin={isTaskControlMode ? null : conversationOrigin(currentConversation)}
@@ -8035,7 +8017,7 @@ import X from 'lucide-svelte/icons/x';
               {#if currentConversation.context?.type === 'task' && currentConversation.context.ref}
                 This is a task step and is read-only here. <a class="font-medium text-accent hover:underline" href={`/tasks/${currentConversation.context.ref}`}>Open the task</a> to follow up or change it.
               {:else}
-                This conversation is from <span class="font-medium text-secondary">{contextTypeBadge(currentConversation)}</span>. Read-only in web UI.
+                This conversation is from <span class="font-medium text-secondary">{conversationChannelLabel(currentConversation)}</span>. Read-only in web UI.
               {/if}
             </div>
           {:else if currentConversation && currentConversation.status === 'archived'}
@@ -8082,8 +8064,8 @@ import X from 'lucide-svelte/icons/x';
               loadController={() => loadedConversationController(currentConversation?.conversation_id ?? '')}
               agent={conversationAgent(currentConversation)}
               compact={false}
-              placeholder={isLlmUnavailableForSetup() ? 'Configure an LLM provider to start chatting.' : `Message ${currentAgentDisplayName}`}
-              disabled={isLlmUnavailableForSetup()}
+              placeholder={composerBlocked ? 'Configure an LLM provider to start chatting.' : `Message ${currentAgentDisplayName}`}
+              disabled={composerBlocked}
               runtimeActive={turnInProgress}
               composerAriaLabel="Chat message"
               composerTestId="chat-composer"

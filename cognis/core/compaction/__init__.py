@@ -29,7 +29,6 @@ from cognis.core.compaction.strategy import (
     COMPACTION_TOTAL,
     LONG_LIVED_CHAT_COMPACTION_ADDENDUM,
     ROTATION_TOTAL,
-    CompactionModelContext,
     CompactionResult,
     CompactionStrategy,
     LiveSummaryRequest,
@@ -41,7 +40,6 @@ from cognis.core.compaction.strategy import (
 __all__ = [
     "CompactionStrategy",
     "CompactionResult",
-    "CompactionModelContext",
     "LiveSummaryRequest",
     "PrepareSummaryRequest",
     "SummaryPreparationFailed",

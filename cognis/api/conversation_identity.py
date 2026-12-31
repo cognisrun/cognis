@@ -8,11 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.models import ConversationResponse
+from cognis.core.a2a_policy import A2A_CONTEXT_TYPE
+from cognis.core.agent_registry import REMOTE_CONTACT_AGENT_ID
+from cognis.core.federation.people import remote_authors
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.project_access import resolve_agent_use_grant, resolve_project_role
 from cognis.core.project_identity import project_color
 from cognis.store.conversation_reads import list_conversation_read_markers
-from cognis.store.models import Agent
+from cognis.store.models import Agent, Conversation
 from cognis.store.queries import get_project
 
 
@@ -41,7 +44,16 @@ async def enrich_conversation_identity(
         user_email,
         [item.conversation_id for item in items if item.is_readonly_for_caller],
     )
+    # A response for a reader does not say who the other side of the conversation is.
+    foreign = [item.conversation_id for item in items if item.context.type == A2A_CONTEXT_TYPE]
+    authors = await remote_authors(
+        session,
+        await session.scalars(select(Conversation).where(Conversation.conversation_id.in_(foreign)))
+        if foreign
+        else (),
+    )
     for item in items:
+        item.author = authors.get(item.conversation_id)
         if item.is_readonly_for_caller:
             read_at = shared_reads.get(item.conversation_id)
             item.last_read_at = read_at
@@ -61,8 +73,16 @@ async def enrich_conversation_identity(
                     if project.avatar_image_id
                     else project.avatar_url
                 )
+        if item.remote_agent is not None:
+            item.agent_display_name = item.remote_agent.name
+            continue
         agent = agents.get(item.agent_id)
         if agent is None:
+            continue
+        remote = item.context.platform_data.get("remote_person")
+        if agent.agent_id == REMOTE_CONTACT_AGENT_ID and isinstance(remote, dict):
+            # Always with the instance, because the name is the other side's own choice.
+            item.agent_display_name = f"{remote.get('name')} · {remote.get('instance')}"
             continue
         item.agent_display_name = agent.display_name or agent.name
         if agent.avatar_image_id:
@@ -74,7 +94,13 @@ async def enrich_conversation_identity(
             )
         else:
             item.agent_avatar_url = agent.avatar_url
-        if item.is_readonly_for_caller and can_mutate and agent.status == "active":
+        if (
+            item.is_readonly_for_caller
+            and can_mutate
+            and agent.status == "active"
+            # What somebody elsewhere wrote stays a conversation with them.
+            and item.author is None
+        ):
             item.can_continue = agent.owner_email == user_email or bool(
                 await resolve_agent_use_grant(
                     session,

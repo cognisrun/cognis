@@ -193,7 +193,7 @@ it('does not let a deferred earlier activation replace the selected event', asyn
   await value.activate(eventDiff(20).feedback_source!);
   release(resolved(eventDiff(10).feedback_source!));
   await earlier;
-  await waitFor(() => expect(api.threads).toHaveBeenCalledWith('subject-10-1'));
+  await waitFor(() => expect(api.threads).toHaveBeenCalledWith('subject-10-1', undefined));
   const active = get(value.active)!;
   expect(get(active.state).source?.subject_id).toBe('subject-20-1');
   expect(value.binding(eventDiff(10).feedback_source!)?.mode).toBe('view');

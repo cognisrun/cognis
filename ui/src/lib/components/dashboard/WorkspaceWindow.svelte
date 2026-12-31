@@ -18,6 +18,7 @@
   import Button from '$lib/components/ui/Button.svelte';
 
   import {
+    isDocumentKind,
     type WorkspaceInteraction,
     type WorkspaceManager,
     type WorkspacePreset,
@@ -63,7 +64,7 @@
 
   // A document window lends its title bar to the document's own controls.
   // A window's key, and with it its kind, never changes.
-  const hostsDocument = untrack(() => window.kind === 'artifact' || window.kind === 'deliverable');
+  const hostsDocument = untrack(() => isDocumentKind(window.kind));
   const hosted = hostsDocument ? provideHostedWindow(untrack(() => window.contentsOpen === true)) : null;
   const controlsSlot = hosted?.slot;
   // A chat window lends its title bar to the chat's header actions, the inspector toggle among them.

@@ -186,9 +186,15 @@ def task_input_result_data(result_data: dict[str, Any] | None) -> dict[str, Any]
 
     ``vars`` (from the task's schedule) are inputs, not results: retries, reruns
     and the final result keep them so templates render the same ``vars.*``.
+    ``audience`` names the outside people the task works for (``core/executor_rules.py``),
+    which decides its executors in every attempt.
     """
-    task_vars = result_data.get("vars") if isinstance(result_data, dict) else None
-    return {"vars": task_vars} if isinstance(task_vars, dict) else {}
+    data = result_data if isinstance(result_data, dict) else {}
+    task_vars, audience = data.get("vars"), data.get("audience")
+    return {
+        **({"vars": task_vars} if isinstance(task_vars, dict) else {}),
+        **({"audience": audience} if isinstance(audience, list) else {}),
+    }
 
 
 class TaskModel(BaseModel):

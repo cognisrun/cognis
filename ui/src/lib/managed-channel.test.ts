@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { appContactBindingId, shouldReplaceAgentSidebarConversation } from './app-contacts';
-import { conversationMatchesSidebarProjectionFilter } from './chat-page';
+import { channelDisplayLabel, conversationMatchesSidebarProjectionFilter } from './chat-page';
 import { isSidebarConversationWaiting } from './conversation-sidebar';
 import { isPrivateInstruction, managedChannelIdentity, remoteMessageSender } from './managed-channel';
 import type { Conversation } from './types/api';
@@ -36,6 +36,20 @@ describe('managed channel identity and provenance', () => {
     expect(managedChannelIdentity(value)).toMatchObject({ channelLabel: 'Document chat', participant: 'Petr Malý' });
     expect(isSidebarConversationWaiting(value, false)).toBe(false);
     expect(isSidebarConversationWaiting({ ...value, context: { ...value.context!, platform_data: {} } }, false)).toBe(true);
+  });
+
+  it('names a person on another instance and never offers their chat as open work of the owner', () => {
+    const value = conversationFixture({
+      has_unread: false, is_readonly_for_caller: false,
+      context: { type: 'a2a', ref: null, memory_labels: {}, platform_data: {
+        kind: 'a2a', channel_type: 'a2a', participant: '@bob@b.example.org',
+      } },
+    });
+    expect(managedChannelIdentity(value)).toMatchObject({
+      description: 'Remote person', participant: '@bob@b.example.org',
+    });
+    expect(channelDisplayLabel('a2a')).toBe('Remote person');
+    expect(isSidebarConversationWaiting(value, false)).toBe(false);
   });
 
   it('separates private instructions from remote participant envelopes', () => {

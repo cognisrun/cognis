@@ -440,7 +440,9 @@ async def test_a_skill_template_opened_twice_stays_in_context_once():
 async def test_a_schema_outline_stays_whole_when_the_result_limit_is_small(monkeypatch):
     """A small window limits other results to 8,000 characters; half a schema is useless."""
 
-    monkeypatch.setattr("cognis.core.agent_loop._tool_result_ingestion_cap", lambda _ctx: 8_000)
+    monkeypatch.setattr(
+        "cognis.core.agent_loop._tool_result_ingestion_cap", lambda _ctx, _limit: 8_000
+    )
     arguments = {"tool": "write_deliverable", "operation": "rich"}
     llm = _RawResultLLM([_call("outline", "describe_tool", arguments)])
 

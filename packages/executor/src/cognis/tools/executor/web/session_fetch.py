@@ -26,8 +26,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import os
-import re
 import time
 import uuid
 from collections.abc import Mapping
@@ -43,6 +41,7 @@ from cognis.tools.executor.browser.captcha import (
 from cognis.tools.executor.browser.challenge import ChallengeOutcome
 from cognis.tools.executor.browser.human_timing import HumanTiming
 from cognis.tools.executor.browser.manager import BrowserSessionOwner
+from cognis.tools.executor.browser.stored_values import protocol_logging_enabled
 from cognis.tools.executor.web.backends.browser import (
     _CHALLENGE_STATUSES,
     BrowserFetchBackend,
@@ -59,29 +58,11 @@ logger = logging.getLogger(__name__)
 # Fetch time kept for reading the page after a captcha or a login, at most
 # half of what is left.
 _READ_RESERVE_SECONDS = 5.0
-# Playwright's protocol log prints every evaluate argument, which would include
-# the password set into the login form.
-_PROTOCOL_NAMESPACE = "pw:protocol"
 
 
 def adapter_for(url: str) -> LoginAdapter | None:
     """The site login adapter for ``url``; tests replace it to serve a local site."""
     return _adapter_for(url)
-
-
-def protocol_logging_enabled(environ: Mapping[str, str] = os.environ) -> bool:
-    """Whether ``DEBUG`` may turn on Playwright's protocol log for this process.
-
-    Any pattern that matches ``pw:protocol`` (``*`` matches anything, as in the
-    ``debug`` package) counts; exclusions (``-pattern``) are not trusted.
-    """
-    for token in re.split(r"[,\s]+", environ.get("DEBUG", "")):
-        if not token or token.startswith("-"):
-            continue
-        pattern = ".*".join(re.escape(part) for part in token.split("*"))
-        if re.fullmatch(pattern, _PROTOCOL_NAMESPACE):
-            return True
-    return False
 
 
 def _page_url(page: Any) -> str:
@@ -150,7 +131,8 @@ def browser_session_fetch(
     if protocol_logging_enabled():
         return _error(
             "web_fetch does not use a credential while the executor logs browser protocol "
-            "traffic (DEBUG includes pw:protocol); remove it from DEBUG and restart the executor.",
+            "traffic (DEBUG includes pw:protocol, or DEBUGP is set); remove it and restart the "
+            "executor.",
             "credential_protocol_logging",
         )
     try:

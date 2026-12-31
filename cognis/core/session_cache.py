@@ -39,10 +39,12 @@ from cognis.core.context_projection import (
     OMIT_PRIOR_THINKING,
     ContextProjectionPolicy,
 )
+from cognis.core.harness_context import event_harness_response_id
 from cognis.core.historical_tool_output import native_tool_input
 from cognis.core.immutable_prefix import (
     PREFIX_EVENT_TYPES,
     ImmutablePrefixEntry,
+    snapshot_skill_catalog,
     sort_prefix_entries,
 )
 from cognis.core.memory_aliases import MEMORY_ALIASES_METADATA, MemoryAliasState
@@ -197,6 +199,8 @@ class CachedSessionState:
     last_event_seq: int = 0
     last_compaction_seq: int = 0
     last_compaction_summary: str | None = None
+    # Anchor of the harness session, when only the summary event still carries it.
+    summary_harness_response_id: str | None = None
     intention: str | None = None
     intention_updated_at: str | None = None
     touched_at: float = field(default_factory=monotonic)
@@ -354,6 +358,7 @@ def _entry_payload(
         "last_event_seq": entry.last_event_seq,
         "last_compaction_seq": entry.last_compaction_seq,
         "last_compaction_summary": entry.last_compaction_summary,
+        "summary_harness_response_id": entry.summary_harness_response_id,
         "intention": entry.intention,
         "intention_updated_at": entry.intention_updated_at,
         "initialized": entry.initialized,
@@ -492,6 +497,7 @@ def _entry_from_payload(data: dict[str, Any]) -> CachedSessionState:
         last_event_seq=data.get("last_event_seq", 0),
         last_compaction_seq=data.get("last_compaction_seq", 0),
         last_compaction_summary=data.get("last_compaction_summary"),
+        summary_harness_response_id=data.get("summary_harness_response_id"),
         intention=data.get("intention"),
         intention_updated_at=data.get("intention_updated_at"),
         initialized=data.get("initialized", False),
@@ -1724,12 +1730,14 @@ class SessionCache:
         *,
         summary: str,
         compaction_seq: int,
+        harness_response_id: str | None = None,
     ) -> CachedSessionState:
         """Update cache state after a confirmed compaction write."""
 
         entry = await self._ensure_entry(session)
         async with entry.lock:
             entry.last_compaction_summary = summary
+            entry.summary_harness_response_id = harness_response_id
             entry.last_compaction_seq = compaction_seq
             entry.events = [event for event in entry.events if event.seq > compaction_seq]
             entry.projection_revision += 1
@@ -1813,6 +1821,7 @@ class SessionCache:
             entry.last_event_seq = 0
             entry.last_compaction_seq = 0
             entry.last_compaction_summary = None
+            entry.summary_harness_response_id = None
             entry.intention = None
             entry.intention_updated_at = None
             entry.prefix_entries.clear()
@@ -2469,6 +2478,12 @@ class SessionCache:
         entry = self.get_entry(session_id)
         return None if entry is None else entry.last_compaction_summary
 
+    def get_summary_harness_response_id(self, session_id: str) -> str | None:
+        """Return the harness anchor the session's compaction summary carries."""
+
+        entry = self.get_entry(session_id)
+        return None if entry is None else entry.summary_harness_response_id
+
     def get_prefix_entries(self, session_id: str) -> list[ImmutablePrefixEntry]:
         """Return the current immutable prefix constituents for a session."""
 
@@ -3010,6 +3025,7 @@ class SessionCache:
         entry.last_event_seq = 0
         entry.last_compaction_seq = 0
         entry.last_compaction_summary = None
+        entry.summary_harness_response_id = None
         entry.prefix_entries = []
         entry.context_snapshot_seq = 0
         entry.context_snapshot_source = None
@@ -3119,6 +3135,7 @@ class SessionCache:
             prefix_entry = existing_by_seq.get(seq)
             if prefix_entry is not None:
                 rebuilt_entries.append(prefix_entry)
+        rebuilt_entries.extend(snapshot_skill_catalog(snapshot_data))
 
         entry.prefix_entries = sort_prefix_entries(rebuilt_entries)
         entry.context_snapshot_seq = latest_snapshot.seq
@@ -3235,6 +3252,7 @@ class SessionCache:
             rebuilt_entries.append(
                 ImmutablePrefixEntry(role=role, source=source, content=content, seq=seq)
             )
+        rebuilt_entries.extend(snapshot_skill_catalog(snapshot_data))
 
         entry.prefix_entries = sort_prefix_entries(rebuilt_entries)
         entry.context_snapshot_seq = int(latest_snapshot.get("seq", 0))
@@ -3477,6 +3495,7 @@ class SessionCache:
         if event.type == "compaction_summary":
             summary = event.data.get("summary")
             entry.last_compaction_summary = summary if isinstance(summary, str) else None
+            entry.summary_harness_response_id = event_harness_response_id(event)
             entry.last_compaction_seq = event.seq
             entry.events = [existing for existing in entry.events if existing.seq > event.seq]
             entry.projection_decisions.clear()

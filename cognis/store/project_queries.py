@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.a2a_policy import A2A_CONTEXT_TYPE
 from cognis.core.long_lived_chat import (
     AGENT_DIRECT_CONTEXT_REF_PREFIX,
     NON_CHANNEL_CONTEXT_TYPES,
@@ -16,11 +17,13 @@ from cognis.core.long_lived_chat import (
     WEB_MAIN_CONTEXT_REF_SUFFIX,
 )
 from cognis.core.packages.privacy import within_personal_scope
+from cognis.core.project_readers import ProjectReader, RemoteMember, account_of
 from cognis.store.content_liveness import (
     artifact_has_newer_live_revision,
     artifact_live_clause,
     deliverable_has_newer_live_revision,
 )
+from cognis.store.federation_models import A2ATaskRow
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
     Agent,
@@ -39,7 +42,7 @@ PROJECT_ROLE_VALUES = ("viewer", "member", "manager")
 
 
 async def latest_visible_projects_activity(
-    session: AsyncSession, project_ids: list[str], *, viewer_email: str
+    session: AsyncSession, project_ids: list[str], *, viewer_email: ProjectReader
 ) -> dict[str, datetime]:
     """Latest readable activity per project, in one grouped read per resource.
 
@@ -56,7 +59,7 @@ async def latest_visible_projects_activity(
         .where(
             Conversation.project_id.in_(project_ids),
             Conversation.status != "deleted",
-            _visible_to(Conversation, Conversation.user_email, viewer_email),
+            _visible_chats(viewer_email),
         )
         .subquery()
     )
@@ -82,7 +85,7 @@ async def latest_visible_projects_activity(
         )
         .where(
             Conversation.project_id.in_(project_ids),
-            _visible_to(Conversation, Conversation.user_email, viewer_email),
+            _visible_chats(viewer_email),
             Conversation.status != "deleted",
             _exclude_task_control(),
             Conversation.context_type.not_in(_MANAGED_CONTEXT_TYPES),
@@ -282,6 +285,7 @@ async def upsert_project_agent(
     executor_scope: str | None = None,
     is_default: bool | None = None,
     shared_with_members: bool | None = None,
+    shared_with_remote_members: bool | None = None,
 ) -> ProjectAgentRow:
     """Create or update an assignment.
 
@@ -310,6 +314,7 @@ async def upsert_project_agent(
             executor_scope=executor_scope or "owner_executor",
             is_default=bool(is_default),
             shared_with_members=bool(shared_with_members),
+            shared_with_remote_members=bool(shared_with_remote_members),
         )
         session.add(row)
     else:
@@ -319,6 +324,8 @@ async def upsert_project_agent(
             row.is_default = is_default
         if shared_with_members is not None:
             row.shared_with_members = shared_with_members
+        if shared_with_remote_members is not None:
+            row.shared_with_remote_members = shared_with_remote_members
         row.updated_at = _utcnow()
     await session.flush()
     return row
@@ -379,14 +386,27 @@ def _in_users_project(user_email: str) -> sa.ColumnElement[bool]:
     )
 
 
-def _usable_assignment(user_email: str) -> sa.ColumnElement[bool]:
+def _usable_assignment(user: ProjectReader) -> sa.ColumnElement[bool]:
     """An assignment the user may use: the user's own agent or one shared with members.
 
-    The query must join ``Agent`` on the assignment's agent.
+    For a member on another instance the agent works on its owner's account and executors, so
+    an owner who is not the one who invited them has to agree. The query must join ``Agent`` on
+    the assignment's agent.
     """
+    if isinstance(user, RemoteMember):
+        if user.role not in PROJECT_USE_PERMISSIONS:
+            return sa.false()
+        return sa.and_(
+            ProjectRow.project_id == user.project_id,
+            ProjectAgentRow.shared_with_members.is_(True),
+            sa.or_(
+                Agent.owner_email == ProjectRow.owner_email,
+                ProjectAgentRow.shared_with_remote_members.is_(True),
+            ),
+        )
     return sa.and_(
-        _in_users_project(user_email),
-        sa.or_(ProjectAgentRow.shared_with_members.is_(True), Agent.owner_email == user_email),
+        _in_users_project(user),
+        sa.or_(ProjectAgentRow.shared_with_members.is_(True), Agent.owner_email == user),
     )
 
 
@@ -414,7 +434,7 @@ async def get_project_agent_member_assignment(
 
 
 async def get_project_agent_use_assignment(
-    session: AsyncSession, *, agent_id: str, user_email: str, project_id: str
+    session: AsyncSession, *, agent_id: str, user_email: ProjectReader, project_id: str
 ) -> ProjectAgentRow | None:
     """Return the assignment that lets ``user_email`` use an agent inside a project.
 
@@ -458,7 +478,7 @@ async def user_has_any_project_agent_access(
 
 
 async def list_project_shared_agents_for_user(
-    session: AsyncSession, user_email: str, *, project_id: str | None = None
+    session: AsyncSession, user_email: ProjectReader, *, project_id: str | None = None
 ) -> list[tuple[Agent, ProjectAgentRow, ProjectRow]]:
     """List agents usable by a user only through project assignments.
 
@@ -471,7 +491,7 @@ async def list_project_shared_agents_for_user(
         .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
         .where(
             ProjectRow.status == "active",
-            Agent.owner_email != user_email,
+            sa.true() if isinstance(user_email, RemoteMember) else Agent.owner_email != user_email,
             _usable_assignment(user_email),
         )
         .order_by(ProjectRow.name.asc(), Agent.name.asc())
@@ -485,8 +505,37 @@ async def list_project_shared_agents_for_user(
 # --- Project resource listings ---
 
 
-def _visible_to(model: Any, author_column: Any, viewer_email: str) -> sa.ColumnElement[bool]:
-    return sa.or_(author_column == viewer_email, model.visibility == "project")
+def _visible_to(model: Any, author_column: Any, viewer: ProjectReader) -> sa.ColumnElement[bool]:
+    """What a reader sees of a project that the caller already checked their role in."""
+    shared: sa.ColumnElement[bool] = model.visibility == "project"
+    email = account_of(viewer)
+    return shared if email is None else sa.or_(author_column == email, shared)
+
+
+def _visible_chats(viewer: ProjectReader) -> sa.ColumnElement[bool]:
+    """The same for chats, whose author can be on another instance.
+
+    Such a chat is with an agent of the project and belongs to the account of the agent's
+    owner. While it is private, the project shows it to its author alone.
+    """
+    if isinstance(viewer, RemoteMember):
+        theirs = sa.exists().where(
+            A2ATaskRow.conversation_id == Conversation.conversation_id,
+            A2ATaskRow.principal_id == viewer.principal_id,
+        )
+        return sa.or_(Conversation.visibility == "project", theirs)
+    return sa.or_(
+        Conversation.visibility == "project",
+        sa.and_(Conversation.user_email == viewer, Conversation.context_type != A2A_CONTEXT_TYPE),
+    )
+
+
+def _older_than(
+    created_at: Any, item_id: Any, before: tuple[datetime, str] | None
+) -> sa.ColumnElement[bool]:
+    if before is None:
+        return sa.true()
+    return sa.or_(created_at < before[0], sa.and_(created_at == before[0], item_id < before[1]))
 
 
 def _exclude_task_control() -> sa.ColumnElement[bool]:
@@ -560,19 +609,57 @@ async def list_quiet_long_lived_conversations(
     return [(conversation_id, last_message_at) for conversation_id, last_message_at in rows]
 
 
-def _readable_project_conversation_ids(project_id: str, viewer_email: str) -> Any:
+def _readable_project_conversation_ids(project_id: str, viewer_email: ProjectReader) -> Any:
     return select(Conversation.conversation_id).where(
         Conversation.project_id == project_id,
         Conversation.status != "deleted",
-        _visible_to(Conversation, Conversation.user_email, viewer_email),
+        _visible_chats(viewer_email),
     )
+
+
+def _is_topic() -> sa.ColumnElement[bool]:
+    """Whether a chat is about one thing, and not how a task or an agent works."""
+    kind = sa.func.coalesce(Conversation.context_data["kind"].as_string(), "")
+    return sa.and_(
+        Conversation.status == "active",
+        # Members on other instances talk to the agents of the project through A2A.
+        Conversation.context_type.in_(("web", A2A_CONTEXT_TYPE)),
+        sa.not_(sa.func.coalesce(long_lived_conversation_clause(), sa.false())),
+        kind.not_in(("task_control", "agent_work", "managed_agent_conversation")),
+    )
+
+
+async def count_project_work(
+    session: AsyncSession, project_id: str, *, viewer_email: ProjectReader
+) -> tuple[int, int]:
+    """Count the topic chats and the tasks that the lists below give this reader."""
+    chats = await session.scalar(
+        select(sa.func.count())
+        .select_from(Conversation)
+        .where(
+            Conversation.project_id == project_id,
+            _visible_chats(viewer_email),
+            _exclude_task_control(),
+            _is_topic(),
+        )
+    )
+    tasks = await session.scalar(
+        select(sa.func.count())
+        .select_from(Task)
+        .where(
+            Task.project_id == project_id,
+            Task.queue_name != "actions",
+            _visible_to(Task, Task.created_by, viewer_email),
+        )
+    )
+    return chats or 0, tasks or 0
 
 
 async def list_project_conversations(
     session: AsyncSession,
     project_id: str,
     *,
-    viewer_email: str,
+    viewer_email: ProjectReader,
     default_agent_ids: list[str] | None = None,
     agent_id: str | None = None,
     limit: int = 50,
@@ -590,14 +677,14 @@ async def list_project_conversations(
     clauses: list[Any] = [
         sa.and_(
             Conversation.project_id == project_id,
-            _visible_to(Conversation, Conversation.user_email, viewer_email),
+            _visible_chats(viewer_email),
         )
     ]
-    if default_agent_ids:
+    if default_agent_ids and (author := account_of(viewer_email)) is not None:
         clauses.append(
             sa.and_(
                 Conversation.project_id.is_(None),
-                Conversation.user_email == viewer_email,
+                Conversation.user_email == author,
                 Conversation.agent_id.in_(default_agent_ids),
                 long_lived_conversation_clause(),
             )
@@ -613,13 +700,7 @@ async def list_project_conversations(
     if topics_only:
         # Filter before LIMIT/keyset boundaries so task-heavy projects cannot
         # consume the conversation page with invisible workflow/session rows.
-        kind = sa.func.coalesce(Conversation.context_data["kind"].as_string(), "")
-        stmt = stmt.where(
-            Conversation.status == "active",
-            Conversation.context_type == "web",
-            sa.not_(sa.func.coalesce(long_lived_conversation_clause(), sa.false())),
-            kind.not_in(("task_control", "agent_work", "managed_agent_conversation")),
-        )
+        stmt = stmt.where(_is_topic())
     if shared_only:
         stmt = stmt.where(Conversation.visibility == "project")
     if before:
@@ -642,7 +723,7 @@ async def list_project_tasks(
     session: AsyncSession,
     project_id: str,
     *,
-    viewer_email: str,
+    viewer_email: ProjectReader,
     limit: int = 50,
     before: tuple[datetime, str] | None = None,
 ) -> list[Task]:
@@ -670,13 +751,15 @@ async def list_project_deliverables(
     session: AsyncSession,
     project_id: str,
     *,
-    viewer_email: str,
+    viewer_email: ProjectReader,
     limit: int = 20,
+    before: tuple[datetime, str] | None = None,
 ) -> list[tuple[DeliverableRow, str | None]]:
     """Recent deliverables from readable project conversations and tasks, plus
     documents stored in the project. Only the latest revision of each lineage.
 
-    Returns ``(deliverable, task_id)`` pairs.
+    Returns ``(deliverable, task_id)`` pairs. ``before`` is the creation time and ID of the
+    last one of the page before.
     """
 
     visible_tasks = select(Task.task_id).where(
@@ -687,7 +770,7 @@ async def list_project_deliverables(
         select(DeliverableRow, StepRun.task_id)
         .outerjoin(StepRun, StepRun.step_run_id == DeliverableRow.step_run_id)
         .where(
-            within_personal_scope(DeliverableRow, viewer_email),
+            within_personal_scope(DeliverableRow, account_of(viewer_email)),
             sa.or_(
                 sa.and_(
                     sa.or_(
@@ -704,6 +787,7 @@ async def list_project_deliverables(
                 ),
             ),
             ~deliverable_has_newer_live_revision(),
+            _older_than(DeliverableRow.created_at, DeliverableRow.deliverable_id, before),
         )
         .order_by(DeliverableRow.created_at.desc(), DeliverableRow.deliverable_id.desc())
         .limit(limit)
@@ -715,11 +799,15 @@ async def list_project_artifacts(
     session: AsyncSession,
     project_id: str,
     *,
-    viewer_email: str,
+    viewer_email: ProjectReader,
     limit: int = 20,
+    before: tuple[datetime, str] | None = None,
+    only: sa.ColumnElement[bool] | None = None,
 ) -> list[ArtifactRecordRow]:
     """Recent artifacts attached to readable project conversations, plus documents
-    stored in the project. Only the latest revision of each lineage."""
+    stored in the project. Only the latest revision of each lineage.
+
+    ``only`` narrows the list further. ``before`` works as for deliverables."""
 
     now = _utcnow()
     result = await session.execute(
@@ -738,9 +826,11 @@ async def list_project_artifacts(
                 ),
             ),
             artifact_live_clause(),
-            within_personal_scope(ArtifactRecordRow, viewer_email),
+            within_personal_scope(ArtifactRecordRow, account_of(viewer_email)),
             ~artifact_has_newer_live_revision(),
             sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > now),
+            _older_than(ArtifactRecordRow.created_at, ArtifactRecordRow.artifact_id, before),
+            sa.true() if only is None else only,
         )
         .order_by(ArtifactRecordRow.created_at.desc(), ArtifactRecordRow.artifact_id.desc())
         .limit(limit)

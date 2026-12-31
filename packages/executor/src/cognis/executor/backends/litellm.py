@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any, cast
 
 import httpx
@@ -28,6 +28,7 @@ from cognis.logging import get_logger
 from cognis.models.config import ImageInput
 from cognis.providers.llm.errors import build_mid_stream_error_chunk
 from cognis.providers.llm.image_api import image_api_kwargs
+from cognis.providers.llm.litellm_environment import install_literal_litellm_values
 from cognis.providers.llm.systemone import SystemOneRequest, request_systemone
 from cognis.providers.llm.terminal import (
     LLMStreamTerminal,
@@ -36,9 +37,11 @@ from cognis.providers.llm.terminal import (
 )
 from cognis.providers.llm.usage_binding import UsageBinding, observed_sdk
 from cognis.providers.llm.usage_http import observed_http
+from cognis.sent_credentials import redact_sent_credentials
 
 logger = get_logger(__name__)
 install_ollama_chat_tool_history()
+install_literal_litellm_values()
 
 
 def _apply_executor_responses_defaults(request_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -67,7 +70,7 @@ class LiteLLMExecutorBackend:
     async def stream_complete(
         self,
         request: CognisInferenceRequest,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream a completion through LiteLLM using controller-provided args."""
         model = request.model
         messages = request.messages
@@ -525,7 +528,8 @@ def _transcription_wire_model(model: str, provider_preset: str) -> str:
 
 
 def _sanitize_http_error_detail(error: httpx.HTTPStatusError) -> str:
-    detail = str(error)
+    # The text names the URL, which can carry a credential.
+    detail = redact_sent_credentials(str(error))
     try:
         payload = error.response.json()
     except Exception:
@@ -535,5 +539,6 @@ def _sanitize_http_error_detail(error: httpx.HTTPStatusError) -> str:
         if isinstance(err, dict):
             message = err.get("message")
             if isinstance(message, str) and message:
-                return f"{detail}; provider_error={message[:250]}"
+                # Before shortening, which could cut a key apart.
+                return f"{detail}; provider_error={redact_sent_credentials(message)[:250]}"
     return detail

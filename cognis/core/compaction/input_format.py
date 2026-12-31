@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from cognis import json_codec as json
+from cognis.core.a2a_remote import remote_author
 from cognis.core.attachment_utils import merge_content_and_attachment_note
 from cognis.core.history_replay import is_program_child_tool_event
 from cognis.core.message_envelope import render_user_event_content
+from cognis.core.untrusted_content import frame_untrusted
 
 _MESSAGE_MAX_CHARS = 12_000
 _TOOL_CALL_REMAINDER_MAX_CHARS = 1_000
@@ -48,6 +50,7 @@ def format_events_for_compaction(events: list[Any]) -> str:
             else:
                 payload = raw_content
                 payload = _truncate_middle(payload, _MESSAGE_MAX_CHARS)
+                payload = frame_foreign_answer(data, payload)
         elif etype == "tool_call":
             name = data.get("name", "unknown")
             args = data.get("arguments", "")
@@ -77,6 +80,13 @@ def format_events_for_compaction(events: list[Any]) -> str:
 
         lines.append(f"[{event.seq}] {etype}: {payload}")
     return "\n".join(lines)
+
+
+def frame_foreign_answer(data: dict[str, Any], content: str) -> str:
+    """Frame an answer that another instance wrote: it is evidence and no words of ours."""
+    if remote_author(data) is None:
+        return content
+    return frame_untrusted("remote_agent_answer", content).text
 
 
 def _stringify(value: Any) -> str:

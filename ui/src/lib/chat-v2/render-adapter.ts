@@ -256,6 +256,7 @@ function toRenderMessage(
     streaming,
     arrivalEligible: item.stable === false && (item.status === 'running' || item.status === 'pending'),
     attachments: item.attachments,
+    remoteAnswer: item.remote_answer ?? null,
     optimistic: item.role === 'user' && item.source_refs.length === 0,
     deliveryStatus: item.role === 'user' && item.source_refs.length === 0
       ? item.status === 'failed' || item.status === 'cancelled'

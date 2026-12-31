@@ -17,6 +17,7 @@
   import { getDashboardLauncher } from '$lib/dashboard/launcher';
   import { currentProjectContext, openQuickChat, quickChatAgentChoices, quickChatAgents } from '$lib/chat/quick-chat';
   import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+  import { acceptedAgents } from '$lib/chat/new-chat-agents';
   import { QuickChatRouter } from '$lib/chat/quick-chat-router';
   import { sendTextAsNewChat } from '$lib/chat/quick-chat-send';
   import { newStartAttempt } from '$lib/chat/start-conversation';
@@ -25,8 +26,9 @@
   import { PaletteThumbnails } from '$lib/palette/thumbnails';
   import { PaletteHistory } from '$lib/palette/history';
   import { isQuickChatShortcut, numberedResultIndex, quickChatShortcutLabel } from '$lib/palette/shortcuts';
-  import type { Agent, ConversationAgentRoute, PackageConfigurationSummary, Project } from '$lib/types/api';
-  import { appItems, contributedMatches, identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, matches, normalize, offersQuickChat, resultTypes, isEntityKind, isWindowKind, looksLikeSentence, quickChatItem, type PaletteItem } from '$lib/palette/model';
+  import type { Agent, ConversationAgentRoute, IncomingItem, PackageConfigurationSummary, Project } from '$lib/types/api';
+  import { federationAvailable } from '$lib/federation';
+  import { appItems, contributedMatches, identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, matches, normalize, offersQuickChat, resultTypes, isEntityKind, isWindowKind, looksLikeSentence, quickChatItem, sharedItems, type PaletteItem } from '$lib/palette/model';
   import { contributedPaletteItems } from '$lib/palette/contributions';
   import QuickChatAgentPicker from '$lib/components/chat/QuickChatAgentPicker.svelte';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
@@ -59,11 +61,18 @@
   const mod = $state({ label: '⌘' });
   // Installed apps are searched on the device, like the dock's All panel. Every opening and every access
   // change reads them again for the account of that moment; an older answer is dropped.
+  // So are the documents of other instances, of which this one knows the title.
   let apps = $state<PackageConfigurationSummary[]>([]);
+  let shared = $state<IncomingItem[]>([]);
   let appsRequest = 0;
   function loadApps(): void {
     apps = [];
+    shared = [];
     const request = ++appsRequest;
+    if (get(federationAvailable)) void api.federation.items({ status: ['accepted'], kind: 'document', limit: 100 }).then(
+      (page) => { if (request === appsRequest && open) shared = page.items; },
+      () => undefined,
+    );
     void api.packages.configurations().then(
       (items) => { if (request === appsRequest && open) apps = items; },
       () => undefined, // The palette still searches everything else.
@@ -77,7 +86,8 @@
   let offerAlternatives = $state<ConversationAgentRoute['alternatives']>([]);
   let offerRouter: QuickChatRouter | null = null;
   let agentMenu = $state<{ top: number; right: number } | null>(null);
-  const offerAgents = $derived(quickChatAgents(agents, currentProjectContext()));
+  let remoteAgents = $state<Agent[]>([]);
+  const offerAgents = $derived(quickChatAgents([...agents, ...remoteAgents], currentProjectContext()));
   const offerAgent = $derived(offerAgents.find((item) => item.agent_id === offerAgentId) ?? null);
   const offerChoices = $derived(quickChatAgentChoices(offerAgents, offerAlternatives, offerAgentId));
   function startOffer(): void {
@@ -93,6 +103,7 @@
     );
     offerAgentId = ''; offerAlternatives = []; agentMenu = null;
     const request = ++agentsRequest;
+    void acceptedAgents().then((found) => { if (request === agentsRequest) remoteAgents = found; });
     void api.agents.listAll().then(
       (loaded) => {
         if (request !== agentsRequest) return;
@@ -108,6 +119,8 @@
   }
   function pickOfferAgent(item: Agent): void {
     offerAgentId = item.agent_id;
+    // The router's runners-up were close to its own choice, not to this one.
+    offerAlternatives = [];
     offerRouter?.lock();
     agentMenu = null;
     input?.focus();
@@ -139,6 +152,7 @@
   const suggestions = $derived([
     ...localItems(query, $auth.user?.role === 'admin', canCreate, $usageAnalyticsEnabled),
     ...appItems(apps, query),
+    ...sharedItems(shared, query),
   ].filter(item => selectedTypes.includes(item.kind) && (!projectFilter || item.kind === 'action')));
   const metadataItems = $derived($search.items);
   // Actions the mounted page contributes lead, while that page is mounted.
@@ -153,7 +167,7 @@
       if (needle && normalize(item.title) === needle) exact.push(item);
       else if (item.kind === 'setting') settings.push(item);
       else if (item.kind === 'action') actions.push(item);
-      else if (item.kind === 'page' || item.kind === 'app') pages.push(item);
+      else if (item.kind === 'page' || item.kind === 'app' || item.kind === 'shared') pages.push(item);
     }
     // Typed text always offers a new conversation unless it is exactly a name. A sentence is more likely a
     // message than a name: it leads, unless a page matches; other text keeps its matches first.
@@ -372,7 +386,7 @@
     const stopAuth = auth.subscribe((state) => {
       const next = state.status === 'authenticated' ? state.user?.email ?? '' : '';
       if (next !== user) {
-        search.clear(); thumbnails.clear(); apps = []; appsRequest++; projects = []; projectsRequest++; projectFilter = '';
+        search.clear(); thumbnails.clear(); apps = []; shared = []; appsRequest++; projects = []; projectsRequest++; projectFilter = '';
         close(true, false); user = next;
         history.open(next || null); hasHistory = history.size > 0;
         browsingHistory = false; query = '';
@@ -497,7 +511,7 @@
           <div class="agent-menu" data-agent-menu data-palette-filter data-open="true" onkeydown={onAgentMenuKey}
             style={`top:${agentMenu.top}px;right:${agentMenu.right}px`}>
             <QuickChatAgentPicker class="max-h-64" testId="palette-offer-agent-picker"
-              suggested={offerChoices.suggested} others={offerChoices.others} onPick={pickOfferAgent} />
+              chosen={offerChoices.chosen} suggested={offerChoices.suggested} others={offerChoices.others} onPick={pickOfferAgent} />
           </div>
         {/if}
         <span class="sr-only" role="status" aria-live="polite">{statusText}</span>

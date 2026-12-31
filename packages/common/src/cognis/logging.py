@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from cognis import json_codec as json
+from cognis.sent_credentials import redact_sent_credentials
 
 # Correlation context variables — set per-request/turn
 correlation_conversation_id: ContextVar[str | None] = ContextVar(
@@ -63,18 +64,31 @@ REDACTION_PLACEHOLDER = "[REDACTED]"
 _COGNIS_HANDLER_MARKER = "_cognis_configured_handler"
 
 
-def _redact_dict(data: dict[str, Any]) -> dict[str, Any]:
-    """Recursively redact sensitive fields from a dict."""
-    result: dict[str, Any] = {}
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _redact_dict(value)
+    if isinstance(value, list | tuple):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_sent_credentials(value)
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    # Written with ``str`` anyway; an exception or a URL object can hold a sent credential.
+    return redact_sent_credentials(str(value))
+
+
+def _redact_dict(data: dict[Any, Any]) -> dict[Any, Any]:
+    """Recursively redact sensitive fields, and credentials sent to providers, from a dict.
+
+    Keys too: an upstream mapping can use a sent credential as a key.
+    """
+    result: dict[Any, Any] = {}
     for key, value in data.items():
-        if key.lower() in REDACTED_FIELDS:
-            result[key] = REDACTION_PLACEHOLDER
-        elif isinstance(value, dict):
-            result[key] = _redact_dict(value)
-        elif isinstance(value, list):
-            result[key] = [_redact_dict(item) if isinstance(item, dict) else item for item in value]
+        name = _redact_value(key)
+        if isinstance(key, str) and key.lower() in REDACTED_FIELDS:
+            result[name] = REDACTION_PLACEHOLDER
         else:
-            result[key] = value
+            result[name] = _redact_value(value)
     return result
 
 
@@ -86,7 +100,7 @@ class JSONFormatter(logging.Formatter):
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_sent_credentials(record.getMessage()),
         }
 
         # Add correlation context from context vars
@@ -109,9 +123,10 @@ class JSONFormatter(logging.Formatter):
 
         # Add exception info if present
         if record.exc_info and record.exc_info[1] is not None:
+            # Provider errors can echo the key that was sent.
             log_entry["exception"] = {
                 "type": type(record.exc_info[1]).__name__,
-                "message": str(record.exc_info[1]),
+                "message": redact_sent_credentials(str(record.exc_info[1])),
             }
 
         return json.dumps(log_entry, default=str)
@@ -124,7 +139,7 @@ class TextFormatter(logging.Formatter):
         ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%H:%M:%S")
         level = record.levelname.ljust(5)
         name = record.name.removeprefix("cognis.")
-        msg = record.getMessage()
+        msg = redact_sent_credentials(record.getMessage())
 
         # Add correlation context
         ctx_parts = []
@@ -147,9 +162,19 @@ class TextFormatter(logging.Formatter):
         line = f"{ts} {level} [{name}] {msg}{ctx}"
 
         if record.exc_info and record.exc_info[1] is not None:
-            line += f"\n  {type(record.exc_info[1]).__name__}: {record.exc_info[1]}"
+            line += (
+                f"\n  {type(record.exc_info[1]).__name__}: "
+                f"{redact_sent_credentials(str(record.exc_info[1]))}"
+            )
 
         return line
+
+
+class RedactingFormatter(logging.Formatter):
+    """A plain-text formatter that never writes a credential sent to a provider."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_sent_credentials(super().format(record))
 
 
 def setup_logging(level: str = "info", fmt: str = "json") -> None:

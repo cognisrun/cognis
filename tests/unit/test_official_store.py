@@ -329,6 +329,17 @@ async def audiences(env: PackageEnv) -> list[tuple[str, str, str | None]]:
         return sorted((row.audience_type, row.version, row.pending_version) for row in rows)
 
 
+async def test_product_page_links_the_source_code_the_index_names(
+    tmp_path: Path, store: FixtureStore
+) -> None:
+    async with store_on(tmp_path, "sqlite") as env:
+        store.add("1.0.0")["store"]["source"] = "https://example.org/apps/notes"
+        async with replica(env, store) as packages, rest(packages, OWNER) as client:
+            product = (await client.get(f"{STORE}/packages/{PACKAGE}")).json()
+    assert product["information"]["source_code"] == "https://example.org/apps/notes"
+    assert product["information"]["homepage"] is None
+
+
 async def get(packages: PackageService, version: str, **kwargs: Any) -> PackageAudienceRow:
     return await packages.store.install(OWNER, PACKAGE, version, "user", **kwargs)
 

@@ -125,7 +125,6 @@ implicit dependency on DB insert order.
 - cost tracking, `Cost` calculation, and per-turn usage persistence
 - additional sampling knobs (`top_k`, `frequency_penalty`,
   `presence_penalty`) beyond `top_p`
-- deeper runtime-abstraction changes from specs 17-19 (deferred Stage 28)
 - UI redesign beyond surfacing the session `/thinking` override in
   `/info` and session state
 - typed deliverables and step profiles (deferred to Stage 31)

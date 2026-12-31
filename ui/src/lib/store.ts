@@ -1,5 +1,5 @@
 import { appLaunchHref } from '$lib/packages';
-import type { PackageConfigurationSummary, StoreCatalog, StoreCategory, StoreListing } from '$lib/types/api';
+import type { PackageConfigurationSummary, StoreCatalog, StoreCategory, StoreInstallBlocked, StoreListing } from '$lib/types/api';
 
 /** An app needs attention when its last change failed or its health is not ok. */
 export const needsAttention = (item: Pick<PackageConfigurationSummary, 'status' | 'health_status'>): boolean =>
@@ -41,6 +41,18 @@ const sourceRows: { id: string; title: string; includes: (item: StoreListing) =>
   { id: 'instance', title: 'Shared in this Cognis', includes: (item) => item.source === 'instance' && !forProjects(item) },
 ];
 
+/** What trusted instances offer now; an app someone has from one that ended its offer is only under Yours. */
+export const instanceListings = (catalog: StoreCatalog): StoreListing[] =>
+  catalog.listings.filter((item) => item.source === 'federated' && item.remote?.offered === true);
+
+/** The hosts of the instances that did not answer, in one sentence; null when all did. */
+export function silentInstances(catalog: StoreCatalog): string | null {
+  const names = catalog.instances.filter((item) => item.status === 'unreachable').map((item) => item.instance);
+  if (!names.length) return null;
+  const list = new Intl.ListFormat('en', { type: 'conjunction' }).format(names);
+  return `${list} ${names.length === 1 ? 'isn’t' : 'aren’t'} answering right now.`;
+}
+
 /**
  * Discover's card rows in order; empty ones are left out. The store's row is the server's list, newest first. Packages
  * that come with Cognis are not cards: they sit in their own strip (`comesWithCognis`).
@@ -67,6 +79,13 @@ export const heroListings = (catalog: StoreCatalog): StoreListing[] => catalog.h
   .map((id) => catalog.listings.find((item) => item.package_id === id && item.source === 'store'))
   .filter((item): item is StoreListing => item !== undefined);
 
+/** Why an app cannot be got, short enough for a button. */
+export function blockedLabel(reason: StoreInstallBlocked, requiresCognis: string | null): string {
+  if (reason === 'instance_unreachable') return 'Not reachable';
+  if (reason === 'not_usable') return 'Not usable here';
+  return requiresCognis ? `Requires Cognis ${requiresCognis}` : 'Requires a newer Cognis';
+}
+
 export interface ListingAction {
   kind: 'get' | 'update' | 'open' | 'set-up' | 'blocked';
   label: string;
@@ -88,8 +107,7 @@ export function listingAction(
 ): ListingAction | null {
   const product = productHref(listing.package_id, projectId);
   if (listing.install_blocked && listing.installed_version === null) {
-    const label = listing.requires_cognis ? `Requires Cognis ${listing.requires_cognis}` : 'Requires a newer Cognis';
-    return viewer ? null : { kind: 'blocked', label, href: null };
+    return viewer ? null : { kind: 'blocked', label: blockedLabel(listing.install_blocked, listing.requires_cognis), href: null };
   }
   if (listing.update_available && !viewer) return { kind: 'update', label: 'Update', href: product };
   const own = projectId ? [] : configurations.filter((item) => item.package_id === listing.package_id && item.status !== 'removed');
@@ -126,7 +144,7 @@ export function languageNames(tags: string[]): string {
     .join(', ');
 }
 
-export const sourceLabels: Record<StoreListing['source'], string> = { bundled: 'Included with Cognis', instance: 'Shared', store: 'Cognis Store' };
+export const sourceLabels: Record<StoreListing['source'], string> = { bundled: 'Included with Cognis', instance: 'Shared', store: 'Cognis Store', federated: 'Another Cognis' };
 
 /** The product page already shows the name as its title; drop the README's own first heading when it repeats it. */
 export function withoutTitle(markdown: string, name: string): string {

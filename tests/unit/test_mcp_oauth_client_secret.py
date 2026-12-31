@@ -15,7 +15,7 @@ from sqlalchemy import select, update
 from cognis.core.mcp_oauth import MCPClientSecretError, MCPOAuthError, MCPOAuthService
 from cognis.core.value_references import ValueReferenceResolver
 from cognis.ownership import SYSTEM_USER_EMAIL
-from cognis.store.models import MCPOAuthTokenRow, MCPOAuthTransactionRow, MCPServerRow
+from cognis.store.models import MCPOAuthTokenRow, MCPOAuthTransactionRow, MCPServerRow, User
 from tests.unit.mcp_vault_env import (  # noqa: F401
     ALICE,
     Env,
@@ -305,6 +305,32 @@ async def test_a_wrong_callback_reads_no_secret(env: Env, service: Any) -> None:
         await oauth.complete_callback(state=forged, code="code")
 
     assert env.vault.api_calls == calls
+
+
+@pytest.mark.parametrize("role", ["user", "admin"])
+async def test_a_personal_server_never_sends_a_system_secret(
+    env: Env, service: Any, role: str
+) -> None:
+    await env.secrets.set_secret("oauth", "first-key", SYSTEM_USER_EMAIL, scope="system")
+    async with env.session_factory() as session:
+        await session.execute(update(User).where(User.email == ALICE).values(role=role))
+        await session.commit()
+    provider, oauth = service()
+    await _oauth_server(env, "$secret:oauth")
+
+    with pytest.raises(MCPOAuthError) as refused:
+        await _start(oauth)
+
+    assert refused.value.reason == "value_system_secret"
+    assert "oauth" in str(refused.value)
+    assert "Store your own secret" in str(refused.value)
+    assert "first-key" not in str(refused.value)
+    assert provider.token_requests == []
+
+    await env.secrets.set_secret("oauth", "own-key", ALICE)
+    provider.secret = "own-key"
+    await oauth.complete_callback(state=await _start(oauth), code="code")
+    assert provider.token_requests == [("client_secret_post", "own-key")]
 
 
 async def test_a_shared_server_uses_only_a_system_secret(env: Env, service: Any) -> None:

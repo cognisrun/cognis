@@ -57,13 +57,14 @@ from cognis.api.chat_v2.schemas import (
 )
 from cognis.api.chat_v2.sync_metrics import SNAPSHOT_SYNC_METRICS
 from cognis.api.datetimes import utc_datetime
+from cognis.api.remote_agent_identity import remote_agent_identity
 from cognis.models.config import GenerationPerformanceSnapshot
 
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 # v13: tool-result previews are unframed on the server, including legacy wrappers.
-PROJECTION_VERSION = "chat-v2-projection-v13"
+PROJECTION_VERSION = "chat-v2-projection-v14"
 _projection_version = PROJECTION_VERSION
 SNAPSHOT_SESSION_EVENT_LIMIT = 5_000
 SNAPSHOT_WINDOW_EVENT_LIMIT = 800
@@ -531,6 +532,7 @@ def conversation_summary_from_row(row: Any) -> ConversationSummary:
         has_message_history=bool(
             created_at is not None and last_message_at is not None and last_message_at > created_at
         ),
+        remote_agent=remote_agent_identity(row),
     )
 
 
@@ -666,6 +668,7 @@ async def runtime_input_from_scheduler(
             "chat_mode_source": running.get("chat_mode_source"),
             "started_at": running.get("started_at"),
             "updated_at": running.get("updated_at"),
+            "remote_activity": running.get("remote_activity"),
             **(
                 {"primary_client_message_id": running["primary_client_message_id"]}
                 if running.get("primary_client_message_id")

@@ -60,6 +60,7 @@ from cognis.core.content_references import (
     index_video_inputs,
     references_ready,
 )
+from cognis.core.federation.grants import revoke_grants_for_resource
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.core.packages.ownership import RESOURCE_OWNED_BY_APP, AppRelease, holds_claim
 from cognis.logging import get_logger
@@ -1187,6 +1188,14 @@ class ContentLifecycleService:
                 )
             if record is not None:
                 await record(session, trash_id)
+            if scope == "document":
+                # Unlike a local grant, one to another instance does not come back with
+                # the document: its person was told that access ended.
+                await revoke_grants_for_resource(
+                    session,
+                    "document",
+                    {plan.lineage_id, *(_lineage(row) for row in dependency_rows)},
+                )
             await session.commit()
             view = entry_view(entry)
         CONTENT_TRASH_TOTAL.labels(kind=kind, scope=scope, actor_kind=actor.kind).inc()

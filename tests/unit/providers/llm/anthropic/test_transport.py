@@ -34,11 +34,11 @@ from cognis.providers.llm.anthropic.transport import (
     UNBOUND_ANTHROPIC_TOOL_NAME,
     AnthropicMessagesClient,
     _chat_response,
-    _compat_usage,
     _envelope_from_message,
     _payload,
     _request_endpoint,
     _request_headers,
+    compat_usage,
 )
 
 
@@ -87,7 +87,7 @@ def _decoder() -> AnthropicStreamDecoder:
 
 
 def test_compat_usage_includes_cached_input_in_prompt_and_total_tokens() -> None:
-    assert _compat_usage(
+    assert compat_usage(
         {
             "input_tokens": 100,
             "cache_read_input_tokens": 9900,

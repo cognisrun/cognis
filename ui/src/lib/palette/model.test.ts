@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { highlighted, localItems, looksLikeSentence, matches, offersQuickChat, quickChatItem, shouldOpenWindow, type PaletteItem } from './model';
+import { highlighted, localItems, looksLikeSentence, matches, offersQuickChat, quickChatItem, sharedItems, shouldOpenWindow, type PaletteItem } from './model';
+import type { IncomingItem } from '$lib/types/api';
 import { ALL_SETTINGS_TABS, USER_SETTINGS_TABS } from '$lib/settings-navigation';
 import { navigationItems } from '$lib/navigation';
 
@@ -20,6 +21,19 @@ describe('palette navigation policy', () => {
   it('never opens settings/actions in workspace windows', () => {
     for (const kind of ['setting', 'action', 'page', 'agent', 'project'] as const)
       expect(shouldOpenWindow({ ...item, kind }, { projectId: null }, false)).toBe(false);
+  });
+});
+describe('documents of other instances', () => {
+  const shared = (item_id: string, title: string, kind: IncomingItem['kind'] = 'document') => ({
+    item_id, title, kind, owner: { handle: '@alice@a.example.org' },
+  }) as IncomingItem;
+  it('finds them by title, says whose they are, and opens them by their item', () => {
+    const found = sharedItems([shared('fit_1', 'Family tree'), shared('fit_2', 'Garden'), shared('fit_3', 'Family chat', 'channel')], 'family');
+    expect(found.map(({ kind, id, status, href }) => [kind, id, status, href])).toEqual([
+      ['shared', 'fit_1', '@alice@a.example.org', '/library/shared/fit_1'],
+    ]);
+    expect(shouldOpenWindow(found[0], { projectId: null }, false)).toBe(true);
+    expect(sharedItems([shared('fit_1', 'Family tree')], ' ')).toEqual([]);
   });
 });
 describe('new conversation from a typed sentence', () => {

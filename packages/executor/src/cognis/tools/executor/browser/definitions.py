@@ -199,7 +199,8 @@ def browser_tool_definitions() -> list[ToolDefinition]:
                 "globals (e.g. window.myState), and page scripts can observe or interfere "
                 "with it. With args on the default patchright runtime it runs in an isolated "
                 "world that shares only the DOM, so page scripts cannot see the args; the "
-                "playwright runtime always uses the page's world. "
+                "playwright runtime uses the page's world, except for a stored value that names "
+                "a site. "
                 "Arguments may include {value_ref: '$credential:id.field'} or deferred "
                 "{value_ref: '$auth_challenge:id.code', auth_challenge: {...}} markers."
             ),

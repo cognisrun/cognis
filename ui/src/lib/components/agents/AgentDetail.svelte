@@ -5,10 +5,13 @@
   import Play from 'lucide-svelte/icons/play';
 
   import { agentToFormState, createEmptyAgentForm, formStateToEffectiveToolsPreviewPayload } from '$lib/agents';
+  import { rulesWithChoices } from '$lib/executor-rules';
   import { api, asApiError } from '$lib/api/client';
   import { createEffectiveToolsPreviewScheduler } from '$lib/effective-tools-preview';
   import { auth } from '$lib/stores/auth';
   import AgentForm from '$lib/components/agents/AgentForm.svelte';
+  import AccessKeys from '$lib/components/federation/AccessKeys.svelte';
+  import { ensureFederationState, federationAvailable } from '$lib/federation';
   import AgentHooks from '$lib/components/AgentHooks.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -26,6 +29,23 @@
   let error = $state('');
   let agent = $state<Agent | null>(null);
   let agentProjects = $state<AgentProjectAssignment[]>([]);
+  let remoteSaving = $state(false);
+  // In a project of the agent's own owner, adding somebody from another instance is their decision already.
+  const remoteChoices = $derived(agentProjects.filter((item) => item.caller_role !== 'owner' && item.shared_with_members
+    && ($federationAvailable || item.shared_with_remote_members)));
+  async function allowRemoteMembers(item: AgentProjectAssignment, input: HTMLInputElement): Promise<void> {
+    const allowed = input.checked;
+    input.checked = Boolean(item.shared_with_remote_members);
+    remoteSaving = true;
+    try {
+      await api.projects.allowRemoteMembers(agentId, item.project_id, allowed);
+      agentProjects = agentProjects.map((other) => other.project_id === item.project_id ? { ...other, shared_with_remote_members: allowed } : other);
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : 'Failed to update the project', 'error');
+    } finally {
+      remoteSaving = false;
+    }
+  }
   let tools = $state<EffectiveToolItem[]>([]);
   let workflows = $state<Workflow[]>([]);
   let providers = $state<LLMProvider[]>([]);
@@ -233,6 +253,17 @@
     saving = true;
     error = '';
     try {
+      if (Object.keys(form.executorRuleChoices).length > 0) {
+        // An agent can have changed the other rules since this page was opened.
+        const current = agentToFormState(await api.agents.detail(agentId));
+        payload = {
+          ...payload,
+          execution: {
+            ...(payload.execution as Record<string, unknown>),
+            executor_rules: rulesWithChoices(current.executorRules, form.executorRuleChoices)
+          }
+        };
+      }
       agent = await api.agents.update(agentId, payload);
       const savedForm = agentToFormState(agent);
       if (JSON.stringify($state.snapshot(form)) === submittedSnapshot) {
@@ -253,7 +284,7 @@
     if (!agent || !canManageShares()) return;
     const granteeEmail = shareEmail.trim();
     if (!granteeEmail) {
-      shareError = 'Enter the email address of an existing Cognis user.';
+      shareError = 'Enter the email or username of an existing Cognis user.';
       return;
     }
     shareSaving = true;
@@ -297,7 +328,7 @@
 
   async function revokeShare(grant: AgentGrant): Promise<void> {
     if (!agent || !canManageShares()) return;
-    const email = grant.grantee_user_email ?? 'this user';
+    const email = grant.grantee_user_email ?? grant.grantee_handle ?? 'this user';
     const confirmed = await confirmAction({
       title: 'Revoke agent access?',
       message: `This will remove ${email}'s access to this agent and pause their dependent tasks or schedules.`,
@@ -428,6 +459,7 @@
   }
 
   onMount(() => {
+    ensureFederationState();
     const cleanup = installBeforeUnloadGuard(isDirty);
     void loadAgent();
     return () => {
@@ -552,6 +584,18 @@
           {/each}
           {#if !projectError && agentProjects.length === 0}<p class="text-sm text-quiet">Not assigned to any project.</p>{/if}
         </div>
+        {#if remoteChoices.length}
+          <div class="mt-4 border-t border-separator pt-3" data-testid="agent-remote-members">
+            <h3 class="text-sm font-semibold text-secondary">Members on other Cognis instances</h3>
+            <p class="mt-1 text-sm text-muted">These projects belong to somebody else, who decides who takes part. If you allow it, members on other instances can use this agent too. It works on your executors and at your expense.</p>
+            {#each remoteChoices as item (item.project_id)}
+              <label class="mt-1 flex min-h-11 items-center gap-2 text-sm text-foreground">
+                <input type="checkbox" checked={item.shared_with_remote_members} disabled={remoteSaving} onchange={(event) => void allowRemoteMembers(item, event.currentTarget)} />
+                Allow in {item.project_name}
+              </label>
+            {/each}
+          </div>
+        {/if}
       </Card>
     {/if}
     {/snippet}
@@ -623,16 +667,18 @@
           <div>
             <p class="text-sm uppercase tracking-[0.22em] text-quiet">Sharing</p>
             <h2 class="mt-1 text-lg font-semibold text-strong">Share this agent</h2>
-            <p class="mt-1 text-sm text-muted">Grant another Cognis user access by email address. They can use the agent but cannot edit it.</p>
+            <p class="mt-1 text-sm text-muted">Grant another Cognis user access by email or username. They can use the agent but cannot edit it.</p>
           </div>
         </div>
 
         <form class="mt-4 grid gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]" onsubmit={createShare}>
           <label class="space-y-1 text-sm text-secondary">
-            <span>Email address</span>
+            <span>Email or username</span>
             <input
               bind:value={shareEmail}
-              type="email"
+              type="text"
+              autocapitalize="none"
+              spellcheck="false"
               placeholder="user@example.com"
               class="w-full rounded-xl border border-control-border bg-canvas px-3 py-2 text-sm text-foreground outline-none focus:border-accent"
               disabled={shareSaving}
@@ -670,7 +716,7 @@
           {#each shares as grant}
             <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
               <div class="min-w-0">
-                <p class="truncate text-sm font-medium text-strong"><UserIdentity label={grant.grantee_user_email ?? grant.grantee_group_id ?? 'Unknown grantee'} disabled={grant.grantee_disabled} /></p>
+                <p class="truncate text-sm font-medium text-strong"><UserIdentity label={grant.grantee_user_email ?? grant.grantee_handle ?? grant.grantee_group_id ?? 'Unknown grantee'} username={grant.grantee_username} disabled={grant.grantee_disabled} /></p>
                 <p class="mt-1 text-xs text-quiet">Permission: {grant.permission}{grant.note ? ` · ${grant.note}` : ''}</p>
               </div>
               <div class="flex flex-wrap items-center gap-2">
@@ -678,7 +724,7 @@
                   value={grant.executor_scope}
                   onchange={(event) => updateShareScope(grant, event)}
                   class="rounded-xl border border-control-border bg-canvas px-3 py-1.5 text-xs text-foreground outline-none focus:border-accent"
-                  disabled={updatingShareId === grant.grant_id || grant.grantee_disabled}
+                  disabled={updatingShareId === grant.grant_id || grant.grantee_disabled || grant.grantee_type === 'remote_person'}
                 >
                   <option value="owner_executor">Owner executor</option>
                   <option value="grantee_executor">Grantee executor</option>
@@ -691,6 +737,9 @@
           {/each}
         </div>
       </Card>
+      {#if agent && $federationAvailable}
+        <AccessKeys agentId={agent.agent_id} agentName={agent.display_name || agent.name} />
+      {/if}
     {/if}
     {/if}
     {/snippet}

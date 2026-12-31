@@ -32,6 +32,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from cognis.core.a2a_policy import is_a2a_conversation
+from cognis.core.a2a_remote import REMOTE_ANSWER_KEY
 from cognis.core.agent_loop import PauseResolution, PauseWaiter, PendingPause
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.followups import (
@@ -47,6 +49,7 @@ from cognis.core.questions import (
     QuestionOrigin,
     QuestionRouting,
     QuestionTaskResumer,
+    answered_elsewhere,
 )
 from cognis.core.task_execution import (
     assert_task_execution_fence,
@@ -244,7 +247,16 @@ class NotificationService:
         self._providers = providers
         self._question_task_queue = task_queue
         self.cluster_signals: Any = None
+        self._ask_remote_person: Callable[[str, str], Awaitable[None]] | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
+
+    def configure_remote_people(self, ask: Callable[[str, str], Awaitable[None]]) -> None:
+        """Tell ``ask(conversation_id, question_id)`` what an agent asks a remote person.
+
+        Such a question belongs to an A2A conversation and has no ``question_routing``. Nobody
+        here is asked or may answer. ``ask`` may be called again for the same question.
+        """
+        self._ask_remote_person = ask
 
     def _run_best_effort(
         self,
@@ -398,6 +410,7 @@ class NotificationService:
         ) or origin.conversation_id
         respondent: str | None = None
         async with self._session_factory() as db:
+            remote_person = is_a2a_conversation(await get_conversation(db, origin.conversation_id))
             session = await get_session_row(db, origin.session_id)
             if (
                 session is not None
@@ -453,8 +466,9 @@ class NotificationService:
                 respondent_conversation_id=respondent,
                 user_conversation_id=user_conversation_id,
             ).model_dump(mode="json")
+        asks_user = not respondent and not remote_person
         notification = await self.create(
-            notification_type=AGENT_QUESTION if respondent else NotificationType.STEP_QUESTION,
+            notification_type=NotificationType.STEP_QUESTION if asks_user else AGENT_QUESTION,
             user_email=user_email,
             conversation_id=respondent or origin.conversation_id,
             task_id=origin.task_id,
@@ -463,11 +477,15 @@ class NotificationService:
             session_id=origin.session_id,
             notification_id=notification_id,
             payload=enriched,
-            suppress_event=bool(respondent),
+            suppress_event=not asks_user,
         )
-        if respondent and deliver:
+        if deliver and not asks_user:
             await self.deliver_question(notification)
         return notification
+
+    def forget_pause(self, notification_id: str) -> None:
+        """Drop the local registration of a request that no execution here waits for."""
+        self._pause_waiter.clear(notification_id)
 
     async def activate_question(self, question_id: str) -> None:
         """Publish only after the requesting execution has persisted its pause."""
@@ -510,6 +528,12 @@ class NotificationService:
             or notification.status != "pending"
             or not notification.payload.get("question_delivery_ready")
         ):
+            return
+        if "question_routing" not in notification.payload:
+            if self._ask_remote_person is not None:
+                await self._ask_remote_person(
+                    notification.conversation_id, notification.notification_id
+                )
             return
         follow_up = QuestionFollowUp(
             follow_up_id=build_follow_up_id(
@@ -579,6 +603,9 @@ class NotificationService:
                     == row.notification_id
                 ):
                     await self.activate_question(row.notification_id)
+                continue
+            if "question_routing" not in (row.payload or {}):
+                await self.deliver_question(_row_to_notification(row))
                 continue
             follow_up_id = build_follow_up_id(
                 kind="question",
@@ -680,6 +707,7 @@ class NotificationService:
                 or row.user_email != user_email
                 or row.conversation_id != conversation_id
                 or row.notification_type != AGENT_QUESTION
+                or "question_routing" not in (row.payload or {})
             ):
                 raise ValueError("Question not found or not assigned to this conversation.")
             reply = validate_reply_for_questions(
@@ -797,6 +825,7 @@ class NotificationService:
                 row is None
                 or row.user_email != user_email
                 or row.notification_type != AGENT_QUESTION
+                or "question_routing" not in (row.payload or {})
                 or row.conversation_id != conversation_id
                 or row.status != "pending"
                 or not (row.payload or {}).get("question_delivery_ready")
@@ -2058,9 +2087,11 @@ class NotificationService:
                 return False
             if row.status == "resolving":
                 existing = row.resolution if isinstance(row.resolution, dict) else {}
-                if row.notification_type == NotificationType.STEP_QUESTION and not (
-                    _question_resolution_matches(existing, decision, resolution_data)
-                ):
+                # The first answer counts, also when the controller that took it stopped.
+                if (
+                    row.notification_type == NotificationType.STEP_QUESTION
+                    or answered_elsewhere(existing)
+                ) and not _question_resolution_matches(existing, decision, resolution_data):
                     return False
                 claimed_at = row.resolved_at
                 if claimed_at is not None:
@@ -2400,6 +2431,9 @@ class NotificationService:
         async with self._session_factory() as db:
             if admission_guard is not None and not await admission_guard(db):
                 await db.rollback()
+                if owns_claim and answered_elsewhere(resolution_data):
+                    # Nobody may finish later what is refused now.
+                    await self._release_claim(notification_id, claim_revision)
                 return False
             current = await db.get(NotificationRow, notification_id)
             if current is not None and current.status == "resolved":
@@ -2917,7 +2951,7 @@ class NotificationService:
         try:
             while True:
                 changed.clear()
-                recover_gate_claim: tuple[str, dict[str, Any]] | None = None
+                recover_claim: tuple[str, dict[str, Any]] | None = None
                 if local_wait.done() and resolved is None:
                     with contextlib.suppress(TimeoutError):
                         # Local completion is a wakeup, not authority for a decision.
@@ -2944,19 +2978,22 @@ class NotificationService:
                                 decision=decision,
                                 data=_resolution_waiter_data(row.resolution, {}),
                             )
+                        # Nobody repeats these two when the controller that recorded them
+                        # stopped: whoever sent a remote answer heard that it arrived.
                         if (
-                            row.notification_type == NotificationType.GATE
+                            (
+                                row.notification_type == NotificationType.GATE
+                                or answered_elsewhere(row.resolution or {})
+                            )
                             and row.status == "resolving"
                             and isinstance(row.resolution, dict)
                             and row.resolved_at is not None
                         ):
-                            gate_claimed_at = row.resolved_at.replace(
-                                tzinfo=row.resolved_at.tzinfo or UTC
-                            )
+                            claimed = row.resolved_at.replace(tzinfo=row.resolved_at.tzinfo or UTC)
                             if (
-                                datetime.now(UTC) - gate_claimed_at
+                                datetime.now(UTC) - claimed
                             ).total_seconds() >= _RESOLUTION_CLAIM_SECONDS:
-                                recover_gate_claim = (
+                                recover_claim = (
                                     str(row.resolution["decision"]),
                                     {
                                         key: value
@@ -2964,8 +3001,10 @@ class NotificationService:
                                         if key not in {"decision", "state", "claim_token"}
                                     },
                                 )
-                        elif (
-                            row.status == "resolving"
+                        if (
+                            row.notification_type != NotificationType.GATE
+                            and recover_claim is None
+                            and row.status == "resolving"
                             and deadline is not None
                             and monotonic() >= deadline
                             and not claim_grace_applied
@@ -2986,9 +3025,9 @@ class NotificationService:
                                 )
                                 claim_grace_applied = True
 
-                if recover_gate_claim is not None:
+                if recover_claim is not None:
                     recovered = await self.resolve(
-                        notification_id, recover_gate_claim[0], recover_gate_claim[1]
+                        notification_id, recover_claim[0], recover_claim[1]
                     )
                     if recovered:
                         continue  # Re-read the finalized durable winner.
@@ -3065,6 +3104,12 @@ class NotificationService:
                     "content": json.dumps(questions, ensure_ascii=False),
                     "source": "question_context",
                     "question_id": notification_id,
+                    # An agent of another instance wrote it.
+                    **(
+                        {REMOTE_ANSWER_KEY: {"instance": elsewhere["instance"]}}
+                        if (elsewhere := notification_payload.get(REMOTE_ANSWER_KEY))
+                        else {}
+                    ),
                 },
             ),
             SessionEvent(

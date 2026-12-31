@@ -5,7 +5,7 @@
   import Pencil from 'lucide-svelte/icons/pencil';
   import Copy from 'lucide-svelte/icons/copy';
   import { api, asApiError } from '$lib/api/client';
-  import { emptyHook, hookDefinition, hookTriggers, hookTriggerLabels, hookModeLabels, hookModeDescriptions, hookTriggerSummary, type AgentHook, type HookDefinition } from '$lib/hooks';
+  import { emptyHook, hookDefinition, hookTriggers, hookTriggerLabels, hookModeLabels, hookModeDescriptions, hookTriggerSummary, hookSourceLabel, isReadonlyHook, type AgentHook, type HookDefinition } from '$lib/hooks';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
@@ -56,7 +56,7 @@
   }
   async function close() { if (!busy && await canDiscard()) onClose(); }
   function edit(copy = false) {
-    if (readonly || busy || !current || (current.bundled && !copy)) return;
+    if (readonly || busy || !current || (isReadonlyHook(current) && !copy)) return;
     initialize(current);
     if (copy) { form.name += ' (copy)'; current = null; }
     editing = true;
@@ -75,7 +75,7 @@
   }
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (readonly || busy || current?.bundled) return;
+    if (readonly || busy || (current && isReadonlyHook(current))) return;
     busy = true; error = '';
     try {
       const payload: HookDefinition = { ...form, name: form.name.trim(), parameters: objectJSON(parameters, 'Parameters') };
@@ -94,7 +94,7 @@
     finally { busy = false; }
   }
   async function remove() {
-    if (readonly || busy || !current || current.bundled) return;
+    if (readonly || busy || !current || isReadonlyHook(current)) return;
     if (!await confirmLocal({ title: 'Delete hook?', message: 'Remove its agent assignments first. Existing run history is preserved.', accept: 'Delete hook' })) return;
     busy = true; error = '';
     try { await api.hooks.remove(current); onDeleted(current.hook_id); addToast('Hook deleted', 'success'); }
@@ -115,7 +115,7 @@
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0"><h2 id="hook-detail-title" class="break-words text-base font-semibold text-foreground">{title}</h2>
         <div class="mt-2 flex flex-wrap items-center gap-2">
-          <Badge>{current?.bundled ? 'Bundled' : 'Custom'}</Badge>
+          <Badge>{current ? hookSourceLabel(current) : 'Custom'}</Badge>
           {#if current}<span class="text-xs text-quiet">Revision {current.revision}</span>{/if}
         </div>
       </div>
@@ -151,7 +151,7 @@
         <pre class="mt-2 whitespace-pre-wrap break-words font-mono text-xs text-muted">{JSON.stringify(current.parameters, null, 2)}</pre>
       </details>
       <p class="text-xs leading-relaxed text-quiet">
-        {current.bundled ? 'Bundled hooks are read-only. Customize a copy to change their behavior.' : 'Changes apply to agents using this hook.'}
+        {isReadonlyHook(current) ? `${current.bundled ? 'Bundled hooks' : 'Hooks an app brings'} are read-only. Customize a copy to change their behavior.` : 'Changes apply to agents using this hook.'}
         Enable this hook in <a href="/agents" class="text-accent hover:underline">agent settings</a>.
       </p>
     </div>
@@ -209,12 +209,12 @@
         <div class="flex gap-2"><Button variant="secondary" disabled={busy} onclick={() => void cancel()}>Cancel</Button>
           <Button type="submit" form="hook-editor-form" disabled={busy || readonly}>{busy ? 'Saving…' : 'Save hook'}</Button></div>
       {:else}
-        {#if current && !current.bundled && !readonly}<Button variant="ghost" disabled={busy} onclick={remove}>Delete hook</Button>
+        {#if current && !isReadonlyHook(current) && !readonly}<Button variant="ghost" disabled={busy} onclick={remove}>Delete hook</Button>
         {:else}<a class="text-xs text-muted hover:text-foreground" href="/docs/agent-hooks" target="_blank" rel="noreferrer">Hook guide ↗</a>{/if}
         <div class="flex flex-wrap gap-2">
           {#if current && !readonly}
-            <Button variant={current.bundled ? 'primary' : 'secondary'} disabled={busy} onclick={() => edit(true)}><Copy class="mr-1 h-4 w-4" />{current.bundled ? 'Customize' : 'Duplicate'}</Button>
-            {#if !current.bundled}<Button disabled={busy} onclick={() => edit()}><Pencil class="mr-1 h-4 w-4" /> Edit hook</Button>{/if}
+            <Button variant={isReadonlyHook(current) ? 'primary' : 'secondary'} disabled={busy} onclick={() => edit(true)}><Copy class="mr-1 h-4 w-4" />{isReadonlyHook(current) ? 'Customize' : 'Duplicate'}</Button>
+            {#if !isReadonlyHook(current)}<Button disabled={busy} onclick={() => edit()}><Pencil class="mr-1 h-4 w-4" /> Edit hook</Button>{/if}
           {/if}
         </div>
       {/if}

@@ -24,12 +24,16 @@ from cognis.api.common import (
     forbid_mutation_for_viewer,
     require_current_user,
 )
+from cognis.core.document_producer import own_document_producer
+from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.side_threads import (
     SideThreadAnchor,
+    SideThreadDocument,
     SideThreadError,
     SideThreadService,
     SideThreadView,
 )
+from cognis.models.feedback import DocumentSourceRef
 from cognis.models.session import SessionModel
 from cognis.providers.guardrails.events import EventStoreAuthority
 
@@ -134,6 +138,69 @@ async def create_side_thread(
     return side_thread_payload(view)
 
 
+@router.post(
+    "/documents/{content_ref}/side-threads",
+    response_model=SideThread,
+    status_code=202,
+)
+async def create_document_side_thread(
+    request: Request, content_ref: str, payload: SideThreadCreateRequest
+) -> dict[str, Any]:
+    """Start an Explain side thread about a selection in a document.
+
+    It runs beside the caller's own conversation that produced the document.
+    """
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    feedback = getattr(request.app.state, "feedback", None)
+    if feedback is None:
+        raise api_exception(503, "unavailable", "Documents are unavailable")
+    try:
+        evidence = await feedback.sources.load(
+            user.email, DocumentSourceRef(kind="document", content_ref=content_ref)
+        )
+    except FeedbackError as exc:
+        raise api_exception(exc.status, exc.code, str(exc)) from exc
+    async with request.app.state.session_factory() as db:
+        producer = await own_document_producer(db, user_email=user.email, content_ref=content_ref)
+    if producer is None:
+        raise api_exception(
+            409, "explain_unavailable", "The chat that made this document is not available"
+        )
+    await _require_mutable_conversation(request, producer.conversation_id, allow_managed=True)
+    anchor = payload.anchor
+    try:
+        view = await _service(request).create(
+            user_email=user.email,
+            conversation_id=producer.conversation_id,
+            kind=payload.kind,
+            question=payload.question or "",
+            anchor=SideThreadAnchor(
+                source_item_id=content_ref,
+                source_event_id=None,
+                field_path=list(anchor.field_path),
+                start=anchor.start,
+                end=anchor.end,
+                text_digest=anchor.text_digest,
+            ),
+            quote=payload.quote,
+            context_before=payload.context_before,
+            context_after=payload.context_after,
+            document=SideThreadDocument(
+                content_ref=content_ref,
+                title=evidence.title,
+                revision=evidence.revision,
+                text=evidence.text,
+                session_id=producer.session_id,
+                task_id=evidence.task_id,
+                step_name=evidence.step_name,
+            ),
+        )
+    except SideThreadError as exc:
+        raise _error(exc) from exc
+    return side_thread_payload(view)
+
+
 @router.get(
     "/conversations/{conversation_id}/side-threads",
     response_model=SideThreadListResponse,
@@ -168,8 +235,9 @@ async def post_side_thread_message(
     service = _service(request)
     try:
         current = await service.get(user_email=user.email, thread_id=thread_id)
-        # Same conversation authority as creating it: owner, agent use, active.
-        await _require_mutable_conversation(request, current.conversation_id)
+        # Same conversation authority as creating it: owner, agent use, active. A document's
+        # thread can sit beside agent work, whose own conversation takes no messages.
+        await _require_mutable_conversation(request, current.conversation_id, allow_managed=True)
         view = await service.follow_up(
             user_email=user.email,
             thread_id=thread_id,

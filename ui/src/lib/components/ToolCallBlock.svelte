@@ -51,7 +51,7 @@
   <Details {...props} initialExpanded={requestedExpanded} {focusHeader} />
 {:else}
   <article class={toolFrameClass(props.item, props.density)} style:border-width="var(--tool-group-border, 1px)">
-    <ToolCallHeader item={props.item} {expanded} {controlsId} onclick={toggle}
+    <ToolCallHeader item={props.item} scope={props.scope} {expanded} {controlsId} onclick={toggle}
       density={props.density} summaryMode={props.summaryMode} compactLabelMode={props.compactLabelMode}
       busy={expanded && loading} />
     {#if expanded}

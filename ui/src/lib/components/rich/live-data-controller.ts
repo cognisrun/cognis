@@ -39,6 +39,8 @@ export function startLiveData(options: {
   // A followed head whose definition is not loaded yet; a newer load that aborts its
   // request takes it over, so a page switch never drops a head change.
   let pendingHead: string | undefined;
+  // How many loads in a row led to another one by their answer alone. The answer can come from another instance.
+  let rounds = 0;
   let definitionPages = pageIds(payload);
   let pageInputs = pageDefinitions(payload);
   /**
@@ -288,11 +290,15 @@ export function startLiveData(options: {
       }
       if (ownGeneration !== generation || disposed) return;
       if (options.client && options.mode === 'follow' && result.deliverable_id !== shownId) {
+        // A document that is saved just now agrees after a round. One of another instance may never.
+        if (rounds >= 3) throw new Error('Data is unavailable.');
+        rounds++;
         await load(result.deliverable_id);
         return;
       }
       const missed = unanswered(result);
       if (missed) {
+        rounds = 0;
         void load(missed.head_id ?? undefined);
         return;
       }
@@ -311,12 +317,14 @@ export function startLiveData(options: {
         if (!choices?.length || choices.includes(params[name])) continue;
         corrections[name] = choices.includes(def.default) ? def.default : choices[0];
       }
-      if (!corrected && Object.keys(corrections).length) {
+      if (!corrected && rounds < 3 && Object.keys(corrections).length) {
+        rounds++;
         const next = { ...params, ...corrections };
         if (history.state?.richOwner === scope) history.replaceState({ ...history.state, richValues: next }, '');
         update(next, false, true);
         return;
       }
+      rounds = 0;
       for (const [name, value] of Object.entries(result.params)) {
         if (!(name in params) && definitions[name]?.type !== 'date_range') params[name] = value;
       }
@@ -343,10 +351,12 @@ export function startLiveData(options: {
         // Heads announced during the failed load are evaluated anew, as they would have been.
         const announced = awaitedHeads;
         awaitedHeads = undefined;
+        rounds = 0;
         void load(announced.head_id ?? undefined);
         return;
       }
       if (ownGeneration === generation && !disposed && !signal.aborted) {
+        rounds = 0;
         previousHeads = '';
         const failed = pages.get(page ?? '');
         if (failed) Object.assign(failed, { current: false, etag: '' });
@@ -567,6 +577,7 @@ export function startLiveData(options: {
     }
     // This announcement supersedes any a running load was to answer.
     awaitedHeads = undefined;
+    rounds = 0;
     void load(event.head_id ?? undefined);
   }
   let stop = () => {};

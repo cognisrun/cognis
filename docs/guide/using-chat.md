@@ -94,6 +94,61 @@ the icon, and an icon you chose is never replaced. Agents change titles and
 icons with the `conversation_update` tool, under the same owner-only rule as the
 API (`PATCH /api/v1/conversations/{id}` with `icon: "lucide:<name>"` or `null`).
 
+### Chatting with an agent of another instance
+
+While [federation](deployment.md#federation) is active, somebody on another Cognis can share
+an agent with you. After you accepted it
+([Shared from other instances](content-and-sharing.md#shared-from-other-instances)), it is in
+the list where you choose the agent of a new chat, with its owner and instance. The chat
+appears in your chat list with the same label. It is yours alone and cannot join a project.
+
+An agent of a [project on another instance](projects.md#people-on-other-cognis-instances)
+works the same way. Start the chat in the project. It belongs to the project and is shared
+with everybody in it; **Private** next to the name of the project changes that. Such an agent
+knows the project, and the owner of the agent can read the chat in both cases.
+
+The agent works on its owner's Cognis, which pays for it and whose tools it uses. It gets
+your messages and the files that you attach to them, and nothing else: no instructions,
+memories or other chats of yours. Its owner can read the conversation there, and the agent can
+remember you.
+
+- A message holds up to 100,000 characters and 10 files with 10 MB together.
+- Slash commands, profiles, chat modes, recordings and voice conversation are not available.
+  A message that looks like a command is sent as it is.
+- You see the answer while the agent writes it, as with your own agents. **Stop** also stops
+  the work there. If the whole answer arrived first, you get the answer.
+- The agent can ask you something in the middle of its work, with options to choose from. Your
+  answer continues the same work. **Stop request** ends it. If you do not answer in time, the
+  agent hears that and decides itself how to go on.
+- Files and documents in an answer stay on the other Cognis. They open like
+  [shared documents](content-and-sharing.md) for as long as you have access.
+- An answer shows no pictures from the web, because your browser never contacts the other
+  side or anybody named in the answer.
+
+These things are different from a chat with an agent here, because the agent works elsewhere:
+
+- You see what kind of work it does, such as **Searching the web**, but not its steps, its
+  tools or their results. They belong to its owner.
+- When the owner has to approve something or sign in somewhere, you see only **Waiting for the
+  owner of the agent**.
+- The agent gets the text of a file that you attach, and does not open it with a tool.
+- A document that the agent wrote is a link in its answer, and is not shown in the chat itself.
+- After **Stop**, the part of the answer that you could read disappears. Your Cognis keeps only
+  complete answers of agents elsewhere.
+- The first words of an answer appear a moment later. Text that the agent writes before it uses
+  a tool can disappear again, because it is no part of the answer.
+- If the other Cognis is older, or the connection breaks, you see the answer when it is
+  complete.
+
+A message can fail for different reasons, and the chat says which one: the other Cognis does
+not answer, it refused the message, the agent is busy, a limit is reached, the work was
+stopped there, or it failed. If the other Cognis did not answer, **Retry** sends the same
+message again, and the agent gets it only once even if it had arrived. Cognis stops waiting
+when the other side is silent for an hour, or after a day.
+
+If the owner stops sharing the agent, you decline it, or your administrator ends the
+connection, no more messages are sent. You can still read the chat.
+
 ## Review feedback before sending
 
 Open **Feedback** on a document, attachment, preview, message or recorded file
@@ -372,9 +427,11 @@ inlined only when each request is built.
 
 One attachment can be at most 20 MiB, and one request can carry at most 28 MiB
 of encoded attachment data. These limits follow the strictest supported
-provider request size (Anthropic, 32 MB per request). A larger attachment is not
-sent: chat shows the model a notice naming the limit, and `artifact_read`
-returns an error (PDFs fall back to extracted text when possible). Native video
+provider request size (Anthropic, 32 MB per request). When the attachments of a
+long chat exceed the request limit, the oldest ones are replaced by a notice
+until they fit in half of it. The newest always stay, and the chat rewrites its
+cached prompt only once per such batch. A larger single attachment is not sent:
+chat shows the model a notice naming the limit, and `artifact_read` returns an error (PDFs fall back to extracted text when possible). Native video
 analysis on Gemini keeps its separate 64 MiB limit.
 
 Models served by an executor receive the same attachments whichever controller
@@ -442,6 +499,12 @@ exposing upstream content or assuming approval authority.
 This is how Cognis keeps risky or sensitive actions visible to the user instead of silently executing them.
 
 ## Markdown, links, and tool output
+
+A `bash` call shows the description the model gave it. When it gave none, select
+the sparkles button (**Describe command**) next to the command: Cognis writes one
+short line that says what the command does and keeps it for every view of that
+call. It works while the command runs, and it uses the model route for auxiliary
+generation. Only you see it, and the agent never does.
 
 Assistant responses render Markdown as they stream. Plain `http://` and
 `https://` URLs are clickable even when the agent did not format them as
@@ -652,6 +715,12 @@ same model and reuses the chat's prompt cache, so it is cheap. It is
 read-only: the agent can read files and search, but any tool that changes
 something is refused. Side threads do not create memories, and their cost is
 shown as **Side threads** in the Usage dashboard.
+
+**Explain** is also offered when you select text in a document that one of your
+chats or tasks made. The answer opens next to the selection. Right after the
+document was made, the side thread continues from the chat and its cache. Later
+it starts small, with the document's text, and looks up the chat or task behind
+it when it needs to.
 
 Side threads are private: only you see them, also in shared project
 conversations. You can ask follow-up questions while the conversation has not

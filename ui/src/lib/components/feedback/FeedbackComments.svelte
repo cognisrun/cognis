@@ -7,6 +7,7 @@
   import { commentStatus, entrySent, sendableEntry } from '$lib/feedback/thread-status';
   import FeedbackThreadItem from './FeedbackThreadItem.svelte';
   import TargetQuote from './TargetQuote.svelte';
+  import UnsentReply from './UnsentReply.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   /**
    * The one comment list: rows with their status, and, for the owner, a send bar at the bottom
@@ -52,6 +53,9 @@
   const canDispatch = $derived(!!review && !!$snapshot.source?.capabilities.dispatch);
   const canWhole = $derived(!!port.commentWhole && !!$snapshot.source?.capabilities.comment
     && !!$snapshot.source.permitted_locator_kinds.includes('whole') && $snapshot.source.source.kind !== 'transcript');
+  // Replies whose discussion left the list while they were written. Only the whole list says that it was removed.
+  const orphaned = $derived($snapshot.loading ? [] : Object.entries($snapshot.reply_drafts ?? {})
+    .filter(([id]) => !$snapshot.threads.some(thread => thread.thread_id === id)));
   function summary(thread: FeedbackThread) {
     const anchor = viewedAnchor(thread);
     const state = feedbackSourceState(anchor, $snapshot.source);
@@ -78,6 +82,7 @@
   <div class="mt-2 min-h-0 flex-1 overflow-auto">
     {@render guest?.()}
     {#if $snapshot.loading}<p role="status" class="py-3 text-sm text-muted">Loading comments…</p>{/if}
+    {#each orphaned as [id, body] (id)}<UnsentReply reason={$snapshot.next_cursor ? '' : 'The discussion was removed.'} {body} onDiscard={() => port.setReplyDraft?.(id, '')} />{/each}
     {#if view === 'access' || view === 'history'}
       <Button variant="ghost" size="sm" class="-ml-2 text-accent" onclick={() => port.openRail('threads')}>Back to comments</Button>
       {#if view === 'access'}{@render access?.()}{:else}{@render history?.()}{/if}

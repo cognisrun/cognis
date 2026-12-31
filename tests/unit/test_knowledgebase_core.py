@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import os
 import zipfile
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
 
 import pytest
+from docx import Document
+from pypdf import PdfWriter
 
 from cognis.knowledgebase.chunking import KnowledgebaseChunkLimitExceeded, chunk_document
 from cognis.knowledgebase.extraction import (
@@ -174,192 +181,153 @@ def test_docx_extraction_rejects_extreme_compression_before_decompression() -> N
         )
 
 
-@pytest.mark.asyncio
-async def test_heavy_extraction_timeout_terminates_child_process(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _Process:
-        alive = True
-        terminated = False
-        killed = False
+def _child_startup(monkeypatch: pytest.MonkeyPatch, directory: Path, code: str) -> None:
+    """Run ``code`` in every Python child before it reads its input."""
+    (directory / "sitecustomize.py").write_text(code)
+    path = os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))
+    monkeypatch.setenv("PYTHONPATH", path)
 
-        def start(self) -> None:
-            return None
 
-        def join(self, timeout: float) -> None:
-            del timeout
+def _hold_children(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Path:
+    """Hold children until the returned gate exists; each leaves a ``child-<pid>`` file.
 
-        def is_alive(self) -> bool:
-            return self.alive
-
-        def terminate(self) -> None:
-            self.terminated = True
-
-        def kill(self) -> None:
-            self.alive = False
-            self.killed = True
-
-    process = _Process()
-
-    class _Context:
-        def Process(self, **kwargs: object) -> _Process:
-            del kwargs
-            return process
-
-    monkeypatch.setattr(
-        "cognis.knowledgebase.extraction.multiprocessing.get_context",
-        lambda method: _Context(),
+    The wait is bounded, so a parent that blocks on a child cannot hang the test.
+    """
+    gate = directory / "gate"
+    _child_startup(
+        monkeypatch,
+        directory,
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(directory)!r}, f'child-{{os.getpid()}}').touch()\n"
+        "deadline = time.monotonic() + 10\n"
+        f"while not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n",
     )
+    return gate
+
+
+async def _held_children(directory: Path, count: int) -> list[int]:
+    async with asyncio.timeout(10):
+        while len(found := list(directory.glob("child-*"))) < count:
+            await asyncio.sleep(0.01)
+    return [int(path.name.removeprefix("child-")) for path in found]
+
+
+def _large_pdf() -> bytes:
+    """Return a PDF several times larger than a pipe buffer."""
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.add_attachment("padding.bin", os.urandom(1024 * 1024))
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def _extract_pdf(content: bytes, **options: int) -> Coroutine[Any, Any, ExtractedDocument]:
+    return extract_artifact_bytes_bounded(
+        content, filename="document.pdf", mime_type="application/pdf", **options
+    )
+
+
+@pytest.mark.asyncio
+async def test_bounded_extraction_returns_text_and_locators() -> None:
+    source = Document()
+    for paragraph in ("Žluťoučký kůň 🐎", "", "second"):
+        source.add_paragraph(paragraph)
+    content = io.BytesIO()
+    source.save(content)
+
+    extracted = await extract_artifact_bytes_bounded(
+        content.getvalue(),
+        filename="notes.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+    assert extracted == ExtractedDocument(
+        spans=[
+            SourceSpan("Žluťoučký kůň 🐎", {"paragraph_start": 1, "paragraph_end": 1}),
+            SourceSpan("second", {"paragraph_start": 3, "paragraph_end": 3}),
+        ],
+        extraction_method="docx",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unreadable_document_fails_as_extraction_failure() -> None:
+    with pytest.raises(RuntimeError, match="^document extraction failed$"):
+        await _extract_pdf(b"%PDF-1.7 broken")
+
+
+@pytest.mark.asyncio
+async def test_heavy_extraction_keeps_event_loop_running_while_child_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _hold_children(monkeypatch, tmp_path)
+    content = _large_pdf()
+
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    task = asyncio.create_task(_extract_pdf(content))
+    await asyncio.sleep(0.2)
+    blocked_for = loop.time() - began
+    gate.touch()
+    extracted = await task
+
+    assert blocked_for < 5
+    assert extracted.extraction_method == "pdf"
+
+
+@pytest.mark.asyncio
+async def test_child_that_dies_before_reading_fails_the_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _child_startup(monkeypatch, tmp_path, "import os\nos._exit(3)\n")
+
+    with pytest.raises(RuntimeError, match="^document extraction failed$"):
+        await asyncio.wait_for(_extract_pdf(_large_pdf()), 10)
+
+
+@pytest.mark.asyncio
+async def test_heavy_extraction_timeout_ends_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _hold_children(monkeypatch, tmp_path)
+
     with pytest.raises(KnowledgebaseExtractionTimeout):
-        await extract_artifact_bytes_bounded(
-            b"%PDF",
-            filename="slow.pdf",
-            mime_type="application/pdf",
-            timeout_seconds=0,
-        )
-    assert process.terminated
-    assert process.killed
+        await _extract_pdf(_large_pdf(), timeout_seconds=1)
+
+    (child,) = await _held_children(tmp_path, 1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
 
 
 @pytest.mark.asyncio
-async def test_heavy_extraction_start_failure_removes_result_file(
-    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+async def test_cancelled_heavy_extractions_end_their_children_and_free_their_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-    from pathlib import Path
+    gate = _hold_children(monkeypatch, tmp_path)
+    content = _large_pdf()
+    tasks = [asyncio.create_task(_extract_pdf(content)) for _ in range(2)]
+    children = await _held_children(tmp_path, 2)
 
-    result_path = Path(str(tmp_path)) / "extract-result"
+    for task in tasks:
+        task.cancel()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    class _Process:
-        def start(self) -> None:
-            raise OSError("spawn failed")
-
-        def is_alive(self) -> bool:
-            return False
-
-    class _Context:
-        def Process(self, **kwargs: object) -> _Process:
-            del kwargs
-            return _Process()
-
-    def fake_mkstemp(*, prefix: str) -> tuple[int, str]:
-        del prefix
-        descriptor = os.open(result_path, os.O_CREAT | os.O_RDWR)
-        return descriptor, str(result_path)
-
-    monkeypatch.setattr(
-        "cognis.knowledgebase.extraction.multiprocessing.get_context",
-        lambda method: _Context(),
-    )
-    monkeypatch.setattr("cognis.knowledgebase.extraction.tempfile.mkstemp", fake_mkstemp)
-    with pytest.raises(OSError, match="spawn failed"):
-        await extract_artifact_bytes_bounded(
-            b"%PDF",
-            filename="failed.pdf",
-            mime_type="application/pdf",
-        )
-    assert not result_path.exists()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_heavy_extraction_terminates_child_and_releases_slot(
-    tmp_path: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import asyncio
-    import os
-    from pathlib import Path
-
-    result_path = Path(str(tmp_path)) / "cancelled-result"
-    started = asyncio.Event()
-
-    class _LiveProcess:
-        alive = True
-        terminated = False
-
-        def start(self) -> None:
-            started.set()
-
-        def join(self, timeout: float) -> None:
-            del timeout
-            if self.alive:
-                import time
-
-                time.sleep(0.05)
-
-        def is_alive(self) -> bool:
-            return self.alive
-
-        def terminate(self) -> None:
-            self.alive = False
-            self.terminated = True
-
-    process = _LiveProcess()
-
-    class _Context:
-        def Process(self, **kwargs: object) -> _LiveProcess:
-            del kwargs
-            return process
-
-    def fake_mkstemp(*, prefix: str) -> tuple[int, str]:
-        del prefix
-        descriptor = os.open(result_path, os.O_CREAT | os.O_RDWR)
-        return descriptor, str(result_path)
-
-    monkeypatch.setattr(
-        "cognis.knowledgebase.extraction.multiprocessing.get_context",
-        lambda method: _Context(),
-    )
-    monkeypatch.setattr("cognis.knowledgebase.extraction.tempfile.mkstemp", fake_mkstemp)
-    task = asyncio.create_task(
-        extract_artifact_bytes_bounded(
-            b"%PDF",
-            filename="cancelled.pdf",
-            mime_type="application/pdf",
-        )
-    )
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert process.terminated
-    assert not result_path.exists()
-
-    class _StartFailureContext:
-        def Process(self, **kwargs: object) -> object:
-            del kwargs
-
-            class _StartFailure:
-                def start(self) -> None:
-                    raise OSError("second extraction reached process slot")
-
-                def is_alive(self) -> bool:
-                    return False
-
-            return _StartFailure()
-
-    monkeypatch.setattr(
-        "cognis.knowledgebase.extraction.multiprocessing.get_context",
-        lambda method: _StartFailureContext(),
-    )
-    with pytest.raises(OSError, match="second extraction reached process slot"):
-        await asyncio.wait_for(
-            extract_artifact_bytes_bounded(
-                b"%PDF",
-                filename="second.pdf",
-                mime_type="application/pdf",
-            ),
-            timeout=1,
-        )
+    assert [type(result) for result in results] == [asyncio.CancelledError] * 2
+    for child in children:
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    gate.touch()
+    assert (await asyncio.wait_for(_extract_pdf(content), 20)).extraction_method == "pdf"
 
 
 @pytest.mark.asyncio
 async def test_plain_text_extraction_does_not_spawn_process(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        "cognis.knowledgebase.extraction.multiprocessing.get_context",
-        lambda method: (_ for _ in ()).throw(AssertionError(method)),
-    )
+    # Any child would die at once.
+    _child_startup(monkeypatch, tmp_path, "import os\nos._exit(3)\n")
     extracted = await extract_artifact_bytes_bounded(
         b"plain text",
         filename="plain.txt",

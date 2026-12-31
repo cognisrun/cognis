@@ -30,11 +30,12 @@ from cognis.models.artifact import ArtifactKind, AttachmentRef
 from cognis.models.config import ModelInfo
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import ReasoningReportResult
-from cognis.models.tool import ToolResult
+from cognis.models.tool import ToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition
 from cognis.providers.guardrails.errors import IntarisHTTPError
 from cognis.providers.llm.errors import FastModeFallbackRequired
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
     _FakeContextAssembler,
     _NoopEventBus,
@@ -52,7 +53,7 @@ from tests.unit.test_context_assembler import _IntarisHistory
 # The fake model counts characters as tokens, so the real tool schemas fill about half
 # of the small window. Grow both windows with the schemas to keep the scenarios.
 LONG_TURN_WINDOW = 440_000
-SMALL_WINDOW = 110_000
+SMALL_WINDOW = 113_000
 PLACEHOLDER = "Tool output omitted from prompt."
 
 
@@ -186,11 +187,14 @@ async def _run_turn(
     tool_output_store: Any = None,
     on_tool_result: Any = None,
     context: Any = None,
+    tool_registry: Any = None,
 ) -> tuple[_ToolLoopLLM, Any]:
     llm = _ToolLoopLLM(tool_cycles=tool_cycles)
     assembler = _Assembler(window, turn_start_projection)
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=guardrails or _NoopGuardrails()),
+        providers=SimpleNamespace(
+            llm=llm, guardrails=guardrails or _NoopGuardrails(), _tool_registry=tool_registry
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=assembler,
@@ -634,6 +638,7 @@ async def _run_replica_turn(
     attachment_notice: str | None = None,
     user_attachments: list[Any] | None = None,
     consume_boundary_batch: Any = None,
+    model: str = "claude-test",
 ) -> tuple[Any, list[dict[str, Any]], list[str]]:
     """Run one direct turn on a freshly started replica: empty memory, no Redis.
 
@@ -697,7 +702,7 @@ async def _run_replica_turn(
                 owner_email=session.user_email,
                 name="Agent",
                 system_prompt="You coordinate releases.",
-                llm_config=AgentLLMConfig(model="claude-test", max_tokens=4_096),
+                llm_config=AgentLLMConfig(model=model, max_tokens=4_096),
                 execution=(
                     {"steps": delegated_max_steps} if delegated_max_steps is not None else None
                 ),
@@ -1541,6 +1546,40 @@ async def test_a_large_result_is_truncated_at_ingestion_relative_to_the_budget()
 
     result = next(m for m in llm.requests[-1] if m.get("role") == "tool")
     assert len(result["content"]) <= cap
+    assert "read_tool_output(call_id='call_1'" in result["content"]
+
+
+def _bash_registry(max_result_size: int) -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="bash",
+                description="shell",
+                parameters={"type": "object", "properties": {}},
+                source=ToolSource(type="local_mcp", server_name="shell", raw_tool_name="bash"),
+                max_result_size=max_result_size,
+            )
+        )
+    )
+    return registry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_registry", "visible_limit"),
+    [(None, 30_000), (_bash_registry(50_000), 50_000), (_bash_registry(1_100_000), 50_000)],
+    ids=["default", "explicit-50k", "explicit-above-the-ceiling"],
+)
+async def test_the_ingestion_cap_follows_the_tool_limit_in_a_large_window(
+    tool_registry: Any, visible_limit: int
+) -> None:
+    llm, _ = await _run_turn(
+        window=1_000_000, tool_cycles=1, output_size=60_000, tool_registry=tool_registry
+    )
+
+    result = next(m for m in llm.requests[-1] if m.get("role") == "tool")
+    assert visible_limit - 1_000 <= len(result["content"]) <= visible_limit
     assert "read_tool_output(call_id='call_1'" in result["content"]
 
 

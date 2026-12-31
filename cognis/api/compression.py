@@ -57,7 +57,7 @@ _CONDITIONAL_GET_PATHS = (
 )
 
 
-def _etag_matches(if_none_match: str, etag: str) -> bool:
+def etag_matches(if_none_match: str, etag: str) -> bool:
     if if_none_match.strip() == "*":
         return True
     candidates = {part.strip().removeprefix("W/") for part in if_none_match.split(",")}
@@ -120,7 +120,7 @@ class ConditionalJsonGetMiddleware:
             headers = MutableHeaders(raw=pending_start["headers"])
             headers["ETag"] = etag
             headers["Cache-Control"] = "private, no-cache"
-            if if_none_match and _etag_matches(if_none_match, etag):
+            if if_none_match and etag_matches(if_none_match, etag):
                 not_modified = MutableHeaders()
                 not_modified["ETag"] = etag
                 not_modified["Cache-Control"] = "private, no-cache"

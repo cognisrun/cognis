@@ -53,12 +53,45 @@ NATIVE_CONTINUATION_REQUIRED_KWARG = "cognis_anthropic_continuation_required"
 # A canonical message carrying this mapping is sent as an effort-only
 # ``{"role": "system", "content": [], "output_config": ...}`` message in place.
 ANTHROPIC_OUTPUT_CONFIG_KEY = "_anthropic_output_config"
+# Fields of a frozen request context that every request of its chain must match.
+NATIVE_CHAIN_IDENTITY_FIELDS = (
+    "provider_id",
+    "model",
+    "endpoint",
+    "protocol",
+    "location",
+    "auth_policy",
+    "thinking_fingerprint",
+)
 
 logger = logging.getLogger(__name__)
 
 
 class AnthropicContinuationRejected(RuntimeError):
-    """A native continuation failed closed before another provider request."""
+    """A native continuation failed closed before another provider request.
+
+    The message is a fixed, content-free reason. ``mismatched_fields`` names the
+    identity fields in which a request differed from its frozen chain.
+    """
+
+    def __init__(self, reason: str, *, mismatched_fields: tuple[str, ...] = ()) -> None:
+        super().__init__(reason)
+        self.mismatched_fields = mismatched_fields
+
+
+def native_chain_identity_changes(
+    frozen: Mapping[str, Any], current: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Name the identity fields in which two serialized request contexts differ.
+
+    Both arguments are ``NATIVE_REQUEST_CONTEXT_KWARG`` values. A request for
+    ``current`` would be rejected under a chain frozen for ``frozen`` exactly
+    when this is not empty.
+    """
+
+    return tuple(
+        name for name in NATIVE_CHAIN_IDENTITY_FIELDS if frozen.get(name) != current.get(name)
+    )
 
 
 def _messages_endpoint(provider: Any) -> str:
@@ -188,26 +221,25 @@ def build_native_request(
             bundle = CompiledAnthropicToolBundle.from_dict(frozen_bundle)
         except (KeyError, TypeError, ValueError) as exc:
             raise AnthropicContinuationRejected("Corrupt frozen Anthropic native chain") from exc
-        actual_identity = (
-            str(provider.provider_id),
-            model,
-            endpoint,
-            resolution.protocol,
-            resolution.location,
-            auth_policy,
-            sha256_fingerprint(request_kwargs.get("thinking") or {}),
+        actual_identity = {
+            "provider_id": str(provider.provider_id),
+            "model": model,
+            "endpoint": endpoint,
+            "protocol": resolution.protocol,
+            "location": resolution.location,
+            "auth_policy": auth_policy,
+            "thinking_fingerprint": sha256_fingerprint(request_kwargs.get("thinking") or {}),
+        }
+        mismatched_fields = tuple(
+            name
+            for name in NATIVE_CHAIN_IDENTITY_FIELDS
+            if getattr(context, name) != actual_identity[name]
         )
-        expected_identity = (
-            context.provider_id,
-            context.model,
-            context.endpoint,
-            context.protocol,
-            context.location,
-            context.auth_policy,
-            context.thinking_fingerprint,
-        )
-        if actual_identity != expected_identity:
-            raise AnthropicContinuationRejected("Anthropic native continuation identity mismatch")
+        if mismatched_fields:
+            raise AnthropicContinuationRejected(
+                "Anthropic native continuation identity mismatch",
+                mismatched_fields=mismatched_fields,
+            )
     else:
         tools = request_kwargs.get("tools")
         exposed_tools: Sequence[Mapping[str, Any]] = (

@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from cognis.api.error_sanitizer import sanitize_client_error_detail
 from cognis.core.attachment_utils import merge_content_and_attachment_note
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.memory_subject import MEMORY_SUBJECT_KEY, memory_subject_for
 from cognis.core.trusted_evidence import (
     EVIDENCE_POLICY_MISMATCH,
     EVIDENCE_POLICY_MISMATCH_TOTAL,
@@ -61,6 +62,7 @@ _QUEUE_ONLY_PAYLOAD_FIELDS = frozenset(
         "originating_memory_backend",
         "originating_agent_profile_id",
         "memory_policy_fingerprint",
+        MEMORY_SUBJECT_KEY,
     }
 )
 
@@ -88,6 +90,11 @@ def _queue_identity(payload: dict[str, Any]) -> tuple[str | None, ...]:
             else None
         ),
     )
+
+
+def _memory_user(payload: dict[str, Any]) -> Any:
+    """The Mnemory user of a queued item; ``user_email`` stays the user its turn ran as."""
+    return payload.get(MEMORY_SUBJECT_KEY) or payload.get("user_email")
 
 
 def _identity_fingerprint(payload: dict[str, Any]) -> str:
@@ -139,6 +146,10 @@ class _EvidenceSigningInputs:
 
 class _EvidenceUnavailableError(RuntimeError):
     """Evidence authority changed or is no longer selected for minting."""
+
+
+class _MemorySubjectConflictError(RuntimeError):
+    """A queued item names another memory subject than its conversation; never sent."""
 
 
 class RememberRetryQueue:
@@ -281,6 +292,10 @@ class RememberRetryQueue:
             TRUSTED_EVIDENCE_ADMISSION_KEY: evidence_admission,
             "admission_event_id": admission.event_binding["event_id"],
         }
+        # The sealed admission carries the subject its conversation had at admission.
+        subject = admission.event_binding["user_id"]
+        if subject != common["user_email"]:
+            common[MEMORY_SUBJECT_KEY] = subject
         evidence_id = deterministic_queue_id(EVIDENCE_QUEUE_KIND, event_hash_value)
         if self._session_factory is None:
             await self.enqueue(
@@ -976,6 +991,7 @@ class RememberRetryQueue:
                             "Trusted user-event handoff assertion is invalid"
                         ) from exc
                 else:
+                    await self._assert_memory_subject(item.payload)
                     resolved_payload = await self._resolve_payload(item.payload)
                 if self._session_factory is not None and item.item_id is not None:
                     async with self._session_factory() as session:
@@ -1091,8 +1107,9 @@ class RememberRetryQueue:
                 await self._fail_trusted_rejection(item, exc)
             except Exception as exc:
                 item.attempts += 1
-                permanent = isinstance(exc, httpx.HTTPStatusError) and (
-                    400 <= exc.response.status_code < 500
+                permanent = isinstance(exc, _MemorySubjectConflictError) or (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and 400 <= exc.response.status_code < 500
                     and exc.response.status_code not in {408, 429}
                 )
                 if self._session_factory is None or item.item_id is None:
@@ -1319,6 +1336,29 @@ class RememberRetryQueue:
             await self._fail_tampered_ordinary(item)
             raise ValueError("ordinary remember queue assertion conflict")
 
+    async def _assert_memory_subject(self, payload: dict[str, Any]) -> None:
+        """Refuse an item whose memory subject is not the one its conversation has now.
+
+        The payload alone never decides whose memories are written: an item of a
+        conversation with a remote person that lost its subject would otherwise be
+        stored as the owner's.
+        """
+        cognis_session_id = payload.get("cognis_session_id")
+        if self._session_factory is None or not isinstance(cognis_session_id, str):
+            return
+        async with self._session_factory() as session:
+            conversation = await session.scalar(
+                sa.select(Conversation)
+                .join(Session, Session.conversation_id == Conversation.conversation_id)
+                .where(Session.session_id == cognis_session_id)
+            )
+        if conversation is None:
+            if payload.get(MEMORY_SUBJECT_KEY) is None:
+                return
+        elif memory_subject_for(conversation) == payload.get(MEMORY_SUBJECT_KEY):
+            return
+        raise _MemorySubjectConflictError("Remember item is outside its memory subject")
+
     async def _fail_tampered_ordinary(self, item: RememberQueueItem) -> None:
         if self._session_factory is None or item.item_id is None:
             return
@@ -1399,6 +1439,7 @@ class RememberRetryQueue:
             "user_event_seq",
             "assistant_event_seq",
             "assistant_event_hash",
+            MEMORY_SUBJECT_KEY,
         )
         if any(
             existing_payload.get(field) != incoming_payload.get(field) for field in matching_fields
@@ -1420,6 +1461,7 @@ class RememberRetryQueue:
             "agent_owner_email",
             "agent_id",
             "policy_agent_id",
+            MEMORY_SUBJECT_KEY,
         )
         if not (
             dependency is not None
@@ -1783,6 +1825,7 @@ class RememberRetryQueue:
                 or cognis_session.agent_id != payload.get("agent_id")
                 or conversation.user_email != cognis_session.user_email
                 or conversation.agent_id != cognis_session.agent_id
+                or memory_subject_for(conversation) != payload.get(MEMORY_SUBJECT_KEY)
                 or (
                     payload.get("originating_agent_profile_id") is not None
                     and cognis_session.agent_profile_id
@@ -1795,7 +1838,7 @@ class RememberRetryQueue:
                 or body.event.cognis_session_id != cognis_session.session_id
                 or body.event.conversation_id != cognis_session.conversation_id
                 or body.event.turn_id != payload.get("turn_id")
-                or body.actor.user_id != cognis_session.user_email
+                or body.actor.user_id != _memory_user(payload)
                 or body.event.id
                 != f"{payload.get('intaris_session_id')}:{payload.get('event_seq')}"
             ):
@@ -1885,6 +1928,7 @@ class RememberRetryQueue:
             or agent.owner_email != str(payload.get("owner_email") or "")
             or conversation.user_email != cognis_session.user_email
             or conversation.agent_id != cognis_session.agent_id
+            or memory_subject_for(conversation) != payload.get(MEMORY_SUBJECT_KEY)
         ):
             raise ValueError("Trusted evidence authority drift detected")
         with scoped_runtime_context(
@@ -1920,7 +1964,7 @@ class RememberRetryQueue:
         ):
             raise ValueError("Trusted evidence marker is invalid")
         if (
-            marker["user_id"] != cognis_session.user_email
+            marker["user_id"] != _memory_user(payload)
             or marker["owner_id"] != agent.owner_email
             or marker["cognis_session_id"] != cognis_session_id
             or marker["conversation_id"] != cognis_session.conversation_id
@@ -1970,7 +2014,7 @@ class RememberRetryQueue:
         return EvidenceRememberRequest.model_validate(
             {
                 "version": 1,
-                "actor": {"user_id": cognis_session.user_email, "owner_id": agent.owner_email},
+                "actor": {"user_id": _memory_user(payload), "owner_id": agent.owner_email},
                 "event": {
                     "id": f"{intaris_session_id}:{seq}",
                     "event_hash": actual_hash,
@@ -2127,11 +2171,14 @@ class RememberRetryQueue:
 
     async def _resolve_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         if "messages" in payload:
-            return {
+            resolved = {
                 key: value
                 for key, value in payload.items()
                 if key not in _QUEUE_ONLY_PAYLOAD_FIELDS
             }
+            if MEMORY_SUBJECT_KEY in payload:
+                resolved["user_email"] = _memory_user(payload)
+            return resolved
         if self._event_reader is None:
             raise RuntimeError("Remember queue replay requires an Intaris event reader")
 
@@ -2214,7 +2261,7 @@ class RememberRetryQueue:
         return {
             "session_id": mnemory_session_id,
             "messages": messages,
-            "user_email": user_email,
+            "user_email": _memory_user(payload),
             "agent_id": agent_id,
             "agent_owner_email": agent_owner_email,
         }

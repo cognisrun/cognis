@@ -73,6 +73,20 @@ def ensure_hook_activation_boundary(connection: Connection) -> None:
             )
 
 
+def ensure_hook_run_separately(connection: Connection) -> None:
+    """Add the per-assignment opt-out of combined idle runs (default: combine)."""
+    columns = {
+        column["name"] for column in sa.inspect(connection).get_columns("agent_hook_assignments")
+    }
+    if "run_separately" not in columns:
+        connection.execute(
+            sa.text(
+                "ALTER TABLE agent_hook_assignments "
+                "ADD COLUMN run_separately BOOLEAN NOT NULL DEFAULT false"
+            )
+        )
+
+
 def ensure_hook_handoff(connection: Connection) -> None:
     """Add metadata-only pointers and a cross-controller fork serialization slot."""
     columns = {column["name"] for column in sa.inspect(connection).get_columns("agent_hook_runs")}

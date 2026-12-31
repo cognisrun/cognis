@@ -1,4 +1,4 @@
-"""Killable child processes for PDF rendering, preview rasterization and HEIF decoding.
+"""Killable child processes for PDF rendering, rasterization, HEIF and document text.
 
 WeasyPrint and PDFium run native code that a thread cannot interrupt. Each job
 runs in its own child process with an address-space ceiling, so a deadline
@@ -24,6 +24,8 @@ from typing import Any
 # 903 MiB address-space peak and 727 MiB resident.
 PDF_WORKER_MAX_ADDRESS_BYTES = 1536 * 1024 * 1024
 RASTER_WORKER_MAX_ADDRESS_BYTES = 1024 * 1024 * 1024
+DOCUMENT_WORKER_MAX_ADDRESS_BYTES = 512 * 1024 * 1024
+DOCUMENT_WORKER_MAX_CPU_SECONDS = 30
 _HEADER_MAX_BYTES = 4096
 _ENVIRONMENT = (
     "PATH",
@@ -186,6 +188,16 @@ def _heif_jpeg(data: bytes, header: dict[str, Any]) -> tuple[dict[str, Any], lis
     return {}, [output.getvalue()]
 
 
+def _document_text(data: bytes, header: dict[str, Any]) -> tuple[dict[str, Any], list[bytes]]:
+    from cognis.knowledgebase.extraction import extract_artifact_json
+
+    with contextlib.suppress(ValueError, OSError):
+        limit = DOCUMENT_WORKER_MAX_CPU_SECONDS
+        resource.setrlimit(resource.RLIMIT_CPU, (limit, limit))
+    body = extract_artifact_json(data, filename=header["filename"], mime_type=header["mime_type"])
+    return {}, [body]
+
+
 class _JobError(Exception):
     pass
 
@@ -194,6 +206,7 @@ _OPERATIONS = {
     "pdf": (_render_pdf, PDF_WORKER_MAX_ADDRESS_BYTES),
     "raster": (_raster_pages, RASTER_WORKER_MAX_ADDRESS_BYTES),
     "heif_jpeg": (_heif_jpeg, RASTER_WORKER_MAX_ADDRESS_BYTES),
+    "document_text": (_document_text, DOCUMENT_WORKER_MAX_ADDRESS_BYTES),
 }
 RENDER_OPERATIONS = frozenset(_OPERATIONS)
 
@@ -203,7 +216,12 @@ def main() -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     header = json.loads(sys.stdin.buffer.readline(_HEADER_MAX_BYTES))
     job, ceiling = _OPERATIONS[header["operation"]]
-    resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+    except (ValueError, OSError):
+        # macOS refuses this limit, and document text has always been extracted there.
+        if header["operation"] != "document_text":
+            raise
     data = sys.stdin.buffer.read()
     try:
         result, parts = job(data, header)

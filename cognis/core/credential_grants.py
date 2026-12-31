@@ -17,7 +17,7 @@ from cognis.models.credential import (
     CredentialGrantError,
     credential_use_error,
 )
-from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
 from cognis.store import credential_store_locks
 from cognis.store.models import Agent, Secret, SystemAgentOverride
 from cognis.store.queries import get_agent, update_agent, update_agent_if_updated_at
@@ -437,9 +437,12 @@ async def remove_secret_grants(session: AsyncSession, *, owner_email: str, name:
     ).scalars()
     usable = {(secret.scope, secret.agent_id): not secret.revoked for secret in stored}
 
+    # Only agents of the instance may use system secrets (``resolve_for_execution``).
+    system = (("system", None),) if is_shared_owner_email(owner_email) else ()
+
     def without(agent_id: str, permissions: Any) -> dict[str, Any] | None:
         # The order in which the secrets provider looks a name up; the first record decides.
-        lookup = (("agent", agent_id), ("user", None), ("system", None), ("global", None))
+        lookup = (("agent", agent_id), ("user", None), *system, ("global", None))
         if next((usable[key] for key in lookup if key in usable), False):
             return None
         return _without(permissions, "allowed_secrets", {name})

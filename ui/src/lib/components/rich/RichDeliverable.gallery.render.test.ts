@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import RichDeliverable from './RichDeliverable.svelte';
 import { DOCUMENT_DATA_CLIENT, type DocumentDataClient } from './live-data';
@@ -30,11 +30,12 @@ const id = `dlv_${'d'.repeat(32)}`;
 // The authored query gallery in the live viewer, whose data client evaluates its query.
 function renderGallery(
   extra: Record<string, unknown> = {}, options: string[] = ['c1', 'c2'], items = rows, document: Record<string, unknown> = {},
+  param: Record<string, unknown> = {},
 ) {
   const payload = {
     ...document,
     data_sources: { garage: { artifact: `art_${'b'.repeat(32)}` } },
-    params: { car: { type: 'enum', options, default: 'c2' } },
+    params: { car: { type: 'enum', options, default: 'c2', ...param } },
     blocks: [
       { type: 'select', param: 'car', label: 'Car' },
       { type: 'gallery', title: 'Cars', image_purpose: 'car_picture', items: { query: 'SELECT * FROM garage.cars' }, ...extra },
@@ -79,6 +80,65 @@ it('renders picture cards, a placeholder for a missing picture and a tone pill',
   expect(badge).toHaveAttribute('data-tone', 'warning');
   expect(within(section).getByText('2019 · 84 000 km')).toBeInTheDocument();
   expect(container.querySelector('[data-rich-block-type="gallery"]')).not.toBeNull();
+});
+
+it('outlines the regions of a row on its tile and in the enlarged picture, and nothing without them', async () => {
+  const spies = [
+    vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(1000),
+    vi.spyOn(HTMLImageElement.prototype, 'naturalHeight', 'get').mockReturnValue(2000),
+  ];
+  // jsdom has no native dialog methods; the browser checks exercise the real dialog.
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
+  HTMLElement.prototype.scrollTo ??= () => {};
+  const scans = [
+    { id: 's1', image: octavia, title: 'Marked', regions: [[10, 20, 60, 25], [10, 80, 40, 90]] },
+    { id: 's2', image: octavia, title: 'Plain', regions: [] },
+    { id: 's3', image: octavia, title: 'Unmarked' },
+  ];
+  renderGallery({}, undefined, scans as never);
+  const section = await screen.findByRole('region', { name: 'Cars' });
+  const tile = async (name: string) => within(section).findByRole('button', { name });
+  const marked = await tile('Marked');
+  for (const image of section.querySelectorAll('img')) await fireEvent.load(image);
+  // Percent of a 1000 x 2000 picture, in its own pixels.
+  const boxes = (root: ParentNode) => [...root.querySelectorAll('.region-outlines rect')]
+    .map(rect => ['x', 'y', 'width', 'height'].map(name => Math.round(Number(rect.getAttribute(name)))));
+  expect(boxes(marked)).toEqual([[100, 400, 500, 100], [100, 1600, 300, 200]]);
+  expect((await tile('Plain')).querySelector('.region-outlines')).toBeNull();
+  expect((await tile('Unmarked')).querySelector('.region-outlines')).toBeNull();
+
+  await fireEvent.click(marked);
+  const viewer = await screen.findByRole('dialog', { name: 'Cars' });
+  await fireEvent.load(viewer.querySelector('img')!);
+  expect(boxes(viewer)).toEqual([[100, 400, 500, 100], [100, 1600, 300, 200]]);
+  await fireEvent.click(within(viewer).getByRole('button', { name: 'Next image' }));
+  await fireEvent.load(viewer.querySelector('img')!);
+  expect(viewer.querySelector('.region-outlines')).toBeNull();
+  for (const spy of spies) spy.mockRestore();
+});
+
+it('outlines regions that a live update adds to an already loaded picture', async () => {
+  const spies = [
+    vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(1000),
+    vi.spyOn(HTMLImageElement.prototype, 'naturalHeight', 'get').mockReturnValue(2000),
+  ];
+  const scan = { id: 'c1', image: octavia, title: 'Scan', regions: [] as number[][] };
+  // A transient filter keeps the shown rows while the next ones load, as a live source update does.
+  renderGallery({}, undefined, [scan] as never, {}, { transient: true });
+  const section = await screen.findByRole('region', { name: 'Cars' });
+  await within(section).findByText('Scan');
+  const image = section.querySelector('img')!;
+  await fireEvent.load(image);
+  expect(section.querySelector('.region-outlines')).toBeNull();
+
+  // The next evaluation marks the same picture: the tile keeps its image, which loads no more.
+  scan.regions = [[10, 20, 60, 25]];
+  const [select] = screen.getAllByRole('group', { name: 'Car' }).filter(group => group.classList.contains('choices'));
+  await fireEvent.click(within(select).getByRole('button', { name: 'c1' }));
+  await waitFor(() => expect(section.querySelector('.region-outlines rect')).not.toBeNull());
+  expect(section.querySelector('img')).toBe(image);
+  for (const spy of spies) spy.mockRestore();
 });
 
 it('shows the authored fallback picture on cards whose row has none', async () => {

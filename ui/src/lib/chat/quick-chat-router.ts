@@ -2,8 +2,11 @@ import type { ConversationAgentRoute } from '$lib/types/api';
 
 /** The classifier needs a real sentence; shorter drafts keep the current agent. */
 export const MIN_ROUTE_CHARS = 12;
-/** Quiet time after the last keystroke before a suggestion is asked for. */
-export const ROUTE_DEBOUNCE_MS = 500;
+/**
+ * Quiet time after the last keystroke before a suggestion is asked for. Long enough that a
+ * half-written sentence is not routed between two words and the chip does not jump while typing.
+ */
+export const ROUTE_DEBOUNCE_MS = 1200;
 /** Minimum time between two requests starting. */
 export const ROUTE_SPACING_MS = 1500;
 /** The server allows 30 requests a minute per user; stay below it. */

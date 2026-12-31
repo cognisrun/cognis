@@ -18,11 +18,12 @@ import pytest
 import sqlalchemy as sa
 
 from cognis.api.dashboard_issues import _app_issues
+from cognis.core.data_sql import sql_error
 from cognis.core.evaluation_runtime import EvaluationRuntime
 from cognis.core.packages.live import owner_actor
 from cognis.core.rich_data import RichDataService, data_service
 from cognis.core.runtime import ResolvedStepRuntime, TransientExecutorUnavailable
-from cognis.core.schedule_precheck import PrecheckError, PrecheckIdle
+from cognis.core.schedule_precheck import PrecheckError, PrecheckIdle, PrecheckWork
 from cognis.core.session import SessionManager
 from cognis.core.tool_router import ToolRouter
 from cognis.core.workflow_registry import WorkflowRegistry
@@ -787,3 +788,292 @@ async def test_a_model_that_is_away_for_hours_never_holds_up_the_program_sources
         status, sources = await quick_sweep(60, 5)
         assert (status, sorted(sources)) == (TaskStatus.COMPLETED, ["mail", "tracker"])
         assert loop.run_step.await_count == 1
+
+
+async def _scheduled(
+    engine: Any,
+    env: Any,
+    task: Any,
+    resources: dict[str, str],
+    workflow: Any,
+    mode: str,
+    state: WorkflowState | None = None,
+) -> Any:
+    """One scheduled run of the stored sweep, as the task queue starts it.
+
+    ``state`` is what the schedule's precheck handed over, if it found work.
+    """
+    state = state or WorkflowState()
+    task_id = f"task_{mode}_contended"
+    source_ref = resources[f"schedule.{mode}"]
+    async with env.factory() as db:
+        await create_task(
+            db,
+            task_id=task_id,
+            created_by=OWNER,
+            agent_id=ATLAS,
+            title="Work board sweep",
+            status="running",
+            source_type="scheduler",
+            source_ref=source_ref,
+            workflow_id=workflow.workflow_id,
+            project_id=PROJECT,
+            creation_origin="owner_configured",
+            allow_silent_completion=True,
+            workflow_state=state.model_dump(mode="json"),
+        )
+        await db.commit()
+    run = task.model_copy(
+        update={
+            "task_id": task_id,
+            "source_ref": source_ref,
+            "workflow_id": workflow.workflow_id,
+            "result_data": {"vars": {"ledger": resources["ledger"], "mode": mode}},
+            "workflow_state": state,
+            "completion_delivery": CompletionDeliveryPolicy(allow_silent_completion=True),
+        }
+    )
+    return await engine.execute_workflow(run, workflow)
+
+
+async def test_a_full_sweep_lands_every_paid_result_when_other_saves_get_in_first(
+    tmp_path: Path,
+) -> None:
+    """Another writer commits during both attempts of each save's first try."""
+    async with package_env(tmp_path) as env:
+        resources, workflow = await _board(env)
+        ledger = resources["ledger"]
+        engine, task, loop = await _engine(tmp_path, env)
+        route = loop.execute_controller_tool
+        full = "FROM w.sweeps WHERE run = 'full'"
+
+        async def tools(ctx: Any, tool_call: Any) -> Any:
+            if tool_call.name == "python_execute":
+                await sql(
+                    env,
+                    agent(),
+                    ledger,
+                    [
+                        "INSERT INTO w.stage_items (sweep_id, source, key, system, kind, title, "
+                        "status, thread, last_verified_at) SELECT sweep_id, 'tracker', "
+                        f"'tracker:a#1', 'tracker', 'pr', 'Fix it', 'waiting_review', 't1', now() {full}",
+                        f"INSERT INTO w.stage_status SELECT sweep_id, 'tracker', true, NULL {full}",
+                    ],
+                )
+            elif tool_call.arguments.get("commit") == "work board: recap input":
+                # A due recap, without a day of facts to write it from.
+                row = {"due": 1, "language": "en", "periods": "[]", "gaps": "[]"}
+                return ToolResult(output=json.dumps({"rows": [row]}), is_error=False)
+            return await route(ctx, tool_call)
+
+        loop.execute_controller_tool = tools
+
+        async def work(*args: Any, **kwargs: Any) -> StepOutput:
+            """The paid turns: the one that judges finds the item in the curation input."""
+            await sql(
+                env,
+                agent(),
+                ledger,
+                "INSERT INTO w.curation_stage (sweep_id, item_id, verdict, reason, why, next_step) "
+                "SELECT sweep_id, item_id, 'actionable', 'requested_of_me', 'Asked you', 'Review it' "
+                "FROM w.curation_seen WHERE NOT EXISTS (SELECT 1 FROM w.curations)",
+            )
+            return StepOutput(summary="Done", content="Done")
+
+        loop.run_step = AsyncMock(side_effect=work)
+        attempts = dict.fromkeys(
+            (
+                "work board: merge",
+                "work board: settle proposal",
+                "work board: curation input",
+                "work board: curation",
+                "work board: record what was done",
+                "work board: recaps",
+            ),
+            0,
+        )
+        service = data_service(engine._providers._session_factory)
+        real_job = service.sql_job
+
+        async def sql_job(sources: Any, job: Any, **kwargs: Any) -> Any:
+            save = job.get("commit")
+            if save in attempts:
+                attempts[save] += 1
+                if attempts[save] <= 2:
+                    await sql(env, agent(), ledger, "UPDATE w.meta SET value = value")
+            return await real_job(sources, job, **kwargs)
+
+        service.sql_job = sql_job
+
+        finished = await _scheduled(engine, env, task, resources, workflow, "full")
+
+        assert finished.status == TaskStatus.COMPLETED, finished.result_summary
+        assert finished.result_summary == "Sweep merged: 1 new, 0 changed, 0 retired."
+        assert attempts == dict.fromkeys(attempts, 3)
+        # No paid turn ran twice: links, judgement and recap, one each.
+        assert loop.run_step.await_count == 3
+        judged = await sql(
+            env, owner_actor(OWNER), ledger, "SELECT item_id, reason, why FROM w.curation"
+        )
+        assert [tuple(row.values()) for row in judged["rows"]] == [
+            ("tracker:a#1", "requested_of_me", "Asked you")
+        ]
+
+
+@pytest.mark.parametrize(("code", "tries"), [("conflict", 11), ("sql_failed", 1)])
+async def test_a_save_that_never_lands_fails_the_sweep_and_only_a_conflict_is_tried_again(
+    tmp_path: Path, code: str, tries: int
+) -> None:
+    async with package_env(tmp_path) as env:
+        resources, workflow = await _board(env)
+        engine, task, loop = await _engine(tmp_path, env)
+        route = loop.execute_controller_tool
+        calls: list[str] = []
+
+        async def tools(ctx: Any, tool_call: Any) -> Any:
+            if tool_call.arguments.get("commit") != "work board: merge":
+                return await route(ctx, tool_call)
+            calls.append(tool_call.call_id)
+            # Text that only mentions a conflict is not one.
+            return sql_error(code, message='Not the {"code": "conflict"} you look for')
+
+        loop.execute_controller_tool = tools
+
+        # The quick sweep's precheck hands a save that lost to another one over to
+        # its task, and still reads any other failed save as a failed check.
+        fire = task.model_copy(
+            update={
+                "task_id": "task_sched_board",
+                "workflow_id": workflow.workflow_id,
+                "source_ref": resources["schedule.delta"],
+                "completion_delivery": CompletionDeliveryPolicy(allow_silent_completion=True),
+                "result_data": {"vars": {"ledger": resources["ledger"], "mode": "delta"}},
+                "workflow_state": None,
+            }
+        )
+        precheck = engine.run_schedule_precheck(
+            task=fire,
+            workflow=workflow,
+            trigger_context={
+                "type": "schedule",
+                "fire_id": "sfire_board",
+                "schedule_id": resources["schedule.delta"],
+                "scheduled_fire_at": "2026-12-03T12:00:00Z",
+                "timezone": "UTC",
+            },
+            fire_id="sfire_board",
+            attempt=1,
+            before_write=AsyncMock(),
+        )
+        if code == "conflict":
+            handed_over = await precheck
+            assert isinstance(handed_over, PrecheckWork)
+            state = handed_over.workflow_state
+            assert workflow.steps[state.current_step_index].name == "merge"
+            assert "merge" not in state.step_outputs
+        else:
+            with pytest.raises(PrecheckError, match="Step 'merge' failed"):
+                await precheck
+        assert len(calls) == 1
+
+        calls.clear()
+        finished = await _scheduled(engine, env, task, resources, workflow, "full")
+
+        assert finished.status == TaskStatus.FAILED
+        assert finished.result_summary == "The sweep could not save its merge."
+        # Every try is a new call, not the recorded result of the one before.
+        assert (len(calls), len(set(calls))) == (tries, tries)
+        loop.run_step.assert_not_awaited()
+
+
+async def test_a_quick_check_whose_refresh_loses_to_another_save_hands_it_to_its_task(
+    tmp_path: Path,
+) -> None:
+    """Another writer commits during both attempts of the check's refresh."""
+    async with package_env(tmp_path) as env:
+        resources, workflow = await _board(env)
+        ledger = resources["ledger"]
+        engine, task, loop = await _engine(tmp_path, env)
+        fire = task.model_copy(
+            update={
+                "task_id": "task_sched_board",
+                "workflow_id": workflow.workflow_id,
+                "source_ref": resources["schedule.delta"],
+                "completion_delivery": CompletionDeliveryPolicy(allow_silent_completion=True),
+                "result_data": {"vars": {"ledger": ledger, "mode": "delta"}},
+                "workflow_state": None,
+            }
+        )
+
+        async def precheck(fire_id: str) -> Any:
+            return await engine.run_schedule_precheck(
+                task=fire,
+                workflow=workflow,
+                trigger_context={
+                    "type": "schedule",
+                    "fire_id": fire_id,
+                    "schedule_id": resources["schedule.delta"],
+                    "scheduled_fire_at": "2026-12-03T12:00:00Z",
+                    "timezone": "UTC",
+                },
+                fire_id=fire_id,
+                attempt=1,
+                before_write=AsyncMock(),
+            )
+
+        # A first check reads the due program source; after it, and outside working
+        # hours, nothing is due and only the stored focus needs its refresh.
+        assert await precheck("sfire_first") == PrecheckIdle(
+            "Sweep merged: 0 new, 0 changed, 0 retired."
+        )
+        await sql(
+            env,
+            owner_actor(OWNER),
+            ledger,
+            "UPDATE w.meta SET value = $hours WHERE key = 'hours'",
+            hours=json.dumps({"days": [], "start": "00:00", "end": "23:59"}),
+        )
+        await sql(
+            env,
+            agent(),
+            ledger,
+            "UPDATE w.focus_state SET refreshed_at = now() - INTERVAL 2 HOUR",
+        )
+        focus = "SELECT CAST(refreshed_at AS VARCHAR) AS at FROM w.focus_state"
+        stale = (await sql(env, owner_actor(OWNER), ledger, focus))["rows"]
+        refreshes = 0
+        service = data_service(engine._providers._session_factory)
+        real_job = service.sql_job
+
+        async def sql_job(sources: Any, job: Any, **kwargs: Any) -> Any:
+            nonlocal refreshes
+            if job.get("commit") == "work board: refresh focus":
+                refreshes += 1
+                if refreshes <= 2:
+                    await sql(env, agent(), ledger, "UPDATE w.meta SET value = value")
+            return await real_job(sources, job, **kwargs)
+
+        service.sql_job = sql_job
+
+        outcome = await precheck("sfire_board")
+
+        # Not a failed check: work for a task, which starts at the refresh.
+        assert isinstance(outcome, PrecheckWork)
+        state = outcome.workflow_state
+        assert workflow.steps[state.current_step_index].name == "refresh"
+        assert refreshes == 2
+        assert (await sql(env, owner_actor(OWNER), ledger, focus))["rows"] == stale
+
+        finished = await _scheduled(engine, env, task, resources, workflow, "delta", state)
+
+        # The task refreshes again with a new call and ends as a check with nothing due does.
+        assert finished.status == TaskStatus.COMPLETED, finished.result_summary
+        ran = finished.workflow_state.step_outputs
+        assert "refresh" in ran
+        assert ran["idle"]["summary"] == "No source is due."
+        assert "open" not in ran
+        assert refreshes == 3
+        refreshed = (await sql(env, owner_actor(OWNER), ledger, focus))["rows"]
+        assert len(refreshed) == 1
+        assert refreshed != stale
+        loop.run_step.assert_not_awaited()

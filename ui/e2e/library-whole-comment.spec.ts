@@ -30,7 +30,7 @@ for (const width of [1440, 390]) {
       agents: [], project_id: null, owner_agent_id: null,
     } }));
     await page.route('**/api/v1/library/items/deliverable/*/people', route => route.fulfill({ json: {
-      kind: 'deliverable', lineage_id: id, items: [],
+      kind: 'deliverable', lineage_id: id, items: [], remote: [],
     } }));
     await page.route('**/api/v1/library/agents', route => route.fulfill({ json: [] }));
     await page.route(`**/api/v1/deliverables/${id}`, route => route.fulfill({ json: document }));

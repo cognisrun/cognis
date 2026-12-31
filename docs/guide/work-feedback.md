@@ -331,8 +331,9 @@ linked child turns, select its exact turn rather than following “latest.”
 
 The document's **Share document** dialog separates two kinds of access:
 
-- **Share with people** grants an existing active Cognis user access to the whole
-  artifact or deliverable, including future revisions. **Can view** is the default;
+- **Share with people** grants an existing active Cognis user, or a
+  [person on another Cognis instance](content-and-sharing.md#share-with-people-on-other-cognis-instances),
+  access to the whole artifact or deliverable, including future revisions. **Can view** is the default;
   **Can comment** explicitly enables comments. Removing a direct grant removes it
   from every revision. Existing project access is independent. These grants do not
   share the producing conversation or task, grant agent runtime access, or permit

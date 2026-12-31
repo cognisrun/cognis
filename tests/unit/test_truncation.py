@@ -12,6 +12,22 @@ def test_short_text_not_truncated() -> None:
     assert was_truncated is False
 
 
+def test_a_head_only_cut_never_ends_inside_a_long_numbered_line() -> None:
+    # Lines up to 2,006 characters, as the executor read renders them.
+    text = "".join(f"{index}: " + "y" * 2_000 + "\n" for index in range(1, 40))
+
+    # Every cut position across more than one whole line.
+    for max_chars in range(9_000, 11_100):
+        result, was_truncated = middle_truncate(
+            text, max_chars, call_id="call-read", continuation="Continue with offset."
+        )
+        shown = result.split("\n\n[Partial view:")[0]
+        assert was_truncated is True
+        assert len(result) <= max_chars
+        assert shown.endswith("y" * 2_000 + "\n")
+        assert text.startswith(shown)
+
+
 def test_exact_limit_not_truncated() -> None:
     text = "x" * 500
     result, was_truncated = middle_truncate(text, 500)

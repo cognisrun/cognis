@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.45] - 2026-12-30
+
+### Fixed
+- A full sweep no longer loses its result when a quick sweep saves at the same moment. The merge, the proposed links and promises, the judgements, the record of what was done and the recaps are saved again until they land, up to ten more times, which outlasts a quick sweep. Program and feed sources keep what they read in the same way. Any other error still stops the sweep as before.
+
 ## [0.2.44] - 2026-12-29
 
 ### Fixed

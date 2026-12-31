@@ -138,6 +138,8 @@ async def create_credential_store_route(
             base_url=payload.base_url,
             provider=payload.provider,
             enabled=payload.enabled,
+            read_only=payload.read_only,
+            new_items_collection_id=payload.new_items_collection_id,
             operators=[(item.agent_id, item.mode) for item in payload.operators],
         )
     except CredentialStoreError as exc:
@@ -176,6 +178,10 @@ async def update_credential_store_route(
             ),
             server=payload.server if "server" in sent and payload.server is not None else UNSET,
             base_url=payload.base_url if "base_url" in sent else UNSET,
+            read_only=payload.read_only if payload.read_only is not None else UNSET,
+            new_items_collection_id=(
+                payload.new_items_collection_id if "new_items_collection_id" in sent else UNSET
+            ),
         )
     except CredentialStoreError as exc:
         raise _http_error(exc) from exc
@@ -249,7 +255,9 @@ async def list_credential_store_items_route(
         ],
         collections=[
             CredentialStoreCollectionResponse(
-                collection_id=collection.collection_id, name=collection.name
+                collection_id=collection.collection_id,
+                name=collection.name,
+                writable=collection.writable,
             )
             for collection in listing.collections
         ],

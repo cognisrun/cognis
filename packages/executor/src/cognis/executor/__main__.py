@@ -21,6 +21,7 @@ from cognis.executor.config import (
     resolve_settings,
     save_config,
 )
+from cognis.logging import RedactingFormatter
 
 # The identity a standalone executor runs under; its receipts are kept per identity.
 _STANDALONE_EXECUTOR_ID = "remote"
@@ -29,12 +30,14 @@ _STANDALONE_EXECUTOR_ID = "remote"
 def _setup_logging(level_name: str) -> None:
     """Configure logging for the executor process."""
     level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)-7s [%(name)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stderr,
+    handler = logging.StreamHandler(sys.stderr)
+    # Provider errors can echo the key this executor sent.
+    handler.setFormatter(
+        RedactingFormatter(
+            "%(asctime)s %(levelname)-7s [%(name)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+        )
     )
+    logging.basicConfig(level=level, handlers=[handler])
     if level > logging.DEBUG:
         logging.getLogger("websockets").setLevel(logging.WARNING)
         logging.getLogger("httpx").setLevel(logging.WARNING)

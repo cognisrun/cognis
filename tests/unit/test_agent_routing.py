@@ -104,7 +104,8 @@ async def test_confident_choice_maps_to_response_and_hides_foreign_and_non_prima
     assert decision.agent_id == "coder"
     assert decision.reason == "classified"
     assert decision.confidence == 0.9
-    assert decision.alternatives == [("main", 0.07), ("writer", 0.03)]
+    # The remainder spread over the other agents is noise, not a suggestion.
+    assert decision.alternatives == []
     request = llm.classify.call_args.args[0]
     assert set(request.questions["agent"].criteria) == {
         "keep_default",
@@ -126,6 +127,63 @@ async def test_low_confidence_keeps_the_default(factory):
 
     assert (decision.agent_id, decision.reason) == ("main", "low_confidence")
     assert decision.confidence == 0.4
+    # The rejected pick scored higher than the kept default; offering it would contradict the choice.
+    assert decision.alternatives == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # The classifier kept the default and one agent came close: offer it, not the far one.
+        (
+            _answer(
+                "keep_default",
+                0.4,
+                {"keep_default": 0.4, "select:coder": 0.36, "select:writer": 0.24},
+            ),
+            ("main", "default", [("coder", 0.36)]),
+        ),
+        # A confident pick whose runner-up is far behind offers nothing.
+        (
+            _answer(
+                "select:writer",
+                0.55,
+                {"keep_default": 0.35, "select:coder": 0.1, "select:writer": 0.55},
+            ),
+            ("writer", "classified", []),
+        ),
+        (
+            _answer(
+                "select:coder",
+                0.56,
+                {"keep_default": 0.44, "select:coder": 0.56, "select:writer": 0.0},
+            ),
+            ("coder", "classified", [("main", 0.44)]),
+        ),
+        # A gap of exactly 0.15 counts as close despite float subtraction.
+        (
+            _answer(
+                "keep_default",
+                0.4,
+                {"keep_default": 0.4, "select:coder": 0.25, "select:writer": 0.35},
+            ),
+            ("main", "default", [("writer", 0.35), ("coder", 0.25)]),
+        ),
+        # Just over the gap stays out, whatever the precision of the probabilities.
+        (
+            _answer(
+                "select:coder",
+                0.5500004,
+                {"keep_default": 0.4000001, "select:coder": 0.5500004, "select:writer": 0.0499995},
+            ),
+            ("coder", "classified", []),
+        ),
+    ],
+)
+async def test_only_agents_close_to_the_choice_are_offered(factory, answer, expected):
+    decision = await route_agent(_llm(answer), factory, user_email=OWNER, text="Look at this")
+
+    assert (decision.agent_id, decision.reason, decision.alternatives) == expected
 
 
 async def test_project_limits_candidates_to_assigned_agents(factory):
@@ -190,7 +248,7 @@ async def test_tool_routes_for_the_calling_user_only(factory):
         _answer(
             "select:coder",
             0.9,
-            {"keep_default": 0.1, "select:coder": 0.9, "select:writer": 0.0},
+            {"keep_default": 0.44, "select:coder": 0.56, "select:writer": 0.0},
         )
     )
     handler = build_conversation_tool_handlers(factory, None, llm=llm)["route_conversation_agent"]
@@ -202,7 +260,7 @@ async def test_tool_routes_for_the_calling_user_only(factory):
     result = await handler({"text": "Refactor the parser"}, context)
 
     assert result["agent_id"] == "coder"
-    assert result["alternatives"] == [{"agent_id": "main", "confidence": 0.1}]
+    assert result["alternatives"] == [{"agent_id": "main", "confidence": 0.44}]
 
 
 def test_endpoint_returns_contract_and_rate_limits_per_user(
@@ -222,7 +280,7 @@ def test_endpoint_returns_contract_and_rate_limits_per_user(
 
         client.portal.call(seed)
         app.state.providers.llm.classify = AsyncMock(
-            return_value=_answer("select:coder", 0.9, {"keep_default": 0.1, "select:coder": 0.9})
+            return_value=_answer("select:coder", 0.56, {"keep_default": 0.44, "select:coder": 0.56})
         )
         token = app.state.auth_provider.sign_access_token(OWNER, "Owner", "user")
         headers = {"Authorization": f"Bearer {token}"}
@@ -234,9 +292,9 @@ def test_endpoint_returns_contract_and_rate_limits_per_user(
         assert response.status_code == 200
         assert response.json() == {
             "agent_id": "coder",
-            "confidence": 0.9,
+            "confidence": 0.56,
             "reason": "classified",
-            "alternatives": [{"agent_id": "main", "confidence": 0.1}],
+            "alternatives": [{"agent_id": "main", "confidence": 0.44}],
         }
         statuses = [
             client.post(

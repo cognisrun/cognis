@@ -166,10 +166,30 @@ def test_exhaustion_point_lies_three_quarters_from_phase_target_to_trigger() -> 
 
 @pytest.mark.parametrize(
     ("budget", "cap"),
-    [(40_000, 8_000), (100_000, 20_000), (229_663, 45_932), (352_543, 50_000), (839_232, 50_000)],
+    [(40_000, 8_000), (100_000, 20_000), (229_663, 30_000), (839_232, 30_000)],
 )
 def test_tool_result_ingestion_cap_scales_with_the_budget(budget: int, cap: int) -> None:
-    assert ContextProjectionPolicy.from_budget(budget).tool_result_cap_chars == cap
+    assert ContextProjectionPolicy.from_budget(budget).tool_result_cap_chars() == cap
+
+
+@pytest.mark.parametrize(
+    ("tool_limit", "budget", "cap"),
+    [
+        # A larger explicit limit is honoured up to 50,000 characters.
+        (50_000, 229_663, 45_932),
+        (50_000, 352_543, 50_000),
+        (1_100_000, 839_232, 50_000),
+        # A smaller one is never raised by a large budget.
+        (20_000, 839_232, 20_000),
+        # A small budget still bounds every tool.
+        (1_100_000, 40_000, 8_000),
+    ],
+)
+def test_tool_result_ingestion_cap_honours_the_tool_limit(
+    tool_limit: int, budget: int, cap: int
+) -> None:
+    policy = ContextProjectionPolicy.from_budget(budget)
+    assert policy.tool_result_cap_chars(tool_limit) == cap
 
 
 def test_placeholders_name_the_recovery_path() -> None:

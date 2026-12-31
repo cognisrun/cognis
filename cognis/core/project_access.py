@@ -3,6 +3,9 @@
 Single owner for project roles, project-scoped resource visibility, and agent
 access derived from project assignments. There is no admin bypass anywhere in
 this module; access comes from ownership or an explicit grant only.
+
+Reading has the same rules for people here and for members on other instances: the
+functions that take a ``reader`` accept both.
 """
 
 from __future__ import annotations
@@ -11,12 +14,21 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Literal
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.a2a_policy import A2A_CONTEXT_TYPE, is_a2a_conversation
+from cognis.core.a2a_remote import (
+    REMOTE_CONTEXT_TYPE,
+    REMOTE_PRIVATE,
+    is_remote_agent_conversation,
+)
 from cognis.core.long_lived_chat import is_long_lived_chat_context
 from cognis.core.packages.privacy import personal_setup
+from cognis.core.project_readers import ProjectReader, RemoteMember
 from cognis.models.session import ConversationContext
 from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
+from cognis.store.models import Conversation
 
 ProjectRole = Literal["owner", "manager", "member", "viewer"]
 ProjectRequirement = Literal["view", "use", "manage", "share"]
@@ -25,6 +37,9 @@ PROJECT_GRANT_ROLES: Final = ("viewer", "member", "manager")
 _ROLE_RANK: Final[dict[str, int]] = {"viewer": 1, "member": 2, "manager": 3, "owner": 4}
 _REQUIRED_RANK: Final[dict[str, int]] = {"view": 1, "use": 2, "manage": 3, "share": 4}
 PROJECT_VISIBILITIES: Final = ("project", "private")
+A2A_PRIVATE: Final = (
+    "Conversations with a person on another instance are private to the agent's owner."
+)
 _MANAGED_CONTEXT_TYPES: Final = frozenset({"agent_work", "managed_agent_conversation"})
 
 
@@ -60,24 +75,28 @@ class ProjectRoleResolution:
 
 
 async def resolve_project_role(
-    session: AsyncSession, project: Any, user_email: str
+    session: AsyncSession, project: Any, reader: ProjectReader
 ) -> ProjectRoleResolution:
-    """Resolve a user's role on a project (``None`` when the user has no access)."""
+    """Resolve a reader's role on a project (``None`` when they have no access)."""
 
     if project is None or getattr(project, "status", None) == "deleted":
         return ProjectRoleResolution(role=None)
-    if str(getattr(project, "owner_email", "") or "") == user_email:
+    if isinstance(reader, RemoteMember):
+        # Archiving a project ends what people on other instances have of it.
+        theirs = project.status == "active" and str(project.project_id) == reader.project_id
+        return ProjectRoleResolution(role=reader.role if theirs else None)
+    if str(getattr(project, "owner_email", "") or "") == reader:
         return ProjectRoleResolution(role="owner")
     from cognis.store.queries import get_active_project_grant
 
-    grant = await get_active_project_grant(session, str(project.project_id), user_email)
+    grant = await get_active_project_grant(session, str(project.project_id), reader)
     if grant is None:
         return ProjectRoleResolution(role=None)
     return ProjectRoleResolution(role=normalize_project_role(grant.permission), grant=grant)
 
 
 async def resolve_project_role_by_id(
-    session: AsyncSession, project_id: str | None, user_email: str
+    session: AsyncSession, project_id: str | None, reader: ProjectReader
 ) -> tuple[Any | None, ProjectRoleResolution]:
     """Load a project and resolve the caller role in one step."""
 
@@ -86,7 +105,7 @@ async def resolve_project_role_by_id(
     from cognis.store.queries import get_project
 
     project = await get_project(session, project_id)
-    return project, await resolve_project_role(session, project, user_email)
+    return project, await resolve_project_role(session, project, reader)
 
 
 def append_project_instructions(existing: str | None, addition: str) -> str:
@@ -110,24 +129,24 @@ async def can_read_project_resource(
     author_email: str,
     project_id: str | None,
     visibility: str | None,
-    user_email: str,
+    reader: ProjectReader,
 ) -> bool:
-    """Return whether ``user_email`` may read a conversation or task.
+    """Return whether ``reader`` may read a conversation or task.
 
     Authors always read their own resources. Others need the resource to be
     project-visible and at least the ``viewer`` role on its project.
     """
 
-    if author_email == user_email:
+    if author_email == reader:
         return True
     if not project_id or visibility != "project":
         return False
-    _project, resolution = await resolve_project_role_by_id(session, project_id, user_email)
+    _project, resolution = await resolve_project_role_by_id(session, project_id, reader)
     return role_satisfies(resolution.role, "view")
 
 
-async def can_read_conversation(session: AsyncSession, row: Any, user_email: str) -> bool:
-    """Return whether a conversation row is readable by ``user_email``."""
+async def can_read_conversation(session: AsyncSession, row: Any, reader: ProjectReader) -> bool:
+    """Return whether a conversation row is readable by ``reader``."""
 
     if row is None or getattr(row, "status", None) == "deleted":
         return False
@@ -137,19 +156,27 @@ async def can_read_conversation(session: AsyncSession, row: Any, user_email: str
         getattr(row, "context_type", None) in _MANAGED_CONTEXT_TYPES
         or bool(context_data.get("app_contact_binding_id"))
         or context_data.get("kind") == "document_chat"
-    ) and row.user_email != user_email:
+        or is_remote_agent_conversation(row)
+    ) and row.user_email != reader:
         return False
+    # Somebody on another instance has their chats with agents here on the account of the
+    # agent's owner. In the project they are the author all the same, also while it is private.
+    theirs = (
+        isinstance(reader, RemoteMember)
+        and is_a2a_conversation(row)
+        and (context_data.get(A2A_CONTEXT_TYPE) or {}).get("principal_id") == reader.principal_id
+    )
     return await can_read_project_resource(
         session,
         author_email=str(row.user_email),
         project_id=getattr(row, "project_id", None),
-        visibility=getattr(row, "visibility", None),
-        user_email=user_email,
+        visibility="project" if theirs else getattr(row, "visibility", None),
+        reader=reader,
     )
 
 
-async def can_read_task(session: AsyncSession, row: Any, user_email: str) -> bool:
-    """Return whether a task row is readable by ``user_email``."""
+async def can_read_task(session: AsyncSession, row: Any, reader: ProjectReader) -> bool:
+    """Return whether a task row is readable by ``reader``."""
 
     if row is None:
         return False
@@ -158,21 +185,25 @@ async def can_read_task(session: AsyncSession, row: Any, user_email: str) -> boo
         author_email=str(row.created_by),
         project_id=getattr(row, "project_id", None),
         visibility=getattr(row, "visibility", None),
-        user_email=user_email,
+        reader=reader,
     )
 
 
-async def _project_document_readable(session: AsyncSession, row: Any, user_email: str) -> bool:
+async def _project_document_readable(
+    session: AsyncSession, row: Any, reader: ProjectReader
+) -> bool:
     """A document stored in a project is readable by people with a project role."""
 
     project_id = getattr(row, "project_id", None)
     if not project_id:
         return False
-    _project, resolution = await resolve_project_role_by_id(session, str(project_id), user_email)
+    _project, resolution = await resolve_project_role_by_id(session, str(project_id), reader)
     return role_satisfies(resolution.role, "view")
 
 
-async def can_project_read_deliverable(session: AsyncSession, row: Any, user_email: str) -> bool:
+async def can_project_read_deliverable(
+    session: AsyncSession, row: Any, reader: ProjectReader
+) -> bool:
     """Return whether a non-author project reader may read a deliverable.
 
     The deliverable inherits readability from its conversation, or from its
@@ -181,9 +212,9 @@ async def can_project_read_deliverable(session: AsyncSession, row: Any, user_ema
 
     if row is None or not deliverable_row_is_readable(row):
         return False
-    if row.owner_email != user_email and await personal_setup(session, row):
+    if row.owner_email != reader and await personal_setup(session, row):
         return False
-    if await _project_document_readable(session, row, user_email):
+    if await _project_document_readable(session, row, reader):
         return True
     step_run_id = getattr(row, "step_run_id", None)
     if step_run_id:
@@ -191,21 +222,21 @@ async def can_project_read_deliverable(session: AsyncSession, row: Any, user_ema
 
         task = await task_for_step_run(session, str(step_run_id))
         # Authors are served by owner paths (with owner 404 semantics).
-        if task is None or str(task.created_by) == user_email:
+        if task is None or str(task.created_by) == reader:
             return False
-        return await can_read_task(session, task, user_email)
+        return await can_read_task(session, task, reader)
     conversation_id = getattr(row, "conversation_id", None)
     if not conversation_id:
         return False
     from cognis.store.queries import get_conversation
 
     conversation = await get_conversation(session, str(conversation_id))
-    if conversation is None or str(conversation.user_email) == user_email:
+    if conversation is None or str(conversation.user_email) == reader:
         return False
-    return await can_read_conversation(session, conversation, user_email)
+    return await can_read_conversation(session, conversation, reader)
 
 
-async def can_project_read_artifact(session: AsyncSession, row: Any, user_email: str) -> bool:
+async def can_project_read_artifact(session: AsyncSession, row: Any, reader: ProjectReader) -> bool:
     """Return whether a project reader may read an artifact.
 
     Readable as a project document, or attached to a readable conversation.
@@ -213,9 +244,9 @@ async def can_project_read_artifact(session: AsyncSession, row: Any, user_email:
 
     if row is None or not artifact_row_is_live(row):
         return False
-    if row.owner_email != user_email and await personal_setup(session, row):
+    if row.owner_email != reader and await personal_setup(session, row):
         return False
-    if await _project_document_readable(session, row, user_email):
+    if await _project_document_readable(session, row, reader):
         return True
     conversation_id = getattr(row, "conversation_id", None)
     if not conversation_id:
@@ -223,9 +254,7 @@ async def can_project_read_artifact(session: AsyncSession, row: Any, user_email:
     from cognis.store.queries import get_conversation
 
     conversation = await get_conversation(session, str(conversation_id))
-    return conversation is not None and await can_read_conversation(
-        session, conversation, user_email
-    )
+    return conversation is not None and await can_read_conversation(session, conversation, reader)
 
 
 # --- Conversation project assignment ---
@@ -265,6 +294,10 @@ def project_assignment_refusal(row: Any) -> str | None:
         return "Managed app channel exchanges are private to their recipient."
     if data.get("kind") == "document_chat":
         return "Document chats are private to their document's owner and reader."
+    if context.type == A2A_CONTEXT_TYPE:
+        return A2A_PRIVATE
+    if context.type == REMOTE_CONTEXT_TYPE:
+        return REMOTE_PRIVATE
     if data.get("kind") == "task_control" or str(context.type) == "task":
         return "Task conversations use their task's project."
     if str(context.type) in _MANAGED_CONTEXT_TYPES:
@@ -352,8 +385,13 @@ async def change_conversation_visibility(
     row: Any,
     *,
     visibility: str,
+    by_participant: bool = False,
 ) -> None:
-    """Apply a conversation visibility change; its documents follow. Caller commits."""
+    """Apply a conversation visibility change; its documents follow. Caller commits.
+
+    A chat between a person and an agent of another instance is theirs to share, with the
+    project that has the agent. ``by_participant`` says that they decided about it there.
+    """
 
     from cognis.core.content_projects import conversation_document_scope
 
@@ -363,10 +401,30 @@ async def change_conversation_visibility(
             status_code=409,
             code="document_chat_private",
         )
+    if visibility != "private" and is_a2a_conversation(row) and not by_participant:
+        raise ProjectAssignmentError(A2A_PRIVATE, status_code=409, code="a2a_private")
+    if visibility != "private" and is_remote_agent_conversation(row) and not by_participant:
+        raise ProjectAssignmentError(REMOTE_PRIVATE, status_code=409, code="remote_agent_private")
     await _lock_conversation(session, row)
     old_scope = await conversation_document_scope(session, row)
     row.visibility = visibility
     await _move_documents_to_current_scope(session, row, old_scope)
+
+
+async def lock_conversation(session: AsyncSession, conversation_id: str) -> Conversation | None:
+    """Take the row for a change that depends on what it holds, before reading it."""
+    from cognis.core.content_projects import lock_document_scope
+
+    if session.get_bind().dialect.name == "sqlite":
+        # It has no row locks. The first write of a transaction makes the others wait.
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.conversation_id == conversation_id)
+            .values(visibility=Conversation.visibility, updated_at=Conversation.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    await lock_document_scope(session, conversation_id)
+    return await session.get(Conversation, conversation_id)
 
 
 async def _lock_conversation(session: AsyncSession, row: Any) -> None:
@@ -568,13 +626,24 @@ async def agent_usable_in_project(
     session: AsyncSession,
     *,
     agent: Any,
-    user_email: str,
+    user_email: ProjectReader,
     project_id: str | None,
 ) -> bool:
     """Return whether ``user_email`` may run ``agent`` for work in ``project_id``."""
 
     if bool(getattr(agent, "is_system", False)):
         return True
+    if isinstance(user_email, RemoteMember):
+        # No other grant of theirs counts in the project.
+        from cognis.store.project_queries import get_project_agent_use_assignment
+
+        assignment = await get_project_agent_use_assignment(
+            session,
+            agent_id=str(agent.agent_id),
+            user_email=user_email,
+            project_id=project_id or "",
+        )
+        return assignment is not None
     if str(getattr(agent, "owner_email", "") or "") == user_email:
         return True
     grant = await resolve_agent_use_grant(

@@ -171,6 +171,30 @@ describe('MFA authentication flow', () => {
     } finally { open.mockRestore(); }
   });
 
+  it('verifies again on its own when storage returns after the first attempt failed too', async () => {
+    const user = { email: 'user@example.com', name: 'User', role: 'user' };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify(user), { status: 200, headers: jsonHeaders }));
+    await auth.bootstrap();
+    const lease = documentCoordination().capture();
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => {
+      throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+    });
+    const failed = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let sent = false;
+      const held = lease.validate().then(() => { sent = true; });
+      await vi.waitFor(() => expect(failed).toHaveBeenCalled());
+      expect(sent).toBe(false);
+      // The app stays open and online: no browser event announces that storage works again.
+      open.mockRestore();
+      await vi.waitFor(() => expect(sent).toBe(true), { timeout: 4_000 });
+      await held;
+      expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', user });
+      expect(auth.getSnapshot().provisional).toBeFalsy();
+    } finally { open.mockRestore(); }
+  }, 10_000);
+
   it('bounds a stalled refresh body and releases bootstrap and the session lock', async () => {
     const user = { email: 'user@example.com', name: 'User', role: 'user' };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({

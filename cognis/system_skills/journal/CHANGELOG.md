@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.0] - 2026-12-31
+
+### Added
+
+- The Journal brings a hook, "Capture open loops". Turn it on in an agent's settings and, when a chat with that agent goes quiet, the agent writes the commitments, replies you wait for, reminders, deadlines and decisions from the chat into your Journal and updates the items the chat moved on. Without it, chats reach the Journal only when you ask.
+
 ## [1.4.4] - 2026-12-28
 
 ### Added

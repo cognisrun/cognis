@@ -22,6 +22,7 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.executor_rules import with_recorded_audience
 from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.schedule_management import (
     delete_user_schedule,
@@ -428,7 +429,8 @@ async def create_schedule_route(
     except ValueError as exc:
         raise api_exception(400, "validation_error", str(exc)) from exc
     await require_step_profile(request.app.state.step_profile_registry, body.step_profile_id)
-    task_template = dict(body.task_template)
+    # Only the controller records whom a schedule works for.
+    task_template = with_recorded_audience(body.task_template, ())
     task_template.pop("workflow_id", None)
     task_template.pop("skill_id", None)
     if "session_policy" in body.model_fields_set or "session_policy" not in task_template:

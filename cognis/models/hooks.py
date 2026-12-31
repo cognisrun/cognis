@@ -25,7 +25,7 @@ class HookDefinition(BaseModel):
         "conversation_idle",
     ]
     condition: str | None = Field(default=None, max_length=8000)
-    idle_seconds: int = Field(default=900, ge=60, le=604800)
+    idle_seconds: int = Field(default=1500, ge=60, le=604800)
     action: Literal["prompt", "tool_call"] = "prompt"
     mode: Literal["inject", "fork", "fresh", "follow_up"] = "inject"
     prompt: str = Field(default="", max_length=32000)
@@ -52,18 +52,28 @@ class HookDefinition(BaseModel):
 
 
 class HookAssignment(BaseModel):
-    """Per-agent activation and template parameters."""
+    """Per-agent activation and template parameters.
+
+    Enabled idle fork prompts of one agent run together as one execution unless an
+    assignment asks to run separately.
+    """
 
     model_config = ConfigDict(extra="forbid")
     hook_id: str
     enabled: bool = True
     parameters: dict[str, Any] = Field(default_factory=dict)
+    run_separately: bool = False
 
 
 class HookResponse(HookDefinition):
     hook_id: str
     revision: int
     bundled: bool = False
+    # The app that brings this hook (read-only like a bundled one), else None.
+    package_id: str | None = None
+    package_version: str | None = None
+    # Whether enabled assignments of this hook join other idle hooks in one run.
+    combinable: bool = False
 
 
 class HookRunResponse(BaseModel):
@@ -77,3 +87,5 @@ class HookRunResponse(BaseModel):
     task_id: str | None = None
     created_at: str
     finished_at: str | None = None
+    # Hook IDs a combined run executed together; empty for a single hook.
+    parts: list[str] = Field(default_factory=list)

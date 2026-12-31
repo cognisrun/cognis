@@ -28,7 +28,12 @@ from cognis.providers.memory.evidence import (
 )
 from cognis.providers.memory.protocol import RememberOutcomeUnknownError
 from cognis.providers.retry import with_retry
-from cognis.runtime_context import current_agent_id, current_agent_owner_email, current_user_email
+from cognis.runtime_context import (
+    current_agent_id,
+    current_agent_owner_email,
+    current_memory_subject,
+    current_user_email,
+)
 
 logger = get_logger(__name__)
 
@@ -185,7 +190,11 @@ class MnemoryProvider:
         agent_owner_email: str | None = None,
         allow_system_fallback: bool = False,
     ) -> dict[str, str]:
-        subject = user_email or current_user_email.get()
+        turn_subject = current_memory_subject.get()
+        subject = user_email or turn_subject or current_user_email.get()
+        if turn_subject is not None and subject != turn_subject:
+            # A caller named the acting user in a turn whose memories are someone else's.
+            raise RuntimeError("Mnemory call outside the memory subject of this turn")
         if subject is None:
             if not allow_system_fallback:
                 raise RuntimeError(

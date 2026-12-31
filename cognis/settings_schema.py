@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
+
+from cognis.core.federation.identity import InvalidIdentityError, canonicalize_origin
 
 SettingValueType = Literal["boolean", "integer", "number", "string", "string_list"]
 SettingApplicationScope = Literal["hot", "next_operation", "next_runtime", "hidden"]
@@ -91,6 +94,7 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "security.max_connections": ("security", 100),
     "security.ws_auth_timeout_seconds": ("security", 10),
     "security.mfa_policy": ("security", "optional"),
+    "security.sso_auto_provision_domains": ("security", []),
     "mcp.tool_timeout_seconds": ("mcp", 300),
     "mcp.connect_timeout_seconds": ("mcp", 15),
     "web.backend": ("web", "direct"),
@@ -151,6 +155,13 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "content.lifecycle_max_trash_per_sweep": ("content", 500),
     "packages.official_store.enabled": ("packages", True),
     "packages.official_store.url": ("packages", "https://store.cognis.run"),
+    "federation.mode": ("federation", "open"),
+    "federation.trusted_instances": ("federation", []),
+    "federation.blocked_instances": ("federation", []),
+    "federation.inbound_requests_per_minute": ("federation", 600),
+    "federation.principal_requests_per_minute": ("federation", 120),
+    "federation.a2a_max_concurrent_tasks_per_agent": ("federation", 2),
+    "federation.a2a_tasks_per_principal_per_hour": ("federation", 30),
 }
 
 _HIDDEN_KEYS: Final[set[str]] = {
@@ -190,6 +201,13 @@ _HOT_KEYS: Final[set[str]] = {
     "security.api_write_requests_per_minute",
     "security.token_ttl_seconds",
     "security.ws_auth_timeout_seconds",
+    "federation.mode",
+    "federation.trusted_instances",
+    "federation.blocked_instances",
+    "federation.inbound_requests_per_minute",
+    "federation.principal_requests_per_minute",
+    "federation.a2a_max_concurrent_tasks_per_agent",
+    "federation.a2a_tasks_per_principal_per_hour",
 }
 
 _NEXT_OPERATION_KEYS: Final[set[str]] = {
@@ -216,6 +234,7 @@ _NEXT_OPERATION_KEYS: Final[set[str]] = {
     "loop.max_expiry_days",
     "search.display_min_score",
     "security.mfa_policy",
+    "security.sso_auto_provision_domains",
     "executors.secondary_assignment_ttl_seconds",
     "executors.secondary_disconnect_retry_seconds",
     "executors.secondary_disconnect_retry_interval_seconds",
@@ -257,6 +276,7 @@ _ENUM_KEYS: Final[dict[str, tuple[str, ...]]] = {
     "web.browser_fetch.wait_until": ("commit", "domcontentloaded", "load", "networkidle"),
     "web.browser_search.engines": WEB_BROWSER_SEARCH_ENGINES,
     "web.browser.human_timing": WEB_HUMAN_TIMING_INTENSITIES,
+    "federation.mode": ("open", "allowlist", "off"),
 }
 
 _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
@@ -280,6 +300,10 @@ _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
     "web.browser_search.captcha_cooldown_seconds": (60, 86400),
     "web.search_browser_budget_seconds": (10, 300),
     "web.fetch_primary_budget_ratio": (0.1, 0.9),
+    "federation.inbound_requests_per_minute": (1, 100_000),
+    "federation.principal_requests_per_minute": (1, 100_000),
+    "federation.a2a_max_concurrent_tasks_per_agent": (1, 100),
+    "federation.a2a_tasks_per_principal_per_hour": (1, 10_000),
 }
 
 _DESCRIPTIONS: Final[dict[str, str]] = {
@@ -377,7 +401,13 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Maximum time a new WebSocket connection may remain unauthenticated."
     ),
     "security.mfa_policy": (
-        "Require TOTP enrollment at the next password login, or allow users to opt in."
+        "Require TOTP enrollment at the next password login, or allow users to opt in. "
+        "Single sign-on leaves the second factor to the identity provider."
+    ),
+    "security.sso_auto_provision_domains": (
+        "Email domains (example.com) whose people get an account at their first single "
+        "sign-on, when the identity provider verified their address. Subdomains are not "
+        "included. Empty: only administrators create accounts."
     ),
     "executors.allow_in_process": "Allow new tool runtimes to use the controller process.",
     "executors.allow_subprocess": "Allow new tool runtimes to use local subprocess executors.",
@@ -441,12 +471,44 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Share of a web_fetch timeout the first attempt may use when a browser fallback "
         "can follow it."
     ),
+    "federation.mode": (
+        "Which other Cognis instances may federate with this one: open allows all but the "
+        "blocked ones, allowlist only the trusted ones, off none. Applies to the next request."
+    ),
+    "federation.trusted_instances": (
+        "Origins (https://host) of trusted instances. In allowlist mode only these may "
+        "federate; in open mode people receive their shares without accepting them first. "
+        "Instances that trust each other also find each other's people who chose to be listed. "
+        "In every mode a trusted instance can sign in its people to the accounts here that "
+        "they linked to it."
+    ),
+    "federation.blocked_instances": (
+        "Origins (https://host) that never federate with this instance, in any mode, also "
+        "when they are trusted."
+    ),
+    "federation.inbound_requests_per_minute": (
+        "Requests one other instance may send per minute. Every controller replica counts "
+        "separately."
+    ),
+    "federation.principal_requests_per_minute": (
+        "Requests one person on another instance may send per minute. Every controller "
+        "replica counts separately."
+    ),
+    "federation.a2a_max_concurrent_tasks_per_agent": (
+        "Messages of people on other instances that one agent works on at the same time, on "
+        "all controller replicas together. Further ones are rejected."
+    ),
+    "federation.a2a_tasks_per_principal_per_hour": (
+        "Messages one person on another instance may send to agents here per hour, on all "
+        "controller replicas together. The owner of the agent pays for the inference."
+    ),
 }
 
 _LABELS: Final[dict[str, str]] = {
     "usage.enabled": "Usage analytics",
     "packages.official_store.enabled": "Use Cognis Store",
     "packages.official_store.url": "Store address",
+    "security.sso_auto_provision_domains": "Single sign-on account creation",
 }
 
 _NON_NEGATIVE_INT_KEYS: Final[set[str]] = {
@@ -484,6 +546,29 @@ _UNITS.update(
 
 OFFICIAL_STORE_ENABLED_KEY: Final = "packages.official_store.enabled"
 OFFICIAL_STORE_URL_KEY: Final = "packages.official_store.url"
+_INSTANCE_LIST_KEYS: Final = frozenset(
+    {"federation.trusted_instances", "federation.blocked_instances"}
+)
+SSO_AUTO_PROVISION_DOMAINS_KEY: Final = "security.sso_auto_provision_domains"
+_EMAIL_DOMAIN: Final = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
+)
+_MAX_EMAIL_DOMAINS: Final = 200
+
+
+def _email_domains(key: str, value: object) -> list[str]:
+    """Distinct email domains as they follow the ``@``, in lower case."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"Setting {key} must be a list of strings")
+    if len(value) > _MAX_EMAIL_DOMAINS:
+        raise ValueError(f"Setting {key} must have at most {_MAX_EMAIL_DOMAINS} items")
+    domains = [item.strip().lower() for item in value]
+    for domain in domains:
+        if len(domain) > 253 or _EMAIL_DOMAIN.fullmatch(domain) is None:
+            raise ValueError(f"Setting {key} items must be email domains such as example.com")
+    if len(set(domains)) != len(domains):
+        raise ValueError(f"Setting {key} must not contain duplicates")
+    return domains
 
 
 def validate_https_origin(key: str, value: str) -> None:
@@ -507,6 +592,22 @@ def validate_https_origin(key: str, value: str) -> None:
         raise ValueError(
             f"Setting {key} must be an https origin without path, query or credentials"
         )
+
+
+def _canonical_instances(key: str, value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"Setting {key} must be a list of strings")
+    origins: dict[str, None] = {}
+    for item in value:
+        try:
+            origins[canonicalize_origin(item)] = None
+        except InvalidIdentityError as exc:
+            # People read this at the address field, agents in the tool result.
+            raise ValueError(
+                f'"{item}" is not a valid instance address. {exc}. '
+                "Use one like https://cognis.example.org, without a path or trailing slash."
+            ) from exc
+    return list(origins)
 
 
 def _value_type(value: object) -> SettingValueType:
@@ -595,8 +696,23 @@ def setting_category(key: str) -> str:
     return get_setting_spec(key, require_exposed=True).category
 
 
+def normalize_setting_value(key: str, value: Any) -> Any:
+    """Return the stored form of a valid value, or raise ``ValueError``."""
+    validate_setting_value(key, value)
+    if key == SSO_AUTO_PROVISION_DOMAINS_KEY:
+        return _email_domains(key, value)
+    return _canonical_instances(key, value) if key in _INSTANCE_LIST_KEYS else value
+
+
 def validate_setting_value(key: str, value: Any) -> None:
     spec = get_setting_spec(key, require_exposed=True)
+
+    if key in _INSTANCE_LIST_KEYS:
+        _canonical_instances(key, value)
+        return
+    if key == SSO_AUTO_PROVISION_DOMAINS_KEY:
+        _email_domains(key, value)
+        return
 
     if spec.value_type == "string_list" and spec.options:
         if not isinstance(value, list) or not value:

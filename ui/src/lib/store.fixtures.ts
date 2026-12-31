@@ -53,6 +53,9 @@ export interface FixtureSource {
     catalog: StoreCatalog; product: StoreProduct; instance_catalog: StoreCatalog; instance_products: StoreProduct[];
     /** Cognis Store: a catalog with a skill to get, an app that needs a newer Cognis and a bundled app that comes with one; its products; the same catalog when the store is unreachable. */
     official_catalog: StoreCatalog; official_products: StoreProduct[]; official_unreachable_catalog: StoreCatalog;
+    /** Another instance: a catalog with an app to get and one the person got; the same when it does not answer; the products of both, and the publisher's own page over there before and after offering. */
+    federated_catalog: StoreCatalog; federated_silent_catalog: StoreCatalog;
+    federated_products: Record<'own' | 'own_offered' | 'get' | 'got' | 'get_silent' | 'got_silent', StoreProduct>;
   };
   configuration: PackageConfigurationDetail;
 }
@@ -97,10 +100,10 @@ export function storeFixtures({ recorded, configuration }: FixtureSource) {
     return {
       ...listing, description_md: `# ${listing.name}\n\n${listing.tagline}`, screenshots: [], capabilities: [], resources: [],
       versions: [{ version: '1.0.0', released_at: '2026-12-01', notes_md: 'First release.', capabilities: [], capabilities_grew: false, withdrawn: false, executable: false, release_digest: null, install_blocked: null, requires_cognis: null }],
-      information: { size_bytes: null, license: 'Apache-2.0', requires_cognis: null, homepage: null, support: null,
+      information: { size_bytes: null, license: 'Apache-2.0', requires_cognis: null, homepage: null, support: null, source_code: null,
         publisher_name: listing.publisher.name, source_label: 'Shared in this Cognis', languages: [] },
       configurations: [],
-      executable: false, got: null, audiences: [], can_install: [], publisher_can_manage: false, publisher_visibility: null,
+      executable: false, got: null, audiences: [], can_install: [], publisher_can_manage: false, publisher_visibility: null, offered_to_instances: null,
     };
   }
 
@@ -143,12 +146,15 @@ export function storeFixtures({ recorded, configuration }: FixtureSource) {
 
   /** The recorded catalog plus the two shelf fillers. */
   function storeCatalog(): StoreCatalog {
-    return { categories, featured: clone(journal), listings: [clone(journal), clone(household), clone(reading)], store_status: 'ok', new_on_store: [], heroes: [] };
+    return { categories, featured: clone(journal), listings: [clone(journal), clone(household), clone(reading)], store_status: 'ok', new_on_store: [], heroes: [], instances: [] };
   }
 
   /** Cognis Store as recorded: `acme.notes` can be got, `acme.ledger` needs a newer Cognis, `cognis.journal` comes with a later one. */
   const officialCatalog = (): StoreCatalog => clone(recorded.official_catalog);
   const unreachableCatalog = (): StoreCatalog => clone(recorded.official_unreachable_catalog);
+  const federatedCatalog = (): StoreCatalog => clone(recorded.federated_catalog);
+  const silentCatalog = (): StoreCatalog => clone(recorded.federated_silent_catalog);
+  const federatedProduct = (name: keyof typeof recorded.federated_products): StoreProduct => clone(recorded.federated_products[name]);
   const officialProduct = (id: string): StoreProduct => clone(recorded.official_products.find((item) => item.package_id === id)!);
 
   /**
@@ -193,5 +199,5 @@ export function storeFixtures({ recorded, configuration }: FixtureSource) {
     };
   }
 
-  return { CAR_ID, showcase, showcaseProduct, officialCatalog, unreachableCatalog, officialProduct, PACKAGE_ID: journal.package_id, categories, journal, household, reading, followupSummary, personalSummary, followupDetail, teamSummary, teamDetail, productOf, storeCatalog, notesApp, notesWithGrownUpdate, checklist };
+  return { CAR_ID, showcase, showcaseProduct, officialCatalog, unreachableCatalog, officialProduct, federatedCatalog, silentCatalog, federatedProduct, PACKAGE_ID: journal.package_id, categories, journal, household, reading, followupSummary, personalSummary, followupDetail, teamSummary, teamDetail, productOf, storeCatalog, notesApp, notesWithGrownUpdate, checklist };
 }

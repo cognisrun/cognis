@@ -231,6 +231,11 @@ class RelayOwner(StrictModel):
     incarnation_id: _Identifier
 
 
+def is_remote_draft(item: TimelineItem) -> bool:
+    """Whether an agent of another instance still writes this, and can take it back."""
+    return bool(item.kind == "message" and item.remote_answer and item.status == "running")
+
+
 class ChatV2RuntimeRelayEnvelope(StrictModel):
     """Strict cumulative runtime state exchanged between controllers."""
 
@@ -329,6 +334,17 @@ class ChatV2RuntimeRelayEnvelope(StrictModel):
                 ]
             }
         )
+
+    def without_remote_drafts(self) -> ChatV2RuntimeRelayEnvelope:
+        """Leave out what an agent of another instance still writes.
+
+        It can be taken back at any moment, so it is told to other controllers and never kept.
+        Returns the envelope itself when there is nothing like that in it.
+        """
+        kept = [item for item in self.volatile_items if not is_remote_draft(item)]
+        if len(kept) == len(self.volatile_items):
+            return self
+        return self.model_copy(update={"volatile_items": kept, "volatile_items_complete": False})
 
     @classmethod
     def decode(cls, payload: bytes) -> ChatV2RuntimeRelayEnvelope:
@@ -493,6 +509,8 @@ def compare_admission(
 
 ADMIT_AND_PUBLISH_LUA = r"""
 local candidate = cjson.decode(ARGV[1])
+-- What is kept, when that is not all of what is published.
+local retained = ARGV[4] or ARGV[1]
 local raw = redis.call('GET', KEYS[1])
 if raw then
   local current = cjson.decode(raw)
@@ -520,7 +538,7 @@ if raw then
     local candidate_inactive = candidate.kind == 'terminal' or candidate.kind == 'relinquished'
     if current_inactive and candidate.kind == 'runtime' then return -1 end
     if current.kind == 'runtime' and candidate_inactive then
-      redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+      redis.call('SET', KEYS[1], retained, 'EX', tonumber(ARGV[2]))
       redis.call('PUBLISH', ARGV[3], ARGV[1])
       return 1
     end
@@ -534,7 +552,7 @@ if raw then
     end
   end
 end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[1], retained, 'EX', tonumber(ARGV[2]))
 redis.call('PUBLISH', ARGV[3], ARGV[1])
 return 1
 """
@@ -953,6 +971,14 @@ class ChatV2RuntimeRedisRelay:
                     wire_payload = await self._run_codec(
                         partial(_encode_wire_sync, queued.envelope, queued.payload)
                     )
+                    retained = queued.envelope.without_remote_drafts()
+                    retained_payload = (
+                        None
+                        if retained is queued.envelope
+                        else await self._run_codec(
+                            partial(_encode_wire_sync, retained, retained.raw_encoded())
+                        )
+                    )
                 except _CodecSaturated:
                     _codec("saturated")
                     _drop("codec_saturated")
@@ -991,7 +1017,12 @@ class ChatV2RuntimeRedisRelay:
                             self.redis_service.eval(
                                 ADMIT_AND_PUBLISH_LUA,
                                 keys=[self.latest_key(queued.envelope.conversation_id)],
-                                args=[wire_payload, ttl, RELAY_CHANNEL],
+                                args=[
+                                    wire_payload,
+                                    ttl,
+                                    RELAY_CHANNEL,
+                                    *([] if retained_payload is None else [retained_payload]),
+                                ],
                             ),
                             timeout=attempt_timeout,
                         )

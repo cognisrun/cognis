@@ -1,3 +1,4 @@
+import { isWebContextType } from '$lib/chat/remote-agents';
 import type { CognisWebSocketEvent, InboxItem } from '$lib/types/api';
 
 export interface NotificationIntent {
@@ -29,7 +30,7 @@ export function normalizeNotification(event: CognisWebSocketEvent | InboxItem): 
   if ('type' in event && event.type === 'sidebar_conversation_upsert') {
     const conversation = event.conversation;
     if (!conversation || !notificationIdentifier(conversation.conversation_id)
-      || conversation.context?.type !== 'web' || conversation.has_active_turn
+      || !isWebContextType(conversation.context?.type) || conversation.has_active_turn
       || !conversation.has_unread || !conversation.last_message_at
       || !Number.isFinite(Date.parse(conversation.last_message_at))) return null;
     const reply = event.completed_reply;

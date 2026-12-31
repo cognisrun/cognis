@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import ipaddress
 import mmap
 import re
 import tempfile
@@ -34,6 +33,11 @@ from cognis.api.authentication import (
     authenticate_access_token,
 )
 from cognis.api.models import ErrorBody, ErrorResponse
+from cognis.api.proxy import trusted_client_ip
+from cognis.core.federation.discovery import DISCOVERY_PATH
+from cognis.core.federation.events import EVENTS_PATH
+from cognis.core.federation.login_protocol import AUTHORIZE_PATH, CALLBACK_PATH, TOKEN_PATH
+from cognis.core.federation.webfinger import WEBFINGER_PATH
 from cognis.core.recordings.uploader import is_uploader_key, uploader_route_allowed
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_context import current_user_email
@@ -317,7 +321,21 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/mfa/setup/confirm"),
     ("POST", "/api/auth/mfa/verify"),
     ("GET", "/api/v1/mcp/oauth/callback"),
-    ("GET", "/.well-known/agent.json"),
+    # Signing in with the home instance, and on that instance the way to its consent page.
+    ("POST", "/api/auth/home-login/start"),
+    ("GET", CALLBACK_PATH),
+    ("POST", "/api/auth/home-login/finish"),
+    ("GET", AUTHORIZE_PATH),
+    # Single sign-on; the start and callback routes are in _PUBLIC_SSO_PATH.
+    ("GET", "/api/auth/methods"),
+    ("POST", "/api/auth/sso/finish"),
+    # Other instances have no session. This middleware lets every path outside /api/ and
+    # /v1/ pass, so each route below /federation/v1/ and /a2a/v1/ proves its caller itself
+    # (cognis.api.federation.verified_request).
+    ("GET", DISCOVERY_PATH),
+    ("GET", WEBFINGER_PATH),
+    ("POST", EVENTS_PATH),
+    ("POST", TOKEN_PATH),
     # Static custom block sandbox: no document data, served with an opaque-origin CSP.
     ("GET", "/api/v1/deliverables/custom-frame"),
 }
@@ -411,6 +429,7 @@ _PUBLIC_DOCUMENT_LINK_PATH = re.compile(
 _PUBLIC_LINK_PREVIEW_ICON_PATH = re.compile(
     r"/api/v1/public/link-previews/dlv_[0-9a-f]{32}/icon\.png"
 )
+_PUBLIC_SSO_PATH = re.compile(r"/api/auth/sso/[a-z0-9-]{1,32}/(?:start|callback)")
 _MAP_TILE_PATH = re.compile(r"/api/v1/deliverables/[^/]+/map-tiles/[0-9]+/[0-9]+/[0-9]+\.png")
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
     r"/api/v1/deliverables/standalone-assets/assets/[A-Za-z0-9_./-]+"
@@ -433,33 +452,6 @@ def _public_deliverable_share_token(path: str) -> str | None:
     if token in {".", ".."} or ".." in token:
         return None
     return token
-
-
-def _public_share_client_ip(request: Request) -> str:
-    client_host = request.client.host if request.client is not None else "unknown"
-    try:
-        peer_ip = ipaddress.ip_address(client_host)
-    except ValueError:
-        return client_host
-    config = getattr(request.app.state, "config", None)
-    trusted_cidrs = getattr(config, "trusted_proxy_cidrs", ())
-    trusted_networks = tuple(ipaddress.ip_network(cidr, strict=False) for cidr in trusted_cidrs)
-    if not any(peer_ip in network for network in trusted_networks):
-        return str(peer_ip)
-    try:
-        forwarded_ips = [
-            ipaddress.ip_address(value.strip())
-            for value in request.headers.get("x-forwarded-for", "").split(",")
-            if value.strip()
-        ]
-    except ValueError:
-        return str(peer_ip)
-    if not forwarded_ips:
-        return str(peer_ip)
-    for candidate in reversed(forwarded_ips):
-        if not any(candidate in network for network in trusted_networks):
-            return str(candidate)
-    return str(forwarded_ips[0])
 
 
 def _public_share_rate_key(client_ip: str, token: str) -> str:
@@ -549,6 +541,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         if request.method.upper() == "GET" and (
             _PUBLIC_STANDALONE_ASSET_PATH.fullmatch(request.url.path) is not None
             or _PUBLIC_LINK_PREVIEW_ICON_PATH.fullmatch(request.url.path) is not None
+            or _PUBLIC_SSO_PATH.fullmatch(request.url.path) is not None
         ):
             return await call_next(request)
         public_share_token = (
@@ -557,7 +550,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             else None
         )
         if public_share_token is not None:
-            client_ip = _public_share_client_ip(request)
+            client_ip = trusted_client_ip(request)
             # Map tiles and custom block assets come in bursts of many small reads per view.
             tile = "/map-tiles/" in request.url.path or "/custom-assets/" in request.url.path
             public_share_client_rate_limiter = getattr(

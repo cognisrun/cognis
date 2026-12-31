@@ -29,6 +29,7 @@ from cognis.core.local_model_service import (
     LocalModelNotFoundError,
     LocalModelValidationError,
 )
+from cognis.core.management_access import ManagementActor
 from cognis.models.local_models import (
     LocalModelCatalogItem,
     LocalModelCatalogResponse,
@@ -783,4 +784,4 @@ async def upsert_provider_local_model(
             await session.commit()
     except (LocalModelAccessError, LocalModelNotFoundError, LocalModelValidationError) as exc:
         _translate_service_error(exc)
-    return llm_provider_to_response(row)
+    return llm_provider_to_response(row, reader=ManagementActor(user.email, user.role))

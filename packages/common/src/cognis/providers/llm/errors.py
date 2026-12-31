@@ -9,6 +9,8 @@ from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any, TypedDict, cast
 
+from cognis.sent_credentials import redact_sent_credentials
+
 
 class MidStreamErrorCategory(StrEnum):
     """Stable categories for provider stream failures."""
@@ -116,6 +118,16 @@ class LLMStreamProviderError(LLMStreamFailure):
 
 
 REAUTHORIZATION_REQUIRED_CODE = "reauthorization_required"
+# Key in the ``details`` of a context overflow: the provider (a harness) already tried
+# to compact the conversation itself, and that did not make it fit.
+NATIVE_COMPACTION_FAILED = "native_compaction_failed"
+
+
+def native_compaction_failed(payload: MidStreamErrorPayload | dict[str, Any] | None) -> bool:
+    """Return whether a context overflow says the provider's own compaction failed."""
+
+    details = payload.get("details") if isinstance(payload, dict) else None
+    return isinstance(details, dict) and details.get(NATIVE_COMPACTION_FAILED) is True
 
 
 class ProviderReauthorizationRequired(LLMStreamProviderError):
@@ -190,9 +202,40 @@ class ToolArgumentParseFailure:
     argument_length: int | None = None
 
 
-def classify_llm_exception(exc: BaseException) -> MidStreamErrorPayload:
-    """Classify a provider exception into a stable stream error payload."""
+def _redacted(value: Any) -> Any:
+    """``value`` with every recently sent credential replaced, wherever it holds one, keys too."""
 
+    if isinstance(value, str):
+        return redact_sent_credentials(value)
+    if isinstance(value, dict):
+        return {_redacted(key): _redacted(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_redacted(item) for item in value]
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        # A numeric key that an upstream echoed as a JSON number.
+        text = str(value)
+        return "[redacted]" if redact_sent_credentials(text) != text else value
+    return value
+
+
+def classify_llm_exception(exc: BaseException) -> MidStreamErrorPayload:
+    """Classify a provider exception into a stable stream error payload.
+
+    No field repeats a credential that this process recently sent.
+    """
+
+    return _redacted_payload(_classify_llm_exception(exc))
+
+
+def _redacted_payload(payload: MidStreamErrorPayload) -> MidStreamErrorPayload:
+    redacted = cast(MidStreamErrorPayload, _redacted(payload))
+    # The top-level classification is Cognis's own vocabulary, which recovery decisions read.
+    if "category" in payload:
+        redacted["category"] = payload["category"]
+    return redacted
+
+
+def _classify_llm_exception(exc: BaseException) -> MidStreamErrorPayload:
     to_payload = getattr(exc, "to_payload", None)
     if callable(to_payload):
         raw_payload = to_payload()
@@ -210,8 +253,11 @@ def classify_llm_exception(exc: BaseException) -> MidStreamErrorPayload:
                     payload = {**payload, "category": MidStreamErrorCategory.INVALID_REQUEST.value}
             return payload
 
-    message = str(exc) or type(exc).__name__
-    lowered = message.lower()
+    raw_message = str(exc) or type(exc).__name__
+    # Classification reads the original text; a key may equal a word it looks for.
+    lowered = raw_message.lower()
+    # Redacted before the message is shortened, which could cut a key apart.
+    message = redact_sent_credentials(raw_message)
     exc_name = type(exc).__name__
     category = MidStreamErrorCategory.OTHER
     code: str | None = exc_name
@@ -251,7 +297,7 @@ def classify_llm_exception(exc: BaseException) -> MidStreamErrorPayload:
         category = MidStreamErrorCategory.ATTACHMENT_INPUT
     elif any(marker in lowered for marker in ("content policy", "content_filter", "refusal")):
         category = MidStreamErrorCategory.CONTENT_POLICY
-    elif _looks_like_tool_validation_error(message):
+    elif _looks_like_tool_validation_error(raw_message):
         # Tool-name validation rejections cannot succeed when Cognis replays
         # the same request with the same tool surface.
         category = MidStreamErrorCategory.INVALID_REQUEST
@@ -331,8 +377,15 @@ def retry_after_seconds_from_headers(headers: Any) -> float | None:
 
 
 def classify_response_failure(details: dict[str, Any]) -> MidStreamErrorPayload:
-    """Classify a Responses API failure-details payload."""
+    """Classify a Responses API failure-details payload.
 
+    No field repeats a credential that this process recently sent.
+    """
+
+    return _redacted_payload(_classify_response_failure(details))
+
+
+def _classify_response_failure(details: dict[str, Any]) -> MidStreamErrorPayload:
     message = str(details.get("message") or "Responses stream failed")
     code = details.get("code") or details.get("type")
     param = details.get("param")
@@ -362,7 +415,8 @@ def classify_response_failure(details: dict[str, Any]) -> MidStreamErrorPayload:
     payload: MidStreamErrorPayload = {
         "category": category.value,
         "code": str(code) if code is not None else None,
-        "message": message[:500],
+        # Redacted before it is shortened, which could cut a key apart.
+        "message": redact_sent_credentials(message)[:500],
         "provider_event": str(details.get("event_type") or "response.failed"),
         "response_id": str(details.get("response_id")) if details.get("response_id") else None,
         "response_status": str(details.get("response_status"))
@@ -387,7 +441,7 @@ def build_mid_stream_error_chunk(exc: BaseException) -> dict[str, Any]:
 
     payload = classify_llm_exception(exc)
     return {
-        "error": payload.get("message") or str(exc) or type(exc).__name__,
+        "error": payload.get("message") or redact_sent_credentials(str(exc)) or type(exc).__name__,
         "response_error": payload,
         "mid_stream_failure": True,
     }

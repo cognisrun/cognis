@@ -208,10 +208,14 @@ def resolve_ui_build_dir() -> Path | None:
 
 # Prefixes that should always be handled by the FastAPI router, never
 # by the SPA middleware.
-_API_PREFIXES = ("/api/", "/api", "/v1/", "/.well-known/")
+_API_PREFIXES = ("/api/", "/api", "/v1/", "/.well-known/", "/federation/", "/a2a/")
 # A short comment-link token opens the public reader in the app.
 _SHORT_SHARE_PATH = re.compile(r"/s/[0-9A-Za-z]{22}/?")
 _SHARE_PATH = re.compile(r"/s/[A-Za-z0-9_-]+/?")
+# Pages whose name can have a dot without being a file: the ID of a package
+# (/store/cognis.journal), and the reference of a file that an agent on another instance
+# answered with (/library/shared/a2ar_1.dlv_2).
+_PAGE_WITH_DOT = re.compile(r"/(store|packages|library/shared)/[^/]+/?")
 
 
 def _app_serves_share_link(path: str, scope: Scope) -> bool:
@@ -313,10 +317,11 @@ def _file_response(
 class SPAMiddleware:
     """ASGI middleware that serves the SPA for non-API GET/HEAD requests.
 
-    For requests whose path does NOT start with ``/api/``, ``/v1/`` or
-    ``/.well-known/``, the middleware tries to serve a matching static
+    For requests whose path does NOT start with one of ``_API_PREFIXES``, the
+    middleware tries to serve a matching static
     file from *directory*.  If no file is found and the path has no file
-    extension, ``index.html`` is served (SPA client-side routing).
+    extension, or is a page whose name can have a dot, ``index.html`` is served
+    (SPA client-side routing).
 
     All other requests (API calls, WebSocket upgrades, POST/PUT/…) pass
     straight through to the inner application.
@@ -369,8 +374,8 @@ class SPAMiddleware:
         # No static file found — fall through to the app router so that
         # any remaining non-SPA routes (e.g. root health redirect) still
         # work.  Only serve index.html for paths that look like SPA
-        # routes (no file extension).
-        if "." not in Path(path).name:
+        # routes (no file extension, or a name that can have a dot).
+        if "." not in Path(path).name or _PAGE_WITH_DOT.fullmatch(path):
             index = self.directory / "index.html"
             head = await self.page_head(path) if self.page_head is not None else None
             if head is not None and index.is_file():

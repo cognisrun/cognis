@@ -35,6 +35,10 @@ const CHAT_V2_LOADER_CONTEXT = Symbol('document-chat-v2-loader');
 export function provideDocumentChatV2(loader: DocumentChatV2Loader): void {
   setContext(CHAT_V2_LOADER_CONTEXT, loader);
 }
+/** For a host inside the app whose chat is not a conversation of this instance. */
+export function withoutDocumentChatV2(): void {
+  setContext(CHAT_V2_LOADER_CONTEXT, undefined);
+}
 export function getDocumentChatV2(): DocumentChatV2Loader | undefined {
   return getContext<DocumentChatV2Loader | undefined>(CHAT_V2_LOADER_CONTEXT);
 }

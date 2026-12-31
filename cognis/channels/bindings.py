@@ -9,7 +9,21 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cognis.store.models import ManagedChannelBinding, ManagedConversationLink
+from cognis.channels.constants import APP_CHANNEL, FEDERATED_CHANNEL
+from cognis.store.models import Conversation, ManagedChannelBinding, ManagedConversationLink
+
+
+async def managed_contact_title(
+    session: AsyncSession, binding: ManagedChannelBinding, agent_name: str
+) -> str:
+    """Return what a managed app exchange is called for its recipient."""
+    link = await session.get(ManagedConversationLink, binding.link_id)
+    source = await session.get(Conversation, link.target_conversation_id) if link else None
+    return (
+        (source.title if source else None)
+        or (link.title if link else None)
+        or f"Chat with {agent_name}"
+    )[:200]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +98,7 @@ class DatabaseManagedChannelBindingLookup:
                     ManagedChannelBinding.account_id == account_id,
                     ManagedChannelBinding.chat_id == chat_id,
                     ManagedChannelBinding.thread_key == (thread_id or ""),
-                    ManagedChannelBinding.channel_type != "web",
+                    ManagedChannelBinding.channel_type.not_in((APP_CHANNEL, FEDERATED_CHANNEL)),
                     ManagedChannelBinding.active_route_key.is_not(None),
                     ManagedConversationLink.user_email == user_email,
                     ManagedConversationLink.kind == "channel",

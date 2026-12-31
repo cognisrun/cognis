@@ -359,6 +359,7 @@ def build_knowledgebase_tool_handlers(service: Any | None) -> dict[str, Any]:
             agent_id=agent_id,
             agent_owner_email=agent_owner_email,
             project_id=project_id if isinstance(project_id, str) and project_id else None,
+            project_only=runtime_access.get("project_only") is True,
         )
 
     def _unavailable(knowledgebase_id: str, operation: str) -> dict[str, Any]:

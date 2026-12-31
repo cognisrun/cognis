@@ -183,11 +183,53 @@ stops listing a version, or cannot be reached, nobody new can get it, but
 copies already got and their setups keep working, and people who have the app
 still see its page.
 
+An app's page links to its website, support and **Source code** when the package
+names them (`homepage`, `support` and `source` in the `store` block of
+`cognis-package.json`; `source` must be an `https` address). Cognis before 0.28.0
+refuses a package that sets `source`, so a version that sets it must declare
+`requires_cognis` 0.28.0 or later; the validator checks this.
+
+The store's own apps are developed in public in
+[cognisrun/cognis-apps](https://github.com/cognisrun/cognis-apps). A change to one
+starts there as a pull request; after the merge a maintainer tags the version and
+the store imports it.
+
 Admins turn the store off with `packages.official_store.enabled` (on by
 default; Settings → System → Packages → Cognis Store); Cognis then never
 contacts it. `packages.official_store.url` changes its address (an `https`
 origin without a path); whatever is fetched from it must still verify against
 the built-in keys.
+
+## Apps from other Cognis instances
+
+People on another Cognis can offer the apps they made to you. Such apps appear in the
+Store under **From other Cognis instances**, with the name of the person who made them
+and their handle, such as `@alice@cognis.example.org`. The section exists only when
+[your administrator trusts](settings.md#federation) another instance, and
+that instance trusts yours.
+
+Open an app to read what it can do, and choose **Get**. You get your own copy with your
+own data: nothing of it runs on the other Cognis, and the person there does not learn who
+got it. Your Cognis reads what the app can do from the app itself and checks it like
+every other app. **Cognis Store has not reviewed these apps**, so get only those of people
+you trust. An app of yours, or of Cognis Store, with the same name is a different app, and
+neither changes the other.
+
+Updates work as for other apps: one that can do more waits for your OK. When the other
+Cognis does not answer, the Store says so and shows what it offered before. When it is
+gone, or no longer trusted, your app keeps working without updates, and you can remove it
+at any time. Nobody else can get it then.
+
+**Offer your own app.** Open your published app in the Store and turn on **Offer on
+trusted instances**. Everyone in your Cognis has to be able to see the app first. People on
+the instances that yours trusts can then get it, with your name and handle on it. Their
+Store can take about five minutes to show it. They get the whole package with its
+instructions, programs and pictures, so check that it holds nothing private. Turning the
+switch off, withdrawing a version or showing the app to fewer people ends the offer at once.
+Copies that people already have stay with them.
+
+An agent does all of this with the package tools. It offers or gets an app only in your own
+chat, when you asked for it.
 
 ## Adopt an existing setup
 

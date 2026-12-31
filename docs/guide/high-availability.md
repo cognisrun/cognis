@@ -30,14 +30,16 @@ process runs. It accepts `all` (the default), `api`, or `worker`; `api` and
 | Web UI, Chat v2 snapshot warming | yes | yes | no |
 | Turns, tasks, schedules, workflows, channels | yes | yes | yes |
 | Lease-owned background loops | yes | no | yes |
-| Rich data evaluation (DuckDB), PDF and image rendering | in its own children | on a worker | in its own children, also for `api` replicas |
+| Rich data evaluation (DuckDB), PDF and image rendering, knowledge base PDF/DOCX text | in its own children | on a worker | in its own children, also for `api` replicas |
 
 The lease-owned background loops are artifact, storage-inventory, content
 lifecycle and lifecycle-rule maintenance, tool-output maintenance, audio,
 recording-transcription and video jobs, binary-transfer cleanup, untitled
 conversation titles, the knowledge base indexer, the provider monitor, the
-observability inventory, and the auto-recap scan. Each runs on exactly one
-process that holds its `coordination_leases` row. An `api` process never asks
+observability inventory, the auto-recap scan, and federation (delivery, intake,
+cleanup, directories, settling messages to agents whose replica stopped, and asking
+about messages to agents of other instances). Each runs on exactly one process that
+holds its `coordination_leases` row. An `api` process never asks
 for these leases, so they stay with worker (or `all`) processes; it still
 exports its own metrics. Every process that serves clients drains its own
 conversation-icon queue: the row claim and the per-user hourly cap live in the
@@ -45,7 +47,8 @@ database, so that drain needs no lease.
 
 An `api` process starts no DuckDB, PDF or image child process. Every Rich data
 operation (document and page evaluation, live-export catalogs, `data_sql` jobs,
-source descriptions and searches) and every PDF, preview and image conversion
+source descriptions and searches), every PDF, preview and image conversion, and
+every PDF or DOCX text extraction for a knowledge base
 goes to a ready worker that the controller directory lists with role `worker`;
 requests for the same document keep to the same worker while the set of
 workers is unchanged. Sources travel as artifact references, and the worker
@@ -55,7 +58,10 @@ response caches. Its admission limit answers `evaluation_busy` to the API
 caller as it would locally. When no worker is ready, or the chosen one does not
 answer, the operation fails with `evaluation_worker_unavailable` (HTTP 503 for
 document data) or `render_worker_unavailable`; an `api` process never falls
-back to running the job itself.
+back to running the job itself. A knowledge base document read then answers HTTP
+503 `extraction_worker_unavailable`, and a citation's source context returns the
+indexed text with a warning. The indexer keeps such a document queued and tries
+again.
 
 Workers serve this on `POST /api/internal/offload/{operation}`, mounted only in
 the `worker` role. The caller presents a short-lived ES256 controller token whose
@@ -361,6 +367,11 @@ Helm rollback does not reverse database changes. Use expand-contract:
 2. Roll while old and new controllers both support it.
 3. Verify no old controllers remain.
 4. Remove obsolete schema only in a later release.
+
+After the migration, an old controller goes on only as long as it runs. With
+`COGNIS_SCHEMA_MODE=validate` a controller starts only on exactly the schema of its own
+version, so an old one that restarts ends with `Schema revision mismatch`. Finish an
+update without a break. To go back to the old version, restore the database as well.
 
 Rollback to code expecting schema removed by a contract migration is unsupported
 without a tested database restore or forward-fix.

@@ -8,6 +8,8 @@ import pytest
 from cognis.core.attachment_utils import (
     hydrate_attachment_ref_groups,
     hydrate_attachment_refs,
+    merge_content_and_attachment_note,
+    without_attachment_note,
 )
 
 
@@ -152,3 +154,14 @@ async def test_group_hydration_closes_session_and_reuses_generated_url() -> None
     assert len(hydrated) == 2
     assert hydrated[0] == hydrated[1]
     assert store.calls == 1
+
+
+@pytest.mark.parametrize("text", ["See the picture.", "", "First\n\nAttachments: none"])
+def test_the_attachment_note_can_be_taken_out_again(text: str) -> None:
+    files = [{"artifact_id": "art_1", "filename": "a.png", "kind": "file"}]
+    whole = merge_content_and_attachment_note(text, files)
+    assert "art_1" in whole
+    # A summary is cut at a fixed length, which can fall into the note.
+    for cut in (len(whole), len(whole) - 5, len(text) + 4 if text else 6):
+        assert without_attachment_note(whole[:cut], files) == text
+    assert without_attachment_note("Look here:\n\nA", []) == "Look here:\n\nA"

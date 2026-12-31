@@ -65,9 +65,20 @@ class _Credentials:
     def __init__(self, values: dict[str, Any]) -> None:
         self.values = values
 
+    async def get_credential(self, credential_id: str, user_email: str) -> CredentialRecord:
+        return CredentialRecord(
+            credential_id=credential_id, user_email=user_email, kind="token", label="Service"
+        )
+
+    async def site_bindings(self, record: CredentialRecord) -> list[dict[str, str]]:
+        del record
+        return []
+
     async def resolve_ref(self, ref: str, *, agent: AgentDefinition, user_email: str) -> object:
         del agent, user_email
-        return SimpleNamespace(value=self.values[ref])
+        return SimpleNamespace(
+            value=self.values[ref], version=1, instance_id=None, linked_websites=()
+        )
 
 
 class _Guardrails:
@@ -160,7 +171,9 @@ def _agent() -> AgentDefinition:
         owner_email="user@example.com",
         name="Agent A",
         tools={},
-        permissions=AgentPermissions(tool_permissions={"*": Permission.ALLOW}),
+        permissions=AgentPermissions(
+            tool_permissions={"*": Permission.ALLOW}, allowed_credentials=["svc"]
+        ),
     )
 
 
@@ -801,6 +814,42 @@ async def test_executor_marks_and_masks_its_reported_result_and_receipt() -> Non
     retained = runner._completed_call_results["call-1"]
     assert SECRET not in json.dumps(retained)
     assert retained[MASKED_AT_SOURCE_KEY] is True
+
+
+@pytest.mark.asyncio
+async def test_an_error_that_quotes_a_long_value_carries_no_part_of_it() -> None:
+    # Long enough to be cut by the limit for error texts.
+    value = "synthetic-" * 60
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    await runner._handle_configure(ws, "cfg", {"enabled_tools": ["bash"], "config": {}})
+
+    async def fails(arguments: dict[str, Any], context: object) -> ToolResult:
+        del context
+        raise ValueError(f"script failed: {arguments['command']} was not expected")
+
+    runner._tool_handlers["bash"] = fails
+    ws.sent.clear()
+
+    await runner._handle_tool_execute(
+        ws,
+        "call-1",
+        {
+            "call_id": "call-1",
+            "tool_name": "bash",
+            "arguments": {"command": value},
+            "runtime_metadata": {
+                **_contract_metadata(runner, "bash"),
+                SECRET_VALUES_KEY: [value],
+            },
+        },
+    )
+
+    result = ws.sent[-1]["result"]
+    assert result["is_error"] is True
+    assert result["output"] == (
+        f"Tool execution failed: script failed: {PLACEHOLDER} was not expected"
+    )
 
 
 @pytest.mark.asyncio

@@ -1,12 +1,65 @@
 # Configuring Providers
 
-Providers tell Cognis which model backends are available for chat, routing, classification, compaction, and workflow execution.
+Providers tell Cognis which model backends are available for chat, routing, classification, and workflow execution.
 
 ## Where provider settings live
 
 Open `Settings` and use the providers and routing sections.
 
 Provider configuration is stored in the Cognis database. All provider settings are managed through structured UI forms.
+
+## Who may use the controller's environment
+
+The environment of the Cognis controller belongs to the instance. Only a **shared
+system provider**, which only administrators can create and change, may use it: an
+environment variable selected as the auth mode, the vendor key such as
+`OPENAI_API_KEY` that applies when a provider has no auth configuration, and the AWS
+identity of the controller for Bedrock.
+
+A **personal provider** brings its own key, also when its owner is an administrator:
+
+- Store the key as a credential and select **Credential store** in the provider. The
+  credential must be your own. Only an administrator's personal provider can also read a
+  secret with the scope `system`.
+- Select **No key** for a compatible endpoint or proxy that needs none.
+- Saving the environment mode is refused, and a stored personal provider that still has
+  it is refused before any request. Changing a shared provider to a personal one
+  follows the same rule.
+- Personal Bedrock providers must run on an executor.
+- LiteLLM vendors that may sign in with an identity of the controller, such as Azure and
+  Vertex AI, are refused. Use their OpenAI-compatible endpoint, or a shared provider.
+- A personal provider on the controller never takes its endpoint from the controller's
+  settings (such as `OPENAI_BASE_URL` or `OPENROUTER_API_BASE`). OpenAI, Anthropic and
+  the presets with a known endpoint use the vendor's public endpoint; Ollama,
+  OpenAI-compatible, LiteLLM proxy and custom configurations need their own base URL.
+  On an executor, the executor's own settings apply.
+- A shared provider may name a variable as `os.environ/NAME` in its configuration. On
+  the controller, the controller's variable is used. On an executor, the executor's
+  variable is used, and it must hold the complete API base (for example ending in `/v1`
+  for an OpenAI-compatible server), because Cognis cannot adjust a value it does not
+  see. That needs an executor of this release, which announces it when it connects; an
+  older executor gets the reference unchanged, as before, and its LiteLLM does not
+  resolve a reference in an endpoint. Claude Code and Codex providers are the exception:
+  their sessions take the endpoint and key as given, so the controller's variable is
+  used. Personal providers cannot use such references.
+- A ChatGPT or Claude subscription sign-in is used only for chat through its own
+  connection. Embeddings, speech, images and other requests on such a personal provider
+  are refused; use a provider with its own stored key for them.
+- Users who cannot manage a shared provider see its configuration without extra header
+  values, environment variable names, secret names and credentials or query strings in
+  URLs. Administrators see all of it.
+
+Known limit: the OpenAI SDK still adds the `OpenAI-Organization` and `OpenAI-Project`
+headers from the controller's `OPENAI_ORGANIZATION`, `OPENAI_ORG_ID` and
+`OPENAI_PROJECT_ID` to chat and speech requests of personal OpenAI providers. These
+identify the instance's OpenAI account but grant no access; leave them unset on an
+instance that must not disclose them.
+
+Known limit: a personal Anthropic provider without a base URL uses
+`https://api.anthropic.com`, to which LiteLLM appends the Messages path. If the
+controller sets `LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX=true`, LiteLLM does not append
+it, and such providers on the LiteLLM protocol fail. They send nothing elsewhere; use the
+native Anthropic protocol for them, or leave the variable unset.
 
 ## OpenAI-compatible base URLs and model names
 
@@ -40,6 +93,7 @@ The UI includes guided forms for:
 - **System One (TypeSafe Jev)** for typed decisions, not chat
 - **AWS Bedrock (IAM)** for AWS-managed inference with the SDK credential chain
 - **ChatGPT Subscription (Codex)** for ChatGPT Pro/Max subscription access through LiteLLM's `chatgpt/` provider route
+- **Claude Code** and **Codex** for the vendor's own agent program on an executor, with an API key or a subscription
 
 For provider-specific settings not covered by the structured fields (e.g., Azure `api_version`), use the collapsible **Advanced settings** section to add key-value pairs.
 
@@ -105,8 +159,9 @@ payloads without the fields retain their unknown semantics and booked costs.
 
 Select Groq, OpenRouter, Gemini, or System One in the provider form. The form
 fills the endpoint and environment credential name (`GROQ_API_KEY`,
-`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `TYPESAFE_API_KEY`). Saved encrypted
-secrets are also supported. Discover models before choosing defaults, and keep
+`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `TYPESAFE_API_KEY`) for a shared
+provider. A personal provider uses a stored credential, which shared providers
+support too. Discover models before choosing defaults, and keep
 provider model IDs intact: for example `openai/gpt-oss-20b` on Groq and
 `typesafe/jev-1.13` on OpenRouter.
 
@@ -136,7 +191,7 @@ mixed native/chat fallback targets in a named inference route. Tool permissions
 and candidate validation still apply; a classification never grants access.
 
 The separate `auxiliary_generation` route generates conversation titles and recaps,
-composes workflows, and decomposes skills into workflow steps. It requires a chat model
+summarizes conversations for the `summarize_conversation` tool, composes workflows, and decomposes skills into workflow steps. It requires a chat model
 and inherits the default chat route when unset. If these jobs previously used
 your classifier's chat model, assign that model to `auxiliary_generation`
 before changing `classifier` to Jev.
@@ -158,6 +213,8 @@ Set the region in the provider form, or supply the runtime's AWS region.
 Optionally select a shared AWS profile. Environment credentials, shared
 profiles (including previously authenticated SSO), and workload roles are
 supported. Cognis does not provision IAM roles or perform SSO login.
+Only shared providers can run Bedrock on the controller; a personal one must run on
+an executor.
 
 This is the same credential mechanism as S3 object storage, but S3 permissions
 do **not** authorize Bedrock. Grant:
@@ -172,6 +229,51 @@ models you actually permit. Discovery lists on-demand foundation models and
 active inference profiles; provisioned-throughput ARNs can be added manually.
 Catalog connectivity is read-only; the provider's generation test invokes the
 configured model and may incur cost.
+
+### Claude Code and Codex
+
+These providers run Claude Code or Codex on an executor and keep a session per
+chat. Cognis still runs every tool, so guardrails and permissions stay the same.
+The form offers **Codex** once a connected executor supports it.
+
+1. Prepare an executor. It does not need local inference, which is only for
+   local models, unless it has not been updated yet. It may also run agent tools and MCP servers. A personal
+   provider can use your own private executor or a shared one; a shared provider can use only shared executors. The harness runs as
+   the executor's user, so the credential is available on that executor like the
+   executor's own credentials; use your own executor for a personal subscription.
+2. Create the provider in **Settings → Providers** and select that executor, by
+   name or by labels.
+3. Choose the credential:
+   - Claude subscription: save the provider, then choose **Sign in with Claude**.
+     Sign in on the Claude page and paste the code it shows into the form. Cognis
+     creates the same token as `claude setup-token`: it can only run models and
+     works for one year. The form shows when it expires; sign in again before
+     that. You can still paste a token from `claude setup-token` instead, under
+     **Use a token from `claude setup-token`**.
+   - ChatGPT subscription: save the provider, then sign in from the form.
+   - API key: select a saved key or choose **New**.
+4. Check the default model. A new provider starts with all current models; open the
+   list below the default model to edit, remove or add some, or choose **Discover**
+   to add models later.
+
+Saving the provider installs the program on every selected executor. Cognis downloads
+Claude Code from Anthropic's package and Codex from OpenAI's release; their terms apply. The form
+shows for each one whether it is installing, ready, or cannot be used and why,
+and it updates by itself. After a failed installation choose **Try again**.
+Reconnecting the executor or changing its settings also starts it again.
+
+**Test provider** checks the executor, the installation and the start of a
+session. It does not call the model, so it does not prove that the credential
+works.
+
+A shared provider uses one credential for everyone on the instance. Read the note
+in the form before you share a subscription. Agents manage the same settings with
+`manage_providers`; its `harness_prepare` action repeats an installation.
+
+Configure a Claude Code or Codex provider only after every controller and every
+executor that should run its sessions has this version. An older controller fails
+a turn of such a provider that it happens to serve, and its tasks fail for good;
+an older executor is never selected for its sessions.
 
 ### OpenAI
 
@@ -439,6 +541,10 @@ controller resolves provider configuration, credentials, routing, memory, and
 guardrails; the selected executor performs the outbound model call from its own
 network location.
 
+The provider's executor ID or labels decide where inference runs, independently
+of the executor that runs the agent's tools. When the labels match several
+executors, Cognis prefers the tool executor if it can serve the request.
+
 ## Managing models
 
 Each provider has a list of configured models with their properties, such as context window, output limits, capability flags, and pricing metadata.
@@ -480,7 +586,7 @@ Use model routing to choose which provider/model should handle different kinds o
 
 - default chat
 - lightweight classification
-- context compaction
+- auxiliary generation (titles, recaps, conversation summaries)
 - workflow evaluation
 - speech to text
 - image generation

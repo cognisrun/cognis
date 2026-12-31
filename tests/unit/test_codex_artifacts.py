@@ -418,9 +418,101 @@ async def test_materialize_artifact_inputs_counts_duplicate_references(
     )
 
     # Duplicate references are counted once per occurrence, so the payload
-    # budget is reached and the image is degraded rather than sent twice.
-    assert not _image_parts(result)
+    # budget is reached and only the newer one is sent.
+    assert [part["type"] for part in result[0]["content"]] == ["text", "text", "image_url"]
     assert any("inline attachment limit" in text for text in _text_parts(result))
+
+
+@pytest.mark.asyncio
+async def test_attachments_over_the_request_limit_leave_oldest_first_and_rarely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A growing chat keeps its newest images and its cached prefix.
+
+    Each step adds one image. Their IDs sort against their age, as random IDs
+    do half of the time.
+    """
+    content = _png()
+    image_size = len("data:image/png;base64,") + 4 * ((len(content) + 2) // 3)
+
+    async def _records(session: object, artifact_ids: list[str]) -> list[SimpleNamespace]:
+        return [_record(artifact_id=artifact_id) for artifact_id in artifact_ids]
+
+    async def _authorized(session: object, **kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("cognis.providers.llm.codex_artifacts.get_artifact_records", _records)
+    monkeypatch.setattr(
+        "cognis.providers.llm.codex_artifacts.artifact_authorized_for_conversation",
+        _authorized,
+    )
+    # Ten images fit.
+    monkeypatch.setattr(codex_artifacts, "MAX_INLINE_REQUEST_BYTES", image_size * 10)
+
+    history: list[dict[str, Any]] = []
+    previous: list[dict[str, Any]] = []
+    rewrites = 0
+    for step in range(30):
+        history += [
+            {"role": "assistant", "content": f"Step {step}"},
+            *_messages(f"img_{99 - step}"),
+        ]
+        request = await materialize_artifact_inputs(
+            history,
+            session_factory=_session_factory,
+            artifact_store=_Store(content),
+            owner_email="owner@example.com",
+            conversation_id="conv_123",
+            agent_id="agent_123",
+        )
+        sent = [bool(_image_parts([message])) for message in request[1::2]]
+        # The newest images, without a gap, and never more than fit.
+        kept = sum(sent)
+        assert sent == [False] * (step + 1 - kept) + [True] * kept
+        assert min(step + 1, 5) <= kept <= 10
+        rewrites += request[: len(previous)] != previous
+        previous = request
+
+    # Images leave in batches of half the limit, not one with every new image.
+    assert rewrites == 4
+
+
+@pytest.mark.asyncio
+async def test_a_batch_of_new_attachments_is_not_trimmed_below_the_request_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Images the model has not seen yet leave only when the request cannot hold them."""
+    content = _png()
+    image_size = len("data:image/png;base64,") + 4 * ((len(content) + 2) // 3)
+
+    async def _records(session: object, artifact_ids: list[str]) -> list[SimpleNamespace]:
+        return [_record(artifact_id=artifact_id) for artifact_id in artifact_ids]
+
+    async def _authorized(session: object, **kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("cognis.providers.llm.codex_artifacts.get_artifact_records", _records)
+    monkeypatch.setattr(
+        "cognis.providers.llm.codex_artifacts.artifact_authorized_for_conversation",
+        _authorized,
+    )
+    monkeypatch.setattr(codex_artifacts, "MAX_INLINE_REQUEST_BYTES", image_size * 10)
+
+    async def sent(new_images: int) -> list[bool]:
+        old = [message for index in range(4) for message in _messages(f"img_old{index}")]
+        new = [message for index in range(new_images) for message in _messages(f"img_new{index}")]
+        request = await materialize_artifact_inputs(
+            [*old, {"role": "assistant", "content": "Seen."}, *new],
+            session_factory=_session_factory,
+            artifact_store=_Store(content),
+            owner_email="owner@example.com",
+            conversation_id="conv_123",
+            agent_id="agent_123",
+        )
+        return [bool(_image_parts([message])) for message in request if message["role"] == "user"]
+
+    assert await sent(9) == [False] * 4 + [True] * 9
+    assert await sent(12) == [False] * 6 + [True] * 10
 
 
 @pytest.mark.asyncio

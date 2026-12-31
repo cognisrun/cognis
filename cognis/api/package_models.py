@@ -217,6 +217,34 @@ class StorePublisher(BaseModel):
     bio: str | None = None
 
 
+class StoreRemoteSource(BaseModel):
+    """Where a package of another Cognis instance comes from."""
+
+    # The instance's host, and the publisher's handle there.
+    instance: str
+    publisher_handle: str
+    # Whether the instance offers the package now, as far as this one knows.
+    offered: bool
+
+
+class StoreInstance(BaseModel):
+    """An instance whose offer the Store shows (trusted ones only).
+
+    ``unreachable``: it did not answer when it was asked last, and its listings are what it
+    offered before. ``loading``: it is asked for the first time.
+    """
+
+    instance: str
+    status: Literal["ok", "unreachable", "loading"]
+    # It is being asked at this moment, so the catalog may change soon.
+    asking: bool
+
+
+# ``instance_unreachable`` and ``not_usable`` are for packages of other instances: it does
+# not answer, or its release breaks a rule of this Cognis.
+StoreInstallBlocked = Literal["requires_cognis", "instance_unreachable", "not_usable"]
+
+
 class StoreComesWith(BaseModel):
     """A newer version of a bundled package that comes with a later Cognis.
 
@@ -242,7 +270,7 @@ class StoreListing(BaseModel):
     # The app's accent name from its manifest (``blue``, ``green`` …); null for a skill
     # and for a Cognis Store listing, whose index does not carry it.
     accent: str | None = None
-    source: Literal["bundled", "instance", "store"]
+    source: Literal["bundled", "instance", "store", "federated"]
     latest_version: str
     installed_version: str | None
     update_available: bool
@@ -252,10 +280,12 @@ class StoreListing(BaseModel):
     available_for: list[str] = Field(default_factory=list)
     # Cognis Store (C4): why the shown version cannot be installed here, and for a
     # package that ships with Cognis, the newer version a later Cognis brings.
-    install_blocked: Literal["requires_cognis"] | None = None
+    install_blocked: StoreInstallBlocked | None = None
     # The Cognis version the shown Cognis Store version needs, so a card can name it.
     requires_cognis: str | None = None
     comes_with: StoreComesWith | None = None
+    # Set for a package from another Cognis instance.
+    remote: StoreRemoteSource | None = None
 
 
 class StoreCatalog(BaseModel):
@@ -272,6 +302,9 @@ class StoreCatalog(BaseModel):
     # Package IDs of the rotating *New on Cognis Store* hero, in the store's order: only
     # listings the caller has, never one that comes with Cognis.
     heroes: list[str] = Field(default_factory=list)
+    # The other Cognis instances whose offers are shown; empty while this one does not
+    # federate or trusts none.
+    instances: list[StoreInstance] = Field(default_factory=list)
 
 
 class StoreScreenshot(BaseModel):
@@ -367,6 +400,8 @@ class StorePublisherVisibility(BaseModel):
 
     visibility: StoreVisibility
     targets: list[str]
+    # For ``people``: each target's username, by email.
+    target_usernames: dict[str, str] = Field(default_factory=dict)
 
 
 class StoreVersion(BaseModel):
@@ -399,6 +434,8 @@ class StoreInformation(BaseModel):
     requires_cognis: str | None
     homepage: str | None
     support: str | None
+    # The manifest's ``store.source``: where the package's source code can be read.
+    source_code: str | None
     publisher_name: str
     source_label: str
     # The languages the package comes in (language tags, default first when known);
@@ -432,6 +469,9 @@ class StoreProduct(StoreListing):
     can_install: list[StoreAudienceRef]
     publisher_can_manage: bool
     publisher_visibility: StorePublisherVisibility | None
+    # For the publisher: whether the package is offered to trusted instances. Null when it
+    # is not theirs, or while this Cognis does not federate.
+    offered_to_instances: bool | None = None
 
 
 class ValidationIssue(BaseModel):
@@ -455,6 +495,12 @@ class ValidationReport(BaseModel):
 
     def _error(self, path: str, message: str) -> None:
         self.errors.append(ValidationIssue(path=path, message=message))
+
+
+class StoreOfferRequest(BaseModel):
+    """Offer the package to trusted instances, or end the offer."""
+
+    offered: bool
 
 
 class StorePublishRequest(BaseModel):

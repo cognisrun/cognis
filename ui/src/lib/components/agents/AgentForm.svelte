@@ -14,6 +14,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   import AvatarField from '$lib/components/AvatarField.svelte';
   import AvatarGenerateModal from '$lib/components/agents/AvatarGenerateModal.svelte';
   import AgentSpeechVoice from './AgentSpeechVoice.svelte';
+  import WorkingForOthers from './WorkingForOthers.svelte';
   import ContextWindowLimitControl from './ContextWindowLimitControl.svelte';
   import SkillDetailSheet from '$lib/components/skills/SkillDetailSheet.svelte';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
@@ -1060,6 +1061,9 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
        {#if visitedSections.has('access')}
        {@render accessActions?.()}
       {@render executorSettings()}
+      {#if !readonly && !isSystemAsset}
+        <WorkingForOthers rules={form.executorRules} bind:choices={form.executorRuleChoices} {executors} />
+      {/if}
       <Card class="p-5">
         <!-- Stage 36: Additional executors (multi-executor agents) -->
         <div class="mb-4 rounded-2xl border border-control-border bg-canvas/40 p-4">

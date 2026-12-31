@@ -269,7 +269,13 @@ async def test_read_conversation_messages_returns_session_anchors_and_uses_prev_
             {
                 "int-1": [
                     _event(1, "one"),
-                    _event(2, "two"),
+                    {
+                        **_event(2, "two"),
+                        "data": {
+                            "content": "two",
+                            "a2a_remote": {"task_id": "t", "instance": "a.example.org"},
+                        },
+                    },
                     {
                         **_event(3, "three"),
                         "data": {
@@ -298,6 +304,9 @@ async def test_read_conversation_messages_returns_session_anchors_and_uses_prev_
     assert [event["seq"] for event in result["events"]] == [2, 3]
     assert result["events"][0]["session_id"] == "sess-1"
     assert result["events"][0]["anchor"] == "sess-1:2"
+    # An agent that reads the chat learns that another instance wrote this one.
+    assert result["events"][0]["remote_instance"] == "a.example.org"
+    assert "remote_instance" not in result["events"][1]
     assert result["events"][1]["attachments"] == [
         {
             "artifact_id": "img-conversation",

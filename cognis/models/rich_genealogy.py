@@ -24,10 +24,15 @@ PROFILE_SECTIONS = ("facts", "events", "relatives", "photos", "documents", "note
 RELATIONS = frozenset({"parent", "partner", "child", "sibling"})
 # How a child belongs to a parent in family_tree.parents; a missing value is birth.
 PARENT_RELATIONS = frozenset({"birth", "adopted", "step", "foster", "unknown"})
+# How well a fact is supported (optional `evidence` column); a missing value shows nothing.
+EVIDENCE = frozenset({"documented", "probable", "family", "other_tree", "unknown"})
+# Row fields that carry `evidence`; in `people` it rates the person's parentage claim.
+EVIDENCE_FIELDS = {"family_tree": ("people",), "person_profile": ("events", "relatives")}
 _ARTIFACT_ID = re.compile(r"art_[0-9a-f]{32}")
 
 Name = Annotated[str, Field(pattern=NAME_PATTERN)]
 DataField = Binding | Query
+TreeView = Literal["tree", "fan", "descendants"]
 ProfileSection = Literal["facts", "events", "relatives", "photos", "documents", "notes", "sources"]
 ProfileActions = Annotated[list[TableRowAction], Field(min_length=1, max_length=8)]
 
@@ -69,7 +74,8 @@ class FamilyTreeBlock(_GenealogyBlock):
     people: DataField = Field(
         description=(
             "Rows id, name and optional birth, death, gender (M/F), photo (art_ id), "
-            "photo_crop ([x1, y1, x2, y2] percent), living."
+            "photo_crop ([x1, y1, x2, y2] percent), living, evidence (of the person's "
+            "parentage: documented, probable, family, other_tree or unknown)."
         )
     )
     parents: DataField = Field(
@@ -102,11 +108,22 @@ class FamilyTreeBlock(_GenealogyBlock):
         exclude_if=lambda value: value is False,
         description="Fill the viewport below the page bar (single block of a page).",
     )
+    views: list[TreeView] | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Views the reader switches between, the first opens: tree (cards), fan (ancestor "
+            "sunburst), descendants (descendant sunburst). Omitted offers all three."
+        ),
+    )
 
     @model_validator(mode="after")
     def check_size(self) -> FamilyTreeBlock:
         if self.fill and self.height is not None:
             raise ValueError("use at most one of height and fill")
+        if self.views is not None and len(set(self.views)) != len(self.views):
+            raise ValueError("views must not repeat a view")
         return self
 
 
@@ -131,13 +148,18 @@ class PersonProfileBlock(_GenealogyBlock):
     )
     facts: DataField | None = Field(default=None, description="Rows label, value.")
     events: DataField | None = Field(
-        default=None, description="Rows label and optional date, place, description, id."
+        default=None,
+        description=(
+            "Rows label and optional date, place, description, id, evidence (documented, "
+            "probable, family, other_tree or unknown)."
+        ),
     )
     relatives: DataField | None = Field(
         default=None,
         description=(
             "Rows relation (parent|partner|child|sibling), id, name, optional birth, death, "
-            "gender, photo, photo_crop, note."
+            "gender, photo, photo_crop, note, evidence (documented, probable, family, "
+            "other_tree or unknown)."
         ),
     )
     photos: DataField | None = Field(
@@ -256,6 +278,14 @@ def validate_rows(block_type: str, fields: dict[str, Any]) -> None:
         ):
             raise ValueError(
                 "parents.relation must be birth, adopted, step, foster, unknown or null"
+            )
+        if name in EVIDENCE_FIELDS.get(block_type, ()) and any(
+            row.get("evidence") is not None
+            and (not isinstance(row["evidence"], str) or row["evidence"] not in EVIDENCE)
+            for row in rows
+        ):
+            raise ValueError(
+                f"{name}.evidence must be documented, probable, family, other_tree, unknown or null"
             )
         if name in {"person", "home"} and len(rows) > 1:
             raise ValueError(f"{name} must evaluate to at most one row")

@@ -9,6 +9,7 @@ from typing import Any
 
 from cognis.core.tool_output_recovery import format_recovery_hint
 from cognis.core.truncation import middle_truncate
+from cognis.core.untrusted_content import frame_tool_result, unwrap_untrusted
 
 MAX_ANCHOR_NAME_LENGTH = 120
 MAX_PRESENTED_ANCHORS = 32
@@ -16,6 +17,50 @@ _UNSAFE_ANCHOR_CHARS = re.compile(r"[^A-Za-z0-9._:-]+")
 _LAZY_ARTIFACT_REF_RE = re.compile(
     r"^tool_artifact:[A-Za-z0-9][A-Za-z0-9._-]{0,199}:[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"
 )
+# Tools whose output is a page of something longer: a cut keeps the beginning
+# and says how the tool continues, never drops the middle.
+_PAGED_OUTPUT_CONTINUATIONS = {
+    "read": (
+        "In a file view each line starts with its line number: read the file again with "
+        "offset set to the line after the last one shown to continue."
+    ),
+}
+
+
+def paged_output_continuation(tool_name: str) -> str | None:
+    """Return how *tool_name* continues past a cut when only its head may be kept."""
+
+    return _PAGED_OUTPUT_CONTINUATIONS.get(tool_name)
+
+
+def bound_tool_result_output(
+    output: str,
+    max_chars: int,
+    *,
+    tool_name: str,
+    call_id: str | None,
+    recovery_call_id: str | None,
+) -> tuple[str, bool]:
+    """Cut a recorded tool result to *max_chars* of content, keeping its trust frame whole.
+
+    A result the router framed as untrusted is cut inside the frame and framed
+    again, so a cut that keeps only the head never loses the closing boundary.
+    The limit applies to the content: a result the router already bounded to
+    its tool limit is not cut a second time for the frame's own characters.
+    """
+
+    continuation = paged_output_continuation(tool_name)
+    body = unwrap_untrusted(output, "tool_result")
+    if body is None:
+        return middle_truncate(
+            output, max_chars, call_id=recovery_call_id, continuation=continuation
+        )
+    cut, truncated = middle_truncate(
+        body, max_chars, call_id=recovery_call_id, continuation=continuation
+    )
+    if not truncated:
+        return output, False
+    return frame_tool_result(cut, tool_name=tool_name, call_id=call_id).text, True
 
 
 def safe_anchor_name(value: object) -> str | None:
@@ -234,6 +279,7 @@ def present_tool_output(
     anchor_projections: Sequence[dict[str, Any]] | None = None,
     token_counter: Callable[[str], int] | None = None,
     max_tokens: int | None = None,
+    continuation: str | None = None,
 ) -> ToolOutputPresentation:
     anchor_names = safe_anchor_names(anchors)
     call_id = recovery_call_id if has_full_output and recovery_call_id else None
@@ -246,6 +292,7 @@ def present_tool_output(
         max_tokens=max_tokens,
         anchors=anchor_names,
         anchors_available=bool(anchor_names),
+        continuation=continuation,
     )
     return ToolOutputPresentation(
         result=result,

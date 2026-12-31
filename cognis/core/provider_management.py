@@ -6,14 +6,28 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select, update
+from starlette.exceptions import HTTPException
 
 from cognis.api.common import api_exception, slugify
 from cognis.api.models import LLMProviderRequest, LLMProviderUpdateRequest
 from cognis.core.configuration_dependencies import assert_provider_unreferenced
 from cognis.core.executor_resolution import labels_match
+from cognis.core.harness_executors import harness_needs_local_inference
 from cognis.core.management_access import ManagementActor, check_updated_at
 from cognis.models.executor_inference import executor_local_inference_configured
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.config_masking import keep_masked_values, mask_provider_config
+from cognis.providers.llm.credential_policy import (
+    ProviderCredentialError,
+    require_environment_owner,
+)
+from cognis.providers.llm.harness_presets import (
+    HARNESS_CREDENTIAL_KINDS,
+    harness_kind_for_preset,
+    uses_chatgpt_sign_in,
+    with_default_harness_credential,
+    with_default_harness_models,
+)
 from cognis.providers.llm.message_projection import VALID_MESSAGE_PROJECTION_POLICIES
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import LLMProvider, LocalModelDeployment, LocalModelOperation, User
@@ -28,7 +42,21 @@ from cognis.store.queries import (
 )
 
 if TYPE_CHECKING:
+    from cognis.core.harness_preparation import HarnessPreparation
     from cognis.core.usage.price_publisher import UsagePricePublisher
+
+
+def credential_refusal(exc: ProviderCredentialError) -> HTTPException:
+    """Report a refused or missing provider credential as a caller error."""
+    return api_exception(400, exc.code, str(exc))
+
+
+def require_allowed_credential(owner_email: str, config: dict[str, Any]) -> None:
+    """Refuse controller environment credentials for a provider the instance does not own."""
+    try:
+        require_environment_owner(owner_email, config)
+    except ProviderCredentialError as exc:
+        raise credential_refusal(exc) from exc
 
 
 def validate_provider(location: str | None, config: dict[str, Any] | None) -> None:
@@ -100,6 +128,8 @@ def validate_provider(location: str | None, config: dict[str, Any] | None) -> No
                 "validation_error",
                 "Claude subscription OAuth requires the native Anthropic Messages protocol",
             )
+    if harness_kind_for_preset(preset) is not None:
+        _validate_harness_provider(location, config)
     if location != "executor":
         return
     executor_id = config.get("executor_id")
@@ -133,6 +163,49 @@ def validate_provider(location: str | None, config: dict[str, Any] | None) -> No
         )
 
 
+def _validate_harness_provider(location: str | None, config: dict[str, Any]) -> None:
+    """A harness provider runs on an executor with a credential Cognis stores or reads."""
+
+    if location != "executor":
+        raise api_exception(
+            400,
+            "validation_error",
+            "Claude Code and Codex providers must use executor execution location",
+        )
+    if config.get("credential_kind") not in HARNESS_CREDENTIAL_KINDS:
+        raise api_exception(
+            400,
+            "validation_error",
+            f"credential_kind must be one of: {', '.join(HARNESS_CREDENTIAL_KINDS)}",
+        )
+    auth = config.get("auth_config")
+    if uses_chatgpt_sign_in(config):
+        if (
+            not isinstance(auth, dict)
+            or auth.get("mode") != "oauth"
+            or auth.get("provider") != "chatgpt"
+        ):
+            raise api_exception(
+                400,
+                "validation_error",
+                "A Codex subscription needs auth_config with mode 'oauth' and provider 'chatgpt'",
+            )
+        return
+    name_field = (
+        {"secret": "secret_name", "env": "env_var"}.get(str(auth.get("mode")))
+        if isinstance(auth, dict)
+        else None
+    )
+    name = auth.get(name_field) if isinstance(auth, dict) and name_field else None
+    if not isinstance(name, str) or not name.strip():
+        raise api_exception(
+            400,
+            "validation_error",
+            "Claude Code and Codex providers need auth_config with mode 'secret' and"
+            " secret_name, or mode 'env' and env_var",
+        )
+
+
 async def validate_executor_eligibility(
     session: Any,
     *,
@@ -140,15 +213,31 @@ async def validate_executor_eligibility(
     config: dict[str, Any],
     owner_email: str,
 ) -> None:
-    """Reject selectors that cannot target authorized local inference."""
+    """Reject selectors that name no authorized executor able to serve the provider.
+
+    Local inference must be on, except for a harness provider on an executor that
+    hosts harness sessions without it.
+    """
     if location != "executor":
         return
+    harness = harness_kind_for_preset(config.get("preset")) is not None
+
+    def usable(row: Any) -> bool:
+        if executor_local_inference_configured(row):
+            return True
+        return (
+            harness
+            and row.status == "active"
+            and row.executor_type == "websocket"
+            and not harness_needs_local_inference(row)
+        )
+
     executor_id = config.get("executor_id")
     if isinstance(executor_id, str) and executor_id.strip():
         row = await get_executor_row(
             session, executor_id.strip(), owner_email=owner_email, include_shared=True
         )
-        if row is None or not executor_local_inference_configured(row):
+        if row is None or not usable(row):
             raise api_exception(
                 400,
                 "validation_error",
@@ -159,10 +248,7 @@ async def validate_executor_eligibility(
     if not isinstance(selector, dict):
         return
     rows = await list_executors(session, owner_email=owner_email, include_shared=True)
-    if not any(
-        executor_local_inference_configured(row) and labels_match(row.labels or {}, selector)
-        for row in rows
-    ):
+    if not any(usable(row) and labels_match(row.labels or {}, selector) for row in rows):
         raise api_exception(
             400,
             "validation_error",
@@ -272,14 +358,19 @@ class ProviderManagement:
     session_factory: Any
     llm: Any
     usage_price_publisher: UsagePricePublisher | None = None
+    harness_preparation: HarnessPreparation | None = None
 
     async def create(
         self, actor: ManagementActor, payload: LLMProviderRequest, *, preview: bool = False
     ) -> Any:
         """Create a provider without taking ownership of another user's resources."""
         actor.require_mutation()
-        validate_provider(payload.location, payload.config)
         provider_id = payload.provider_id or slugify(payload.display_name)
+        payload = payload.model_copy(
+            update={"config": with_default_harness_credential(payload.config, provider_id)}
+        )
+        validate_provider(payload.location, payload.config)
+        payload = payload.model_copy(update={"config": with_default_harness_models(payload.config)})
         if provider_id == "cognis":
             raise api_exception(
                 422, "validation_error", "cognis is reserved for named inference routes"
@@ -294,6 +385,7 @@ class ProviderManagement:
             owner = SYSTEM_USER_EMAIL
         else:
             owner = actor.email
+        require_allowed_credential(owner, payload.config)
         async with self.session_factory() as session:
             await lock_local_model_dispatch_guard(session)
             if await get_llm_provider(session, provider_id) is not None:
@@ -305,6 +397,7 @@ class ProviderManagement:
                 return {
                     "preview": True,
                     **payload.model_dump(mode="json"),
+                    "config": mask_provider_config(payload.config)[0],
                     "provider_id": provider_id,
                 }
             row = await create_llm_provider(
@@ -323,6 +416,8 @@ class ProviderManagement:
             await session.refresh(row)
         if self.usage_price_publisher is not None:
             self.usage_price_publisher.wake()
+        if self.harness_preparation is not None:
+            self.harness_preparation.provider_saved(provider_id)
         return row
 
     async def update(
@@ -355,13 +450,29 @@ class ProviderManagement:
                     422, "validation_error", f"Unsupported provider owner_scope {scope!r}"
                 )
             config = dict(payload.config if payload.config is not None else existing.config or {})
+            if payload.config is not None:
+                try:
+                    config = keep_masked_values(config, dict(existing.config or {}))
+                except ValueError as exc:
+                    raise api_exception(422, "validation_error", str(exc)) from exc
+                config = with_default_harness_credential(config, provider_id)
             if payload.owner_scope is not None:
                 config["scope"] = "system" if next_owner == SYSTEM_USER_EMAIL else "user"
             location = payload.location if payload.location is not None else existing.location
             validate_provider(location, config)
+            # A stored provider that breaks the rule can still be renamed or disabled.
+            if payload.config is not None or next_owner != owner:
+                require_allowed_credential(next_owner, config)
             old = existing.config or {}
-            if location != existing.location or any(
-                config.get(k) != old.get(k) for k in ("executor_id", "executor_labels")
+            # A harness executor may not be able to serve local models.
+            left_harness = (
+                harness_kind_for_preset(old.get("preset")) is not None
+                and harness_kind_for_preset(config.get("preset")) is None
+            )
+            if (
+                location != existing.location
+                or left_harness
+                or any(config.get(k) != old.get(k) for k in ("executor_id", "executor_labels"))
             ):
                 await validate_executor_eligibility(
                     session, location=location, config=config, owner_email=next_owner
@@ -378,8 +489,15 @@ class ProviderManagement:
                 return {
                     "preview": True,
                     "provider_id": provider_id,
-                    "changes": payload.model_dump(exclude_unset=True),
-                    "config": config,
+                    "changes": {
+                        **payload.model_dump(exclude_unset=True),
+                        **(
+                            {"config": mask_provider_config(payload.config)[0]}
+                            if payload.config is not None
+                            else {}
+                        ),
+                    },
+                    "config": mask_provider_config(config)[0],
                 }
             await update_llm_provider(
                 session,
@@ -402,6 +520,8 @@ class ProviderManagement:
             invalidate = getattr(self.llm, "invalidate_json_mode_cache_for_provider", None)
         if callable(invalidate):
             invalidate(provider_id)
+        if self.harness_preparation is not None:
+            self.harness_preparation.provider_saved(provider_id)
         return row
 
     async def delete(

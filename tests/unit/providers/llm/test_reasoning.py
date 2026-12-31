@@ -322,7 +322,7 @@ def test_unknown_future_anthropic_models_are_not_inferred_as_reasoning_capable(
     provider = type(
         "Provider",
         (),
-        {"config": {"preset": "anthropic"}, "location": "controller"},
+        {"config": {"preset": "anthropic"}, "location": "controller", "owner_email": None},
     )()
     inferred = LiteLLMProvider.__new__(LiteLLMProvider)._infer_model_capabilities(
         model_id, provider

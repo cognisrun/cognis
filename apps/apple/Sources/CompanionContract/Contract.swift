@@ -91,6 +91,8 @@ public enum BridgeMessage: Sendable {
     case notificationReview
     /// Keep the display awake for this document (a custom view's `cognis.keepAwake`), or stop.
     case keepAwake(Bool)
+    /// Sign in with an identity provider in a system web authentication session.
+    case signIn(SingleSignOnRequest)
     public static func decode(_ body: Any, generation: String, trustedMainFrame: Bool) throws -> BridgeMessage {
         guard trustedMainFrame, JSONSerialization.isValidJSONObject(body),
               let value = body as? [String: Any],
@@ -201,6 +203,12 @@ public enum BridgeMessage: Sendable {
             guard Set(payload.keys) == ["on"], let on = payload["on"] as? NSNumber,
                   CFGetTypeID(on) == CFBooleanGetTypeID() else { throw HostError.invalidMessage }
             return .keepAwake(on.boolValue)
+        case "sign-in":
+            guard Set(payload.keys) == ["provider", "challenge"],
+                  let provider = payload["provider"] as? String, let challenge = payload["challenge"] as? String,
+                  let request = SingleSignOnRequest(provider: provider, challenge: challenge)
+            else { throw HostError.invalidMessage }
+            return .signIn(request)
         default: throw HostError.invalidMessage
         }
     }

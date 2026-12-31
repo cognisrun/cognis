@@ -223,6 +223,9 @@ class _RuntimeSession:
     async def commit(self) -> None:
         return None
 
+    async def scalar(self, _statement: object) -> None:
+        """No agent row: these agents have no executor rules."""
+
     async def __aenter__(self) -> _RuntimeSession:
         return self
 

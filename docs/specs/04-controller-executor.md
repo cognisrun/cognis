@@ -3,23 +3,17 @@
 ## Overview
 
 The controller runs all workflow orchestration, session management, tool
-policy, task state, notifications, and delivery. Executors host two kinds of
-capability:
+policy, task state, notifications, and delivery. Executors have three roles:
 
 1. **Tool execution** — the classic executor role
-2. **Runtime hosting** — long-lived, stateful external agent runtimes such as
-   Claude Code
-
-For native Cognis agents, an executor behaves like a tool sandbox. For
-external runtimes, the executor is a **runtime host** with bounded persistent
-state for that runtime only. It still does not own workflows, tasks, or Cognis
-conversation state.
+2. **Local LLM inference** — optional, for agents using local models (e.g.,
+   ollama on a Mac Studio)
+3. **Session host** — runs the harness processes of
+   [harness providers](17-harness-providers.md), such as Claude Code, as the same
+   OS user as its tools
 
 **Hard rule**: The controller NEVER executes tool calls. All tool execution
 goes through an executor, even in the MVP in-process executor.
-
-The executor can optionally provide **local LLM inference** for agents using
-local models (e.g., ollama on a Mac Studio).
 
 ## Architecture
 
@@ -211,7 +205,7 @@ The executor normalizes all inference output back into Cognis' canonical
 chat-like chunk/result shape before it crosses the WebSocket boundary, so the
 controller and executor paths remain behaviorally aligned.
 
-### Secret and Runtime State Lifecycle
+### Secret Lifecycle
 
 Secrets are injected into the executor at spawn time via
 `ExecutorConfig.secrets` (already decrypted by the controller from the
@@ -235,24 +229,9 @@ Rules:
   Vault/KMS integration where the executor pulls secrets at runtime using
   a short-lived token, rather than receiving plaintext from the controller.
 
-Exception for runtime-hosted auth:
-
-- Executor-hosted runtimes such as `claude_code` may persist **runtime-native
-  auth and session state** inside an isolated runtime root owned by the
-  executor. This is not treated as Cognis secret persistence. It must remain
-  scoped to the owning user/runtime, never be written to logs, and be covered
-  by explicit retention and cleanup rules.
-
 Note what is NOT in ExecutorConfig for normal tool execution: no workflow
 graph, no task state authority, no delivery state, and no general-purpose
 service ownership for Mnemory or Intaris.
-
-Runtime-hosting exception:
-
-- a runtime host may know the runtime run ID, Cognis agent ID, and runtime
-  session metadata required to resume a managed external session
-- this does **not** make the executor the owner of workflows, tasks, or
-  conversation state
 
 ## JSON-RPC Protocol
 
@@ -348,6 +327,7 @@ process list, command output, or credential material.
     "arguments": dict,
     "timeout_seconds": int
 }
+# → {"call_id": str, "output": str|dict, "is_error": bool, "duration_ms": int}
 
 # Inspect executor-local LSP status (best-effort, read-only)
 "lsp.status" → {}
@@ -365,65 +345,6 @@ process list, command output, or credential material.
 #   "available_servers": [...],
 #   "warnings": list[str]
 # }
-
-# Start a runtime-backed turn or step
-"runtime.start" → {
-    "runtime_run_id": str,
-    "runtime_type": str,             # "claude_code"
-    "run_kind": str,                 # "direct_turn" | "workflow_step"
-    "agent_id": str,
-    "acting_user_email": str,
-    "conversation_id": str | null,
-    "task_id": str | null,
-    "step_run_id": str | null,
-    "last_event_seq": int,
-    "config": dict,
-    "input": dict
-}
-# → {"status": "started", "runtime_run_id": str, "external_session_id": str,
-#    "accepted_event_seq": int}
-
-# Resume an existing runtime lease
-"runtime.resume" → {
-    "runtime_run_id": str,
-    "runtime_type": str,
-    "acting_user_email": str,
-    "last_event_seq": int,
-    "response": dict | null
-}
-# → {"status": "resumed", "runtime_run_id": str, "accepted_event_seq": int}
-
-# Submit a response to a pending runtime question/approval
-"runtime.respond" → {
-    "runtime_run_id": str,
-    "request_id": str,
-    "response": dict
-}
-# → {"status": "accepted"}
-
-# Cancel a runtime lease
-"runtime.cancel" → {
-    "runtime_run_id": str,
-    "reason": str | null
-}
-# → {"status": "cancelled" | "already_completed"}
-
-# Inspect runtime status
-"runtime.status" → {
-    "runtime_run_id": str
-}
-# → {"status": str, "external_session_id": str | null,
-#    "last_event_seq": int, "pending_request_id": str | null,
-#    "recoverable": bool}
-
-# Collect buffered runtime events after seq
-"runtime.collect_events" → {
-    "runtime_run_id": str,
-    "after_seq": int
-}
-# → {"events": [{"seq": int, "type": str, "payload": dict, "ts": str}],
-#    "current_status": str, "has_more": bool}
-# → {"call_id": str, "output": str|dict, "is_error": bool, "duration_ms": int}
 
 # Cancel a running tool call
 "tool.cancel" → {
@@ -767,8 +688,7 @@ silently.
 | WebSocket disconnects during tool execution | Fail the tool call with executor state; do not retry on a different executor unless the agent explicitly requested a different target |
 | Tool exceeds timeout | Controller sends tool.cancel, waits 10s, force-kills |
 | Executor exceeds resource limits | Executor self-enforces and reports error |
-| Controller goes down (tool-only run) | Executor detects disconnect, exits cleanly |
-| Controller goes down (runtime-hosted run) | Executor keeps the runtime lease for a grace period, buffers events locally, then marks the run orphaned if the controller does not reclaim it |
+| Controller goes down | Executor detects disconnect, exits cleanly |
 | Selected executor is unavailable | Wait for the same executor for up to 900 seconds, then fail once with `executor_recovery_timeout` |
 | Controller restarts during executor recovery | Reclaim through the durable fence and continue from the original deadline |
 
@@ -819,8 +739,7 @@ CREATE TABLE executors (
     labels              JSON,              -- k8s-style labels for agent matching
     enabled_tools       JSON,              -- ["read", "glob"] or ["*"]
     enabled_tool_groups JSON,              -- ["filesystem", "search"]
-    supported_runtimes  JSON,              -- ["native", "claude_code"]
-    runtime_metadata    JSON,              -- runtime-specific capabilities
+    runtime_metadata    JSON,              -- observed capabilities and platform facts
     config              JSON,              -- type-specific config
     status              TEXT NOT NULL DEFAULT 'active',
     is_default          INTEGER NOT NULL DEFAULT 0,
@@ -1051,32 +970,9 @@ back.
 │  Guard (Intaris)    │         │  ├─ Filesystem access    │
 │  API + Web UI       │         │  ├─ Shell                │
 │  Cloud LLM (opt.)   │         │  └─ LLM (ollama/vllm/   │
-│                     │         │       custom/Claude Code) │
+│                     │         │       custom)             │
 └─────────────────────┘         └──────────────────────────┘
 ```
-
-### Executor-Hosted Runtimes
-
-Executors host more than tools. They may also host full agent runtimes.
-
-Examples:
-
-- `native` runtime with Cognis tool execution
-- `claude_code` runtime using native Claude Code on the executor
-- future `opencode` runtime
-
-The controller still owns workflow progression, task state, memory policy,
-notifications, and guardrails orchestration. The executor hosts the runtime
-process and local state.
-
-Runtime protocol invariants:
-
-- event `seq` is monotonic per `runtime_run_id`
-- `runtime.start`, `runtime.resume`, `runtime.cancel`, and terminal event
-  handling must be idempotent
-- an executor must replay buffered events from `after_seq + 1`
-- terminal events must be replayable until the controller ACKs them via stored
-  `last_event_seq`
 
 ### Custom Executor Implementations
 
@@ -1084,14 +980,6 @@ Anyone can build a custom executor that provides both tool execution and LLM
 inference. Examples:
 
 ```python
-class ClaudeCodeRuntimeHost:
-    """Executor-side host for the claude_code agent runtime."""
-    # Starts/resumes native Claude Code sessions
-    # Uses user's Claude subscription auth on the executor
-    # Streams runtime events back to the controller
-    # Cognis controller still owns workflow/task orchestration
-    ...
-
 class OpencodeExecutor(ExecutorProvider):
     """Opencode as executor."""
     # Bridges Opencode's tool execution to Cognis JSON-RPC
@@ -1139,10 +1027,6 @@ class OpencodeExecutor(ExecutorProvider):
         # Bridge Opencode's tool execution to Cognis JSON-RPC
         ...
 ```
-
-For external runtimes, the controller also expects a runtime RPC surface such
-as `runtime.start`, `runtime.resume`, `runtime.respond`, and `runtime.cancel`.
-Tool RPC remains separate from runtime RPC.
 
 ## Scalability Path
 

@@ -27,6 +27,7 @@ from cognis.core.step_profiles import (
     serialize_profile_config,
 )
 from cognis.models.workflow import StepProfileConfig, StepProfileMode
+from cognis.store.federation_models import AgentAccessKeyRow
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
@@ -198,6 +199,22 @@ async def find_step_profile_references(session: Any) -> dict[str, list[ProfileRe
         )
     ):
         add(profile_id, "schedules", schedule_id, owner)
+    for agent_id, owner, profile_id in await session.execute(
+        select(AgentRow.agent_id, AgentRow.owner_email, AgentRow.federation_step_profile_id).where(
+            AgentRow.federation_step_profile_id.is_not(None)
+        )
+    ):
+        add(profile_id, "agent_federation", agent_id, owner)
+    for agent_id, owner, profile_id in await session.execute(
+        select(
+            AgentAccessKeyRow.agent_id,
+            AgentAccessKeyRow.owner_email,
+            AgentAccessKeyRow.step_profile_id,
+        ).where(
+            AgentAccessKeyRow.step_profile_id.is_not(None), AgentAccessKeyRow.revoked_at.is_(None)
+        )
+    ):
+        add(profile_id, "agent_access_keys", agent_id, owner)
     for agent_id, owner, tools in await session.execute(
         select(AgentRow.agent_id, AgentRow.owner_email, AgentRow.tools)
     ):

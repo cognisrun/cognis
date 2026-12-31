@@ -284,7 +284,7 @@ export function photoUrl(artifactId: string, mediaUrlFor: RichMediaUrlFor, width
   return url ? richMediaDisplayUrl(url, width) : '';
 }
 
-const MEDIA_ROUTE = /^(\/api\/v1\/(?:deliverables\/(?:share\/[^/?#]+|[^/?#]+)|public\/feedback))\/media\/[^/?#]+(\?[^#]*)?$/;
+const MEDIA_ROUTE = /^(\/api\/v1\/(?:deliverables\/(?:share\/[^/?#]+|[^/?#]+)|public\/feedback|federation\/items\/[^/?#]+\/document))\/media\/[^/?#]+(\?[^#]*)?$/;
 
 /**
  * Same-origin tile URL template for the document a media URL belongs to, keeping the media URL's

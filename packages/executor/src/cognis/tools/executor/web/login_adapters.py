@@ -32,6 +32,7 @@ from cognis.tools.executor.browser.humanizer import (
     humanize_click,
     normalize_intensity,
 )
+from cognis.tools.executor.browser.stored_values import StoredValueRefusedError, acting_url
 from cognis.tools.executor.web.backends.reddit import (
     parse_reddit_comment_url,
     reddit_thread_document,
@@ -198,13 +199,17 @@ async def _set_secret(
     Unlike typing, the value never passes through the page keyboard: one
     ``evaluate`` writes it inside the document the field belongs to, so a
     navigation makes the call fail (the context is gone) or the in-page check
-    refuse, and the next document never receives any of it. The page URL must
-    satisfy every binding, and the document must still be at that URL. Returns
-    the field's handle for the submit key.
+    refuse, and the next document never receives any of it. The page must act for
+    a URL that satisfies every binding, and the document must still be at that
+    URL. Returns the field's handle for the submit key.
     """
 
+    # The handle comes first: it belongs to the page checked next, or it is dead by then.
     handle = await locator.element_handle()
-    checked_url = page.url
+    try:
+        checked_url = await acting_url(page)
+    except StoredValueRefusedError as exc:
+        raise _BindingViolation from exc
     if not all(binding_allows(binding, checked_url) for binding in bindings):
         raise _BindingViolation
     try:

@@ -4,7 +4,19 @@ from __future__ import annotations
 
 from typing import cast
 
-from sqlalchemy import Connection, Table, select, update
+from sqlalchemy import (
+    TIMESTAMP,
+    Column,
+    Connection,
+    ForeignKey,
+    Index,
+    MetaData,
+    String,
+    Table,
+    inspect,
+    select,
+    update,
+)
 
 from cognis.store.models import (
     AppChannelDeliveryRow,
@@ -17,8 +29,43 @@ from cognis.store.models import (
 
 def ensure_app_contact_schema(connection: Connection) -> None:
     """Create recipient metadata without copying session content."""
-    cast(Table, AppChannelDeliveryRow.__table__).create(connection, checkfirst=True)
+    if inspect(connection).has_table("federated_principals"):
+        cast(Table, AppChannelDeliveryRow.__table__).create(connection, checkfirst=True)
+    else:
+        # Migration 177 on a new database. Remote recipients come with migration 242.
+        _create_local_deliveries(connection)
     cast(Table, AppContactBlockRow.__table__).create(connection, checkfirst=True)
+
+
+def _create_local_deliveries(connection: Connection) -> None:
+    """Create the delivery table as it was before it could name people of other instances."""
+    metadata = MetaData()
+    for table, key in (
+        ("users", "email"),
+        ("channel_delivery_outbox", "delivery_id"),
+        ("managed_channel_bindings", "binding_id"),
+        ("conversations", "conversation_id"),
+        ("sessions", "session_id"),
+    ):
+        Table(table, metadata, Column(key, String, primary_key=True))
+    Table(
+        "app_channel_deliveries",
+        metadata,
+        Column(
+            "delivery_id",
+            String,
+            ForeignKey("channel_delivery_outbox.delivery_id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+        Column("recipient_email", String, ForeignKey("users.email"), nullable=False),
+        Column("sender_agent_name", String(200), nullable=False),
+        Column("binding_id", String, ForeignKey("managed_channel_bindings.binding_id")),
+        Column("destination_conversation_id", String, ForeignKey("conversations.conversation_id")),
+        Column("destination_session_id", String, ForeignKey("sessions.session_id")),
+        Column("published_at", TIMESTAMP(timezone=True)),
+        Index("ix_app_channel_delivery_recipient", "recipient_email", "published_at"),
+        Index("ix_app_channel_delivery_binding", "binding_id", "published_at"),
+    ).create(connection, checkfirst=True)
 
 
 def repair_app_contact_titles(connection: Connection) -> None:

@@ -20,4 +20,4 @@ FROM (VALUES (1, '<item.link or promise.add>', '<title for the owner>', '<params
 LEFT JOIN w.action_policy p ON p.kind = v.kind AND p.target = 'board';
 ```
 
-Titles are one short line in the owner's language. If the guard refuses the batch, fix what it names and commit again. When there is nothing to propose, write nothing.
+Titles are one short line in the owner's language. If the guard refuses the batch, fix what it names and commit again. When it answers `conflict`, another save came first and nothing was written: send the same call again, up to 10 times, with a few seconds between. When there is nothing to propose, write nothing.

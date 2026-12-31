@@ -17,9 +17,10 @@ describe('profile choice of the quick composer', () => {
 });
 
 describe('agents offered next to the chosen one', () => {
-  it('puts the router suggestions first and leaves the chosen agent out', () => {
+  it('lists the chosen agent first, then the router suggestions, then the rest', () => {
     const eligible = [agent('a'), agent('b'), agent('c'), agent('d')];
-    const { suggested, others } = quickChatAgentChoices(eligible, [{ agent_id: 'c' }, { agent_id: 'a' }, { agent_id: 'gone' }], 'a');
+    const { chosen, suggested, others } = quickChatAgentChoices(eligible, [{ agent_id: 'c' }, { agent_id: 'a' }, { agent_id: 'gone' }], 'a');
+    expect(chosen?.agent_id).toBe('a');
     expect(suggested.map((item) => item.agent_id)).toEqual(['c']);
     expect(others.map((item) => item.agent_id)).toEqual(['b', 'd']);
   });

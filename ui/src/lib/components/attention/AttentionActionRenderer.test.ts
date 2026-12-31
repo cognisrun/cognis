@@ -38,6 +38,7 @@ function credentialAction(): AttentionActionDetail {
       credential_label: 'Service token',
       credential_scope: 'user',
       credential_link: null,
+      credential_vault: null,
       authorization_url: null,
       user_code: null,
       callback_mode: null,
@@ -57,6 +58,7 @@ it('renders credential fields without network behavior and submits only entered 
 
   const submit = screen.getByRole('button', { name: 'Save and resume' });
   expect(submit).toBeDisabled();
+  expect(screen.queryByTestId('credential-site-notice')).toBeNull();
   await fireEvent.input(screen.getByLabelText('Token'), { target: { value: 'secret-value' } });
   expect(submit).toBeEnabled();
   await fireEvent.click(submit);
@@ -64,6 +66,33 @@ it('renders credential fields without network behavior and submits only entered 
   expect(onSubmit).toHaveBeenCalledWith({
     action: 'approve',
     response_fields: { token: 'secret-value' },
+  });
+});
+
+it('says where in the vault a value goes and hides it while it is typed', async () => {
+  const onSubmit = vi.fn();
+  const action = credentialAction();
+  action.display.message = null;
+  action.display.required_fields = ['username', 'fields.API key'];
+  action.display.credential_vault = {
+    action: 'update', store_name: 'Home', item_name: 'Mail', collection_name: null,
+    browser_use: 'In the browser, Cognis enters it only on a.example.com, b.example.net.'
+  };
+  render(AttentionActionRenderer, { action, onSubmit });
+
+  const summary = screen.getByTestId('credential-vault-summary');
+  expect(summary).toHaveTextContent('Mail');
+  expect(summary).toHaveTextContent('Home');
+  expect(summary).toHaveTextContent('Replaces the current value in your vault');
+  expect(summary).toHaveTextContent('only on a.example.com, b.example.net.');
+  expect(screen.queryByText(/encrypted credential storage/)).toBeNull();
+  expect(screen.getByLabelText('Username')).toHaveAttribute('type', 'text');
+  expect(screen.getByLabelText('API key')).toHaveAttribute('type', 'password');
+  await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'alice' } });
+  await fireEvent.input(screen.getByLabelText('API key'), { target: { value: 'new-key' } });
+  await fireEvent.click(screen.getByRole('button', { name: 'Save and resume' }));
+  expect(onSubmit).toHaveBeenCalledWith({
+    action: 'approve', response_fields: { username: 'alice', 'fields.API key': 'new-key' }
   });
 });
 
@@ -95,4 +124,14 @@ it('shows the linked item and offers only approve and deny, with no value fields
 
   await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
   expect(onSubmit).toHaveBeenCalledWith({ action: 'approve' });
+});
+
+it('says from where to where the value moves a stored credential', () => {
+  const action = credentialAction();
+  action.display.credential_site = { sites: ['example.org'], previous: ['example.com'] };
+  render(AttentionActionRenderer, { action, onSubmit: vi.fn() });
+
+  const notice = screen.getByTestId('credential-site-notice');
+  expect(notice).toHaveTextContent('This changes the site of a stored credential');
+  expect(notice).toHaveTextContent('From example.com To example.org');
 });

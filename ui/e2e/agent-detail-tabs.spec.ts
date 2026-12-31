@@ -71,6 +71,7 @@ async function editorFixture(page: Page, overrides: Record<string, unknown> = {}
       { name: 'read', tool_id: 'read', category: 'filesystem', description: 'Read files', source: { type: 'builtin' } },
     ] } };
     else if (path === '/api/v1/inference-routes') body = { routes: [] };
+    else if (path === '/api/v1/user-preferences/dock-open-items') body = { project_id: null, revision: 0, items: [] };
     else if (path === '/api/v1/tts/voices') body = {
       provider_id: 'fixture-tts', model: 'fixture-speech', default_voice: '', voices: [],
     };
@@ -83,7 +84,8 @@ async function editorFixture(page: Page, overrides: Record<string, unknown> = {}
     await route.fulfill({ json: body });
   });
   await page.routeWebSocket('**/api/ws', ws => ws.send(JSON.stringify({ type: 'authenticated' })));
-  return { requests, saves, errors };
+  const change = (values: Record<string, unknown>) => { agent = { ...agent, ...values }; };
+  return { requests, saves, errors, change };
 }
 
 for (const width of [1440, 390]) {
@@ -268,6 +270,51 @@ test('agent execution settings no longer expose automatic workflow selection', a
   }
   expect(fixture.errors).toEqual([]);
 });
+
+for (const width of [390, 1440]) for (const colorScheme of ['light', 'dark'] as const) {
+  test(`the owner chooses where the agent works for others at ${width}px in ${colorScheme}`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.emulateMedia({ colorScheme });
+    const byAgent = {
+      when: { audience: ['contacts'] }, executor_id: 'exec-isolated',
+      additional_executors: [{ executor_id: 'exec-browser' }],
+    };
+    const fixture = await editorFixture(page, {
+      execution: { executor_id: 'exec-home', executor_rules: [byAgent] },
+    });
+    await page.route('**/api/v1/executors', route => route.fulfill({ json: [
+      { executor_id: 'exec-home', name: 'Home server', labels: { zone: 'home' }, available: true },
+      { executor_id: 'exec-isolated', name: 'Isolated', labels: { zone: 'isolated' }, available: true },
+      { executor_id: 'exec-browser', name: 'Browser', labels: { zone: 'browser' }, available: false },
+    ].map(executor => ({ executor_type: 'websocket', ...executor })) }));
+    await page.goto('/agents/editor-agent');
+    await page.getByRole('tab', { name: 'Access & delegation', exact: true }).click();
+    const section = page.getByRole('region', { name: 'When working for others' });
+    const shared = section.getByRole('combobox', { name: 'Executor for people it is shared with' });
+    const federated = section.getByRole('combobox', { name: 'Executor for people and programs elsewhere' });
+    const contacts = section.getByRole('combobox', { name: 'Executor for contacts' });
+    await expect(shared).toHaveValue('');
+    await expect(contacts.locator('option:checked')).toHaveText('Isolated + 1 more');
+    await expect(section.getByText('Set up by an agent. It can also use Browser.')).toBeVisible();
+    await federated.selectOption({ label: 'Label zone=isolated' });
+    await section.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await page.screenshot({ path: testInfo.outputPath(`for-others-page-${width}-${colorScheme}.png`) });
+    await section.screenshot({ path: testInfo.outputPath(`for-others-${width}-${colorScheme}.png`) });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    // An agent changes its rule while the page is open. Saving keeps that change.
+    const changedByAgent = { ...byAgent, executor_id: 'exec-browser', additional_executors: [] };
+    fixture.change({ execution: { executor_id: 'exec-home', executor_rules: [changedByAgent] } });
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await expect.poll(() => fixture.saves.length).toBe(1);
+    expect((fixture.saves[0].execution as Record<string, unknown>).executor_rules).toEqual([
+      changedByAgent, { when: { audience: ['federated'] }, executor_selector: { zone: 'isolated' } },
+    ]);
+    await shared.selectOption({ label: 'Browser' });
+    // The agent's change shows too: its rule names the same executor, which is offline.
+    await expect(section.getByText('Not available now.')).toHaveCount(2);
+    expect(fixture.errors).toEqual([]);
+  });
+}
 
 for (const width of [390, 1440]) {
   test(`agent settings stay under one tab bar and preserve drafts at ${width}px`, async ({ page }, testInfo) => {

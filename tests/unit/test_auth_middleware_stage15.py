@@ -319,6 +319,15 @@ def test_middleware_uses_current_user_role_and_name(monkeypatch: object, tmp_pat
             "name": "Current Name",
             "role": "user",
             "avatar_url": None,
+            "username": "user",
+            "username_locked_at": None,
+            "bio": None,
+            "federation_discoverable": True,
+            "federation_listed": False,
+            "short_handle": None,
+            "home_identity": None,
+            "has_password": True,
+            "profile_version": 1,
         }
 
 

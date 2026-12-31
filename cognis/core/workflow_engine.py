@@ -69,6 +69,7 @@ from cognis.core.initial_profile_selection import (
     DOCUMENT_TASK_SOURCES,
     classify_initial_profile,
 )
+from cognis.core.memory_subject import memory_subject_for
 from cognis.core.program_guidance import PYTHON_EXECUTE_TOOL_NAME
 from cognis.core.project_runtime import build_project_context_message
 from cognis.core.runtime import ResolvedStepRuntime, TransientExecutorUnavailable
@@ -518,6 +519,8 @@ class _DeterministicStepResult:
     route_loop_key: str | None = None
     route_loop_iterations: int | None = None
     revision_context: str | None = None
+    # Set only in a precheck, from data_sql's own conflict code.
+    sql_conflict: bool = False
 
 
 _DETERMINISTIC_STEP_TYPES = frozenset({"tool_call", "program", "condition", "complete"})
@@ -839,6 +842,7 @@ class WorkflowEngine:
             executor_environment=runtime.executor_environment,
             executor_pool=getattr(runtime, "executor_pool", None),
             refresh_executor_pool=runtime.refresh_executor_pool,
+            admit_executor=getattr(runtime, "admit_executor", None),
             active_executor_id=getattr(runtime, "active_executor_id", None),
             runtime_info=runtime.runtime_info or {},
             workspace_root=current_workspace_root.get(),
@@ -878,6 +882,7 @@ class WorkflowEngine:
                 effective_working_directory=ctx.working_directory,
                 executor_environment=runtime.executor_environment,
                 access_context=access_context,
+                memory_subject=memory_subject_for(conversation),
             ):
                 await self._session_manager.refresh_intaris_session_policy(session)
                 output = await self._agent_loop.run_step(
@@ -1753,11 +1758,18 @@ class WorkflowEngine:
             step_def = workflow.steps[index]
             if step_def.type not in _DETERMINISTIC_STEP_TYPES:
                 return PrecheckWork(state, f"Work for step '{step_def.name}'.", wake)
+            status_before = state.current_step_status
             state.current_step_status = "running"
             state.routing_skips.pop(step_def.name, None)
             result = await self._execute_deterministic_step(
                 task, step_def, state, workflow, cancel_event=None
             )
+            if result.sql_conflict:
+                # Another commit came first and this one wrote nothing: not a failed
+                # check but work. The task starts at this step, with nothing of this
+                # attempt recorded, and runs it again with its own call.
+                state.current_step_status = status_before
+                return PrecheckWork(state, f"Work for step '{step_def.name}'.", wake)
             tool_error = bool(result.output.metadata.get("tool_error"))
             if result.step_run_status == "failed" or result.error_action is not None or tool_error:
                 # Whatever its on_error or fail_on_error, a failed check must never
@@ -2953,6 +2965,7 @@ class WorkflowEngine:
                 executor_environment=runtime.executor_environment,
                 executor_pool=getattr(runtime, "executor_pool", None),
                 refresh_executor_pool=runtime.refresh_executor_pool,
+                admit_executor=getattr(runtime, "admit_executor", None),
                 active_executor_id=getattr(runtime, "active_executor_id", None),
                 runtime_info={
                     **(runtime.runtime_info or {}),
@@ -3251,6 +3264,22 @@ class WorkflowEngine:
                 # The document's own error() text, re-bounded here because an
                 # executor-run batch reports it from outside the controller.
                 runtime_info["sql_user_error"] = user_error_text(user_message)
+            if (
+                _CURRENT_PRECHECK.get() is not None
+                and result.is_error
+                and not is_program
+                and tool_name == "data_sql"
+                and (result.metadata or {}).get("code") == "conflict"
+            ):
+                # data_sql's own structured code: another commit came first and this
+                # one wrote nothing. Before any output template runs, so that no
+                # mapping can turn it into a failure; the precheck hands it to a task.
+                return _DeterministicStepResult(
+                    output=StepOutput(summary=tool_failed(tool_name), error=result.output),
+                    step_run_id=step_run_id,
+                    step_run_status="failed",
+                    sql_conflict=True,
+                )
             if (
                 result.is_error
                 and not is_program
@@ -4971,6 +5000,7 @@ class WorkflowEngine:
             executor_environment=runtime.executor_environment,
             executor_pool=getattr(runtime, "executor_pool", None),
             refresh_executor_pool=runtime.refresh_executor_pool,
+            admit_executor=getattr(runtime, "admit_executor", None),
             active_executor_id=getattr(runtime, "active_executor_id", None),
             runtime_info={
                 **(runtime.runtime_info or {}),
@@ -6022,9 +6052,14 @@ class WorkflowEngine:
             state.last_retry_reason = "execution_failed"
             state.last_evaluation_feedback = failure.error
             transient, _ = step_failure_traits(failure)
-            if transient:
+            model_error = failure.metadata.get("model_error")
+            # Nothing was sent to a model, so this waits like a missing tool executor.
+            no_host = (
+                isinstance(model_error, dict) and model_error.get("code") == "harness_unavailable"
+            )
+            if transient or no_host:
                 return await self._defer_step_recovery(task, step_def, state, workflow, failure)
-            if isinstance(failure.metadata.get("model_error"), dict):
+            if isinstance(model_error, dict):
                 # Do not multiply the inference owner's exhausted retries by
                 # spending workflow quality attempts on the same request.
                 state.last_evaluation_feedback = failure.error

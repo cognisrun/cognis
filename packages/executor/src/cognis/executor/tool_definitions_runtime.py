@@ -360,7 +360,10 @@ GLOB_TOOL = ToolDefinition(
     parameters={
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Glob pattern (e.g. '**/*.py')"},
+            "pattern": {
+                "type": "string",
+                "description": "Glob pattern. Without a slash it matches file names at any depth (e.g. '*.py'). With a slash it matches the path relative to the search directory: * stays within one directory, ** crosses any number of them (e.g. 'src/**/*.py'). Case is ignored unless the pattern has an uppercase letter. Hidden files and dependency or build directories such as node_modules are not listed.",
+            },
             "path": {
                 "type": "string",
                 "description": "Directory to search in. Use ~ for home directory. Defaults to the executor home directory if omitted.",
@@ -409,6 +412,18 @@ GREP_TOOL = ToolDefinition(
             "max_per_file": {
                 "type": "integer",
                 "description": "Maximum content-mode matches to show per file. Defaults to 10 for directories and no small per-file cap for single-file searches.",
+            },
+            "file_type": {
+                "type": "string",
+                "description": "Search only files of this ripgrep file type (e.g. 'py', 'rust', 'ts', 'go', 'md') when path is a directory. Combines with include.",
+            },
+            "multiline": {
+                "type": "boolean",
+                "description": "Let the pattern match across lines, with '.' also matching newlines (default false).",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum results to show: matching lines in content mode, files in files_with_matches and count modes.",
             },
         },
         "required": ["pattern"],

@@ -20,7 +20,7 @@ export interface OpenItemsTransport {
   change(payload: { action: OpenItemAction; item: string; project_id?: string | null }): Promise<DockOpenItemsResponse>;
 }
 
-const SHARED_KINDS = new Set<string>(['conversation', 'agent', 'task', 'schedule', 'artifact', 'deliverable']);
+const SHARED_KINDS = new Set<string>(['conversation', 'agent', 'task', 'schedule', 'artifact', 'deliverable', 'shared']);
 /** A touch waits this long for the next one: switching between windows sends one, for where the person stayed. */
 export const OPEN_ITEM_TOUCH_DELAY_MS = 2000;
 
@@ -247,9 +247,10 @@ export class SharedOpenItems {
 /** What a device that did not open an item shows for it until the item's own page or window says more. */
 export function openItemWindowInput(item: DockOpenItem): WorkspaceWindowInput {
   const kind = item.kind;
-  const route = kind === 'conversation' ? 'chat' : kind === 'task' ? 'tasks' : kind === 'schedule' ? 'schedules' : kind === 'agent' ? null : 'd';
+  const route = kind === 'conversation' ? 'chat' : kind === 'task' ? 'tasks' : kind === 'schedule' ? 'schedules' : kind === 'agent' ? null : kind === 'shared' ? 'library/shared' : 'd';
   const fallback: Record<DockOpenItem['kind'], string> = {
     conversation: 'Conversation', agent: 'Main chat', task: 'Task', schedule: 'Schedule', artifact: 'Document', deliverable: 'Document',
+    shared: 'Shared document',
   };
   return {
     kind,

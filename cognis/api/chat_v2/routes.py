@@ -112,11 +112,12 @@ from cognis.api.common import (
 )
 from cognis.api.models import ToolOutputChunkResponse, ToolOutputPageResponse
 from cognis.core import turn_latency
+from cognis.core.a2a_remote import REMOTE_CHAT_LIMITED, is_remote_agent_conversation
 from cognis.core.attachment_utils import hydrate_attachment_refs
 from cognis.core.chat_modes import parse_chat_mode_directive
 from cognis.core.command_notices import persist_command_system_notice
 from cognis.core.commands import is_side_thread_command, is_system_slash_command_message
-from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
+from cognis.core.document_chat_policy import outside_chat_read_only
 from cognis.core.historical_tool_output import tool_event_storage_id
 from cognis.core.project_access import can_read_conversation
 from cognis.core.side_threads import requester_email as side_thread_requester
@@ -812,10 +813,17 @@ async def chat_v2_send_message(
     """Submit a normal Chat v2 user message with durable idempotency."""
 
     prepare_started = monotonic()
-    user, row = await _require_mutable_conversation(request, conversation_id)
+    user, row = await _require_mutable_conversation(
+        request, conversation_id, allow_remote_agent=True
+    )
+    to_remote_agent = is_remote_agent_conversation(row)
+    if to_remote_agent and payload.feedback is not None:
+        raise api_exception(409, "remote_agent_unsupported", REMOTE_CHAT_LIMITED)
     chat_mode_directive = parse_chat_mode_directive(payload.content)
-    if is_system_slash_command_message(payload.content) or (
-        chat_mode_directive is not None and chat_mode_directive.one_shot
+    # A remote agent gets every message as it is, also one that looks like a command.
+    if not to_remote_agent and (
+        is_system_slash_command_message(payload.content)
+        or (chat_mode_directive is not None and chat_mode_directive.one_shot)
     ):
         raise api_exception(
             409,
@@ -1432,7 +1440,9 @@ async def chat_v2_cancel_turn(
 ) -> CancelTurnV2Response:
     """Cancel the active Chat v2 turn without clearing queued messages."""
 
-    user, row = await _require_mutable_conversation(request, conversation_id)
+    user, row = await _require_mutable_conversation(
+        request, conversation_id, allow_remote_agent=True
+    )
     payload_hash = _payload_hash("cancel_turn", {"clear_queue": False})
     tx_row, created = await _claim_transaction(
         request,
@@ -1529,7 +1539,9 @@ async def chat_v2_retry_turn(
 ) -> RetryTurnV2Response:
     """Retry a failed Chat v2 turn without recording a new user message."""
 
-    user, row = await _require_mutable_conversation(request, conversation_id)
+    user, row = await _require_mutable_conversation(
+        request, conversation_id, allow_remote_agent=True
+    )
     payload_hash = _payload_hash("retry_turn", {"turn_id": turn_id})
     tx_row, created = await _claim_transaction(
         request,
@@ -1642,7 +1654,9 @@ async def chat_v2_delete_queued_message(
 ) -> QueueMutationResponse:
     """Delete one queued Chat v2 message with durable idempotency."""
 
-    user, _row = await _require_mutable_conversation(request, conversation_id)
+    user, _row = await _require_mutable_conversation(
+        request, conversation_id, allow_remote_agent=True
+    )
     payload_hash = _payload_hash("delete_queued_message", {"queue_id": queue_id})
     tx_row, created = await _claim_transaction(
         request,
@@ -1702,7 +1716,9 @@ async def chat_v2_update_queued_message(
 ) -> QueueMutationResponse:
     """Update one queued Chat v2 message with durable idempotency."""
 
-    user, _row = await _require_mutable_conversation(request, conversation_id)
+    user, _row = await _require_mutable_conversation(
+        request, conversation_id, allow_remote_agent=True
+    )
     content = payload.content.strip()
     if not content:
         raise api_exception(422, "invalid_request", "Queued message content is required")
@@ -2265,7 +2281,19 @@ def _event_attachment_hydrator(
     return _hydrate
 
 
-async def _require_mutable_conversation(request: Request, conversation_id: str) -> tuple[Any, Any]:
+async def _require_mutable_conversation(
+    request: Request,
+    conversation_id: str,
+    *,
+    allow_remote_agent: bool = False,
+    allow_managed: bool = False,
+) -> tuple[Any, Any]:
+    """Return the caller and their conversation, for an operation that changes it.
+
+    ``allow_remote_agent`` says that the operation also makes sense when an agent of another
+    instance answers there, ``allow_managed`` that it adds nothing to a conversation another
+    one controls.
+    """
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
     async with request.app.state.session_factory() as session:
@@ -2280,12 +2308,16 @@ async def _require_mutable_conversation(request: Request, conversation_id: str) 
         agent = await get_agent(session, row.agent_id)
     if agent is None:
         raise api_exception(404, "not_found", "Agent not found")
-    await check_agent_access(request, agent, required="use", project_id=row.project_id)
+    if is_remote_agent_conversation(row):
+        if not allow_remote_agent:
+            raise api_exception(409, "remote_agent_unsupported", REMOTE_CHAT_LIMITED)
+    else:
+        await check_agent_access(request, agent, required="use", project_id=row.project_id)
     if row.status == "archived":
         raise api_exception(409, "conflict", "Conversation is not active")
-    if is_document_chat(row):
-        raise api_exception(409, "managed_conversation_read_only", DOCUMENT_CHAT_READ_ONLY)
-    if row.context_type in _MANAGED_CONVERSATION_CONTEXT_TYPES:
+    if (read_only := outside_chat_read_only(row)) is not None:
+        raise api_exception(409, "managed_conversation_read_only", read_only)
+    if row.context_type in _MANAGED_CONVERSATION_CONTEXT_TYPES and not allow_managed:
         raise api_exception(
             409,
             "managed_conversation_read_only",

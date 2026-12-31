@@ -100,6 +100,10 @@ class CredentialStoreConnection:
     updated_at: datetime
     # What this replica holds: idle | unlocking | ready | stale | error. Not persisted.
     replica_state: str = "idle"
+    # Agents can change the vault only through a connection the owner opened for writing.
+    read_only: bool = True
+    # Where new items go; ``None`` keeps them among the account's own items.
+    new_items_collection_id: str | None = None
     operators: tuple[CredentialStoreOperator, ...] = ()
 
 
@@ -129,6 +133,16 @@ def _validated_name(name: str) -> str:
             f"name must be 1-{MAX_NAME_LENGTH} printable characters",
         )
     return cleaned
+
+
+def _validated_collection_id(collection_id: str | None) -> str | None:
+    """A vault ID, or ``None``. Whether the vault accepts items there is decided when writing."""
+
+    if collection_id is None:
+        return None
+    if not collection_id or len(collection_id) > 200 or not collection_id.isprintable():
+        raise CredentialStoreError("validation_error", "new_items_collection_id is not a valid ID")
+    return collection_id
 
 
 def _validated_target(provider: str, server: str, base_url: str | None) -> str | None:
@@ -246,6 +260,8 @@ class CredentialStoreService:
         base_url: str | None = None,
         provider: str = "bitwarden",
         enabled: bool = True,
+        read_only: bool = True,
+        new_items_collection_id: str | None = None,
         operators: Sequence[tuple[str, str]] = (),
     ) -> CredentialStoreConnection:
         """Create a connection; its ``operators`` (agent ID, mode) are written with it."""
@@ -263,6 +279,8 @@ class CredentialStoreService:
             credential_id=credential_id,
             enabled=enabled,
             revision=1,
+            read_only=read_only,
+            new_items_collection_id=_validated_collection_id(new_items_collection_id),
         )
         async with self._session_factory() as session, session.begin():
             await self._require_account_credential(session, user_email, credential_id)
@@ -286,8 +304,14 @@ class CredentialStoreService:
         credential_id: str | _Unset = UNSET,
         server: str | _Unset = UNSET,
         base_url: str | None | _Unset = UNSET,
+        read_only: bool | _Unset = UNSET,
+        new_items_collection_id: str | None | _Unset = UNSET,
     ) -> CredentialStoreConnection:
-        """Change the given fields; ``revision`` grows only when a value really changes."""
+        """Change the given fields; ``revision`` grows only when a value really changes.
+
+        Another server or account is another vault: its collections are not known yet, so the
+        one for new items is forgotten unless the same call names one.
+        """
 
         async with self._session_factory() as session, session.begin():
             row = await self._owned_row(session, user_email, connection_id, lock=True)
@@ -304,17 +328,27 @@ class CredentialStoreService:
             )
             if new_credential != row.credential_id:
                 await self._require_account_credential(session, user_email, new_credential)
-            changed = (new_name, new_server, new_url, new_credential) != (
-                row.name,
+            values: dict[str, Any] = {
+                "name": new_name,
+                "server": new_server,
+                "base_url": new_url,
+                "credential_id": new_credential,
+                "read_only": row.read_only if isinstance(read_only, _Unset) else read_only,
+            }
+            same_vault = (new_server, new_url, new_credential) == (
                 row.server,
                 row.base_url,
                 row.credential_id,
             )
-            if changed:
-                row.name = new_name
-                row.server = new_server
-                row.base_url = new_url
-                row.credential_id = new_credential
+            if not isinstance(new_items_collection_id, _Unset):
+                values["new_items_collection_id"] = _validated_collection_id(
+                    new_items_collection_id
+                )
+            elif not same_vault:
+                values["new_items_collection_id"] = None
+            if any(getattr(row, field) != value for field, value in values.items()):
+                for field, value in values.items():
+                    setattr(row, field, value)
                 await self._bump(session, row)
             return await self._project(session, row)
 
@@ -612,6 +646,8 @@ class CredentialStoreService:
             last_error_at=row.last_error_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
+            read_only=bool(row.read_only),
+            new_items_collection_id=row.new_items_collection_id,
             # This replica's state counts only for a client built from exactly the returned
             # row and account version; otherwise only the persisted status above is shown.
             operators=tuple(await self._operators(session, row.connection_id)),

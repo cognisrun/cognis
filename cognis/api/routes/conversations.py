@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -68,6 +68,15 @@ from cognis.api.serializers import (
     session_to_response,
 )
 from cognis.channels.app_contact import working_contact_conversation_ids
+from cognis.core.a2a_remote import (
+    REMOTE_AGENT_ID,
+    REMOTE_CHAT_LIMITED,
+    REMOTE_PRIVATE,
+    RemoteTurnError,
+    aliased_item,
+    is_remote_agent_conversation,
+    names_remote_agent,
+)
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.agent_routing import AgentRoutingError, route_agent
 from cognis.core.app_contact_access import app_contact_binding_id
@@ -78,7 +87,8 @@ from cognis.core.conversation_drivers import list_loop_work_items
 from cognis.core.conversation_goal import list_open_goal_summaries
 from cognis.core.conversation_icons import apply_manual_title_and_icon
 from cognis.core.conversation_state import snapshot_for_conversation, snapshots_for_conversations
-from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
+from cognis.core.document_chat_policy import outside_chat_read_only
+from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.managed_conversations import (
     ManagedConversationAdmissionConflict,
     ManagedConversationRetryMessage,
@@ -733,11 +743,20 @@ async def sidebar_active_conversation_ids(
     return active_ids.intersection(conversation_ids)
 
 
+@contextmanager
+def _remote_agent_errors() -> Iterator[None]:
+    try:
+        yield
+    except RemoteTurnError as exc:
+        raise api_exception(409, exc.code, str(exc)) from exc
+
+
 async def _require_mutable_conversation(
     request: Request,
     conversation_id: str,
     *,
     allow_managed_conversation: bool = False,
+    allow_remote_agent: bool = False,
 ) -> Any:
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
@@ -748,14 +767,18 @@ async def _require_mutable_conversation(
     require_resource_owner(request, row.user_email)
     if row.status == "archived":
         raise api_exception(409, "conflict", "Conversation is not active")
-    if is_document_chat(row):
-        raise api_exception(409, "managed_conversation_read_only", DOCUMENT_CHAT_READ_ONLY)
+    if (read_only := outside_chat_read_only(row)) is not None:
+        raise api_exception(409, "managed_conversation_read_only", read_only)
     if row.context_type in _MANAGED_CONVERSATION_CONTEXT_TYPES and not allow_managed_conversation:
         raise api_exception(
             409,
             "managed_conversation_read_only",
             "Managed conversations are read-only from the target chat; use managed actions from the controller conversation.",
         )
+    if is_remote_agent_conversation(row):
+        if not allow_remote_agent:
+            raise api_exception(409, "remote_agent_unsupported", REMOTE_CHAT_LIMITED)
+        return user
     async with request.app.state.session_factory() as session:
         agent = await get_agent(session, row.agent_id)
     if agent is None:
@@ -1600,6 +1623,15 @@ async def open_conversation(
     status, and direct-chat exclusion before falling back to latest/create.
     """
     user = require_current_user(request)
+    if names_remote_agent(payload.agent_id):
+        forbid_mutation_for_viewer(request)
+        with _remote_agent_errors():
+            chat, created = await request.app.state.accepted_agents.open_chat(
+                user.email, payload.agent_id
+            )
+        if created:
+            await _emit_sidebar_conversation_upsert(request, chat.conversation_id)
+        return await _conversation_response(request, chat)
     context_type = payload.context_type or "web"
     async with request.app.state.session_factory() as session:
         agent = await get_agent(session, payload.agent_id)
@@ -1870,6 +1902,19 @@ async def create_conversation(
 ) -> ConversationResponse:
     forbid_mutation_for_viewer(request)
     user = require_current_user(request)
+    if names_remote_agent(payload.agent_id):
+        # Only an agent of a shared project has a project, and only that one.
+        if payload.project_id not in {None, aliased_item(payload.agent_id)}:
+            raise api_exception(409, "project_not_assignable", REMOTE_PRIVATE)
+        with _remote_agent_errors():
+            chat = await request.app.state.accepted_agents.create_chat(
+                user.email,
+                payload.agent_id,
+                title=payload.title,
+                visibility=payload.visibility,
+            )
+        await _emit_sidebar_conversation_upsert(request, chat.conversation_id)
+        return await _conversation_response(request, chat)
     async with request.app.state.session_factory() as session:
         agent = await get_agent(session, payload.agent_id)
         if agent is None:
@@ -2071,6 +2116,13 @@ async def update_conversation(
     manager = request.app.state.session_manager
     if "step_profile_id" in payload.model_fields_set:
         await require_step_profile(request.app.state.step_profile_registry, payload.step_profile_id)
+    chosen = False
+    if payload.visibility is not None:
+        # A chat with an agent of a project on another instance: that instance decides first,
+        # so no session is open here. Then the row has the choice, or a later one, already.
+        chosen = await request.app.state.federation_sharing.projects.show_chat(
+            require_current_user(request).email, conversation_id, payload.visibility
+        )
     async with request.app.state.session_factory() as session:
         row = await get_conversation(session, conversation_id)
         if row is None:
@@ -2099,8 +2151,11 @@ async def update_conversation(
             await _apply_conversation_project_change(
                 request, session, row, payload.project_id, visibility=payload.visibility
             )
-        elif payload.visibility is not None and payload.visibility != row.visibility:
-            await change_conversation_visibility(session, row, visibility=payload.visibility)
+        elif payload.visibility is not None and not chosen and payload.visibility != row.visibility:
+            try:
+                await change_conversation_visibility(session, row, visibility=payload.visibility)
+            except ProjectAssignmentError as exc:
+                raise api_exception(exc.status_code, exc.code, str(exc)) from exc
         if "starred_at" in payload.model_fields_set:
             row.starred_at = payload.starred_at
         if "step_profile_id" in payload.model_fields_set:
@@ -2260,8 +2315,38 @@ async def _terminate_conversation_program_scope(
         )
 
 
+async def _decline_remote_chat(request: Request, row: Any, *, only_here: bool) -> None:
+    """End a chat with an agent of another instance before its place in the list goes.
+
+    Otherwise its owner could write to somebody who does not see it any more. ``only_here`` is
+    the person's decision that a project there goes on showing the chat, so nothing is asked.
+    """
+    item_id = (row.context_data or {}).get("federated_item_id")
+    if isinstance(item_id, str):
+        await request.app.state.federation_sharing.chats.end(row.user_email, item_id)
+    if only_here or not is_remote_agent_conversation(row):
+        return
+    # Nor does a project of another instance go on to show what its author deleted. Only a
+    # confirmation from there counts, so without one the person has to decide.
+    try:
+        await request.app.state.federation_sharing.projects.show_chat(
+            row.user_email, row.conversation_id, "private", final=True
+        )
+    except FeedbackError as exc:
+        if exc.code == "message_on_its_way":
+            raise
+        raise api_exception(
+            409,
+            "still_shared_elsewhere",
+            "The project's Cognis did not confirm that this conversation is hidden, so others in "
+            "the project may go on reading it. Try again later, or delete it only here.",
+        ) from exc
+
+
 @router.delete("/{conversation_id}", response_model=dict)
-async def delete_conversation(request: Request, conversation_id: str) -> dict[str, bool]:
+async def delete_conversation(
+    request: Request, conversation_id: str, only_here: bool = False
+) -> dict[str, bool]:
     forbid_mutation_for_viewer(request)
     async with request.app.state.session_factory() as session:
         row = await get_conversation(session, conversation_id)
@@ -2275,6 +2360,7 @@ async def delete_conversation(request: Request, conversation_id: str) -> dict[st
                 "task_control_conversation_persistent",
                 "Task control conversations cannot be deleted",
             )
+    await _decline_remote_chat(request, row, only_here=only_here)
     ok = await request.app.state.session_manager.soft_delete_conversation(conversation_id)
     if ok:
         await _terminate_conversation_program_scope(
@@ -2289,7 +2375,9 @@ async def delete_conversation(request: Request, conversation_id: str) -> dict[st
 
 
 @router.delete("/{conversation_id}/purge", response_model=dict)
-async def purge_conversation(request: Request, conversation_id: str) -> dict[str, object]:
+async def purge_conversation(
+    request: Request, conversation_id: str, only_here: bool = False
+) -> dict[str, object]:
     forbid_mutation_for_viewer(request)
     async with request.app.state.session_factory() as session:
         row = await get_conversation(session, conversation_id)
@@ -2306,6 +2394,7 @@ async def purge_conversation(request: Request, conversation_id: str) -> dict[str
                 "task_control_conversation_persistent",
                 "Task control conversations cannot be purged",
             )
+    await _decline_remote_chat(request, row, only_here=only_here)
     ok = await request.app.state.session_manager.purge_conversation(conversation_id)
     if ok:
         await _terminate_conversation_program_scope(
@@ -2345,6 +2434,7 @@ async def get_queued_messages(request: Request, conversation_id: str) -> QueuedM
         request,
         conversation_id,
         allow_managed_conversation=True,
+        allow_remote_agent=True,
     )
     return _queued_messages_response(
         await request.app.state.turn_scheduler.get_queued_messages(conversation_id)
@@ -2358,7 +2448,7 @@ async def update_queued_message(
     queue_id: str,
     payload: UpdateQueuedMessageRequest,
 ) -> QueuedMessageResponse:
-    await _require_mutable_conversation(request, conversation_id)
+    await _require_mutable_conversation(request, conversation_id, allow_remote_agent=True)
     updated = await request.app.state.turn_scheduler.update_queued_message(
         conversation_id,
         queue_id,
@@ -2371,7 +2461,7 @@ async def update_queued_message(
 
 @router.delete("/{conversation_id}/queue/{queue_id}", status_code=204)
 async def delete_queued_message(request: Request, conversation_id: str, queue_id: str) -> Response:
-    await _require_mutable_conversation(request, conversation_id)
+    await _require_mutable_conversation(request, conversation_id, allow_remote_agent=True)
     cancelled = await request.app.state.turn_scheduler.cancel_queued_message(
         conversation_id, queue_id
     )
@@ -2468,6 +2558,8 @@ async def _require_managed_conversation(
                 "managed_channel_action_not_allowed",
                 "Channel conversations only support private instructions and termination.",
             )
+        if is_remote_agent_conversation(row) and action in {"fork", "take-control"}:
+            raise api_exception(409, "remote_agent_unsupported", REMOTE_CHAT_LIMITED)
     return user, link
 
 
@@ -2612,7 +2704,13 @@ async def _send_managed_conversation_message(
     message: str,
     wait: bool,
     one_shot_chat_mode: ChatMode | None = None,
+    remote_retry: ManagedConversationRetryMessage | None = None,
 ) -> ManagedConversationActionResponse:
+    """Give a managed conversation a message of its controller.
+
+    ``remote_retry`` is the message that a retry repeats to an agent of another instance. It
+    has to be the same one there, with its files, or the work could be done twice.
+    """
     turn_id = new_managed_turn_id()
     turn_completion: asyncio.Future[Any] | None = (
         asyncio.get_running_loop().create_future() if wait else None
@@ -2665,6 +2763,9 @@ async def _send_managed_conversation_message(
             user_email=user_email,
             one_shot_chat_mode=one_shot_chat_mode,
             turn_id=turn_id,
+            attachments=remote_retry.attachments if remote_retry else None,
+            is_retry=remote_retry is not None,
+            retry_source_turn_id=remote_retry.turn_id if remote_retry else None,
             user_message_metadata={"source": "controller_instruction"},
             turn_observers=(_ManagedApiTurnObserver(),),
             admission_observer=_on_admitted,
@@ -2842,6 +2943,7 @@ async def managed_conversation_retry(
         message=retry_message.content,
         wait=payload.wait,
         one_shot_chat_mode=retry_message.one_shot_chat_mode,
+        remote_retry=retry_message if link.target_agent_id == REMOTE_AGENT_ID else None,
     )
 
 

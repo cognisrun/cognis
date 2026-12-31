@@ -14,14 +14,14 @@ vi.mock('$lib/api/client', async importOriginal => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(documentCoordination(), 'capture').mockReturnValue(testDocumentLease().lease);
-  calls.people.mockResolvedValue({ kind: 'artifact', lineage_id: crypto.randomUUID(), items: [] });
+  calls.people.mockResolvedValue({ kind: 'artifact', lineage_id: crypto.randomUUID(), items: [], remote: [] });
 });
 afterEach(() => vi.restoreAllMocks());
 it('does not load private people UI without an app-provided loader', async () => {
   render(PublicLinkDialog, { feedbackSource: source(), createLink: vi.fn(), onClose: vi.fn() });
   await vi.dynamicImportSettled();
   expect(screen.getByRole('tab', { name: 'Share with people' })).toBeDisabled();
-  expect(screen.queryByRole('textbox', { name: 'Cognis user email' })).toBeNull();
+  expect(screen.queryByRole('combobox', { name: 'Person' })).toBeNull();
   expect(calls.people).not.toHaveBeenCalled();
 });
 it('closes sharing when its verified actor lease is invalidated', async () => {
@@ -30,7 +30,7 @@ it('closes sharing when its verified actor lease is invalidated', async () => {
   const onClose = vi.fn();
   renderOwned({ feedbackSource: source(), createLink: vi.fn(), onClose });
   await vi.dynamicImportSettled();
-  await waitFor(() => expect(screen.getByRole('textbox', { name: 'Cognis user email' })).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'Person' })).toBeEnabled());
   controller.abort();
   expect(onClose).toHaveBeenCalledOnce();
 });
@@ -56,7 +56,7 @@ it('shares from owned document metadata even when annotations are unsupported', 
   render(PublicLinkDialog, { props: { internalUrl: `/library/artifact/${contentRef}`, onClose: vi.fn() },
     context: new Map([[DOCUMENT_SHARING_CONTEXT, sharing]]) });
   await vi.dynamicImportSettled();
-  expect(await screen.findByRole('textbox', { name: 'Cognis user email' })).toBeEnabled();
+  expect(await screen.findByRole('combobox', { name: 'Person' })).toBeEnabled();
   expect(calls.people).toHaveBeenCalledWith('artifact', contentRef);
   expect(validate).toHaveBeenCalledTimes(2);
 });

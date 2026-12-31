@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -12,12 +12,20 @@ from cognis.models.task import TaskModel
 from cognis.models.workflow import WorkflowState
 
 AGENT_QUESTION = "agent_question"
+# In ``answered_by`` of a question that a person on another instance answered.
+REMOTE_PERSON = "remote_person"
 QUESTION_GUIDANCE = (
     "Answer with answer_question when the context, task instructions, or the user's "
     "preferences give you a reasonable basis. Otherwise use forward_question to ask "
     "the user rather than guess. A scheduled/API task's delivery destination alone "
     "does not give you decision authority."
 )
+
+
+def answered_elsewhere(resolution: dict[str, Any]) -> bool:
+    """Whether a person on another instance wrote this answer, so that it is untrusted."""
+    answered_by = resolution.get("answered_by")
+    return isinstance(answered_by, dict) and answered_by.get("kind") == REMOTE_PERSON
 
 
 def user_visible_workflow_state(state: WorkflowState | None) -> WorkflowState | None:

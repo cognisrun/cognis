@@ -32,7 +32,9 @@ from sqlalchemy import (
     text,
     true,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, defer, mapped_column
+from sqlalchemy import event as orm_event
+from sqlalchemy.orm import DeclarativeBase, Mapped, defer, mapped_column, validates
+from sqlalchemy.orm.attributes import set_committed_value
 
 from cognis.store.hook_schema import HookActivationTimestamp
 
@@ -237,6 +239,10 @@ class AgentHookAssignmentRow(Base):
         default=_utcnow,
         server_default=HookActivationTimestamp(),
     )
+    # Opt out of running together with the agent's other idle hooks (migration 256).
+    run_separately: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
 
 class AgentHookTurnRow(Base):
@@ -436,6 +442,7 @@ class User(Base):
     """User accounts. Email is the primary identifier everywhere."""
 
     __tablename__ = "users"
+    __table_args__ = (Index("uq_users_username", "username", unique=True),)
 
     email: Mapped[str] = mapped_column(String, primary_key=True)
     name: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -457,6 +464,36 @@ class User(Base):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     avatar_image_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Null only for system accounts and accounts an older replica created mid-upgrade.
+    username: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Set on the first federation use; the username is fixed from then on.
+    username_locked_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    bio: Mapped[str | None] = mapped_column(String(280), nullable=True)
+    federation_discoverable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    # Whether instances that this one trusts may list the person in their people search.
+    federation_listed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    # A canonical ``@name@domain`` that the person claims. It proves nothing by itself, so
+    # several people may claim the same one; its domain says whose it is.
+    short_handle: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Increases with every change to username, short handle, name, bio or avatar.
+    profile_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+
+
+class RetiredUsernameRow(Base):
+    """A username that was fixed for an account which is deleted now. Nobody gets it again."""
+
+    __tablename__ = "retired_usernames"
+
+    username: Mapped[str] = mapped_column(String(32), primary_key=True)
+    retired_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
 
 
 class UserUiState(Base):
@@ -659,6 +696,9 @@ class MfaChallenge(Base):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     pending_secret: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # The home instance whose word replaced the password. It must still be trusted when the
+    # second factor arrives. Null after a password.
+    home_origin: Mapped[str | None] = mapped_column(String(300), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
@@ -683,6 +723,37 @@ class MfaAttemptBudget(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+
+
+class UserSsoIdentity(Base):
+    """An account at an identity provider that a Cognis user signs in with.
+
+    Single sign-on finds the user by ``(issuer, subject)``, never by the mutable email. A
+    user has at most one identity per configured provider.
+    """
+
+    __tablename__ = "user_sso_identities"
+    __table_args__ = (
+        Index("ix_user_sso_identities_user_email", "user_email"),
+        UniqueConstraint("issuer", "subject", name="uq_user_sso_identities_issuer_subject"),
+        UniqueConstraint("user_email", "provider_id", name="uq_user_sso_identities_user_provider"),
+    )
+
+    identity_id: Mapped[str] = mapped_column(String, primary_key=True)
+    # COGNIS_SSO_PROVIDERS entry that linked it; the issuer names the person.
+    provider_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    issuer: Mapped[str] = mapped_column(String, nullable=False)
+    subject: Mapped[str] = mapped_column(String(255), nullable=False)
+    # An older release that runs beside this one deletes accounts without knowing the table.
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), nullable=False
+    )
+    # The address the provider last reported, shown to the person; never used to sign in.
+    provider_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
 
 
 class Agent(Base):
@@ -716,6 +787,13 @@ class Agent(Base):
         Boolean, nullable=False, default=False, server_default=false()
     )
     hidden: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    # What people on other instances get when they use the agent (core/a2a/agents.py). The
+    # hard step profile that bounds their turns; null means ``system:federation``.
+    federation_step_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Whether results may contain documents and files, not only text.
+    federation_returns_documents: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
     status: Mapped[str] = mapped_column(String, nullable=False, default="active")
@@ -915,6 +993,11 @@ class ProjectAgentRow(Base):
     shared_with_members: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
+    # The leave of an agent's owner for members on other instances, when the project belongs to
+    # somebody else. Their use costs the agent's owner, whom the project's owner cannot bind.
+    shared_with_remote_members: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     added_by: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
@@ -1025,6 +1108,11 @@ class Conversation(Base):
     visibility: Mapped[str] = mapped_column(
         String, nullable=False, default="private", server_default="private"
     )
+    # Only for a chat with an agent of a project on another instance: the last choice of who
+    # sees it, and its number (``cognis.core.a2a.messages.ChatChoice``). Not a part of
+    # ``context_data``, because writers of that replace it as a whole.
+    project_choice: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    project_choice_shared: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     context_data: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     lineage_kind: Mapped[str | None] = mapped_column(String, nullable=True)
     fork_source_conversation_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1204,6 +1292,23 @@ class ChatClientTransactionRow(Base):
     )
 
 
+class CommandDescriptionRow(Base):
+    """A generated display label of one shell call; not part of its history."""
+
+    __tablename__ = "command_descriptions"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("conversations.conversation_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    call_id: Mapped[str] = mapped_column(String, primary_key=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+
+
 class Session(Base):
     """Session metadata. Session content is in Intaris.
 
@@ -1279,6 +1384,70 @@ class Session(Base):
     result_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class HarnessSessionRow(Base):
+    """Metadata of one harness session (spec 17).
+
+    It belongs to a Cognis session, or, with no conversation, to a ``/v1`` caller
+    (``session_id`` ``api:<uuid>``). The native transcript is a rebuildable cache: its compressed parts live in
+    artifact storage and ``parts`` lists their names and sizes in commit order.
+    No prompts, messages, tool data or credentials.
+    ``providers/llm/harness/sessions.py`` owns every transition.
+    """
+
+    __tablename__ = "harness_sessions"
+    __table_args__ = (
+        UniqueConstraint("session_id", name="uq_harness_sessions_session"),
+        Index("ix_harness_sessions_conversation", "conversation_id"),
+        Index("ix_harness_sessions_provider", "provider_id"),
+        Index(
+            "ix_harness_sessions_continuation", "user_email", "provider_id", "history_fingerprint"
+        ),
+    )
+
+    harness_session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # A Cognis session, or ``api:<uuid>``; the reconciler removes a chat row whose
+    # session is gone.
+    session_id: Mapped[str] = mapped_column(String, nullable=False)
+    conversation_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("conversations.conversation_id", ondelete="CASCADE"), nullable=True
+    )
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), nullable=False
+    )
+    provider_id: Mapped[str] = mapped_column(
+        String, ForeignKey("llm_providers.provider_id", ondelete="CASCADE"), nullable=False
+    )
+    harness: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String, nullable=False)
+    executor_id: Mapped[str] = mapped_column(String, nullable=False)
+    credential_fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    native_session_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    native_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    anchor: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Digest of the model, system prompt and tools the transcript was produced with:
+    # its thinking is bound to them.
+    config_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+    # ``/v1`` sessions only: the caller's API token, if any, and session header.
+    api_token_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    client_session: Mapped[str | None] = mapped_column(String, nullable=True)
+    # ``/v1`` sessions only: digests of the history the session has seen up to its
+    # last answer, and of that answer. Both are cleared while a request holds it.
+    history_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+    answer_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+    epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    parts: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    # Counts changes of anchor and parts, so a commit appends to the transcript
+    # that its record describes.
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    # Last write; rows unused for 30 days are removed.
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
 
 
@@ -2058,6 +2227,19 @@ class ManagedChannelBinding(Base):
     delivery_lease_expires_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
+    # Only for a participant on another instance (docs/specs/08-federation.md section 9).
+    # Counts the changes that this person can see; 0 until the first message is published.
+    federation_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # The newest of them that this instance asked for.
+    federation_notified_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    # When this person lost access for good. A finished chat stays readable until it expires.
+    federation_ended_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
 
 class ChannelInboundLedgerRow(Base):
@@ -2337,6 +2519,34 @@ class LLMProvider(Base):
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
 
+    @validates("config")
+    def _canonical_config(self, _key: str, value: Any) -> Any:
+        return canonical_provider_config(value)
+
+
+def canonical_provider_config(config: Any) -> Any:
+    """Give ``preset`` its one spelling, so that every reader routes a provider the same way."""
+
+    if isinstance(config, dict):
+        preset = config.get("preset")
+        if isinstance(preset, str) and preset != preset.strip().lower():
+            return {**config, "preset": preset.strip().lower()}
+    return config
+
+
+@orm_event.listens_for(LLMProvider, "load")
+def _canonical_loaded_provider(target: LLMProvider, _context: Any) -> None:
+    # Rows written before the spelling was enforced; not a change to flush.
+    canonical = canonical_provider_config(target.config)
+    if canonical is not target.config:
+        set_committed_value(target, "config", canonical)
+
+
+@orm_event.listens_for(LLMProvider, "refresh")
+def _canonical_refreshed_provider(target: LLMProvider, context: Any, attrs: Any) -> None:
+    if attrs is None or "config" in attrs:
+        _canonical_loaded_provider(target, context)
+
 
 class ProviderMonitorSnapshot(Base):
     """Shared provider observations and next check deadline, never credentials."""
@@ -2512,6 +2722,14 @@ class CredentialStoreConnectionRow(Base):
         Boolean, nullable=False, default=True, server_default=true()
     )
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # Only the owner opens a connection for writing; what it may write is up to the vault.
+    read_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    # The collection of new items; NULL keeps them among the account's own items.
+    new_items_collection_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Counts writes of Cognis, so every replica knows when its copy of the vault is old.
+    writes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_ok_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
     last_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
     last_error_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
@@ -4574,8 +4792,13 @@ class AppChannelDeliveryRow(Base):
 
     __tablename__ = "app_channel_deliveries"
     __table_args__ = (
+        CheckConstraint(
+            "(recipient_email IS NULL) <> (recipient_principal_id IS NULL)",
+            name="ck_app_channel_deliveries_one_recipient",
+        ),
         Index("ix_app_channel_delivery_recipient", "recipient_email", "published_at"),
         Index("ix_app_channel_delivery_binding", "binding_id", "published_at"),
+        Index("ix_app_channel_delivery_principal", "recipient_principal_id"),
     )
 
     delivery_id: Mapped[str] = mapped_column(
@@ -4583,7 +4806,10 @@ class AppChannelDeliveryRow(Base):
         ForeignKey("channel_delivery_outbox.delivery_id", ondelete="CASCADE"),
         primary_key=True,
     )
-    recipient_email: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
+    # Null for a person on another instance, who is ``recipient_principal_id`` then.
+    recipient_email: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.email"), nullable=True
+    )
     sender_agent_name: Mapped[str] = mapped_column(String(200), nullable=False)
     binding_id: Mapped[str | None] = mapped_column(
         String, ForeignKey("managed_channel_bindings.binding_id"), nullable=True
@@ -4595,6 +4821,11 @@ class AppChannelDeliveryRow(Base):
         String, ForeignKey("sessions.session_id"), nullable=True
     )
     published_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    recipient_principal_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("federated_principals.principal_id", name="fk_app_channel_deliveries_principal"),
+        nullable=True,
+    )
 
 
 class AppContactBlockRow(Base):
@@ -5470,16 +5701,17 @@ class PackageVersionRow(Base):
 
     package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     version: Mapped[str] = mapped_column(String(64), primary_key=True)
-    # bundled or instance
+    # bundled, instance, store or federated (from another Cognis instance).
     source: Mapped[str] = mapped_column(String(16), nullable=False)
     manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    # SHA-256 of the package directory's files (bundled) or of the archive (instance).
+    # SHA-256 of the package directory's files (bundled) or of the archive (the others).
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Of a federated release: when somebody here asked for it last.
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     # SHA-256 of the release archive; NULL for bundled versions.
     release_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Object ID of the archive in the package storage namespace; NULL for bundled
-    # versions and once the payload of a withdrawn release is reaped.
+    # versions and once the payload of a withdrawn or an unused fetched release is reaped.
     storage_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     published_by: Mapped[str | None] = mapped_column(String, nullable=True)
     # private, projects, people or everyone (bundled: everyone).
@@ -5497,6 +5729,27 @@ class PackageVersionRow(Base):
     # The publisher's artifact revision this instance release was published from: its
     # package source, which a later version is made from (migration 221).
     source_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Where a federated release came from (``federated.RemoteSource``, migration 245): the
+    # instance, the package's ID and archive digest there, and who offered it.
+    remote_source: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+
+
+class PackageOfferRow(Base):
+    """An instance package that its publisher offers to trusted instances (migration 245).
+
+    It exists only while the package has a release that everyone here can see: whatever
+    takes the last one away deletes the row under the package fence, so offering it again
+    is a new decision.
+    """
+
+    __tablename__ = "package_offers"
+
+    package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # The publisher. The offer goes with their account.
+    offered_by: Mapped[str] = mapped_column(String, nullable=False)
+    offered_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
 
 
 class PackagePublisherRow(Base):
@@ -5702,5 +5955,6 @@ class PackagePlanRow(Base):
 
 
 # Register focused metadata after the shared declarative base has been defined.
+from cognis.store import federation_models as _federation_models  # noqa: E402, F401
 from cognis.store import feedback_models as _feedback_models  # noqa: E402, F401
 from cognis.store.usage import models as _usage_models  # noqa: E402, F401

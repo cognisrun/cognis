@@ -13,7 +13,10 @@
 # source commits on its own and records one stage_status row, so a failing source
 # becomes a gap of this sweep and never blocks the others. Nothing here writes
 # the items table: the merge step does.
+import asyncio
 import json
+from datetime import UTC, datetime
+from time import monotonic
 
 ledger = inputs["ledger"]
 sweep_id = inputs["sweep_id"]
@@ -46,7 +49,7 @@ STAGE = (
     f"INSERT INTO w.stage_items ({COLUMNS}) SELECT $sweep, $source, r->>'key', coalesce(r->>'system', $system), "
     "r->>'kind', r->>'url', r->>'title', left(r->>'summary_md', 500), r->>'status', r->>'owner', "
     "r->>'waiting_on', TRY_CAST(r->>'due_at' AS TIMESTAMPTZ), TRY_CAST(r->>'priority' AS INTEGER), "
-    "coalesce(TRY_CAST(r->>'last_verified_at' AS TIMESTAMPTZ), now()), left(r->>'evidence_line', 300), "
+    "coalesce(TRY_CAST(r->>'last_verified_at' AS TIMESTAMPTZ), CAST($read_at AS TIMESTAMPTZ)), left(r->>'evidence_line', 300), "
     "left(r->>'thread', 300), left(r->>'closes', 300), "
     # labels and attrs may come as JSON or as JSON text; staged.sql keeps only a list
     # and an object.
@@ -84,9 +87,19 @@ def short(exc):
     return type(exc).__name__
 
 
+# How long all sources of this run together may keep saving again after a conflict. It
+# outlasts one quick sweep's check; the step's wall_seconds has room for it on top of
+# the reads, so a busy ledger takes no time from the sources that come later.
+retry_seconds = 90.0
+
+
 async def commit(sources, sql, params, message):
-    """Commit one batch; a conflict with a person's action on the same head runs it once more."""
-    for attempt in range(2):
+    """Commit one batch. A conflict means that another save came first and nothing was
+    written, so it runs again: once at once, then every few seconds while time is left."""
+    global retry_seconds
+    attempt = 0
+    while True:
+        started = monotonic()
         try:
             return await cognis.tools.data_sql(
                 sources=sources, sql=sql, params=params, commit=message
@@ -95,8 +108,14 @@ async def commit(sources, sql, params, message):
             value = getattr(exc, "value", None)
             data = value.get("data") if isinstance(value, dict) else None
             known = isinstance(value, dict) and value.get("outcome_certainty", "known") == "known"
-            if attempt or not known or not isinstance(data, dict) or data.get("code") != "conflict":
+            if not known or not isinstance(data, dict) or data.get("code") != "conflict":
                 raise
+            pause = 5 if attempt else 0
+            retry_seconds -= monotonic() - started + pause
+            if attempt and retry_seconds <= 0:
+                raise
+        attempt += 1
+        await asyncio.sleep(pause)
 
 
 async def record(source, ok, error=None):
@@ -125,6 +144,8 @@ for source in json.loads(inputs["programs"]):
             n: v for n, v in offered.items() if n in declared and (v is not None or n in required)
         }
         arguments.update(source.get("args") or {})
+        # A save that lands later must not make this read look newer than it is.
+        read_at = datetime.now(UTC).isoformat()
         result = await tool(**arguments)
         if result.truncated:
             raise ValueError("the collector must return a complete result")
@@ -149,6 +170,7 @@ for source in json.loads(inputs["programs"]):
             raise ValueError("the collector must return a list of rows or have a transform")
         rows = [{name: row.get(name) for name in FIELDS} for row in rows if isinstance(row, dict)]
         params["rows"] = json.dumps(rows, default=str)
+        params["read_at"] = read_at
         await commit({"w": ledger}, [STAGE, STATUS], params, "work board: stage " + source["id"])
         results.append({"source": source["id"], "rows": len(rows)})
     except Exception as exc:

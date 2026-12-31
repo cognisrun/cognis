@@ -18,11 +18,16 @@ export function mermaidDiagrams(root: HTMLElement, options: { html: string; stre
     if (disposed || next.streaming) return;
     const blocks = Array.from(root.querySelectorAll<HTMLElement>('pre:has(> code.language-mermaid)'));
     if (!blocks.length) return;
-    const { default: MermaidViewer } = await import('$lib/components/MermaidViewer.svelte');
+    const [{ default: MermaidViewer }, { plainDiagram }] = await Promise.all([
+      import('$lib/components/MermaidViewer.svelte'),
+      import('$lib/components/rich/mermaid-presentation'),
+    ]);
     if (disposed || current !== generation) return;
+    const foreign = root.closest('[data-foreign-instance]') !== null;
     for (const block of blocks) {
       if (!root.contains(block)) continue;
       const source = block.querySelector('code')?.textContent ?? '';
+      if (foreign && !plainDiagram(source)) continue;
       const target = block.parentElement?.classList.contains('chat-code-wrap') ? block.parentElement : block;
       const host = document.createElement('div');
       host.className = 'not-prose';

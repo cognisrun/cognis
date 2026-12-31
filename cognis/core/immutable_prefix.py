@@ -4,8 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from cognis.models.session import SessionEvent
+
+# The skill catalog in the system prompt. It has no message event: the snapshot
+# itself carries it, so a controller that does not know it yet ignores it.
+SKILL_CATALOG = "available_skills"
 
 PREFIX_SOURCE_ORDER = {
     "identity": 0,
@@ -13,7 +18,8 @@ PREFIX_SOURCE_ORDER = {
     "memory_instructions": 2,
     "core_memories": 3,
     "managed_channel_policy": 4,
-    "compaction_summary": 5,
+    SKILL_CATALOG: 5,
+    "compaction_summary": 6,
 }
 
 PREFIX_EVENT_TYPES = frozenset({"system_message", "developer_message", "context_snapshot"})
@@ -43,6 +49,8 @@ def build_prefix_message_events(entries: list[ImmutablePrefixEntry]) -> list[Ses
 
     session_events: list[SessionEvent] = []
     for entry in sort_prefix_entries(entries):
+        if entry.source == SKILL_CATALOG:
+            continue
         event_type = "system_message" if entry.role == "system" else "developer_message"
         data: dict[str, object] = {
             "role": entry.role,
@@ -79,6 +87,7 @@ def build_context_snapshot_event(
 ) -> SessionEvent:
     """Build a context_snapshot event referencing already-persisted entries."""
 
+    ordered = sort_prefix_entries(entries)
     return SessionEvent(
         type="context_snapshot",
         data={
@@ -89,12 +98,23 @@ def build_context_snapshot_event(
                     "source": entry.source,
                     "seq": entry.seq,
                 }
-                for entry in sort_prefix_entries(entries)
+                for entry in ordered
+                if entry.source != SKILL_CATALOG
             ],
             "extras": extras or {},
             "captured_at": datetime.now(UTC).isoformat(),
+            **{entry.source: entry.content for entry in ordered if entry.source == SKILL_CATALOG},
         },
     )
+
+
+def snapshot_skill_catalog(snapshot_data: dict[str, Any]) -> list[ImmutablePrefixEntry]:
+    """Return the skill catalog a context_snapshot event carries, if it has one."""
+
+    content = snapshot_data.get(SKILL_CATALOG)
+    if not isinstance(content, str):
+        return []
+    return [ImmutablePrefixEntry(role="developer", source=SKILL_CATALOG, content=content)]
 
 
 def build_context_snapshot_events(

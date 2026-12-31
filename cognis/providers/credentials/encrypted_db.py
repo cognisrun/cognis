@@ -11,10 +11,10 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from prometheus_client import Counter, Histogram
@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from cognis import json_codec as json
 from cognis.core.credential_grants import remove_credential_grants
 from cognis.logging import get_logger
+from cognis.login_binding import LoginBinding, login_bindings
 from cognis.models.agent import AgentDefinition
 from cognis.models.config import ProviderHealth
 from cognis.models.credential import (
@@ -40,6 +41,7 @@ from cognis.models.credential import (
     SourceConfirmation,
     credential_state_error,
     credential_use_error,
+    is_auth_challenge_answer,
     is_canonical_credential_id,
     reserved_credential_write_error,
 )
@@ -47,21 +49,32 @@ from cognis.providers.credentials.external import (
     BUILTIN_SOURCE,
     VAULTWARDEN_SOURCE,
     ExternalCollection,
+    ExternalConnectionChangedError,
     ExternalCredentialSource,
     ExternalItem,
     ExternalItemListing,
     ExternalLink,
     ExternalSourceStaleError,
     ExternalStore,
+    ExternalValue,
+    LinkedItem,
+    ReadOnlyExternalConnectionError,
     UnknownExternalConnectionError,
     validate_external_ref,
+    vault_identity,
 )
 from cognis.providers.credentials.totp import generate_totp
 from cognis.providers.credentials.vaultwarden import (
+    VaultwardenAmbiguousFieldError,
     VaultwardenError,
     VaultwardenFieldNotFoundError,
     VaultwardenFieldNotPermittedError,
+    VaultwardenItemChangedError,
+    VaultwardenItemExistsError,
     VaultwardenItemNotFoundError,
+    VaultwardenNewItem,
+    VaultwardenNotWritableError,
+    VaultwardenWriteUncertainError,
 )
 from cognis.providers.credentials.vaultwarden_connection import error_code as vault_error_code
 from cognis.store import credential_store_locks
@@ -69,6 +82,8 @@ from cognis.store.credential_store_operators import operator_modes as store_oper
 from cognis.store.models import CredentialRow, CredentialStoreConnectionRow
 
 logger = get_logger(__name__)
+
+_T = TypeVar("_T")
 
 LINKED_RESOLUTIONS = Counter(
     "cognis_credential_source_resolutions_total",
@@ -93,6 +108,12 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None or value.tzinfo is None:
         return value
     return value.astimezone(UTC)
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    """A stored timestamp with its offset, which SQLite drops."""
+
+    return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
 
 
 def _linked_connection_id(row: CredentialRow) -> str | None:
@@ -128,6 +149,58 @@ _LINKED_ERROR_MESSAGES = {
     "credential_source_stale": "Credential source could not be re-verified",
     "credential_source_not_allowed": "Credential source is not allowed for this user",
 }
+
+
+# Why a write to a vault did not happen. A person reads these in the request form, an agent in a
+# tool result.
+_VAULT_WRITE_ERRORS = {
+    "vault_read_only": (
+        "This vault connection is read-only. Its owner can allow changes in Settings, or change "
+        "the item in the vault itself."
+    ),
+    "vault_connection_changed": (
+        "The vault connection was switched to another server or account in the meantime, so "
+        "nothing was changed. Deny this request; the agent can start again."
+    ),
+    "vault_write_refused": (
+        "The vault refused the change, so nothing was saved. Its account may not have the right "
+        "to change this item or collection, or the value is too long."
+    ),
+    "vault_item_changed": (
+        "The item changed in the vault after this request was made, so nothing was saved."
+    ),
+    "vault_item_exists": (
+        "An item with this name was added to the vault after this request was made, maybe by an "
+        "earlier attempt. Nothing was saved now. Check that item: if it is the right one, deny this "
+        "request and let the agent link it."
+    ),
+    "vault_item_field_missing": "The vault item does not have exactly one such field.",
+    "vault_write_uncertain": (
+        "The vault stopped answering during the write, so it may or may not have been saved. "
+        "Sending it again is safe."
+    ),
+    "credential_source_item_missing": "The item is in the vault's trash or no longer exists.",
+    "credential_source_not_allowed": "The vault connection is not available.",
+    "credential_source_unavailable": (
+        "The vault does not answer, so nothing was saved. Try again later."
+    ),
+}
+# The first match decides, so an error comes before its base class.
+_VAULT_WRITE_ERROR_CODES: tuple[tuple[type[Exception], str], ...] = (
+    (ReadOnlyExternalConnectionError, "vault_read_only"),
+    (UnknownExternalConnectionError, "credential_source_not_allowed"),
+    (ExternalConnectionChangedError, "vault_connection_changed"),
+    (VaultwardenItemNotFoundError, "credential_source_item_missing"),
+    (VaultwardenItemChangedError, "vault_item_changed"),
+    (VaultwardenItemExistsError, "vault_item_exists"),
+    (VaultwardenNotWritableError, "vault_write_refused"),
+    (VaultwardenFieldNotPermittedError, "vault_write_refused"),
+    (VaultwardenFieldNotFoundError, "vault_item_field_missing"),
+    (VaultwardenAmbiguousFieldError, "vault_item_field_missing"),
+    (VaultwardenWriteUncertainError, "vault_write_uncertain"),
+    (ExternalSourceStaleError, "credential_source_unavailable"),
+    (VaultwardenError, "credential_source_unavailable"),
+)
 
 
 def _user_only_kind_error(credential_id: str) -> CredentialAccessError:
@@ -355,7 +428,8 @@ class EncryptedDBCredentialsProvider:
                     row.external_ref,
                 )
                 for row in result.scalars().all()
-                if visible is None or visible(row)
+                if not is_auth_challenge_answer(row.credential_id, row.metadata_json)
+                and (visible is None or visible(row))
             ]
         return [await self._with_linked_field_names(record, ref) for record, ref in records]
 
@@ -424,14 +498,34 @@ class EncryptedDBCredentialsProvider:
                         CredentialStoreConnectionRow.connection_id,
                         CredentialStoreConnectionRow.name,
                         CredentialStoreConnectionRow.enabled,
+                        CredentialStoreConnectionRow.read_only,
+                        CredentialStoreConnectionRow.new_items_collection_id,
+                        CredentialStoreConnectionRow.server,
+                        CredentialStoreConnectionRow.base_url,
+                        CredentialRow.row_id,
+                        CredentialRow.version,
+                    )
+                    .join(
+                        CredentialRow,
+                        (CredentialRow.user_email == CredentialStoreConnectionRow.user_email)
+                        & (
+                            CredentialRow.credential_id
+                            == CredentialStoreConnectionRow.credential_id
+                        ),
                     )
                     .where(CredentialStoreConnectionRow.user_email == user_email)
                     .order_by(CredentialStoreConnectionRow.name)
                 )
             ).all()
         stores = [
-            ExternalStore(str(connection_id), str(name))
-            for connection_id, name, enabled in rows
+            ExternalStore(
+                str(connection_id),
+                str(name),
+                read_only=bool(read_only),
+                new_items_collection_id=collection_id,
+                vault=vault_identity(*account),
+            )
+            for connection_id, name, enabled, read_only, collection_id, *account in rows
             if enabled
         ]
         total = len(rows)
@@ -500,9 +594,16 @@ class EncryptedDBCredentialsProvider:
         return links
 
     async def describe_external_item(
-        self, user_email: str, external_ref: Mapping[str, Any], *, source: str = VAULTWARDEN_SOURCE
+        self,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        *,
+        source: str = VAULTWARDEN_SOURCE,
+        allow_stale: bool = False,
     ) -> ExternalItem:
         """Return the metadata of one external item of ``user_email``'s connection.
+
+        ``allow_stale`` accepts the older snapshot values are resolved from during an outage.
 
         Raises ``CredentialAccessError`` (``credential_source_not_allowed``,
         ``credential_source_item_missing``, ``credential_source_stale`` or
@@ -517,7 +618,9 @@ class EncryptedDBCredentialsProvider:
                 code = "credential_source_unavailable"
             else:
                 item = await handler.get_item(
-                    validate_external_ref(source, external_ref), user_email=user_email
+                    validate_external_ref(source, external_ref),
+                    user_email=user_email,
+                    allow_stale=allow_stale,
                 )
         except UnknownExternalConnectionError:
             # Deleted, disabled or somebody else's: the answer must not tell which.
@@ -533,6 +636,228 @@ class EncryptedDBCredentialsProvider:
             code = code or "credential_source_unavailable"
             raise CredentialAccessError(code, f"{_LINKED_ERROR_MESSAGES[code]}: {source}")
         return item
+
+    async def linked_item(self, credential_id: str, user_email: str) -> LinkedItem | None:
+        """The vault item a credential of the user stands for; ``None`` when Cognis keeps it."""
+
+        async with self.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(CredentialRow).where(
+                        CredentialRow.user_email == user_email,
+                        CredentialRow.credential_id == credential_id,
+                        CredentialRow.source != BUILTIN_SOURCE,
+                    )
+                )
+            ).scalar_one_or_none()
+        if row is None or not isinstance(row.external_ref, Mapping):
+            return None
+        return LinkedItem(
+            label=row.label,
+            kind=row.kind,
+            external_ref=validate_external_ref(row.source, row.external_ref),
+        )
+
+    async def create_external_item(
+        self,
+        user_email: str,
+        item: VaultwardenNewItem,
+        *,
+        connection_id: str,
+        vault: str,
+        collection_id: str | None,
+        request_id: str,
+        requested_at: datetime,
+    ) -> ExternalItem:
+        """Create an item in the user's vault. Repeating a request does not create a second one.
+
+        Like the other two writes it raises ``CredentialAccessError`` with a code of
+        ``_VAULT_WRITE_ERRORS``, and nothing of it can be part of a database transaction.
+        """
+
+        return await self._write_external(
+            lambda source: source.create_item(
+                item,
+                user_email=user_email,
+                connection_id=connection_id,
+                vault=vault,
+                collection_id=collection_id,
+                request_id=request_id,
+                requested_at=requested_at,
+            )
+        )
+
+    async def update_external_item(
+        self,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        changes: Mapping[str, str],
+        *,
+        vault: str,
+        request_id: str,
+        expected_revision: datetime | None,
+    ) -> ExternalItem:
+        """Set fields of an item that is still the one of ``expected_revision``."""
+
+        return await self._write_external(
+            lambda source: source.update_item(
+                external_ref,
+                changes,
+                user_email=user_email,
+                vault=vault,
+                request_id=request_id,
+                expected_revision=expected_revision,
+            )
+        )
+
+    async def trash_external_item(
+        self,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        *,
+        vault: str,
+        expected_revision: datetime | None,
+    ) -> None:
+        """Move an item that is still the one of ``expected_revision`` to the vault's trash."""
+
+        await self._write_external(
+            lambda source: source.trash_item(
+                external_ref,
+                user_email=user_email,
+                vault=vault,
+                expected_revision=expected_revision,
+            )
+        )
+
+    async def _write_external(
+        self, write: Callable[[ExternalCredentialSource], Awaitable[_T]]
+    ) -> _T:
+        source = self.external_sources.get(VAULTWARDEN_SOURCE)
+        code = "credential_source_unavailable"
+        if source is not None:
+            try:
+                return await write(source)
+            except tuple(error for error, _ in _VAULT_WRITE_ERROR_CODES) as exc:
+                code = next(
+                    known for error, known in _VAULT_WRITE_ERROR_CODES if isinstance(exc, error)
+                )
+                error_class = type(exc).__name__
+            logger.warning(
+                "credential: vault write failed",
+                extra={"extra_data": {"code": code, "error_class": error_class}},
+            )
+        # Raised outside the except block so the chain holds nothing about the item.
+        raise CredentialAccessError(code, _VAULT_WRITE_ERRORS[code])
+
+    async def require_vault_in(
+        self, session: Any, user_email: str, connection_id: str, vault: str
+    ) -> None:
+        """Refuse to record a write when the connection no longer opens the vault that has it.
+
+        Locks the connection first, so call it before the transaction locks a credential.
+        """
+
+        account = None
+        if await credential_store_locks.lock_connection(
+            session, user_email=user_email, connection_id=connection_id
+        ):
+            account = (
+                await session.execute(
+                    select(
+                        CredentialStoreConnectionRow.server,
+                        CredentialStoreConnectionRow.base_url,
+                        CredentialRow.row_id,
+                        CredentialRow.version,
+                    )
+                    .join(
+                        CredentialRow,
+                        (CredentialRow.user_email == CredentialStoreConnectionRow.user_email)
+                        & (
+                            CredentialRow.credential_id
+                            == CredentialStoreConnectionRow.credential_id
+                        ),
+                    )
+                    .where(CredentialStoreConnectionRow.connection_id == connection_id)
+                )
+            ).one()
+        if account is None or vault_identity(*account) != vault:
+            raise CredentialAccessError(
+                "vault_connection_changed",
+                "The vault has the new value, but its connection was deleted or switched to another "
+                "server or account meanwhile, so the credential was not saved.",
+            )
+
+    async def credentials_of_item_in(
+        self, session: Any, user_email: str, external_ref: Mapping[str, Any]
+    ) -> list[str]:
+        """The IDs of every credential of the user that stands for one vault item, sorted.
+
+        Two connections to one server reach the same item. A restored copy of a vault on another
+        server repeats its item IDs, but those are other items.
+        """
+
+        connections = await session.execute(
+            select(
+                CredentialStoreConnectionRow.connection_id,
+                CredentialStoreConnectionRow.server,
+                CredentialStoreConnectionRow.base_url,
+            ).where(CredentialStoreConnectionRow.user_email == user_email)
+        )
+        servers = {connection_id: server for connection_id, *server in connections}
+        rows = await session.execute(
+            select(CredentialRow.credential_id, CredentialRow.external_ref)
+            .where(
+                CredentialRow.user_email == user_email, CredentialRow.source == VAULTWARDEN_SOURCE
+            )
+            .order_by(CredentialRow.credential_id)
+        )
+        server = servers.get(external_ref["connection_id"])
+        return [
+            credential_id
+            for credential_id, ref in rows
+            if ref["item_id"] == external_ref["item_id"]
+            and servers.get(ref["connection_id"]) == server
+        ]
+
+    async def renew_linked_credential_in(
+        self,
+        session: Any,
+        credential_id: str,
+        user_email: str,
+        external_ref: Mapping[str, Any],
+        *,
+        revision: datetime | None,
+    ) -> CredentialRecord:
+        """Record that the item of a link got a new value; a revoked link works again.
+
+        Runs in the caller's transaction, after the vault stored the value. ``revision`` is the
+        state of the item that has it. Every credential of the item keeps it, so no replica
+        serves one of them from an older copy while the vault does not answer.
+        """
+
+        row: CredentialRow | None = None
+        for sibling_id in await self.credentials_of_item_in(session, user_email, external_ref):
+            if await credential_store_locks.lock_credential(
+                session, user_email=user_email, credential_id=sibling_id
+            ):
+                sibling = await self._locked_row(session, sibling_id, user_email)
+                known = _aware(sibling.last_verified_at)
+                # Two writes can commit here in another order than the vault took them.
+                if revision is not None and (known is None or known < revision):
+                    sibling.last_verified_at = _as_utc(revision)
+                row = sibling if sibling_id == credential_id else row
+        if row is None or row.external_ref != dict(external_ref):
+            raise CredentialAccessError(
+                "credential_not_found",
+                "The vault has the new value, but the credential was deleted meanwhile.",
+                credential_id=credential_id,
+            )
+        row.status = "active"
+        row.revoked_at = None
+        row.version = int(row.version or 0) + 1
+        await session.flush()
+        await session.refresh(row)
+        return self._row_to_record(row)
 
     async def credential_exists(self, credential_id: str, user_email: str) -> bool:
         """Existence check only: no decryption and no source lookup."""
@@ -560,6 +885,31 @@ class EncryptedDBCredentialsProvider:
             record = self._row_to_record(row, field_names=self._safe_field_names(row))
             external_ref = row.external_ref
         return await self._with_linked_field_names(record, external_ref)
+
+    async def site_bindings(self, record: CredentialRecord) -> list[LoginBinding]:
+        """The sites the values of ``record`` may be sent to; empty when it names none.
+
+        A linked credential belongs to every website its vault item lists now, not only to the
+        first one, which the link row keeps. The row counts when the item lists nothing any
+        more. Raises ``CredentialAccessError`` when the item cannot be read and
+        ``UnreadableSiteError`` when it names only sites no page could be compared with.
+        """
+
+        if record.source == BUILTIN_SOURCE:
+            return login_bindings(record.metadata)
+        async with self.session_factory() as session:
+            external_ref = (
+                await session.execute(
+                    select(CredentialRow.external_ref).where(
+                        CredentialRow.user_email == record.user_email,
+                        CredentialRow.credential_id == record.credential_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        item = await self.describe_external_item(
+            record.user_email, external_ref or {}, source=record.source, allow_stale=True
+        )
+        return login_bindings(record.metadata, item.websites)
 
     async def _with_linked_field_names(
         self, record: CredentialRecord, external_ref: Mapping[str, Any] | None
@@ -1466,7 +1816,7 @@ class EncryptedDBCredentialsProvider:
                 row.version,
                 row.row_id,
             )
-        value = await self._resolve_linked(
+        read = await self._resolve_linked(
             source=row.source,
             external_ref=row.external_ref,
             credential_id=row.credential_id,
@@ -1475,15 +1825,17 @@ class EncryptedDBCredentialsProvider:
             user_email=user_email,
             log_level=logging.INFO if record_use else logging.DEBUG,
             confirm=confirm,
+            known_revision=_aware(row.last_verified_at),
         )
         resolution = CredentialResolution(
             credential_id=row.credential_id,
             field=field,
-            value=value,
+            value=read.value,
             version=row.version,
             instance_id=row.row_id,
             linked_source=row.source,
             linked_ref=validate_external_ref(row.source, row.external_ref),
+            linked_websites=read.websites,
         )
         if record_use:
             self.record_use(resolution, user_email=user_email)
@@ -1575,7 +1927,8 @@ class EncryptedDBCredentialsProvider:
         user_email: str,
         log_level: int,
         confirm: SourceConfirmation | None,
-    ) -> str:
+        known_revision: datetime | None,
+    ) -> ExternalValue:
         if field is None:
             raise CredentialAccessError(
                 "credential_field_required",
@@ -1586,7 +1939,7 @@ class EncryptedDBCredentialsProvider:
         started = time.perf_counter()
         outcome = "internal_error"
         connection_id: str | None = None
-        value: str | None = None
+        read: ExternalValue | None = None
         code: str | None = None
         reason: str | None = None
         try:
@@ -1597,8 +1950,12 @@ class EncryptedDBCredentialsProvider:
                 else:
                     ref = validate_external_ref(source, external_ref)
                     connection_id = ref["connection_id"]
-                    value = await handler.resolve(
-                        ref, field, user_email=user_email, confirm=confirm
+                    read = await handler.resolve(
+                        ref,
+                        field,
+                        user_email=user_email,
+                        confirm=confirm,
+                        known_revision=known_revision,
                     )
             except VaultwardenItemNotFoundError:
                 code = "credential_source_item_missing"
@@ -1650,13 +2007,13 @@ class EncryptedDBCredentialsProvider:
                 field=field if code.startswith("credential_field_") else None,
                 reason=reason,
             )
-        if value is None:
+        if read is None:
             raise CredentialAccessError(
                 "credential_source_unavailable",
                 f"{_LINKED_ERROR_MESSAGES['credential_source_unavailable']}: {credential_id}",
                 credential_id=credential_id,
             )
-        return value
+        return read
 
     async def health(self) -> ProviderHealth:
         """Built-in credentials always work, so an external source only degrades the status.
@@ -1698,6 +2055,7 @@ class EncryptedDBCredentialsProvider:
             source=row.source,
             connection_id=_linked_connection_id(row),
             field_names=list(field_names or []),
+            instance_id=row.row_id,
             version=row.version,
             status=row.status,
             created_at=row.created_at,

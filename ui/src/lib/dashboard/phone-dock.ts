@@ -6,9 +6,9 @@ import { dockAppEntries } from './dock-entries';
 import type { RecentItem } from './recent-items';
 import { appLaunchHref } from '$lib/packages';
 import { openQuickChat } from '$lib/chat/quick-chat';
-import { workspaceLinkTarget } from './launcher';
+import { workspaceLinkTarget, type DashboardLaunchInput } from './launcher';
 import {
-  workspaceKey, type WorkspaceAdmission, type WorkspaceEntityKind, type WorkspaceManager, type WorkspaceWindowState,
+  isDocumentKind, workspaceKey, type WorkspaceAdmission, type WorkspaceEntityKind, type WorkspaceManager, type WorkspaceWindowState,
 } from './workspace';
 
 /**
@@ -88,12 +88,12 @@ export function phoneWindowHref(window: WorkspaceWindowState, launcher: DockLaun
 }
 
 /** The page a phone opens for what the desktop opens as a window: one address per kind, the dock bar's open items follow it. */
-export function phoneItemHref(kind: 'conversation' | 'task' | 'schedule' | 'artifact' | 'deliverable', id: string): string {
-  const route = kind === 'conversation' ? 'chat' : kind === 'task' ? 'tasks' : kind === 'schedule' ? 'schedules' : 'd';
+export function phoneItemHref(kind: DashboardLaunchInput['kind'], id: string): string {
+  const route = kind === 'conversation' ? 'chat' : kind === 'task' ? 'tasks' : kind === 'schedule' ? 'schedules' : kind === 'shared' ? 'library/shared' : 'd';
   return `/${route}/${encodeURIComponent(id)}`;
 }
 
-const KIND_TITLES: Record<string, string> = { conversation: 'Conversation', task: 'Task', schedule: 'Schedule', artifact: 'Document', deliverable: 'Document' };
+const KIND_TITLES: Record<string, string> = { conversation: 'Conversation', task: 'Task', schedule: 'Schedule', artifact: 'Document', deliverable: 'Document', shared: 'Shared document' };
 
 /**
  * On a phone the page on screen is the open item: opening a chat, task, schedule or document page joins the open
@@ -113,7 +113,7 @@ export async function openPageItem(
     kind,
     entityId: target.id,
     title: conversation?.title || task?.title || KIND_TITLES[kind],
-    status: kind === 'artifact' || kind === 'deliverable' ? null : conversation?.status ?? task?.status ?? null,
+    status: isDocumentKind(kind) ? null : conversation?.status ?? task?.status ?? null,
     agentId: conversation?.agent_id ?? task?.agent_id ?? null,
     canonicalHref: url.pathname,
   };

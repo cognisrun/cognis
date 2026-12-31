@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cognis.core.a2a_remote import is_remote_agent_conversation
 from cognis.core.agent_direct import is_agent_direct_context
 from cognis.core.events import Event, EventBus, EventType
 from cognis.models.session import ConversationModel
@@ -25,6 +26,9 @@ def can_generate_title(conversation: ConversationModel) -> bool:
         conversation.context.type if conversation.context else None,
         conversation.context.platform_data if conversation.context else None,
     ):
+        return False
+    if is_remote_agent_conversation(conversation):
+        # No model here works for an agent of another instance. The scheduler names the chat.
         return False
 
     return conversation.title_source == "unset" and not (conversation.title or "").strip()

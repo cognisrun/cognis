@@ -119,6 +119,8 @@ def _test_config(tmp_path: Path, database_url: str) -> CognisConfig:
         default_guardrails_backend="intaris",
         mcp_oauth_refresh_timeout_seconds=30.0,
         mcp_oauth_trusted_destinations={},
+        federation_keys_path=tmp_path / "federation.json",
+        federation_private_destinations={},
     )
 
 

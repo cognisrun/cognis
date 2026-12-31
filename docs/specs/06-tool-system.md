@@ -6,22 +6,75 @@ Tools are how agents interact with the world. The controller's **Tool Router**
 categorizes each tool call and routes it to the appropriate handler. The
 executor handles all actual tool execution — the controller never runs tools.
 
-For runtime-backed agents, tool handling is part of the runtime contract. See
-`18-runtime-contract.md` for the shared policy model and runtime translation
-rules.
+A [harness provider](17-harness-providers.md) offers these tools to the vendor's
+harness, and Cognis still runs every call.
 
 ## Tool Sources
 
 ### Instance configuration management
 
-`manage_providers`, `manage_routes`, `manage_settings`, `manage_executors`, and
-`manage_credentials` declare canonical action schemas in
+`manage_providers`, `manage_routes`, `manage_settings`, `manage_executors`,
+`manage_federation`, and `manage_credentials` declare canonical action schemas in
 `cognis/tools/builtin/system_management.py` and `credential_management.py`.
 Descriptions, validation, plan-mode classification, and policy metadata derive
 from those operation descriptors. The router accepts only registered builtin
 sources, requires explicit agent opt-in at execution, and always evaluates these
 non-bypassable operations. The handler checks root owner primary context and
 loads the trusted user's current role; arguments cannot supply actor identity.
+
+### The person's own profile and incoming shares
+
+`my_profile`, `incoming_shares`, `federation_blocks`, `document_people` and `external_agents`
+(`cognis/tools/builtin/personal.py`) act for the user the controller runs the turn
+for ([Federation](08-federation.md), section 8.5). `RuntimeAccessContext.runs_own_agent`
+decides who gets them: the user's own primary agent, in their chats and tasks, and
+never a delegate. Managed channels cannot be granted them, document chats do not list
+them, and the handler checks both again for each call. Without a federation key,
+`incoming_shares` and `federation_blocks` are not offered. They are search-only, take the
+normal Intaris evaluation, and count as write tools, so hard profiles that admit only
+read tools keep them out.
+
+`search_channel_targets` also returns people on other instances (`channel_type: federated`),
+and `agent_conversation_create_channel` starts a managed chat with such a target
+([Federation](08-federation.md), section 9). `send_channel_message` refuses it. For these
+chats `agent_conversation_get` adds `recipient` (`access`, `instance_notified`) to the channel
+status, and a refused delivery can have the error code `recipient_access_ended`.
+
+`document_people` shares the user's documents with people, wherever their account is. It
+and `PUT /api/v1/library/items/{kind}/{ref}/people` use one service,
+`cognis.core.document_people.DocumentPeople`.
+
+`artifact_read` and `artifact_get_content` also take `fed_<item_id>`, an accepted document
+of another instance (`cognis/tools/builtin/foreign_documents.py`), and
+`fed_<task>.<file>`, a file in the answer of a remote agent. It resolves under the
+same rules as the tools above, for the recipient only, and is read from the owner's
+instance for each call. Every other artifact tool refuses it.
+
+The project tools also take the ID of an accepted project of another instance (`fit_…`):
+`get_project`, `list_project_grants`, `list_project_conversations`, `list_project_tasks`,
+`search_conversations`, `artifact_list_recent`, `artifact_search`, `leave_project`, and
+`set_conversation_project` for the visibility of a chat with one of its agents.
+`list_projects` lists such projects with their `instance`. `read_conversation_messages` and
+`get_task` take `<item_id>-<id>`, `artifact_read` and `artifact_get_content` take
+`fed_<item_id>-<document>`. `ForeignProjects` (`cognis/tools/builtin/foreign_projects.py`)
+answers all of them under the rules above: only for the person's own agent, asked for each
+call, and as untrusted content. Tools that change a project refuse the ID.
+
+`agent_conversation_create` takes `fed_<item_id>` as `agent_id` for an accepted agent of
+another instance, and `fed_<item_id>-<agent>` for an agent of a project there ([Federation](08-federation.md), section 11.4). The dynamic target list in
+its description names such an agent by the handle of its owner only, because the agent's own
+name is untrusted text. A question of such an agent comes and is answered like one of a local
+worker (`answer_question`, `forward_question`).
+
+`external_agents` manages the user's agents outside Cognis ([Federation](08-federation.md),
+section 11.5). `agent_conversation_create` takes them as `fed_<external_agent_id>`. An agent can
+choose a credential for one only if it was granted that credential and the credential is bound to
+every host that gets something from it; without that, the user chooses it. A message of which
+nobody knows whether it arrived ends as an uncertain result (`outcome_unknown`).
+
+In the other direction, `request_user_input` of an agent here asks the remote person whose
+message it works on, and exists there only if that person's instance can show questions. A set
+of questions for another instance has at most 20 questions, 50 options each, and 32 KB.
 
 Transport-neutral management services own resource authorization, validation,
 persistence, and runtime effects. REST routes and tools share these services.
@@ -84,10 +137,18 @@ takes or returns a value.
   controller from before this feature takes a revoked secret for unreadable and leaves
   an MCP server that already runs with it alone until its executor connects to an
   updated controller.
+- **Trash a vault item** (`trash_vault_item`, `credentials_trash_vault_item`): the only
+  operation that touches the item of a linked credential, and it never deletes it for
+  good. Its confirmation is a digest of its own: the item's revision in the vault, the
+  record's version and the uses of every credential linked to the item, so the one from
+  `get` never fits. The links stay. The vault is not part of the transaction that checks
+  the digest; it gets the revision and refuses an item that changed since. The audit row
+  has the outcome, also an unknown one.
 - **Grants are read again** for `change_credential`, for a change under a lock in the
   same transaction, so a grant withdrawn during the turn ends the agent's authority.
 - **Protected values** are read-only: vault accounts, executor tokens, LLM sign-in
-  tokens and system secrets. The answer to an auth challenge is not listed at all.
+  tokens and system secrets. The answer to an auth challenge is listed nowhere;
+  `invariants/auth_challenge_answers.py` deletes it with its grants once it expired.
 - **Create and replace** stay with `request_credential`. `store: "secrets"` stores the
   typed value as a secret and needs `manage_credentials` in the turn. Its request has
   the kind `secret`, which no credential can have, so a controller from before this
@@ -97,8 +158,9 @@ takes or returns a value.
   `allow_similar` asks anyway. An agent limited to its grants is not told about other
   similar credentials.
 
-`store` in `request_credential` and `source` of a credential are the extension points
-for writing to a vault.
+`store` with the name of a vault, or the ID of a linked credential, sends the typed value
+to the user's vault; see
+[Writing to a vault](15-browser-credentials.md#writing-to-a-vault).
 
 ### Owner-scoped credential assignment
 
@@ -116,6 +178,24 @@ encrypted agent-scoped credential and caller grant in one transaction. It uses
 the existing signer and post-commit fence. An operation ID stored with the
 credential reconciles retries, including a pending fence after cancellation.
 No secret CRUD, HTTP impersonation, signing path or database schema is added.
+
+`manage_agents` also manages the use of an agent by people on other instances: the
+share operations take their handles, and `federation_get` (read) and `federation_update`
+set the hard step profile of that work and whether results may contain documents. See
+[Federation](08-federation.md), section 11.2. `assign_agent_to_project` with
+`shared_with_remote_members` gives the consent of an agent's owner for people elsewhere in
+a project of somebody else (section 12.3). It needs no role that manages the project, only
+the agent, and is sent alone. `access_keys_list` (read), `access_key_issue` and
+`access_key_revoke` manage the keys with which programs outside Cognis use an agent.
+Issuing returns no secret: the owner looks at it once in the web app (section 11.6).
+
+`settings_update` with `settings.executor_rules` sets the executors that an agent uses
+when it works for somebody else; the list replaces all rules, and `[]` or null removes
+them. Every executor and label must exist when the rules are set, and an error names the
+field. `settings_get` returns the rules and `executor_rule_states`: for each rule the
+executors that match now, their state, and whether one can take work. In a conversation
+that itself works for others, the rules are neither shown nor changed. See
+[Agent model](02-agent-model.md), "Conditional bindings".
 
 `manage_agents` declares `credentials_get` (read) and `credentials_grant` /
 `credentials_revoke` (update) in its canonical native operation registry.
@@ -704,6 +784,9 @@ grep_tool = ToolDefinition(
                 "description": "Return matching content, matching files, or counts",
             },
             "max_per_file": {"type": "integer", "description": "Maximum content-mode matches per file"},
+            "file_type": {"type": "string", "description": "ripgrep file type, such as py or rust"},
+            "multiline": {"type": "boolean", "description": "Match across lines; . matches newlines"},
+            "max_results": {"type": "integer", "description": "Maximum matching lines or files"},
         },
         "required": ["pattern"],
     },
@@ -714,13 +797,28 @@ grep_tool = ToolDefinition(
 )
 ```
 
-`glob` returns absolute file paths. `grep` returns absolute paths in all modes,
+`glob` returns absolute file paths, most recently changed first. A pattern
+without a slash matches file names at any depth. A pattern with a slash matches
+the path relative to the search directory, where `*` stays within one directory
+and `**` crosses any number of them, also none. An absolute pattern below the
+search directory works the same way. Hidden files, links and the dependency and
+build directories below the search directory are not listed. `fd` and the Python
+fallback use the same translated pattern.
+
+`grep` returns absolute paths in all modes,
 supports `case_insensitive`, `context_lines`, `output_mode`, and
 `max_per_file`, and threads those options to `rg` when available. Directory
 searches cap content-mode output per file by default; single-file searches lift
 that small cap unless `max_per_file` is supplied. Overflow messages are
 actionable and suggest narrowing `path`/`include`, raising `max_per_file`, or
 switching to `output_mode="files_with_matches"`/`"count"`.
+
+`file_type` uses ripgrep's type names and combines with `include`: a file must
+satisfy both. Like `include`, it applies to directory searches. Without `rg`, the
+Python fallback knows the common types only; an unknown type is an error.
+`multiline` lets a pattern span lines. `max_results` limits matching lines in
+content mode and files in the other modes; content mode keeps the most recently
+changed files.
 
 ### Shell Tools
 
@@ -1192,6 +1290,15 @@ five are search-only through the seeded `deferred` list of `system:default`.
 The schemas live in `cognis/tools/builtin/workflow.py`, the handlers in
 `cognis/core/packages/tool_handler.py`.
 
+`package_list` also returns the apps of trusted Cognis instances
+(`instance_packages`, with `instances` saying which one answered) and the user's own
+apps that are offered there (`offered_to_instances`). `package_get` on one of them
+downloads its archive to say what it can do (`inspected`) and stores nothing.
+`package_publish` takes either `archive_artifact_id`, or `package_id` with
+`offer_to_instances` to change only the offer of a published app. Offering needs the
+turn provenance of `package_install` (`owner_delegated`); ending an offer does not
+([08-federation.md](08-federation.md), section 13.2).
+
 ## MCP Integration
 
 ### Global MCP Servers (DB-Managed)
@@ -1431,7 +1538,7 @@ schema emission.
 
 ## Tool Permission Evaluation
 
-Shared tool semantics are runtime-neutral:
+Tool calls have these semantics:
 
 - `allow`
 - `deny`
@@ -1440,9 +1547,7 @@ Shared tool semantics are runtime-neutral:
 - timeout
 - cancel
 
-The `native` runtime enforces these through the existing controller-driven tool
-loop. External runtimes must translate the same semantics to native runtime
-enforcement without changing user-facing policy behavior.
+The controller-driven tool loop enforces them, also for harness providers.
 
 ```python
 async def evaluate_tool_call(self, tool_call, agent, session):
@@ -2318,9 +2423,11 @@ budgeted view sized for the current model and phase.
   over-budget limit reduction, grep: 200 files with configurable per-file
   content caps).
 - The shared tool output presentation layer applies **middle-truncation**
-  to `max_result_size` (default 50,000 chars): the head and tail of the
-  output are preserved, the middle is removed, and head/tail cuts snap to
-  nearby newline boundaries with a bounded scan. The truncation marker and
+  to `max_result_size` (default 30,000 chars, `DEFAULT_TOOL_RESULT_MAX_CHARS`):
+  the head and tail of the output are preserved, the middle is removed, and
+  head/tail cuts snap to nearby newline boundaries with a bounded scan. Paged
+  output (`read`) keeps only the head and ends with a partial-view notice that
+  says how to continue with `offset`. The truncation marker and
   metadata include recovery details only when full output is available. Anchor
   recovery instructions are emitted only when anchor metadata exists.
 - Full output (after executor truncation, before context truncation) is

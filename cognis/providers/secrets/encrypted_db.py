@@ -8,13 +8,14 @@ import uuid
 from typing import Any, cast
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.config import ProviderHealth
-from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
+from cognis.providers.secrets.protocol import SystemSecretNotAvailable
 from cognis.store.models import Secret
 
 logger = get_logger(__name__)
@@ -38,12 +39,26 @@ class EncryptedDBSecretsProvider:
         cipher = AESGCM(self.key)
         return cipher.decrypt(nonce, ciphertext, None).decode()
 
-    async def get_secret(self, name: str, user_id: str, agent_id: str | None = None) -> str:
+    async def get_secret(
+        self,
+        name: str,
+        user_id: str,
+        agent_id: str | None = None,
+        *,
+        include_system: bool = False,
+    ) -> str:
+        """Return the nearest secret of ``user_id``.
+
+        System secrets belong to the instance. They are read for the instance itself (``user_id``
+        is the system user) and, with ``include_system``, for configuration the instance owns.
+        Configuration of a user that names one gets ``SystemSecretNotAvailable``.
+        """
+        reads_system = include_system or is_shared_owner_email(user_id)
         async with self.session_factory() as session:
             scopes: list[tuple[str, str, str | None]] = [
                 (user_id, "agent", agent_id),
                 (user_id, "user", None),
-                (SYSTEM_USER_EMAIL, "system", None),
+                *([(SYSTEM_USER_EMAIL, "system", None)] if reads_system else []),
                 (user_id, "global", None),
             ]
             for scope_user_id, scope, scope_agent_id in scopes:
@@ -61,7 +76,24 @@ class EncryptedDBSecretsProvider:
                     if secret.revoked:
                         raise KeyError(f"Secret is revoked: {name}")
                     return self._decrypt(secret.encrypted_value)
+            if not reads_system and await self._system_secret_exists(session, name):
+                raise SystemSecretNotAvailable(name)
         raise KeyError(f"Secret not found: {name}")
+
+    @staticmethod
+    async def _system_secret_exists(session: Any, name: str) -> bool:
+        """Whether a usable system secret has ``name``; reads no value."""
+        found = await session.execute(
+            select(Secret.secret_id).where(
+                Secret.user_email == SYSTEM_USER_EMAIL,
+                Secret.name == name,
+                Secret.scope == "system",
+                Secret.agent_id.is_(None),
+                # A revoked secret keeps its record without a value.
+                func.length(Secret.encrypted_value) > 0,
+            )
+        )
+        return found.first() is not None
 
     async def set_secret(
         self,
@@ -164,11 +196,19 @@ class EncryptedDBSecretsProvider:
             ]
 
     async def resolve_for_execution(self, agent: AgentDefinition, user_id: str) -> dict[str, str]:
+        """The values of ``allowed_secrets``, read from ``user_id``'s stores.
+
+        Only an agent the instance owns may name system secrets. A shipped system agent has no
+        ``allowed_secrets`` of its own: a list on it is a user's override, so it is the user's.
+        """
         resolved: dict[str, str] = {}
         if agent.permissions is None:
             return resolved
+        instance_owned = is_shared_owner_email(agent.owner_email) and not agent.is_system
         for name in agent.permissions.allowed_secrets:
-            resolved[name] = await self.get_secret(name, user_id, agent.agent_id)
+            resolved[name] = await self.get_secret(
+                name, user_id, agent.agent_id, include_system=instance_owned
+            )
         return resolved
 
     async def health(self) -> ProviderHealth:

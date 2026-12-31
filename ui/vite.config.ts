@@ -34,6 +34,14 @@ export default defineConfig({
       '/.well-known': {
         target: 'http://localhost:8080',
         changeOrigin: true
+      },
+      '/federation/v1/': {
+        target: 'http://localhost:8080',
+        changeOrigin: true
+      },
+      '/a2a/v1/': {
+        target: 'http://localhost:8080',
+        changeOrigin: true
       }
     }
   },

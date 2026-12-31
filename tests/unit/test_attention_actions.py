@@ -495,6 +495,49 @@ def test_a_link_request_shows_the_item_and_offers_approval_without_input() -> No
     assert "must-not-leak" not in detail.model_dump_json()
 
 
+def test_a_vault_request_shows_where_the_value_goes() -> None:
+    payload = {
+        "credential_id": "weather",
+        "kind": "vault_item",
+        "label": "Weather",
+        "message": "Cognis saves this as a new item in the vault Home.",
+        "description": None,
+        "required_fields": ["username", "password"],
+        "vault": {
+            "action": "create",
+            "connection_id": "home",
+            "store_name": "Home",
+            "item_name": "Weather",
+            "collection_name": "Agents",
+            "website": "https://weather.example.com",
+            "browser_use": "In the browser, Cognis enters it only on weather.example.com.",
+            "fields": {"username": "username", "password": "password"},
+        },
+    }
+
+    detail = project_attention_detail(_row("credential_request", payload), can_mutate=True)
+
+    vault = detail.display.credential_vault
+    assert vault is not None
+    assert (vault.action, vault.store_name, vault.item_name) == ("create", "Home", "Weather")
+    assert vault.collection_name == "Agents"
+    assert vault.browser_use.endswith("only on weather.example.com.")
+    assert detail.display.message is None
+    assert "credential" in {action.input for action in detail.allowed_actions}
+    explained = project_attention_detail(
+        _row(
+            "credential_request",
+            {
+                **payload,
+                "description": "For the forecast.",
+                "message": "For the forecast.\n\nMore.",
+            },
+        ),
+        can_mutate=True,
+    )
+    assert explained.display.message == "For the forecast."
+
+
 def test_a_malformed_link_without_required_fields_has_no_action_form() -> None:
     row = _row(
         "credential_request",

@@ -20,8 +20,13 @@
  * sidesteps the entire class of bug: it is no longer a descendant of any
  * component-local stacking context, so its own `z-index` is compared
  * directly against the true root stacking order.
+ *
+ * What another instance wrote stays marked as such where it goes. The mark
+ * comes first, because elements look for it as soon as they are attached.
  */
 export function portal(node: HTMLElement, target?: HTMLElement): { destroy(): void } {
+  const foreign = node.closest<HTMLElement>('[data-foreign-instance]')?.dataset.foreignInstance;
+  if (foreign !== undefined) node.dataset.foreignInstance = foreign;
   (target ?? document.body).appendChild(node);
   return {
     destroy(): void {

@@ -29,6 +29,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -40,6 +41,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis import json_codec as json
 from cognis.api.chat_v2.schemas import RuntimeAuthority, RuntimeLifecycle
 from cognis.api.error_sanitizer import sanitize_client_error_detail
+from cognis.core.a2a.outcomes import NOTICE_DESCRIPTION, NOTICE_TITLE, outcome_is_unknown
+from cognis.core.a2a_policy import (
+    A2A_CONTEXT_TYPE,
+    A2A_READ_ONLY,
+    A2ATurnRefusedError,
+    a2a_principal_id,
+    is_a2a_conversation,
+)
+from cognis.core.a2a_remote import (
+    REMOTE_ANSWER_NOTICE,
+    REMOTE_CHAT_LIMITED,
+    RemoteActivity,
+    RemoteTurn,
+    RemoteTurnError,
+    RemoteView,
+    RunRemoteTurn,
+    is_remote_agent_conversation,
+    remote_agent_of,
+)
 from cognis.core.agent_direct import is_agent_direct_context
 from cognis.core.agent_registry import SYSTEM_AGENTS
 from cognis.core.artifact_inputs import authorize_outbound_artifact_refs_in_session
@@ -90,6 +110,7 @@ from cognis.core.direct_turn_runtime import (
 )
 from cognis.core.errors import ImmutablePrefixUnavailable
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.execution_liveness import sessions_with_live_execution
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
 from cognis.core.external_managed_policy import conversation_auto_remembers
 from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
@@ -130,6 +151,7 @@ from cognis.core.managed_conversations import (
     ManagedConversationTurnObserver,
     managed_turn_result_text,
 )
+from cognis.core.memory_subject import memory_subject_for
 from cognis.core.message_envelope import (
     fit_attachment_context,
     message_metadata,
@@ -141,8 +163,22 @@ from cognis.core.observability import (
     reset_attribution,
     set_attribution,
 )
+from cognis.core.parked_turns import (
+    ParkedTurn,
+    build_parked_turn_follow_up,
+    is_long_park,
+    load_parked_turns,
+    parked_turn_follow_up_id,
+    parked_turn_of,
+)
 from cognis.core.policy_acknowledgements import isolate_policy_acknowledgements
-from cognis.core.runtime import ExecutorConfigurationError, TransientExecutorUnavailable
+from cognis.core.questions import answered_elsewhere
+from cognis.core.runtime import (
+    EXECUTOR_CONFIGURATION_INVALID,
+    ExecutorConfigurationError,
+    ExecutorRulesInvalid,
+    TransientExecutorUnavailable,
+)
 from cognis.core.runtime_metadata import assistant_message_runtime_metadata
 from cognis.core.session_cache import is_retry_admission_notice
 from cognis.core.session_recovery import (
@@ -189,6 +225,7 @@ from cognis.core.turn_attachments import (
     transcribe_audio_attachment,
 )
 from cognis.core.turn_timing import isolate_turn_timing
+from cognis.core.untrusted_content import frame_tool_result
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import AttachmentRef
@@ -217,6 +254,7 @@ from cognis.models.task import (
     reports_to_controller,
 )
 from cognis.models.tool import executor_retry_call_id
+from cognis.models.workflow import StepOutput
 from cognis.providers.executor.delivery import AmbiguousToolOutcome
 from cognis.providers.guardrails.event_keys import event_idempotency_key
 from cognis.providers.retry import is_retryable_http_error
@@ -232,6 +270,7 @@ from cognis.store import queries
 from cognis.store.coordination import DatabaseLeaseStore, Lease, database_now
 from cognis.store.direct_turns import (
     ACTIVE_STATUSES,
+    NONTERMINAL_STATUSES,
     TERMINAL_STATUSES,
     TOOL_DISPATCH_DESCRIPTOR_LIMIT,
     AdmissionResult,
@@ -317,6 +356,9 @@ def _durable_turn_error_message(error: TurnError) -> str:
         return "A step profile this turn uses is no longer available."
     if error.code in _CANCELLED_TURN_ERROR_CODES:
         return "The turn was cancelled."
+    if error.code.startswith("remote_agent_"):
+        # One of a fixed list of texts, which never quote the other instance.
+        return error.message
     if error.code.startswith("provider_"):
         return "A required provider was unavailable while processing this turn."
     reason_class = _turn_error_model_failure(error).get("reason_class")
@@ -380,6 +422,7 @@ _MAX_DEFERRED_LOCKS = 200
 FOLLOW_UP_DEDUPE_TTL_SECONDS = 600.0
 FOLLOW_UP_INTENT_LEASE_SECONDS = 120.0
 FOLLOW_UP_INTENT_MAX_ATTEMPTS = 3
+STALE_FOLLOW_UP_ERROR = "Dropped: the follow-up is no longer current."
 # How long an admitted follow-up's durable turn may have ended before its intent
 # is settled from that turn; its own turn normally settles it within moments.
 FOLLOW_UP_ENDED_TURN_GRACE_SECONDS = 60.0
@@ -535,6 +578,11 @@ def _turn_absorbs_origin(control: _TurnControl | None, origin_kind: str | None) 
     )
 
 
+def _remote_activity_state(activity: RemoteActivity | None) -> dict[str, Any]:
+    """Add what a remote agent does to the public state of a turn, if there is anything."""
+    return {} if activity is None else {"remote_activity": activity.model_dump()}
+
+
 def _follow_up_not_admitted(code: str, message: str, *, transient: bool = False) -> TurnError:
     """Describe a follow-up that no turn owns."""
     return TurnError(code=code, message=message, recoverable=transient, transient=transient)
@@ -581,10 +629,15 @@ class TurnResult:
     runtime: dict[str, Any] | None = None
     # The follow-up this turn ran for; None for user turns.
     follow_up: FollowUpMetadata | None = None
+    # The instance whose agent wrote the content, which is untrusted.
+    foreign: str | None = None
 
     def managed_result_text(self) -> str | None:
         """Return the result a managed-conversation controller receives."""
 
+        if self.foreign is not None:
+            # It goes into system notices, where nothing of another instance may be.
+            return REMOTE_ANSWER_NOTICE
         return managed_turn_result_text(
             self.final_content,
             deliverable_id=self.final_deliverable_id,
@@ -613,6 +666,8 @@ class ActiveStreamState:
     assistant_phase_index: int = 0
     turn_cycle_index: int = 0
     text_streaming: bool = True
+    # The instance whose agent writes it. The text is untrusted, and never stored.
+    foreign: str | None = None
     updated_at: datetime = field(default_factory=_utcnow)
 
     def snapshot(self) -> dict[str, Any]:
@@ -629,6 +684,8 @@ class ActiveStreamState:
             "content_offset": _utf16_code_units(self.content),
             "updated_at": self.updated_at.isoformat(),
         }
+        if self.foreign is not None:
+            snapshot["foreign"] = self.foreign
         snapshot["turn_cycle_index"] = self.turn_cycle_index
         return snapshot
 
@@ -888,6 +945,8 @@ class _TurnControl:
     absorbed_delivery_fallback_text: str | None = None
     suppressed_channel_delivery_ids: list[str] = field(default_factory=list)
     channel_delivery: ChannelDeliveryDescriptor | None = None
+    # What an agent of another instance does right now.
+    remote_activity: RemoteActivity | None = None
 
 
 def _user_message_event_id(
@@ -1014,12 +1073,11 @@ def _turn_error_from_step_output(step_output: Any | None) -> TurnError | None:
             "The database reported a deadlock or serialization conflict. "
             "Cognis can retry this operation."
         )
-    profile_unavailable = (
-        isinstance(metadata, dict) and metadata.get("error_code") == STEP_PROFILE_UNAVAILABLE
-    )
-    if profile_unavailable:
-        # The refusal names only the profile and its referrer; keep it readable
-        # in durable history and reloaded clients.
+    error_code = metadata.get("error_code") if isinstance(metadata, dict) else None
+    refused = error_code in {STEP_PROFILE_UNAVAILABLE, EXECUTOR_CONFIGURATION_INVALID}
+    if refused:
+        # A refusal names only the profile and its referrer, or the malformed executor
+        # rule; keep it readable in durable history and reloaded clients.
         detail["client_safe_detail"] = message
     if isinstance(model_error, dict):
         detail["model_error"] = dict(model_error)
@@ -1035,7 +1093,7 @@ def _turn_error_from_step_output(step_output: Any | None) -> TurnError | None:
             detail.setdefault("client_safe_detail", provider_message.strip())
     code = "database_conflict" if database_conflict else "step_failed"
     return TurnError(
-        code=STEP_PROFILE_UNAVAILABLE if profile_unavailable else code,
+        code=str(error_code) if refused else code,
         message=message[:500],
         recoverable=True,
         detail=detail,
@@ -1256,6 +1314,12 @@ def _recovered_question_tool_result_event(
         if cancelled
         else resolution.data
     )
+    result = json.dumps(payload, sort_keys=True)
+    if not cancelled and answered_elsewhere(payload):
+        reply = {"answers": payload["answers"], "mode": payload["mode"]}
+        result = frame_tool_result(
+            json.dumps(reply), tool_name=descriptor["tool_name"], call_id=descriptor["call_id"]
+        ).text
     return SessionEvent(
         type="tool_result",
         data={
@@ -1263,7 +1327,7 @@ def _recovered_question_tool_result_event(
             "name": descriptor["tool_name"],
             "is_error": cancelled,
             "status": "cancelled" if cancelled else "completed",
-            "result": json.dumps(payload, sort_keys=True),
+            "result": result,
             "agent_visible": True,
             "view_kind": "model_tool_result",
             "turn_id": turn_id,
@@ -1329,6 +1393,10 @@ class TurnScheduler:
     for real-time streaming. Lifecycle events are published to the
     EventBus for non-streaming consumers.
     """
+
+    # See ``configure_a2a``.
+    _begin_a2a_turn: Callable[[str, str | None], Awaitable[None]] | None = None
+    _run_remote_turn: RunRemoteTurn | None = None
 
     def __init__(
         self,
@@ -2511,6 +2579,9 @@ class TurnScheduler:
                     stream = replace(stream)
         if stream is None or not stream.content:
             return AssistantStreamCheckpoint("empty")
+        if stream.foreign is not None:
+            # Nobody but its instance knows whether it is the answer or was taken back.
+            return AssistantStreamCheckpoint("empty")
         control = self._turn_controls.get(conversation_id)
         if control is not None and control.turn_id == turn_id:
             control.settled = True
@@ -2954,7 +3025,8 @@ class TurnScheduler:
                 role="user",
                 prompt_visibility="user_visible",
                 prompt_provenance={"kind": origin.prompt_provenance},
-                user_id=user_email,
+                # The sealed admission names the memory subject, which need not be the user.
+                user_id=str(evidence_admission.event_binding["user_id"]),
                 owner_id=getattr(agent, "owner_email", user_email),
                 intaris_session_id=intaris_session_id,
                 cognis_session_id=session.session_id,
@@ -3423,6 +3495,32 @@ class TurnScheduler:
             )
 
         conversation, session, agent, bootstrap_wait_for_intention = runtime
+        if (
+            is_a2a_conversation(conversation)
+            and _durable_request_id is None
+            and not durable_replacement_admission
+            and idempotency_scope != f"{A2A_CONTEXT_TYPE}:{a2a_principal_id(conversation)}"
+        ):
+            # Only messages of its remote person start turns here, and what continues them.
+            return TurnError(
+                code="conversation_read_only",
+                message=A2A_READ_ONLY,
+                recoverable=False,
+                turn_id=admitted_turn_id,
+            )
+        to_remote_agent = is_remote_agent_conversation(conversation)
+        if to_remote_agent:
+            if system_initiated:
+                # Its agent gets what the person or the controlling agent wrote, nothing else.
+                return TurnError(
+                    code="remote_agent_message_only",
+                    message=REMOTE_CHAT_LIMITED,
+                    recoverable=False,
+                    turn_id=admitted_turn_id,
+                )
+            # Nobody here reads the message for its meaning: no intention, no mode.
+            intention_eligible = False
+            one_shot_chat_mode = "default"
         session.channel_default_agent_profile_id = channel_default_agent_profile_id
         rebuild_trusted_evidence_admission = _trusted_evidence_admission is None
         if rebuild_trusted_evidence_admission:
@@ -3490,7 +3588,7 @@ class TurnScheduler:
                         cognis_session_id=current_session_id,
                         conversation_id=conversation.conversation_id,
                         turn_id=admitted_turn_id,
-                        user_id=user_email,
+                        user_id=memory_subject_for(conversation) or user_email,
                         owner_id=getattr(agent, "owner_email", user_email),
                         source="user_input",
                         role="user",
@@ -3562,12 +3660,16 @@ class TurnScheduler:
                 recoverable=False,
             )
 
-        if prepared_attachment_notice is None and prepared_attachment_context is None:
+        if to_remote_agent:
+            # That would have a model here describe files for one that does not run here.
+            attachment_notice, attachment_context = None, None
+        elif prepared_attachment_notice is None and prepared_attachment_context is None:
             attachment_notice, attachment_context = await self._build_attachment_support_messages(
                 session=session,
                 agent=agent,
                 attachments=normalized_attachments,
                 acting_user_email=user_email,
+                has_reader=not is_a2a_conversation(conversation),
             )
         else:
             attachment_notice = prepared_attachment_notice
@@ -3764,7 +3866,10 @@ class TurnScheduler:
                     pause_type="step_question",
                 )
             )
-            if pending_questions:
+            # A turn to a remote agent that goes on after a restart still waits for the answer to
+            # its own question. The worker brings that answer there, and nothing here blocks it.
+            asked_by_this_turn = to_remote_agent and _durable_request_id is not None
+            if pending_questions and not asked_by_this_turn:
                 return TurnError(
                     code="pending_question",
                     message="Answer the pending question before sending a new message.",
@@ -3839,6 +3944,8 @@ class TurnScheduler:
                 # A document chat turn carries its reader, params and untrusted
                 # envelope; absorbing it into a running turn would drop them.
                 and not bool((user_message_metadata or {}).get("document_chat"))
+                # A task of a remote person is one turn and its continuations.
+                and not bool((user_message_metadata or {}).get(A2A_CONTEXT_TYPE))
                 and all(
                     getattr(observer, "supports_mid_turn_absorb", False)
                     for observer in (turn_observers or ())
@@ -4183,6 +4290,7 @@ class TurnScheduler:
                 )
             if (
                 session.session_id != loaded_session_id
+                and not to_remote_agent
                 and prepared_attachment_notice is None
                 and prepared_attachment_context is None
             ):
@@ -4194,6 +4302,7 @@ class TurnScheduler:
                     agent=agent,
                     attachments=normalized_attachments,
                     acting_user_email=user_email,
+                    has_reader=not is_a2a_conversation(conversation),
                 )
 
             checkpoint_conversation = _model_copy_or_self(conversation)
@@ -4716,6 +4825,194 @@ class TurnScheduler:
             turn_observers=turn_observers,
         )
 
+    async def _record_parked_turn_notice(
+        self,
+        db_session: AsyncSession,
+        row: DirectTurnRequestRow,
+        *,
+        system_initiated: bool,
+    ) -> dict[str, Any] | None:
+        """Persist the controller's notice in the transaction that parks a worker turn.
+
+        Whoever would hear of the turn's end hears of the wait: nobody while a tool
+        call has joined the turn, because that wait returns early instead. The link is
+        locked after the turn row, as at admission, so a join that ends at the same
+        time either sees the parked turn or has already asked for the notice. A
+        failure here never prevents the turn from being parked.
+        """
+        parked = parked_turn_of(row)
+        if parked is None:
+            return None
+        try:
+            async with db_session.begin_nested():
+                link = await queries.get_managed_conversation_link_for_target(
+                    db_session, row.conversation_id, for_update=True
+                )
+                if link is None or link.active_turn_id != row.turn_id:
+                    return None
+                joined = (
+                    link.handoff_state == "pending" and link.handoff_target_turn_id == row.turn_id
+                )
+                if joined or not (link.notify_on_completion or system_initiated):
+                    return None
+                return await self._persist_parked_turn_notice(db_session, link, parked)
+        except Exception:
+            logger.warning(
+                "turn_scheduler: failed to record a parked managed turn notice",
+                extra={
+                    "extra_data": {
+                        "target_conversation_id": row.conversation_id,
+                        "turn_id": row.turn_id,
+                    }
+                },
+                exc_info=True,
+            )
+            return None
+
+    async def _persist_parked_turn_notice(
+        self, db_session: AsyncSession, link: ManagedConversationLink, parked: ParkedTurn
+    ) -> dict[str, Any] | None:
+        """Persist one notice per parked turn; return its event when it is new.
+
+        A notice names one park of the turn. A later park gets its own only when the
+        controller has read none: an unread earlier one is stale and is dropped.
+        """
+        # A person controls board work from its document, which shows the wait.
+        if (
+            link.kind != "agent"
+            or link.closed_at is not None
+            or link.conversation_state == "closed"
+            or board_controlled(link)
+        ):
+            return None
+        follow_up = build_parked_turn_follow_up(link, parked)
+        earlier = list(
+            await db_session.scalars(
+                select(FollowUpIntentRow).where(
+                    FollowUpIntentRow.conversation_id == link.controller_conversation_id,
+                    FollowUpIntentRow.follow_up_id.in_(
+                        [
+                            parked_turn_follow_up_id(link, parked.turn_id, attempt)
+                            for attempt in range(1, parked.attempt + 1)
+                        ]
+                    ),
+                )
+            )
+        )
+        if any(intent.follow_up_id == follow_up.follow_up_id for intent in earlier):
+            return None
+        if any(intent.status == "submitted" for intent in earlier):
+            return None
+        unsettled = [
+            intent.follow_up_id
+            for intent in earlier
+            if intent.status != "failed" or intent.last_error != STALE_FOLLOW_UP_ERROR
+        ]
+        # Read once its turn ran or another turn took it, not when it was cancelled
+        # or refused before that.
+        if unsettled and await db_session.scalar(
+            select(DirectTurnRequestRow.request_id)
+            .where(
+                DirectTurnRequestRow.conversation_id == link.controller_conversation_id,
+                DirectTurnRequestRow.idempotency_key.in_(
+                    [f"follow-up:{item}" for item in unsettled]
+                ),
+                DirectTurnRequestRow.status.not_in(
+                    (DirectTurnStatus.QUEUED.value, DirectTurnStatus.CLAIMED.value)
+                ),
+                or_(
+                    DirectTurnRequestRow.status != DirectTurnStatus.CANCELLED.value,
+                    DirectTurnRequestRow.attempt_count > 0,
+                ),
+            )
+            .limit(1)
+        ):
+            return None
+        event_payload = {
+            "conversation_id": link.controller_conversation_id,
+            "origin_session_id": link.controller_session_id,
+            "follow_up": follow_up.model_dump(mode="json"),
+        }
+        await self._persist_follow_up_intent(
+            db_session,
+            conversation_id=link.controller_conversation_id,
+            event_payload=event_payload,
+        )
+        return event_payload
+
+    async def _notice_for_lost_join(
+        self, link: ManagedConversationLink, *, parent_ended: bool
+    ) -> dict[str, Any] | None:
+        """Persist the notice of a long wait that a join no longer reports itself.
+
+        A join of a controller turn that has not ended is not lost: that turn, on
+        whichever replica, reports the wait in its tool result or asks again at its end.
+        """
+        async with self._session_factory() as db_session:
+            parked = (await load_parked_turns(db_session, [link.target_conversation_id])).get(
+                link.target_conversation_id
+            )
+            if parked is None or not parked.is_long or parked.turn_id != link.active_turn_id:
+                return None
+            if not parent_ended and await db_session.scalar(
+                select(DirectTurnRequestRow.request_id)
+                .where(
+                    DirectTurnRequestRow.turn_id == link.handoff_controller_turn_id,
+                    DirectTurnRequestRow.status.in_([item.value for item in NONTERMINAL_STATUSES]),
+                )
+                .limit(1)
+            ):
+                return None
+        if await self._managed_join_tool_result_is_durable(link):
+            return None
+        async with self._session_factory() as db_session:
+            current = await queries.get_managed_conversation_link(
+                db_session, link.link_id, for_update=True
+            )
+            parked = (await load_parked_turns(db_session, [link.target_conversation_id])).get(
+                link.target_conversation_id
+            )
+            # Another turn, with a join of its own, may have been admitted meanwhile.
+            if (
+                current is None
+                or parked is None
+                or not parked.is_long
+                or parked.turn_id != current.active_turn_id
+                or current.handoff_state != "fallback_claimed"
+                or current.handoff_target_turn_id != parked.turn_id
+                or current.handoff_controller_turn_id != link.handoff_controller_turn_id
+                or current.handoff_tool_call_id != link.handoff_tool_call_id
+            ):
+                return None
+            notice = await self._persist_parked_turn_notice(db_session, current, parked)
+            await db_session.commit()
+            return notice
+
+    async def _publish_parked_turn_notice(self, event_payload: dict[str, Any]) -> None:
+        """Request the controller's turn; follow-up recovery admits a lost request."""
+        metadata = event_payload["follow_up"]["metadata"]
+        extra = {
+            "extra_data": {
+                "controller_conversation_id": event_payload["conversation_id"],
+                "link_id": metadata["link_id"],
+                "turn_id": metadata["waiting"]["turn_id"],
+                "reason": metadata["waiting"]["reason"],
+                "until": metadata["waiting"]["until"],
+            }
+        }
+        try:
+            await self._event_bus.publish(
+                Event(type=EventType.FOLLOW_UP_TURN_REQUESTED, data=event_payload)
+            )
+        except Exception:
+            logger.warning(
+                "turn_scheduler: failed to publish a parked managed turn notice",
+                extra=extra,
+                exc_info=True,
+            )
+            return
+        logger.info("turn_scheduler: controller told that managed work is parked", extra=extra)
+
     async def _settle_durable_direct_turn(
         self,
         *,
@@ -4731,6 +5028,7 @@ class TurnScheduler:
         source_phase: str | None = None,
         retry_after_seconds: float | None = None,
         retry_target: dict[str, Any] | None = None,
+        system_initiated: bool = False,
         ambiguous: bool = False,
         ambiguity_detail: dict[str, Any] | None = None,
     ) -> DirectTurnStatus:
@@ -4742,6 +5040,15 @@ class TurnScheduler:
         if current is None:
             raise StaleDirectTurnOwner(request_id)
         if transient_failure and not cancelled:
+            long_wait = is_long_park(retry_after_seconds)
+            notice: dict[str, Any] | None = None
+
+            async def record_notice(db_session: AsyncSession, row: DirectTurnRequestRow) -> None:
+                nonlocal notice
+                notice = await self._record_parked_turn_notice(
+                    db_session, row, system_initiated=system_initiated
+                )
+
             recovered = await store.settle_transient_failure(
                 request_id,
                 lease=lease,
@@ -4767,11 +5074,22 @@ class TurnScheduler:
                     **({"retry_target": retry_target} if retry_target is not None else {}),
                 },
                 retry_after_seconds=retry_after_seconds,
+                **({"before_commit": record_notice} if long_wait else {}),
             )
             if recovered is None:
                 raise StaleDirectTurnOwner(request_id)
             if recovered.cancel_requested_at is not None:
                 return DirectTurnStatus.CANCELLED
+            if long_wait:
+                # Wakes joined waits, which end early on a long wait.
+                self._track_best_effort_task(
+                    asyncio.create_task(
+                        self._publish_durable_turn_change(recovered),
+                        name=f"turn-parked-change:{request_id}",
+                    )
+                )
+            if notice is not None:
+                await self._publish_parked_turn_notice(notice)
             return DirectTurnStatus(recovered.status)
         status = (
             DirectTurnStatus.AMBIGUOUS
@@ -6182,8 +6500,12 @@ class TurnScheduler:
         conversation_id: str,
         *,
         clear_queue: bool = True,
+        notify_controller: bool = True,
     ) -> bool:
         """Cancel the active turn and its delegated child sub-sessions.
+
+        ``notify_controller=False`` is for the controller of managed work itself: it
+        gets no notification of a cancellation that its own tool result reports.
 
         ``clear_queue`` is reserved for explicit user stop commands. UI stop
         controls should cancel only the active turn so already queued messages
@@ -6203,6 +6525,8 @@ class TurnScheduler:
                 active_request_id=self._durable_request_by_conversation.get(conversation_id),
             )
             durable_cancelled = bool(cancel_results)
+            if not notify_controller:
+                await self._mute_cancelled_turns([item.request for item in cancel_results])
             for cancel_result in cancel_results:
                 row = cancel_result.request
                 self._remove_durable_queue_cache_entry(conversation_id, row.request_id)
@@ -6307,6 +6631,25 @@ class TurnScheduler:
             self._schedule_child_cancellation(conversation_id, session_id)
         TURN_CONTROL_STAGE_DURATION.labels(stage="cancel_ack").observe(monotonic() - cancel_started)
         return control is not None or cleared_queue or durable_cancelled
+
+    async def _mute_cancelled_turns(self, rows: list[DirectTurnRequestRow]) -> None:
+        """Take back the completion notification of turns that a cancellation ended.
+
+        A turn that still runs may yet complete, so it keeps its notification. This is
+        a transaction of its own: settlement locks the link before the conversation,
+        the cancellation locks the conversation first.
+        """
+        ended = [row.turn_id for row in rows if row.status == DirectTurnStatus.CANCELLED.value]
+        if not ended:
+            return
+        async with self._session_factory() as db_session:
+            await db_session.execute(
+                update(ManagedConversationLink)
+                .where(ManagedConversationLink.active_turn_id.in_(ended))
+                .values(notify_on_completion=False)
+                .execution_options(synchronize_session=False)
+            )
+            await db_session.commit()
 
     def _schedule_child_cancellation(self, conversation_id: str, session_id: str) -> None:
         """Cancel a cancelled turn's child sub-sessions via the agent loop."""
@@ -6536,6 +6879,11 @@ class TurnScheduler:
                 retry_target.get("provider_id") if isinstance(retry_target, dict) else None
             ),
             "model": retry_target.get("model") if isinstance(retry_target, dict) else None,
+            **(
+                {"remote_activity": local["remote_activity"]}
+                if local and "remote_activity" in local
+                else {}
+            ),
         }
 
     async def expedite_provider_retry(
@@ -6617,6 +6965,7 @@ class TurnScheduler:
             "turn_id": control.turn_id if control else None,
             "chat_mode": control.chat_mode if control else None,
             "chat_mode_source": control.chat_mode_source if control else None,
+            **_remote_activity_state(control.remote_activity if control else None),
         }
 
     def has_running_turn(self, conversation_id: str) -> bool:
@@ -8810,7 +9159,7 @@ class TurnScheduler:
             conversation_id,
             follow_up_id,
             status="failed",
-            error="Dropped: the follow-up is no longer current.",
+            error=STALE_FOLLOW_UP_ERROR,
         )
         logger.info(
             "turn_scheduler: dropped stale follow-up",
@@ -9322,6 +9671,23 @@ class TurnScheduler:
             name="follow-up-intent-recovery",
         )
 
+    def configure_a2a(self, begin_turn: Callable[[str, str | None], Awaitable[None]]) -> None:
+        """Name who decides, before every turn for a remote person, whether it may run.
+
+        ``begin_turn(conversation_id, durable_request_id)`` raises ``A2ATurnRefusedError``.
+        Without it no such turn runs.
+        """
+        self._begin_a2a_turn = begin_turn
+
+    def configure_remote_agents(self, run_turn: RunRemoteTurn) -> None:
+        """Name who runs the turns of conversations with agents of other instances.
+
+        ``run_turn`` must be able to run a turn again that another controller began, and to
+        return its answer although the turn was cancelled, if the answer was there first.
+        Without it such a turn fails.
+        """
+        self._run_remote_turn = run_turn
+
     def configure_follow_up_recovery(self, *, interval_seconds: float) -> None:
         """Configure lease safety before any startup recovery pass."""
 
@@ -9355,6 +9721,11 @@ class TurnScheduler:
                 await self.recover_follow_up_intents()
             except Exception:
                 logger.warning("turn_scheduler: follow-up intent recovery failed", exc_info=True)
+            try:
+                # Startup leaves a join alone while the lease of its dead owner still runs.
+                await self.recover_managed_join_handoffs_for_parent(pending_only=True)
+            except Exception:
+                logger.warning("turn_scheduler: managed join recovery failed", exc_info=True)
 
     async def recover_follow_up_intents(
         self,
@@ -9830,23 +10201,69 @@ class TurnScheduler:
                     return False
                 after_seq = next_after_seq
 
+    async def _managed_join_is_live(
+        self, db_session: AsyncSession, link: ManagedConversationLink
+    ) -> bool:
+        """Whether the turn that joined this work still runs, on any replica.
+
+        An expired owner lease stays locked until ``db_session`` commits, so nobody
+        resumes that turn while its join is being claimed.
+        """
+
+        status = await db_session.scalar(
+            select(DirectTurnRequestRow.status).where(
+                DirectTurnRequestRow.turn_id == link.handoff_controller_turn_id
+            )
+        )
+        if status in {item.value for item in TERMINAL_STATUSES}:
+            return False
+        session_row = await queries.get_session_row(
+            db_session, str(link.handoff_controller_session_id)
+        )
+        return session_row is not None and bool(
+            await sessions_with_live_execution(db_session, [session_row])
+        )
+
     async def recover_managed_join_handoffs_for_parent(
         self,
         *,
         controller_session_id: str | None = None,
         controller_turn_id: str | None = None,
+        link_id: str | None = None,
+        report_parked: bool = True,
+        pending_only: bool = False,
     ) -> int:
-        """Claim unacknowledged joins and create one correlated fallback when ready."""
+        """Claim unacknowledged joins and create one correlated fallback when ready.
 
+        ``link_id`` limits this to one join of a controller turn that has others.
+        ``report_parked`` sends the notice of a long wait that a lost join would have
+        reported; a wait that is returning reports it in its own result.
+        ``pending_only`` leaves out joins whose fallback is claimed already.
+
+        A controller turn gives up its own joins. Without one, only joins that no live
+        controller owns are claimed: a missing tool result alone can mean that the
+        join still waits on another replica.
+        """
+
+        owned_by_caller = controller_turn_id is not None
         async with self._session_factory() as db_session:
-            links = await queries.list_pending_managed_conversation_join_handoffs(
-                db_session,
-                controller_session_id=controller_session_id,
-                controller_turn_id=controller_turn_id,
-            )
+            links = [
+                link
+                for link in await queries.list_pending_managed_conversation_join_handoffs(
+                    db_session,
+                    controller_session_id=controller_session_id,
+                    controller_turn_id=controller_turn_id,
+                )
+                if link.handoff_state != "pending"
+                and not pending_only
+                or link.handoff_state == "pending"
+                and (owned_by_caller or not await self._managed_join_is_live(db_session, link))
+            ]
 
         recovered: list[ManagedConversationLink] = []
         for link in links:
+            if link_id is not None and link.link_id != link_id:
+                continue
             if link.handoff_state == "pending":
                 try:
                     if await self._managed_join_tool_result_is_durable(link):
@@ -9861,26 +10278,45 @@ class TurnScheduler:
                             )
                             await db_session.commit()
                         continue
+                    async with self._session_factory() as db_session:
+                        # The turn may have been taken over since the first look.
+                        if not owned_by_caller and await self._managed_join_is_live(
+                            db_session, link
+                        ):
+                            continue
+                        claimed = await queries.claim_managed_conversation_join_handoff(
+                            db_session,
+                            link.link_id,
+                            target_turn_id=str(link.handoff_target_turn_id),
+                            controller_session_id=str(link.handoff_controller_session_id),
+                            controller_turn_id=str(link.handoff_controller_turn_id),
+                            tool_call_id=str(link.handoff_tool_call_id),
+                        )
+                        await db_session.commit()
                 except Exception:
                     logger.warning(
-                        "turn_scheduler: failed to reconcile managed join transcript",
+                        "turn_scheduler: failed to recover managed join",
                         extra={"extra_data": {"link_id": link.link_id}},
                         exc_info=True,
                     )
                     continue
-                async with self._session_factory() as db_session:
-                    claimed = await queries.claim_managed_conversation_join_handoff(
-                        db_session,
-                        link.link_id,
-                        target_turn_id=str(link.handoff_target_turn_id),
-                        controller_session_id=str(link.handoff_controller_session_id),
-                        controller_turn_id=str(link.handoff_controller_turn_id),
-                        tool_call_id=str(link.handoff_tool_call_id),
-                    )
-                    await db_session.commit()
                 if claimed is None:
                     continue
                 link = claimed
+            if report_parked:
+                try:
+                    notice = await self._notice_for_lost_join(
+                        link, parent_ended=controller_turn_id is not None
+                    )
+                except Exception:
+                    notice = None
+                    logger.warning(
+                        "turn_scheduler: failed to report the wait of a lost managed join",
+                        extra={"extra_data": {"link_id": link.link_id}},
+                        exc_info=True,
+                    )
+                if notice is not None:
+                    await self._publish_parked_turn_notice(notice)
             recovered.append(link)
 
         notified = 0
@@ -10335,6 +10771,7 @@ class TurnScheduler:
         agent: AgentDefinition,
         attachments: list[AttachmentRef],
         acting_user_email: str | None = None,
+        has_reader: bool = True,
     ) -> tuple[str | None, str | None]:
         if not attachments:
             return None, None
@@ -10347,6 +10784,7 @@ class TurnScheduler:
             recording_text=self._recording_attachment_text,
             transcribe_audio=self._transcribe_audio_attachment,
             extract_pdf_text=self._extract_pdf_text,
+            has_reader=has_reader,
         )
 
     async def _build_attachment_notice(
@@ -10582,6 +11020,7 @@ class TurnScheduler:
         conversation_id = conversation.conversation_id
         turn_id = turn_id or f"turn_{uuid.uuid4().hex[:12]}"
         message_id = turn_id
+        to_remote_agent = is_remote_agent_conversation(conversation)
         _pre_turn_title = conversation.title
         start_time = asyncio.get_running_loop().time()
         turn_type = "system" if system_initiated else "user"
@@ -10649,6 +11088,12 @@ class TurnScheduler:
             )
         )
         try:
+            if is_a2a_conversation(conversation):
+                # Access can have ended since the message was accepted, or since the turn
+                # that this one continues. Before anything is recorded or inferred.
+                if self._begin_a2a_turn is None:
+                    raise A2ATurnRefusedError("unavailable")
+                await self._begin_a2a_turn(conversation_id, durable_request_id)
             if execution_fence is not None and durable_user_append_phase == "user_append_pending":
                 await execution_fence.checkpoint(
                     durable_user_append_phase,
@@ -10665,6 +11110,7 @@ class TurnScheduler:
             # 202 immediately.
             if (
                 not system_initiated
+                and not to_remote_agent
                 and checkpoint_conversation is not None
                 and checkpoint_session is not None
             ):
@@ -10817,7 +11263,11 @@ class TurnScheduler:
                 await self._publish_durable_turn_change(marked_running)
                 await execution_fence.checkpoint("model_wait")
 
-            if not system_initiated and self._initial_profile_selector is not None:
+            if (
+                not system_initiated
+                and not to_remote_agent
+                and self._initial_profile_selector is not None
+            ):
                 # The turn already owns admission/cancellation. Resolve startup routing
                 # before any profile-dependent context or inference is prepared.
                 conversation, session, agent = await self._initial_profile_selector.prepare(
@@ -10920,7 +11370,7 @@ class TurnScheduler:
                 )
 
             # Decision engine (skip for system-initiated turns)
-            if not system_initiated:
+            if not system_initiated and not to_remote_agent:
                 decision = await self._decision_engine.decide(
                     user_message=content,
                     agent=agent,
@@ -11038,95 +11488,118 @@ class TurnScheduler:
                     session.intaris_session_id or session.session_id,
                     turn_id,
                 )
-            step_output = await self._workflow_engine.run_direct_turn(
-                conversation=conversation,
-                session=session,
-                agent=agent,
-                user_message=content,
-                intention_eligible=intention_eligible,
-                user_message_metadata=user_message_metadata,
-                contextual_messages=contextual_messages,
-                user_attachments=attachments,
-                attachment_notice=attachment_notice,
-                attachment_context=attachment_context,
-                system_initiated=system_initiated,
-                follow_up=follow_up,
-                on_progress=on_token,
-                on_thinking=on_thinking,
-                on_tool_call=on_tool_call,
-                on_tool_result=on_tool_result,
-                on_tool_progress=on_tool_progress,
-                on_tool_output_chunk=on_tool_output_chunk,
-                on_context_usage=on_context_usage,
-                cancel_event=cancel_event,
-                bootstrap_wait_for_intention=bootstrap_wait_for_intention,
-                turn_id=turn_id,
-                client_message_id=client_message_id,
-                chat_mode=resolved_chat_mode,
-                is_retry=is_retry,
-                user_message_already_recorded=user_message_recorded,
-                user_message_event_seq=user_message_event_seq,
-                remember_evidence_event_hash=user_message_event_hash,
-                user_origin=admission_origin,
-                trusted_evidence_admission=evidence_admission,
-                consume_boundary_batch=lambda reason: self._consume_queued_batch_for_active_turn(
-                    conversation_id,
-                    reason=reason,
-                ),
-                wait_for_boundary_input=lambda after_generation=None: self.wait_for_boundary_input(
-                    conversation_id,
-                    after_generation=after_generation,
-                ),
-                get_boundary_action_generation=lambda: self.boundary_action_generation(
-                    conversation_id
-                ),
-                signal_actionable_boundary_event=lambda: self.signal_actionable_boundary_event(
-                    conversation_id
-                ),
-                get_current_assistant_phase=lambda: self._assistant_phase_by_turn.get(
-                    (conversation_id, turn_id), 0
-                ),
-                # Idempotent per-call phase resolution: the first ask (agent
-                # loop persisting tool events, or the on_tool_call observer)
-                # assigns the phase and bumps the counter; later asks return
-                # the recorded value. Live overlay and persisted events
-                # therefore always agree on the tool's phase.
-                get_assistant_phase_for_tool=lambda call_id: self._bump_assistant_phase_for_tool(
-                    conversation_id, turn_id, call_id
-                ),
-                same_turn_tool_call_ledger=same_turn_tool_call_ledger,
-                execution_fence=execution_fence,
-                recovery_context=recovery_context,
-                on_absorbed_append_start=(
-                    lambda request_id, intaris_session_id, event_types: (
-                        self._checkpoint_durable_absorbed_append(
-                            request_id,
-                            durable_lease,
-                            intaris_session_id,
-                            event_types,
+            if to_remote_agent:
+                step_output = await self._ask_remote_agent(
+                    conversation,
+                    content,
+                    attachments or [],
+                    user_email=user_email,
+                    request_id=durable_request_id,
+                    turn_id=turn_id,
+                    retry_of=retry_source_turn_id if is_retry else None,
+                    session_id=session.session_id,
+                    message_id=message_id,
+                    cancel_event=cancel_event,
+                )
+            else:
+                step_output = await self._workflow_engine.run_direct_turn(
+                    conversation=conversation,
+                    session=session,
+                    agent=agent,
+                    user_message=content,
+                    intention_eligible=intention_eligible,
+                    user_message_metadata=user_message_metadata,
+                    contextual_messages=contextual_messages,
+                    user_attachments=attachments,
+                    attachment_notice=attachment_notice,
+                    attachment_context=attachment_context,
+                    system_initiated=system_initiated,
+                    follow_up=follow_up,
+                    on_progress=on_token,
+                    on_thinking=on_thinking,
+                    on_tool_call=on_tool_call,
+                    on_tool_result=on_tool_result,
+                    on_tool_progress=on_tool_progress,
+                    on_tool_output_chunk=on_tool_output_chunk,
+                    on_context_usage=on_context_usage,
+                    cancel_event=cancel_event,
+                    bootstrap_wait_for_intention=bootstrap_wait_for_intention,
+                    turn_id=turn_id,
+                    client_message_id=client_message_id,
+                    chat_mode=resolved_chat_mode,
+                    is_retry=is_retry,
+                    user_message_already_recorded=user_message_recorded,
+                    user_message_event_seq=user_message_event_seq,
+                    remember_evidence_event_hash=user_message_event_hash,
+                    user_origin=admission_origin,
+                    trusted_evidence_admission=evidence_admission,
+                    consume_boundary_batch=lambda reason: (
+                        self._consume_queued_batch_for_active_turn(
+                            conversation_id,
+                            reason=reason,
+                        )
+                    ),
+                    wait_for_boundary_input=lambda after_generation=None: (
+                        self.wait_for_boundary_input(
+                            conversation_id,
+                            after_generation=after_generation,
+                        )
+                    ),
+                    get_boundary_action_generation=lambda: self.boundary_action_generation(
+                        conversation_id
+                    ),
+                    signal_actionable_boundary_event=lambda: self.signal_actionable_boundary_event(
+                        conversation_id
+                    ),
+                    get_current_assistant_phase=lambda: self._assistant_phase_by_turn.get(
+                        (conversation_id, turn_id), 0
+                    ),
+                    # Idempotent per-call phase resolution: the first ask (agent
+                    # loop persisting tool events, or the on_tool_call observer)
+                    # assigns the phase and bumps the counter; later asks return
+                    # the recorded value. Live overlay and persisted events
+                    # therefore always agree on the tool's phase.
+                    get_assistant_phase_for_tool=lambda call_id: (
+                        self._bump_assistant_phase_for_tool(conversation_id, turn_id, call_id)
+                    ),
+                    same_turn_tool_call_ledger=same_turn_tool_call_ledger,
+                    execution_fence=execution_fence,
+                    recovery_context=recovery_context,
+                    on_absorbed_append_start=(
+                        lambda request_id, intaris_session_id, event_types: (
+                            self._checkpoint_durable_absorbed_append(
+                                request_id,
+                                durable_lease,
+                                intaris_session_id,
+                                event_types,
+                            )
                         )
                     )
-                )
-                if durable_lease is not None
-                else None,
-                on_absorbed_persisted=(
-                    lambda request_id: self._mark_durable_absorbed(
-                        request_id,
-                        durable_lease,
+                    if durable_lease is not None
+                    else None,
+                    on_absorbed_persisted=(
+                        lambda request_id: self._mark_durable_absorbed(
+                            request_id,
+                            durable_lease,
+                        )
                     )
+                    if durable_lease is not None
+                    else None,
+                    on_boundary_committed=lambda receipt: self._record_boundary_receipt(
+                        conversation_id,
+                        turn_id,
+                        receipt,
+                    ),
+                    advance_boundary_phase=lambda: self._bump_assistant_phase(
+                        conversation_id, turn_id
+                    ),
                 )
-                if durable_lease is not None
-                else None,
-                on_boundary_committed=lambda receipt: self._record_boundary_receipt(
-                    conversation_id,
-                    turn_id,
-                    receipt,
-                ),
-                advance_boundary_phase=lambda: self._bump_assistant_phase(conversation_id, turn_id),
-            )
             continuation_metadata = _automatic_continuation_metadata(step_output)
             continuation_result = _AutomaticContinuationResult()
-            if execution_fence is not None:
+            # An answer from another instance can be here although the turn was stopped just
+            # after it. This checkpoint would refuse that, and running such a turn again only
+            # finds the same answer.
+            if execution_fence is not None and not to_remote_agent:
                 await execution_fence.checkpoint(
                     "model_response",
                     session_id=session.intaris_session_id or session.session_id,
@@ -11377,6 +11850,7 @@ class TurnScheduler:
                 ),
                 runtime=runtime,
                 follow_up=follow_up,
+                foreign=remote_agent_of(conversation).instance if to_remote_agent else None,
             )
             turn_control.settled = True
             if is_retry and retry_source_turn_id:
@@ -11797,6 +12271,7 @@ class TurnScheduler:
                             )
                             else None
                         ),
+                        system_initiated=system_initiated,
                     )
                 if settled_status is DirectTurnStatus.CANCELLED and durable_retry_pending:
                     durable_retry_pending = False
@@ -13333,6 +13808,12 @@ class TurnScheduler:
                         "whether to continue."
                     )
                     title = f"Agent work cancelled by user: {link.title or target_conversation_id}"
+                elif needs_attention and await outcome_is_unknown(
+                    db_session, target_conversation_id, turn_id
+                ):
+                    recoverable = False
+                    description = NOTICE_DESCRIPTION
+                    title = f"{NOTICE_TITLE}: {link.title or target_conversation_id}"
                 elif needs_attention:
                     description = (
                         "A managed agent work turn needs attention. "
@@ -13843,6 +14324,116 @@ class TurnScheduler:
             return await self._session_cache.refresh(session)
         return entry
 
+    async def _ask_remote_agent(
+        self,
+        conversation: ConversationModel,
+        content: str,
+        attachments: Sequence[AttachmentRef],
+        *,
+        user_email: str,
+        request_id: str | None,
+        turn_id: str,
+        retry_of: str | None,
+        session_id: str,
+        message_id: str,
+        cancel_event: asyncio.Event,
+    ) -> StepOutput:
+        """Let an agent of another instance answer the turn. No model here takes part."""
+        if self._run_remote_turn is None or request_id is None:
+            raise RemoteTurnError("remote_agent_unavailable", REMOTE_CHAT_LIMITED)
+        # The chat is named after the person's words, never after the answer.
+        title = " ".join(
+            (content or attachment_placeholder_text(item.kind for item in attachments)).split()
+        )
+        async with self._session_factory() as session:
+            await queries.initialize_conversation_title(
+                session, conversation.conversation_id, title=title[:80]
+            )
+            await session.commit()
+        agent = remote_agent_of(conversation)
+        show = partial(
+            self._show_remote_answer,
+            self._turn_controls.get(conversation.conversation_id),
+            ActiveStreamState(
+                conversation_id=conversation.conversation_id,
+                session_id=session_id,
+                message_id=message_id,
+                turn_id=turn_id,
+                foreign=agent.instance,
+            ),
+        )
+        try:
+            answer = await self._run_remote_turn(
+                RemoteTurn(
+                    conversation_id=conversation.conversation_id,
+                    agent=agent,
+                    user_email=user_email,
+                    request_id=request_id,
+                    turn_id=turn_id,
+                    text=content,
+                    attachments=attachments,
+                    retry_of=retry_of,
+                    show=show,
+                    stopped=cancel_event,
+                )
+            )
+        except BaseException:
+            # Nobody knows whether the text would have become an answer. A controller that lost
+            # the turn publishes no end, so nothing else would take it off the page there.
+            await show(RemoteView())
+            raise
+        # The stored answer takes its place, also when a Stop came too late for it.
+        await self._reset_active_stream(conversation.conversation_id)
+        return StepOutput(summary=REMOTE_ANSWER_NOTICE, content=answer.text)
+
+    async def _show_remote_answer(
+        self,
+        control: _TurnControl | None,
+        stream: ActiveStreamState,
+        view: RemoteView,
+    ) -> None:
+        """Show what a remote agent writes and does now, instead of what was shown before.
+
+        Unlike the text of a local model it can also be replaced or taken back.
+        """
+        conversation_id = stream.conversation_id
+        async with self._active_streams_lock:
+            if (
+                control is None
+                or control.settled
+                or self._turn_controls.get(conversation_id) is not control
+            ):
+                return
+            control.remote_activity = view.activity
+            before = self._active_streams.get(conversation_id)
+            if view.text:
+                self._active_streams[conversation_id] = replace(
+                    stream,
+                    content=view.text,
+                    chunk_count=before.chunk_count + 1 if before is not None else 1,
+                    # The same text comes again for pages that missed it. It is not newer then.
+                    updated_at=before.updated_at
+                    if before is not None and before.content == view.text
+                    else _utcnow(),
+                )
+            else:
+                self._active_streams.pop(conversation_id, None)
+        await asyncio.gather(
+            *(
+                self._call_observer(
+                    conversation_id,
+                    observer,
+                    observer.on_remote_answer,
+                    conversation_id,
+                    stream.session_id,
+                )
+                for observer in self._iter_observers(
+                    conversation_id, turn_observers=control.turn_observers
+                )
+                if hasattr(observer, "on_remote_answer")
+            )
+        )
+
     async def _touch_conversation(
         self, conversation_id: str, *, when: datetime | None = None
     ) -> None:
@@ -13886,11 +14477,29 @@ async def classify_turn_error(providers: Any, error: Exception) -> TurnError:
             detail={"provider_category": "guardrails", "provider_name": "intaris"},
         )
 
+    if isinstance(error, A2ATurnRefusedError):
+        return TurnError(
+            code="remote_turn_refused",
+            message="The remote person's request ended before this turn started.",
+            recoverable=False,
+            transient=False,
+            detail={"reason": error.code},
+        )
+    if isinstance(error, RemoteTurnError):
+        return TurnError(
+            code=error.code,
+            message=str(error),
+            recoverable=error.recoverable,
+            transient=False,
+            detail={"client_safe_detail": str(error)},
+        )
     if isinstance(error, ExecutorConfigurationError):
         return TurnError(
             code="executor_configuration_invalid",
             message=(
-                "Executor configuration is missing or invalid. "
+                str(error)
+                if isinstance(error, ExecutorRulesInvalid)
+                else "Executor configuration is missing or invalid. "
                 "Configure an executor on the agent page."
             ),
             recoverable=False,
@@ -13944,7 +14553,7 @@ async def classify_turn_error(providers: Any, error: Exception) -> TurnError:
             recoverable=True,
             detail={
                 "error_detail": safe_detail,
-                "executor_id": error.executor_id,
+                **({} if error.hides_executor else {"executor_id": error.executor_id}),
                 "retry_after_seconds": error.retry_after_seconds,
             },
             transient=True,

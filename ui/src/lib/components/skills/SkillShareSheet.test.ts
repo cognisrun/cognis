@@ -66,10 +66,10 @@ describe('share sheet', () => {
     const { onClose, onShared } = open();
     const share = screen.getByRole('button', { name: 'Share' });
     expect(share).toBeDisabled();
-    await fireEvent.input(screen.getByLabelText('Cognis user email'), { target: { value: ' Alice@Example.org ' } });
+    await fireEvent.input(screen.getByLabelText('Email or username'), { target: { value: ' Alice@Example.org ' } });
     await fireEvent.click(share);
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(addShare).toHaveBeenCalledWith('skill_1', { audience_type: 'user', audience_id: 'alice@example.org' });
+    expect(addShare).toHaveBeenCalledWith('skill_1', { audience_type: 'user', audience_id: 'Alice@Example.org' });
     expect(onShared).toHaveBeenCalledWith(created);
   });
 
@@ -98,7 +98,7 @@ describe('share sheet', () => {
     let finish!: (value: typeof created) => void;
     addShare.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
     const { onClose, onShared } = open();
-    await fireEvent.input(screen.getByLabelText('Cognis user email'), { target: { value: 'alice@example.org' } });
+    await fireEvent.input(screen.getByLabelText('Email or username'), { target: { value: 'alice@example.org' } });
     const share = screen.getByRole('button', { name: 'Share' });
     await fireEvent.click(share);
     // A control stays focusable for the focus trap, and a second press does nothing.
@@ -117,7 +117,7 @@ describe('share sheet', () => {
     let finish!: (value: typeof created) => void;
     addShare.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
     const { onClose } = open();
-    const field = screen.getByLabelText('Cognis user email');
+    const field = screen.getByLabelText('Email or username');
     await fireEvent.input(field, { target: { value: 'alice@example.org' } });
     (field as HTMLInputElement).focus();
     // Enter in a field submits the form.
@@ -136,7 +136,7 @@ describe('share sheet', () => {
     ['project', 403, 'You can only share with projects you manage or own.'],
     ['project', 404, 'That project or this skill is no longer available.'],
     ['user', 404, 'This skill is no longer available.'],
-    ['user', 422, 'Enter the email of another active Cognis user.'],
+    ['user', 422, 'Enter the email or username of another active Cognis user.'],
     ['user', 403, 'Only the person who owns this skill can share it.'],
   ])('shows a %s share that failed with %i in plain words, and stays open', async (kind, status, message) => {
     addShare.mockRejectedValue(new ApiError('internal detail with skill_1 and proj_design', { status, code: 'x' }));
@@ -145,7 +145,7 @@ describe('share sheet', () => {
       await fireEvent.click(choice('Project'));
       await fireEvent.change(await screen.findByRole('combobox', { name: 'Project' }), { target: { value: 'proj_design' } });
     } else {
-      await fireEvent.input(screen.getByLabelText('Cognis user email'), { target: { value: 'bob@example.org' } });
+      await fireEvent.input(screen.getByLabelText('Email or username'), { target: { value: 'bob@example.org' } });
     }
     await fireEvent.click(screen.getByRole('button', { name: 'Share' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(message);

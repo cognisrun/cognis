@@ -41,7 +41,7 @@ source reader; PUT is a singular upsert and GET returns `GrantListResponse`.
 
 | Method | Path | Input | Response | HTTP |
 |---|---|---|---|---|
-| POST | `/sources/resolve` | ResolveSourceRequest | ResolvedFeedbackSource | 200 |
+| POST | `/sources/resolve` | ResolveSourceRequest | OwnResolvedFeedbackSource | 200 |
 | POST | `/sources/text` | ScopedTextRequest | ScopedCanonicalFeedbackText | 200 |
 | GET | `/subjects/{subject_id}/threads` | cursor,limit | ThreadPage | 200 |
 | POST | `/threads` | ThreadCreateRequest | FeedbackThread | 201 |

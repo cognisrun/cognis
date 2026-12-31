@@ -638,7 +638,7 @@ _SHELL = r"""
   __VIEW_DOCUMENT__
   const host = window.parent;
   if (host === window) return;
-  let instance = null, inner = null, loads = 0, loaded = false, fontsCss = null;
+  let instance = null, inner = null, loads = 0;
   // A browser paints an opaque canvas behind an iframe whose color-scheme differs from its
   // document's. Every iframe in the chain therefore matches its document: the viewer's iframe and
   // this shell are both pinned to `light` (an unset or `normal` scheme resolves from the host page's
@@ -657,11 +657,12 @@ _SHELL = r"""
     .filter(font => font && font.family === 'Archivo' && font.bytes instanceof ArrayBuffer && font.bytes.byteLength <= 65536)
     .map(font => '@font-face{font-family:Archivo;font-style:normal;font-weight:400 600;src:url(data:font/woff2;base64,'
       + toBase64(new Uint8Array(font.bytes)) + ') format("woff2")}').join('');
-  // The view listens only once its scripts have run (the first load): a message posted earlier is lost.
-  const deliverFonts = () => {
-    if (!loaded || fontsCss === null || !inner) return;
-    inner.contentWindow.postMessage({ channel: CHANNEL, type: 'fonts', css: fontsCss }, '*');
-    fontsCss = null;
+  // The view listens only once its scripts have run (the first load). What the viewer sends before,
+  // such as data that arrives while the view starts, waits here: posted earlier, it would be lost.
+  const early = [];
+  const deliver = message => {
+    if (loads) inner.contentWindow.postMessage(message, '*');
+    else early.push(message);
   };
   const start = message => {
     instance = message.instance;
@@ -674,7 +675,7 @@ _SHELL = r"""
       source: message.source });
     // The srcdoc loads once; another load is a refused navigation's error page.
     inner.addEventListener('load', () => {
-      if (++loads < 2) { loaded = true; deliverFonts(); return; }
+      if (++loads < 2) { early.splice(0).forEach(deliver); return; }
       inner.remove();
       inner = null;
       host.postMessage({ channel: CHANNEL, instance, type: 'navigated' }, '*');
@@ -730,13 +731,12 @@ _SHELL = r"""
     } else if (event.source === host && message.type === 'init' && instance === null) {
       start(message);
     } else if (event.source === host && inner && message.instance === instance && message.type === 'fonts') {
-      fontsCss = fontCss(message.fonts);
-      deliverFonts();
+      deliver({ channel: CHANNEL, type: 'fonts', css: fontCss(message.fonts) });
     } else if (event.source === host && inner && message.instance === instance) {
       const forward = Object.assign({}, message);
       delete forward.instance;
       if (message.type === 'theme') inner.style.colorScheme = scheme(message.theme);
-      inner.contentWindow.postMessage(forward, '*');
+      deliver(forward);
     }
   });
   host.postMessage({ channel: CHANNEL, type: 'ready' }, '*');

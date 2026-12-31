@@ -32,7 +32,8 @@ const PURPOSE: Record<string, string> = {
   source_context: 'Source context',
   policy_compile: 'Policy compilation',
   side_thread: 'Side threads',
-  loop: 'Loops'
+  loop: 'Loops',
+  federation: 'Federation'
 };
 
 export function serviceLabel(id: string | null): string {

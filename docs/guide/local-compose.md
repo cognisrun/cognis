@@ -130,7 +130,7 @@ The seed step is idempotent. It creates or updates:
 
 - one local admin user
 - one shared LiteLLM/OpenAI-compatible provider using env-based auth
-- model routing for default, classifier, compaction, and evaluator routes
+- model routing for default, classifier, and evaluator routes
 - one WebSocket executor record
 - one local implementation/test agent assigned to that executor
 - one sample conversation with seed messages

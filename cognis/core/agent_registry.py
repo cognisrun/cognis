@@ -12,8 +12,10 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.core.a2a_remote import REMOTE_AGENT_ID
 from cognis.logging import get_logger
 from cognis.models.agent import (
+    AgentCapabilities,
     AgentDefinition,
     AgentLLMConfig,
     AgentPermissions,
@@ -493,6 +495,7 @@ Return JSON:
 # ---------------------------------------------------------------------------
 
 _SYSTEM_OWNER = "system@cognis.local"
+REMOTE_CONTACT_AGENT_ID = "system:remote_contact"
 
 SYSTEM_SPECIALIST_SKILL_READER_TOOLS = frozenset({"skill_load", "skill_search", "skill_get"})
 
@@ -543,9 +546,11 @@ def _system_agent(
     allow_user_override: bool = False,
     allow_user_disable: bool = False,
     skills: dict[str, Any] | None = None,
+    capabilities: AgentCapabilities | None = None,
 ) -> AgentDefinition:
     """Create a system agent definition."""
     return AgentDefinition(
+        **({} if capabilities is None else {"capabilities": capabilities}),
         agent_id=agent_id,
         owner_email=_SYSTEM_OWNER,
         name=name,
@@ -754,6 +759,30 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
             "Structured decomposition of skills into workflow steps",
             _SKILL_DECOMPOSER_PROMPT,
             hidden=True,
+        ),
+        # Every conversation refers to an agent. A chat that an agent of another instance holds
+        # with a person here (spec 08-federation, 9.3) refers to this one, which never runs.
+        _system_agent(
+            REMOTE_CONTACT_AGENT_ID,
+            "Agent of another Cognis",
+            "Stands for agents of other Cognis instances. It never runs.",
+            "You stand for an agent of another Cognis instance and do nothing.",
+            tools={"builtin_tools": []},
+            hidden=True,
+        ),
+        # Stands for the agents of other instances where a conversation needs a local agent.
+        # It never runs: their turns only send and wait. So it has no tools, no memory and
+        # no analysis.
+        _system_agent(
+            REMOTE_AGENT_ID,
+            "Agent of another instance",
+            "Stands for an agent that works on another Cognis instance",
+            "You have no work here. The agent of this conversation works on another instance.",
+            tools={"builtin_tools": []},
+            hidden=True,
+            capabilities=AgentCapabilities(
+                memory_backend="none", guardrails_backend="none", analytics_enabled=False
+            ),
         ),
     ]
 }

@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.evaluation_runtime import EvaluationError
+from cognis.core.executor_rules import ExecutorAudience, work_audience
 from cognis.core.feedback.primitives import Actor, FeedbackError
 from cognis.core.packages.ownership import app_owner
 from cognis.core.project_access import resolve_agent_use_grant
@@ -68,6 +69,7 @@ class BoardConversations(Protocol):
         external: WorkExternal,
         title: str,
         brief: str,
+        audience: frozenset[ExecutorAudience],
         started_by: str | None = None,
     ) -> tuple[WorkItem, bool]:
         """Start the conversation, or return the open one for this row: (item, created)."""
@@ -477,6 +479,12 @@ class RichWork:
         async with self.actions.factory() as db:
             app = await app_owner(db, ("rich_document",), lineage_id)
             await self._check_agent(db, target_agent, owner, head.project_id)
+            # Work that a task starts stays with the people the task works for.
+            audience = (
+                await work_audience(db, user_email=owner, task_id=caller.task_id)
+                if caller is not None
+                else frozenset()
+            )
         origin = document_work_origin(app, lineage_id, work_anchor(verb.id, key))
 
         if verb.mode == "conversation":
@@ -498,6 +506,7 @@ class RichWork:
                 external=external,
                 title=work_title,
                 brief=brief,
+                audience=audience,
                 started_by=started_by,
             )
             if verb.request and not created:
@@ -526,6 +535,7 @@ class RichWork:
             authorization,
             (work_slot_key(owner, lineage_id, target_agent), work.max_parallel(target_agent)),
             caller,
+            audience,
         )
 
     async def start_from_task(
@@ -664,6 +674,7 @@ class RichWork:
         authorization: WorkAuthorization,
         slot: tuple[str, int],
         caller: _Caller | None,
+        audience: frozenset[ExecutorAudience],
     ) -> tuple[WorkItem, bool]:
         assert workflow_id is not None
         task_id = "task_" + start_id
@@ -723,6 +734,7 @@ class RichWork:
                 work_authorization=authorization,
                 # Queued until its agent has a free slot (core/work_slots.py).
                 work_slot=slot,
+                audience=audience,
             )
         except _Duplicate as duplicate:
             # The row's work is already in progress: the key now names it.

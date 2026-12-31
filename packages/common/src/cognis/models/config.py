@@ -86,6 +86,8 @@ class ModelInfo(BaseModel):
     max_input_tokens: int | None = None
     max_context_window: int | None = None
     max_output_tokens: int = 16384
+    # Who bounds the context: a harness keeps and compacts its own transcript.
+    context_owner: Literal["cognis", "harness"] = "cognis"
     supports_tools: bool = True
     supports_parallel_tools: bool = False
     supports_structured_output: bool = False

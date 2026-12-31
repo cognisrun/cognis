@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.store import ArtifactStore, UploadedPart
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.federation.grants import revoke_grants_for_resource
 from cognis.logging import get_logger
 from cognis.models.recordings import (
     RECORDING_MIME_TYPE,
@@ -235,8 +236,10 @@ async def retire_recording(db: AsyncSession, recording: RecordingRow) -> None:
             )
         )
     ).all()
-    for artifact_id in sorted({recording_id, *children}):
+    documents = sorted({recording_id, *children})
+    for artifact_id in documents:
         await mark_artifact_deleted(db, artifact_id)
+    await revoke_grants_for_resource(db, "document", documents)
     segment_ids = [s.segment_id for s in segments]
     from cognis.core.recordings.transcription import cancel_active
 

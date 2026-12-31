@@ -56,7 +56,6 @@ deliverables and step-profile work in Stage 31.
 
 - cost tracking, `Cost` calculation, per-turn usage persistence
 - sampling knobs beyond `temperature` and `top_p`
-- runtime-abstraction changes from specs 17-19 (deferred Stage 28)
 - typed deliverables and step profiles (Stage 31)
 
 ## Deliverables

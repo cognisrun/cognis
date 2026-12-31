@@ -12,6 +12,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.core.channel_delivery_targets import preferred_channel_target
+from cognis.core.federation.grants import renew_grants
+from cognis.core.federation.projects import project_resource
 from cognis.core.followups import TaskResultFollowUp
 from cognis.core.project_access import (
     agent_usable_in_project,
@@ -19,6 +21,7 @@ from cognis.core.project_access import (
     resolve_project_role_by_id,
     role_satisfies,
 )
+from cognis.core.project_readers import ProjectReader
 from cognis.core.task_outcomes import task_outcome_key
 from cognis.models.task import TaskModel
 from cognis.store.models import ChannelDeliveryOutboxRow, Task
@@ -32,6 +35,7 @@ from cognis.store.queries import (
     get_project,
     get_task,
     list_project_grants,
+    lock_resource_share_transition,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,7 +53,7 @@ def project_result_is_shareable(task: Task) -> bool:
 
 
 async def project_result_recipient_allowed(
-    session: AsyncSession, task_id: str, user_email: str
+    session: AsyncSession, task_id: str, user_email: ProjectReader
 ) -> bool:
     """Recheck both task readability and agent access, including on outbox retries."""
     row = await get_task(session, task_id)
@@ -333,3 +337,20 @@ async def fan_out_project_result(
                 "Project result recipient delivery failed",
                 extra={"extra_data": {"task_id": task.task_id}},
             )
+    try:
+        async with session_factory() as session:
+            row = await get_task(session, task.task_id)
+            if row is not None and row.project_id and project_result_is_shareable(row):
+                # Members on other instances have no channel here. Their instance learns that
+                # there is a result, and tells them.
+                await lock_resource_share_transition(
+                    session, resource_type="project", resource_id=row.project_id
+                )
+                await renew_grants(session, project_resource(row.project_id))
+                await session.commit()
+    except Exception:
+        logger.warning(
+            "Members on other instances were not told about a project result",
+            extra={"extra_data": {"task_id": task.task_id}},
+            exc_info=True,
+        )

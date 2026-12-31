@@ -6,8 +6,9 @@ asked for it, report, health) and `cognis-journal` holds the journal's rules
 and the tool `journal_add_check`. Without them, find the package tools with
 `search_tools`.
 
-The setup alone creates an empty journal that agents fill from chats. It learns
-about mail, calendars and other sources only through the checks of step 3.
+The setup alone creates an empty journal. Agents fill it from chats when the
+person asks them to, and on their own once the app's hook is on (step 2). It
+learns about mail, calendars and other sources only through the checks of step 3.
 
 ## 1. Ask
 
@@ -53,6 +54,16 @@ about mail, calendars and other sources only through the checks of step 3.
   which it overwrites. Off by default; its agent must be able to write there.
 - **language** of the dashboard (`en` or `cs`, default the person's Cognis
   language). Changing it later re-renders the dashboard.
+
+Once the setup is applied, turn on the app's hook for the agents the person
+talks to, usually their main agent; ask which ones. When a chat with such an
+agent goes quiet, the hook writes the open loops of the chat into the journal
+and updates the items the chat moved on. Enable it with `manage_agents`
+`hook_assignments_put` and `{"hook_id": "app:cognis.journal:capture",
+"enabled": true}` for each agent; it runs together with the agent's other idle
+hooks in one pass. Without that tool, tell the person to tick "Capture open
+loops" under Hooks in the agent's settings. A setup made with an older version
+of the app gets the hook when it is updated.
 
 An existing journal is adopted with `action` `adopt` and `adopt.journal` set to
 its artifact ID; leave `config` out so the plan takes the settings from what it
@@ -121,6 +132,9 @@ one first; tell the person instead of leaving it out silently.
    their preferred channel and then be closed or moved.
 5. Open the dashboard with them: are the items theirs, in their language, and
    worth their time? Narrow a noisy check or its triage rule now.
+6. With the hook on, have a short chat with the agent that mentions something
+   to follow up later, then run `/hook Capture open loops` in that chat
+   instead of waiting for it to go quiet, and find the new item.
 
 Tell the person which sources are connected, which are not and why.
 

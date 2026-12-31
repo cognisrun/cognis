@@ -17,6 +17,7 @@ import logging
 import threading
 import warnings
 from collections import OrderedDict
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -123,6 +124,9 @@ class CodexImageNormalizationCache:
 # encoded differently, so each is materialized separately.
 _ArtifactInput = tuple[Literal["image", "file"], str]
 
+# What replaces one reference: its data URL, or the model-facing reason why it is not sent.
+_Delivery = tuple[str | None, str]
+
 _REMOTE_URL_PREFIXES = ("http://", "https://")
 
 
@@ -145,32 +149,27 @@ async def materialize_artifact_inputs(
     remote image or file URL become a model-facing notice instead.
     """
 
-    reference_counts = _artifact_reference_counts(messages)
-    data_urls: dict[_ArtifactInput, str] = {}
-    # Inputs that cannot be sent, mapped to a short model-facing reason.
     # Materialization degrades per artifact: one unreadable attachment must not
     # fail a whole request, because the identical retry would fail again.
-    undeliverable: dict[_ArtifactInput, str] = {}
-    if reference_counts and (not owner_email or not conversation_id):
+    references = _artifact_references(messages)
+    deliveries: list[_Delivery] = []
+    if references and (not owner_email or not conversation_id):
         # Artifact access is authorized per conversation; without one nothing is sent.
-        for key in reference_counts:
-            undeliverable[key] = "the request has no conversation to authorize it"
+        deliveries = [(None, "the request has no conversation to authorize it")] * len(references)
         logger.warning(
             "Native attachment materialization rejected",
             extra={
                 "extra_data": {
-                    "count": len(reference_counts),
+                    "count": len({key for _step, key in references}),
                     "session_id": session_id,
                     "llm_request_id": llm_request_id,
                     "category": "missing_conversation_identity",
                 }
             },
         )
-    elif reference_counts and owner_email and conversation_id:
-        await _load_artifact_inputs(
-            reference_counts,
-            data_urls=data_urls,
-            undeliverable=undeliverable,
+    elif references and owner_email and conversation_id:
+        deliveries = await _load_artifact_inputs(
+            references,
             session_factory=session_factory,
             artifact_store=artifact_store,
             owner_email=owner_email,
@@ -183,15 +182,12 @@ async def materialize_artifact_inputs(
 
     materialized = copy.deepcopy(messages)
     rejected_remote = 0
+    remaining = iter(deliveries)
     for message in materialized:
         content = message.get("content")
         if not isinstance(content, list):
             continue
-        message["content"], rejected = _rewrite_media_parts(
-            content,
-            data_urls=data_urls,
-            undeliverable=undeliverable,
-        )
+        message["content"], rejected = _rewrite_media_parts(content, deliveries=remaining)
         rejected_remote += rejected
     if rejected_remote:
         logger.warning(
@@ -209,10 +205,8 @@ async def materialize_artifact_inputs(
 
 
 async def _load_artifact_inputs(
-    reference_counts: dict[_ArtifactInput, int],
+    references: list[tuple[int, _ArtifactInput]],
     *,
-    data_urls: dict[_ArtifactInput, str],
-    undeliverable: dict[_ArtifactInput, str],
     session_factory: Any,
     artifact_store: Any | None,
     owner_email: str,
@@ -221,8 +215,16 @@ async def _load_artifact_inputs(
     session_id: str | None,
     llm_request_id: str | None,
     normalization_cache: CodexImageNormalizationCache | None,
-) -> None:
-    artifact_ids = sorted({artifact_id for _kind, artifact_id in reference_counts})
+) -> list[_Delivery]:
+    """Return what is sent for each reference, in order.
+
+    A provider caches a prompt up to its first change, so which references are
+    left out at the request limit must not change with every request. It depends
+    only on the history: the oldest go first, in batches of half the limit.
+    """
+
+    undeliverable: dict[_ArtifactInput, str] = {}
+    artifact_ids = sorted({artifact_id for _step, (_kind, artifact_id) in references})
     records: dict[str, Any] = {}
     rejection_categories: dict[_ArtifactInput, str] = {}
     record_rejections: dict[str, str] = {}
@@ -244,27 +246,26 @@ async def _load_artifact_inputs(
             else:
                 record_rejections[record.artifact_id] = "unauthorized"
 
-    encoded_total = 0
-    for key in sorted(reference_counts):
+    async def load(key: _ArtifactInput) -> str | None:
         input_kind, artifact_id = key
         selected_record: Any | None = records.get(artifact_id)
         if not _record_is_available(selected_record, now=now):
             undeliverable[key] = "it is unavailable"
             rejection_categories[key] = record_rejections.get(artifact_id, "record_missing")
-            continue
+            return None
         assert selected_record is not None
         if input_kind == "image" and selected_record.kind != ArtifactKind.IMAGE:
             undeliverable[key] = "it is not an image"
             rejection_categories[key] = "not_image"
-            continue
+            return None
         if (size_error := inline_size_error(int(selected_record.size_bytes or 0))) is not None:
             undeliverable[key] = f"it is too large ({size_error})"
             rejection_categories[key] = "source_byte_limit"
-            continue
+            return None
         if artifact_store is None:
             undeliverable[key] = "artifact storage is unavailable"
             rejection_categories[key] = "storage_unavailable"
-            continue
+            return None
         try:
             content, _stored_type = await artifact_store.async_load(
                 selected_record.namespace,
@@ -275,47 +276,82 @@ async def _load_artifact_inputs(
             undeliverable[key] = "it is unavailable"
             rejection_categories[key] = "storage_load_failed"
             exception_types[key] = type(exc).__name__
-            continue
+            return None
         if input_kind == "file" and (size_error := inline_size_error(len(content))) is not None:
             undeliverable[key] = f"it is too large ({size_error})"
             rejection_categories[key] = "source_byte_limit"
-            continue
+            return None
         if input_kind == "file" and (
             reason := inline_text_size_error(_file_media_type(selected_record), len(content))
         ):
             undeliverable[key] = reason
             rejection_categories[key] = "native_text_byte_limit"
-            continue
+            return None
         try:
             if input_kind == "file":
-                data_url = await inline_data_url(content, _file_media_type(selected_record))
-            elif normalization_cache is None:
-                data_url = await asyncio.to_thread(
+                return await inline_data_url(content, _file_media_type(selected_record))
+            if normalization_cache is None:
+                return await asyncio.to_thread(
                     _normalize_data_url,
                     content,
                     artifact_id=artifact_id,
                 )
-            else:
-                data_url = await normalization_cache.data_url(
-                    content,
-                    artifact_id=artifact_id,
-                )
+            return await normalization_cache.data_url(
+                content,
+                artifact_id=artifact_id,
+            )
         except CodexArtifactError as exc:
             undeliverable[key] = f"safe image normalization failed: {exc}"
             rejection_categories[key] = "normalization_failed"
             exception_types[key] = type(exc).__name__
-            continue
-        projected_total = encoded_total + len(data_url) * reference_counts[key]
-        if projected_total > MAX_INLINE_REQUEST_BYTES:
-            undeliverable[key] = (
-                f"the request reached its {MAX_INLINE_REQUEST_BYTES // (1024 * 1024)} MB "
-                "inline attachment limit"
-            )
-            rejection_categories[key] = "request_byte_limit"
-            continue
-        encoded_total = projected_total
-        data_urls[key] = data_url
+            return None
 
+    data_urls: list[str | None] = []
+    oldest_sent = 0
+    encoded_total = 0
+    current_step = -1
+    trimming = False
+    for step, key in references:
+        if step != current_step:
+            current_step, trimming = step, False
+        data_url = next(
+            (
+                data_urls[index]
+                for index in range(oldest_sent, len(data_urls))
+                if references[index][1] == key
+            ),
+            None,
+        )
+        if data_url is None and key not in undeliverable:
+            data_url = await load(key)
+        data_urls.append(data_url)
+        encoded_total += len(data_url or "")
+        trimming = trimming or encoded_total > MAX_INLINE_REQUEST_BYTES
+        # Attachments of the current step are new to the model: they leave only
+        # when the request cannot hold them, not to make room for later ones.
+        while encoded_total > MAX_INLINE_REQUEST_BYTES or (
+            trimming
+            and encoded_total > MAX_INLINE_REQUEST_BYTES // 2
+            and references[oldest_sent][0] != step
+        ):
+            encoded_total -= len(data_urls[oldest_sent] or "")
+            data_urls[oldest_sent] = None
+            oldest_sent += 1
+
+    if oldest_sent:
+        logger.info(
+            "Oldest attachments left out of model request",
+            extra={
+                "extra_data": {
+                    "count": oldest_sent,
+                    "reference_count": len(references),
+                    "encoded_bytes": encoded_total,
+                    "conversation_id": conversation_id,
+                    "session_id": session_id,
+                    "llm_request_id": llm_request_id,
+                }
+            },
+        )
     for input_kind, artifact_id in sorted(undeliverable):
         logger.warning(
             "Native attachment materialization rejected",
@@ -331,6 +367,14 @@ async def _load_artifact_inputs(
                 }
             },
         )
+    limit_reason = (
+        f"newer attachments take up the request's {MAX_INLINE_REQUEST_BYTES // (1024 * 1024)} "
+        "MB inline attachment limit"
+    )
+    return [
+        (data_url, undeliverable.get(key, limit_reason))
+        for (_step, key), data_url in zip(references, data_urls, strict=True)
+    ]
 
 
 def _file_media_type(record: Any) -> str:
@@ -341,10 +385,13 @@ def _file_media_type(record: Any) -> str:
 def _rewrite_media_parts(
     content: list[Any],
     *,
-    data_urls: dict[_ArtifactInput, str],
-    undeliverable: dict[_ArtifactInput, str],
+    deliveries: Iterator[_Delivery],
 ) -> tuple[list[Any], int]:
-    """Inline artifact parts and withhold remote URLs; return the withheld count."""
+    """Inline artifact parts and withhold remote URLs; return the withheld count.
+
+    ``deliveries`` yields one entry per artifact reference, in the order of
+    ``_artifact_references``.
+    """
 
     rewritten: list[Any] = []
     rejected_remote = 0
@@ -357,14 +404,12 @@ def _rewrite_media_parts(
             )
             artifact_id = _metadata_artifact_id(metadata)
             if artifact_id is not None and isinstance(image_url, dict):
-                key: _ArtifactInput = ("image", artifact_id)
-                if key in data_urls:
-                    image_url["url"] = data_urls[key]
+                data_url, reason = next(deliveries)
+                if data_url is not None:
+                    image_url["url"] = data_url
                     rewritten.append(part)
                 else:
-                    rewritten.append(
-                        _undeliverable_notice("Image", metadata, artifact_id, undeliverable[key])
-                    )
+                    rewritten.append(_undeliverable_notice("Image", metadata, artifact_id, reason))
                 continue
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
             if _is_remote_url(url):
@@ -378,17 +423,13 @@ def _rewrite_media_parts(
             )
             artifact_id = _metadata_artifact_id(metadata)
             if artifact_id is not None and isinstance(file_part, dict):
-                file_key: _ArtifactInput = ("file", artifact_id)
-                if file_key in data_urls:
+                data_url, reason = next(deliveries)
+                if data_url is not None:
                     filename = file_part.get("filename") or _metadata_label(metadata, artifact_id)
-                    part["file"] = {"file_data": data_urls[file_key], "filename": filename}
+                    part["file"] = {"file_data": data_url, "filename": filename}
                     rewritten.append(part)
                 else:
-                    rewritten.append(
-                        _undeliverable_notice(
-                            "File", metadata, artifact_id, undeliverable[file_key]
-                        )
-                    )
+                    rewritten.append(_undeliverable_notice("File", metadata, artifact_id, reason))
                 continue
             if not isinstance(file_part, dict) or _file_reference_is_remote(file_part):
                 rejected_remote += 1
@@ -482,9 +523,13 @@ def strip_cognis_artifact_metadata(messages: list[dict[str, Any]]) -> list[dict[
     return projected
 
 
-def _artifact_reference_counts(messages: list[dict[str, Any]]) -> dict[_ArtifactInput, int]:
-    counts: dict[_ArtifactInput, int] = {}
+def _artifact_references(messages: list[dict[str, Any]]) -> list[tuple[int, _ArtifactInput]]:
+    """List artifact references oldest first, each with the model responses before it."""
+
+    references: list[tuple[int, _ArtifactInput]] = []
+    step = 0
     for message in messages:
+        step += message.get("role") == "assistant"
         content = message.get("content")
         if not isinstance(content, list):
             continue
@@ -504,8 +549,8 @@ def _artifact_reference_counts(messages: list[dict[str, Any]]) -> dict[_Artifact
                 key = ("file", artifact_id)
             else:
                 continue
-            counts[key] = counts.get(key, 0) + 1
-    return counts
+            references.append((step, key))
+    return references
 
 
 def _record_is_available(record: Any | None, *, now: datetime) -> bool:

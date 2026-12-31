@@ -6,6 +6,8 @@ export function sideThreadErrorMessage(cause: unknown, fallback: string): string
   if (code === 'side_thread_limit' || status === 429) return 'Too many side threads are running. Wait for one to finish.';
   if (code === 'side_thread_busy') return 'This thread is still answering.';
   if (code === 'side_thread_stale') return 'The conversation moved on, so this thread can no longer be continued.';
+  if (code === 'explain_unavailable') return 'The chat that made this document is no longer available.';
+  if (code === 'chat_renewing') return 'The chat is busy renewing its session. Try again in a minute.';
   if (status === 409) return 'Follow-ups are not available for this thread.';
   if (status === 403 || status === 404) return 'Side threads are not available in this conversation.';
   return fallback;

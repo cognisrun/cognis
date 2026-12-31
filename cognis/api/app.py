@@ -49,6 +49,7 @@ from cognis.api.routes.app_contacts import router as app_contacts_router
 from cognis.api.routes.artifact_documents import router as artifact_documents_router
 from cognis.api.routes.artifacts import router as artifacts_router
 from cognis.api.routes.auth import router as auth_router
+from cognis.api.routes.auth_sso import router as auth_sso_router
 from cognis.api.routes.channels import router as channels_router
 from cognis.api.routes.content_lifecycle_rules import (
     router as content_lifecycle_rules_router,
@@ -112,6 +113,7 @@ from cognis.core.credential_stores import CredentialStoreService
 from cognis.core.decision import DecisionEngine
 from cognis.core.event_append_invalidation import EventAppendInvalidationDispatcher
 from cognis.core.events import EventBus, EventType
+from cognis.core.harness_preparation import HarnessPreparation
 from cognis.core.local_model_catalog import LocalModelCatalog
 from cognis.core.local_model_reconciler import LocalModelReconciler
 from cognis.core.local_model_runtime import LocalModelRuntimeManager
@@ -143,6 +145,7 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.logging import get_logger, setup_logging
 from cognis.models.config import ProviderHealth
 from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.providers.registry import ProviderRegistry, build_provider_registry
 from cognis.security import LoginRateLimiter, RequestRateLimiter, create_password_hasher
 from cognis.store.database import pool_snapshot
@@ -845,10 +848,64 @@ def create_app(
             session_factory, artifact_store, evaluation_runtime, offload=worker_offload
         )
         lineage_events = LineageEvents(event_bus, controller_runtime.owner_id)
+        from cognis.core.contact_changes import ContactChanges
+        from cognis.core.document_people import DocumentPeople
+        from cognis.core.federation.access import SharedType
+        from cognis.core.federation.documents import DOCUMENTS
+        from cognis.core.federation.home_login import HomeLogins
+        from cognis.core.federation.instances import has_federated
+        from cognis.core.federation.login_provider import LoginProvider
+        from cognis.core.federation.projects import PROJECTS
+        from cognis.core.federation.sealed import Sealer
+        from cognis.core.federation.service import FederationService
+        from cognis.core.federation.sharing import FederationSharing
+        from cognis.core.federation.workers import WAKEUP_KEY
+        from cognis.core.sso_login import SsoLogins
+        from cognis.providers.auth.sso import build_sso_provider
+
+        federation = await FederationService.start(
+            config_runtime, session_factory, controller_id=controller_runtime.owner_id
+        )
+        app.state.federation = federation
+        # Without a key, what was accepted before an operator took it away still has to end.
+        ends_federated_work = federation.runtime is not None
+        if not ends_federated_work:
+            async with session_factory() as session:
+                ends_federated_work = await has_federated(session)
+        contact_changes = ContactChanges(event_bus)
+        federation_sharing = FederationSharing(
+            session_factory,
+            federation,
+            inbox=inbox_service,
+            chats=contact_changes,
+            artifact_store=artifact_store,
+        )
+        federation_sharing.access.register(SharedType.DOCUMENT, DOCUMENTS)
+        federation_sharing.access.register(SharedType.PROJECT, PROJECTS)
+        providers.federation_sharing = federation_sharing
+        app.state.federation_sharing = federation_sharing
+        app.state.document_people = DocumentPeople(session_factory, federation_sharing)
+        federation_sharing.channels.share_documents_with(app.state.document_people)
+        login_sealer = Sealer(mfa_cipher.key_material)
+        app.state.home_logins = HomeLogins(session_factory, federation, login_sealer)
+        app.state.login_provider = LoginProvider(session_factory, federation, login_sealer)
+        # Single sign-on: nothing is fetched from a provider until somebody signs in.
+        sso_logins = SsoLogins(
+            {
+                provider.id: build_sso_provider(
+                    provider,
+                    redirect_uri=config_runtime.public_base_url + provider.callback_path,
+                )
+                for provider in config_runtime.sso_providers
+            },
+            login_sealer,
+        )
+        app.state.sso_logins = sso_logins
         session_factory.configure(
             info={
                 "rich_data_service": rich_data_service,
                 "lineage_events": lineage_events,
+                WAKEUP_KEY: federation.wakeup,
             }
         )
         app.state.rich_data_service = rich_data_service
@@ -1043,6 +1100,13 @@ def create_app(
             start_periodic_loop(
                 audio_jobs.tick, interval_seconds=3, resource_key="deliverable-audio-jobs"
             )
+            from cognis.core.invariants.harness_sessions import HarnessSessionReconciler
+
+            start_periodic_loop(
+                HarnessSessionReconciler(session_factory, artifact_store).reconcile,
+                interval_seconds=3600,
+                resource_key="harness-sessions",
+            )
         from cognis.core.recordings.titles import RecordingTitleService
         from cognis.core.recordings.transcription import RecordingTranscriptionService
 
@@ -1132,6 +1196,7 @@ def create_app(
             inbox_service=inbox_service,
             artifact_store=artifact_store,
             workflow_registry=workflow_registry,
+            sharing=federation_sharing,
         )
         app.state.project_management_service = project_management_service
         from cognis.core.executor_catalog_cache import ExecutorCatalogCache
@@ -1427,6 +1492,7 @@ def create_app(
         # their admission checks here before follow-up recovery runs.
         follow_up_currency = FollowUpCurrencyRegistry()
         from cognis.core.followups import FollowUpOriginKind
+        from cognis.core.parked_turns import parked_turn_follow_up_check
         from cognis.core.task_followups import blocked_pause_follow_up_check
 
         blocked_pause_check = blocked_pause_follow_up_check(session_factory)
@@ -1436,6 +1502,10 @@ def create_app(
         follow_up_currency.register(
             FollowUpOriginKind.OTHER,
             notification_service.pending_request_follow_up_is_current,
+        )
+        # A notice that managed work is parked is dropped once its turn went on.
+        follow_up_currency.register(
+            FollowUpOriginKind.OTHER, parked_turn_follow_up_check(session_factory)
         )
         turn_scheduler = TurnScheduler(
             follow_up_currency=follow_up_currency,
@@ -1545,6 +1615,11 @@ def create_app(
             delta_relay=side_thread_delta_relay,
         )
         app.state.side_thread_service = side_thread_service
+        from cognis.core.command_descriptions import CommandDescriptionService
+
+        app.state.command_descriptions = CommandDescriptionService(
+            session_factory=session_factory, llm=providers.llm
+        )
 
         from cognis.core.conversation_goal import ConversationGoalService
         from cognis.core.followups import FollowUpOriginKind
@@ -1584,6 +1659,106 @@ def create_app(
         app.state.conversation_drivers = conversation_drivers
         # A loop stopped after its fire was reserved admits no turn for that fire.
         follow_up_currency.register(FollowUpOriginKind.LOOP, conversation_drivers.is_fire_current)
+
+        from cognis.api.chat_v2.participant_activity import tools_at_work
+        from cognis.core.a2a.access_keys import AccessKeys
+        from cognis.core.a2a.agents import RemoteAgents
+        from cognis.core.a2a.key_gate import KeyGate
+        from cognis.core.a2a.live_answers import LiveAnswers
+        from cognis.core.a2a.task_streams import TaskStreams
+        from cognis.core.a2a.tasks import A2ATasks
+
+        access_keys = AccessKeys(
+            session_factory,
+            federation.policy,
+            federation_sharing.access,
+            step_profile_registry,
+            own_origin=federation.runtime.local.origin if federation.runtime else None,
+            private_destinations=config_runtime.federation_private_destinations,
+        )
+        app.state.access_keys = access_keys
+        remote_agents = RemoteAgents(
+            session_factory, federation_sharing, step_profile_registry, access_keys
+        )
+        app.state.a2a_key_gate = KeyGate(session_factory, access_keys, remote_agents)
+        app.state.remote_agents = remote_agents
+        tool_router.remote_agents = remote_agents
+        tool_router.access_keys = access_keys
+        live_answers = LiveAnswers(redis_service)
+        agent_loop.set_live_answers(live_answers)
+        a2a_tasks = A2ATasks(
+            session_factory,
+            agents=remote_agents,
+            federation=federation,
+            scheduler=turn_scheduler,
+            sessions=session_manager,
+            guardrails=providers.guardrails,
+            artifact_store=artifact_store,
+            event_bus=event_bus,
+            notifications=notification_service,
+            live=live_answers,
+            progress=lambda owner_email, conversation_id: tools_at_work(
+                app, owner_email=owner_email, conversation_id=conversation_id
+            ),
+        )
+        app.state.a2a_tasks = a2a_tasks
+        federation.wakeup.add(a2a_tasks)
+        a2a_task_streams = TaskStreams(session_factory, a2a_tasks, live_answers, event_bus)
+        app.state.a2a_task_streams = a2a_task_streams
+        federation.wakeup.add(a2a_task_streams)
+
+        from cognis.core.a2a.pushes import Pushes, PushSealer
+
+        a2a_pushes = Pushes(
+            session_factory,
+            federation,
+            remote_agents,
+            a2a_tasks,
+            PushSealer(mfa_cipher.key_material),
+        )
+        app.state.a2a_pushes = a2a_pushes
+        federation.wakeup.add(a2a_pushes)
+
+        # The other direction: people and agents here use agents of other instances.
+        from cognis.core.a2a.accepted_agents import AcceptedAgents
+        from cognis.core.a2a.external_agents import ExternalAgents
+        from cognis.core.a2a.external_credentials import ExternalCredentials
+        from cognis.core.a2a.external_requests import ExternalRequests
+        from cognis.core.a2a.remote_tasks import RemoteTasks
+
+        external_agents = ExternalAgents(
+            session_factory,
+            federation,
+            ExternalCredentials(
+                session_factory,
+                secrets=providers.secrets,
+                credentials=providers.credentials,
+                federation=federation,
+            ),
+        )
+        app.state.external_agents = providers.external_agents = external_agents
+
+        remote_tasks = RemoteTasks(
+            session_factory,
+            federation=federation,
+            incoming=federation_sharing.incoming,
+            external=ExternalRequests(external_agents, federation),
+            projects=federation_sharing.projects,
+            guardrails=providers.guardrails,
+            artifact_store=artifact_store,
+            notifications=notification_service,
+            event_bus=event_bus,
+        )
+        turn_scheduler.configure_remote_agents(remote_tasks.run_turn)
+        federation_sharing.documents.serve_answer_files(remote_tasks.find_file)
+        app.state.remote_tasks = providers.remote_tasks = remote_tasks
+        app.state.accepted_agents = providers.accepted_agents = AcceptedAgents(
+            session_factory,
+            incoming=federation_sharing.incoming,
+            external=external_agents,
+            projects=federation_sharing.projects,
+            session_manager=session_manager,
+        )
 
         command_dispatcher = CommandDispatcher(
             session_factory=session_factory,
@@ -1717,6 +1892,15 @@ def create_app(
                 interval_seconds=workflow_waits.INTERVAL_SECONDS,
                 resource_key=workflow_waits.RESOURCE_KEY,
             )
+            from cognis.core.invariants import auth_challenge_answers
+
+            start_periodic_loop(
+                auth_challenge_answers.ExpiredAuthChallengeAnswers(
+                    session_factory, providers.credentials
+                ).reconcile,
+                interval_seconds=auth_challenge_answers.INTERVAL_SECONDS,
+                resource_key=auth_challenge_answers.RESOURCE_KEY,
+            )
             from cognis.core.invariants import work_slots
 
             start_periodic_loop(
@@ -1734,6 +1918,7 @@ def create_app(
                 session_factory=session_factory,
                 artifact_store=artifact_store,
                 official_store=official_store,
+                federation=federation,
                 scheduler=scheduler,
                 notification_service=notification_service,
                 controller_owner_id=controller_runtime.owner_id,
@@ -1742,9 +1927,19 @@ def create_app(
         )
         # Plans claimed by a controller that is gone can never finish.
         await package_service.recover_dead_controllers(controller_directory)
-        from cognis.core.invariants.package_releases import reap_withdrawn_release_payloads
+        from cognis.core.invariants.package_releases import (
+            reap_unused_remote_releases,
+            reap_withdrawn_release_payloads,
+        )
 
         await reap_withdrawn_release_payloads(session_factory, artifact_store)
+        if ends_federated_work:
+            # Also while federation is off: what was fetched before stays until nobody uses it.
+            start_periodic_loop(
+                partial(reap_unused_remote_releases, session_factory, artifact_store),
+                interval_seconds=3600,
+                resource_key="package-remote-releases",
+            )
 
         app.state.config = config_runtime
         app.state.package_service = package_service
@@ -1867,6 +2062,11 @@ def create_app(
 
         app.state.background_work_control.register("loop", LoopWorkHandler(conversation_drivers))
 
+        harness_preparation = HarnessPreparation(
+            session_factory, InferenceRouter(providers.executor.websocket, session_factory)
+        )
+        app.state.harness_preparation = harness_preparation
+
         from cognis.api.executor_runtime import check_mcp_values_soon
         from cognis.api.routes.executors import management_dependencies
         from cognis.api.web_reconfigure import finalize_web_executor_reconfigure_for_app
@@ -1896,6 +2096,8 @@ def create_app(
             provider_test_results=app.state.provider_test_results,
             step_profiles=StepProfileManagement(session_factory, step_profile_registry),
             usage_price_publisher=app.state.usage_price_publisher,
+            harness_preparation=harness_preparation,
+            federation=federation,
             stored_values=CredentialManagement(
                 session_factory,
                 providers.credentials,
@@ -1949,7 +2151,18 @@ def create_app(
             artifact_store,
             Tokens(f"feedback:{artifact_signing_secret}"),
             feedback_events,
+            grants=federation_sharing.access,
         )
+        from cognis.core.federation.document_events import DocumentEvents
+
+        document_events = DocumentEvents(feedback_sources, document_watches)
+        app.state.federated_document_events = document_events
+        federation.wakeup.add(document_events)
+        from cognis.core.federation.project_events import ProjectEvents
+
+        project_events = ProjectEvents(federation_sharing.project_reads, session_factory, event_bus)
+        app.state.federated_project_events = project_events
+        federation.wakeup.add(project_events)
         feedback_agents = FeedbackAgents(
             feedback_sources, feedback_payloads, feedback_events.tool_provenance
         )
@@ -1965,11 +2178,18 @@ def create_app(
                 lifecycle=content_lifecycle,
                 storage=app.state.storage_stats,
                 rules=content_lifecycle_rules,
+                shared_documents=federation_sharing.documents,
+                shared_projects=federation_sharing.projects,
             )
         )
         app.state.feedback = feedback
         feedback_reconciler = FeedbackReconciler(feedback)
         app.state.shared_chat_snapshot_cache = shared_chat_snapshot_cache
+
+        def _changed_elsewhere(item_id: str, what: str) -> None:
+            # An item is a document or a project, and only its own watches know it.
+            shared_document_watches.changed_elsewhere(item_id, what)
+            shared_project_watches.changed_elsewhere(item_id, what)
 
         cluster_signals = ClusterSignalService(
             database_url=config_runtime.database_url,
@@ -1986,8 +2206,33 @@ def create_app(
                 if usage_runtime and usage_runtime.price_publisher
                 else None
             ),
+            federation_waker=federation.wakeup.wake,
+            shared_document_waker=_changed_elsewhere,
         )
         app.state.cluster_signals = cluster_signals
+        from cognis.core.federation.shared_document_watches import (
+            SharedDocumentWatches,
+            SharedProjectWatches,
+            WatchLimits,
+        )
+
+        shared_document_watches = SharedDocumentWatches(
+            federation_sharing.documents.changes,
+            federation_sharing.documents.may_read,
+            maintenance_leases,
+            cluster_signals,
+            on_change=federation_sharing.documents.read_again,
+        )
+        app.state.shared_document_watches = shared_document_watches
+        shared_project_watches = SharedProjectWatches(
+            federation_sharing.projects.changes,
+            federation_sharing.projects.may_read,
+            maintenance_leases,
+            cluster_signals,
+            on_change=lambda _: None,
+            limits=WatchLimits(per_connection=16, per_person=16, altogether=512),
+        )
+        app.state.shared_project_watches = shared_project_watches
         executor_catalog_cache.attach_catalog_publisher(
             cluster_signals.publish_executor_catalog_change
         )
@@ -2007,8 +2252,12 @@ def create_app(
         await rich_actions.start()
         tool_router.configure_rich_actions(rich_actions)
         from cognis.api.document_chat_transcript import DocumentChatTranscript
+        from cognis.api.shared_chat_transcript import SharedChatTranscript
         from cognis.core.document_chat import DocumentChat
 
+        federation_sharing.project_reads.read_transcripts_with(
+            SharedChatTranscript(session_factory, cached_event_store)
+        )
         document_chat = DocumentChat(
             factory=session_factory,
             store=artifact_store,
@@ -2045,6 +2294,7 @@ def create_app(
         work_finish_reconciler = WorkFinishReconciler(work_finish_hooks)
         notification_service.cluster_signals = cluster_signals
         inbox_service.cluster_signals = cluster_signals
+        contact_changes.cluster_signals = cluster_signals
         user_preferences_service.cluster_signals = cluster_signals
         dock_open_items_service.cluster_signals = cluster_signals
         side_thread_service.cluster_signals = cluster_signals
@@ -2321,7 +2571,9 @@ def create_app(
             managed_channels=managed_channel_service,
             turn_scheduler=turn_scheduler,
             session_cache=session_cache,
-            cluster_signals=cluster_signals,
+            changes=contact_changes,
+            federation=federation_sharing,
+            document_people=app.state.document_people,
         )
         managed_channel_service.set_participant_notifier(app_contact_service.schedule_change)
         channel_delivery.set_app_contact_service(app_contact_service)
@@ -2365,6 +2617,7 @@ def create_app(
         await redis_service.start()
         if side_thread_delta_relay is not None:
             await side_thread_delta_relay.start()
+        await live_answers.start()
         if chat_v2_runtime_relay is not None:
             await chat_v2_runtime_relay.start()
             turn_scheduler.add_global_observer(ws_manager._observer)
@@ -2410,6 +2663,7 @@ def create_app(
                 await chat_v2_runtime_relay.stop(drain_timeout_seconds=0.25)
             if side_thread_delta_relay is not None:
                 await side_thread_delta_relay.stop()
+            await live_answers.stop()
             raise
 
         async def _begin_early_drain() -> None:
@@ -2419,6 +2673,12 @@ def create_app(
                 controller_directory=controller_directory,
                 scheduler=scheduler,
             )
+            # The server waits for open answers, and these stay open for an hour.
+            await document_events.close()
+            await project_events.close()
+            await shared_document_watches.close()
+            await shared_project_watches.close()
+            await a2a_task_streams.close()
 
         async def _drain_early_turns(
             drain_timeout_seconds: float,
@@ -2475,6 +2735,64 @@ def create_app(
         if runs_background_loops:
             work_finish_reconciler.start()
         await conversation_drivers.start()
+        if ends_federated_work:
+            # Also while federation cannot be used, because turns that were admitted before end.
+            # On every replica, because each one hears of its own turns first.
+            start_periodic_loop(
+                a2a_tasks.run, interval_seconds=30, resource_key="a2a-settle", lease_store=None
+            )
+        if runs_background_loops and ends_federated_work:
+            start_periodic_loop(
+                a2a_tasks.reconcile, interval_seconds=30, resource_key="a2a-reconcile"
+            )
+            start_periodic_loop(a2a_pushes.run, interval_seconds=10, resource_key="a2a-pushes")
+            start_periodic_loop(a2a_tasks.guard, interval_seconds=5, resource_key="a2a-guard")
+            start_periodic_loop(
+                app.state.login_provider.clean_up,
+                interval_seconds=3600,
+                resource_key="federation-login-codes",
+            )
+        if runs_background_loops and federation.runtime is not None:
+            # Last, so that every feature has registered with federation before.
+            start_periodic_loop(
+                remote_tasks.run, interval_seconds=30, resource_key="a2a-remote-tasks"
+            )
+            start_periodic_loop(
+                federation.runtime.outbox_worker.run,
+                interval_seconds=30,
+                resource_key="federation-outbox",
+            )
+            start_periodic_loop(
+                federation.runtime.intake.run,
+                interval_seconds=30,
+                resource_key="federation-intake",
+            )
+            start_periodic_loop(
+                federation.runtime.clean_up,
+                interval_seconds=3600,
+                resource_key="federation-cleanup",
+            )
+            start_periodic_loop(
+                federation_sharing.maintain,
+                interval_seconds=3600,
+                resource_key="federation-sharing",
+            )
+            start_periodic_loop(
+                federation_sharing.directories.refresh,
+                interval_seconds=3600,
+                resource_key="federation-directory",
+            )
+            start_periodic_loop(
+                package_service.store.instances.refresh,
+                interval_seconds=3600,
+                resource_key="federation-packages",
+            )
+            if not federation.runtime.key_rotator.external:
+                start_periodic_loop(
+                    federation.runtime.advance_key_rotation,
+                    interval_seconds=60,
+                    resource_key="federation-key-rotation",
+                )
         from cognis.providers.map_tiles import MapTileService
 
         map_tiles = MapTileService(config_runtime.map_tile_url)
@@ -2500,6 +2818,7 @@ def create_app(
         await recap_service.stop()
         await shutdown_coordinator.drain()
         await turn_scheduler.stop_direct_turn_runtime()
+        await remote_tasks.aclose()
         event_bus.unsubscribe(
             EventType.CLUSTER_SCOPE_INVALIDATED,
             _handle_cluster_chat_change,
@@ -2522,6 +2841,7 @@ def create_app(
             await chat_v2_runtime_relay.stop(drain_timeout_seconds=1.0)
         if side_thread_delta_relay is not None:
             await side_thread_delta_relay.stop()
+        await live_answers.stop()
         loop_watchdog.stop()
         if session_lock_sweeper_task is not None:
             session_lock_sweeper_task.cancel()
@@ -2531,6 +2851,7 @@ def create_app(
         with contextlib.suppress(asyncio.CancelledError):
             await executor_pin_notice_worker_task
         await mcp_value_watcher.stop()
+        await harness_preparation.stop()
         await local_model_reconciler.stop()
         await local_model_runtime_manager.stop()
         await tool_output_maintenance.stop()
@@ -2539,12 +2860,16 @@ def create_app(
         await managed_background_waits.stop()
         await content_access.stop()
         await official_store.aclose()
+        for sso_provider in sso_logins.providers.values():
+            await sso_provider.aclose()
         for loop_stop, _ in periodic_loops:
             loop_stop.set()
         for _, loop_task in periodic_loops:
             loop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await loop_task
+        await package_service.store.instances.aclose()
+        await federation.aclose()
         await knowledgebase_indexer.stop()
         await kb_vector_backend.close()
         await deliverable_chart_migration.stop()
@@ -2562,6 +2887,9 @@ def create_app(
         await agent_loop.aclose()
         await rich_actions.close()
         await document_watches.close()
+        await project_events.close()
+        await shared_document_watches.close()
+        await shared_project_watches.close()
         await executor_catalog_cache.close()
         await shared_runtime.cleanup()
         await remember_queue.stop()
@@ -2718,6 +3046,7 @@ def create_app(
 
         app.include_router(internal_offload_router)
     app.include_router(auth_router)
+    app.include_router(auth_sso_router)
     app.include_router(profiling_router)
     from cognis.api.routes.hooks import router as hooks_router
 
@@ -2725,6 +3054,9 @@ def create_app(
     from cognis.api.routes.side_threads import router as side_threads_router
 
     app.include_router(side_threads_router)
+    from cognis.api.routes.command_descriptions import router as command_descriptions_router
+
+    app.include_router(command_descriptions_router)
     from cognis.api.routes.inference import router as inference_router
     from cognis.api.routes.inference_routes import router as inference_routes_router
 
@@ -2752,6 +3084,48 @@ def create_app(
     from cognis.api.routes.link_previews import router as link_previews_router
 
     app.include_router(link_previews_router)
+    from cognis.api.routes.federation import router as federation_router
+
+    app.include_router(federation_router)
+    from cognis.api.routes.home_login import router as home_login_router
+
+    app.include_router(home_login_router)
+    from cognis.api.routes.federated_documents import router as federated_documents_router
+
+    app.include_router(federated_documents_router)
+
+    from cognis.api.routes.federated_packages import router as federated_packages_router
+
+    app.include_router(federated_packages_router)
+    from cognis.api.routes.a2a import refuse_request, refuse_task
+    from cognis.api.routes.a2a import router as a2a_router
+    from cognis.api.routes.a2a_pushes import router as a2a_pushes_router
+    from cognis.core.a2a.tasks import TaskRefusedError
+    from cognis.providers.a2a.server import A2ARequestError
+
+    app.include_router(a2a_router)
+    app.include_router(a2a_pushes_router)
+    app.add_exception_handler(A2ARequestError, refuse_request)
+    app.add_exception_handler(TaskRefusedError, refuse_task)
+    from cognis.api.routes.federated_channels import router as federated_channels_router
+
+    app.include_router(federated_channels_router)
+    from cognis.api.routes.access_keys import router as access_keys_router
+    from cognis.api.routes.external_agents import router as external_agents_router
+    from cognis.api.routes.federated_sharing import router as federated_sharing_router
+
+    app.include_router(federated_sharing_router)
+    app.include_router(external_agents_router)
+    app.include_router(access_keys_router)
+    from cognis.api.routes.federated_projects import router as federated_projects_router
+
+    app.include_router(federated_projects_router)
+    from cognis.api.routes.shared_projects import router as shared_projects_router
+
+    app.include_router(shared_projects_router)
+    from cognis.api.routes.shared_documents import router as shared_documents_router
+
+    app.include_router(shared_documents_router)
     from cognis.api.routes.transfers import router as transfers_router
 
     app.include_router(transfers_router)

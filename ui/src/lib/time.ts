@@ -16,12 +16,12 @@ function normalizeDate(value: string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-export function formatAbsoluteTime(value: string | null): string {
+export function formatAbsoluteTime(value: string | null, format?: Intl.DateTimeFormatOptions): string {
   const parsed = normalizeDate(value);
   if (!parsed) {
     return 'Unknown time';
   }
-  return parsed.toLocaleString();
+  return parsed.toLocaleString(undefined, format);
 }
 
 /** Format as "HH:MM" (24h). */

@@ -602,6 +602,11 @@ async def _render_job(
     # Each child has its own address-space ceiling; two at a time per operation bound
     # the worker's memory as the callers' own slots bounded each controller's.
     slot = _RENDER_SLOTS.setdefault(operation, asyncio.Semaphore(2))
+    if operation == "document_text":
+        # The worker's own extractions and the offloaded ones share one limit of two.
+        from cognis.knowledgebase.extraction import heavy_extraction_slots
+
+        slot = heavy_extraction_slots
     result, outputs = await run_render_worker(
         operation, parts[0], timeout=float(header["timeout"]), slot=slot, options=header["options"]
     )

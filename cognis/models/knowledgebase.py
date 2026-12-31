@@ -71,7 +71,7 @@ class KnowledgebaseUpdateRequest(BaseModel):
 
 
 class KnowledgebaseShareRequest(BaseModel):
-    user_email: str
+    user_email: str = Field(description="Email or exact username of the person.")
     permission: Literal["view"] = "view"
     note: str | None = Field(default=None, max_length=500)
 
@@ -80,6 +80,7 @@ class KnowledgebaseShareModel(BaseModel):
     grant_id: str
     user_email: str
     user_name: str | None = None
+    user_username: str | None = None
     user_disabled: bool = False
     permission: Literal["view"] = "view"
     granted_at: datetime
@@ -89,6 +90,7 @@ class KnowledgebaseShareModel(BaseModel):
 class KnowledgebaseShareCandidate(BaseModel):
     email: str
     name: str | None = None
+    username: str | None = None
 
 
 class KnowledgebaseAttachRequest(BaseModel):

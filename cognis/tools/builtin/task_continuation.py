@@ -43,6 +43,8 @@ READ_TASK_DELIVERABLE_TOOL = ToolDefinition(
     source=_SOURCE,
     category="task_continuation",
     read_only=True,
+    # A whole document, like artifact_get_content.
+    max_result_size=50_000,
 )
 
 LIST_TASK_STEP_RUNS_TOOL = ToolDefinition(
@@ -68,6 +70,19 @@ def task_continuation_tools() -> list[ToolDefinition]:
     """Return task continuation tool definitions."""
 
     return [READ_TASK_DELIVERABLE_TOOL, LIST_TASK_STEP_RUNS_TOOL]
+
+
+# Per-tool exposure detail of a step (tens of thousands of characters) that the
+# run's other fields already summarise in its tool counts.
+_OMITTED_RUNTIME_INFO_KEYS = frozenset({"exposure_manifest"})
+
+
+def _step_runtime_summary(runtime_info: dict[str, Any] | None) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in (runtime_info or {}).items()
+        if key not in _OMITTED_RUNTIME_INFO_KEYS
+    }
 
 
 def _user_email(context: ToolExecutionContext) -> str | None:
@@ -207,7 +222,7 @@ def build_task_continuation_tool_handlers(
                         "deliverable_id": row.deliverable_id,
                         "started_at": row.started_at,
                         "completed_at": row.completed_at,
-                        "runtime_info": row.runtime_info or {},
+                        "runtime_info": _step_runtime_summary(row.runtime_info),
                     }
                     for row in rows
                 ],

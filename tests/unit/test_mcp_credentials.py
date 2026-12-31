@@ -509,7 +509,7 @@ async def test_owner_executor_share_preserves_consumer_identity_and_tool_allowli
         execution=row.execution,
     )
     async with factory() as session:
-        execution, executor_owner, allow_default = await _resolve_executor_scope(
+        execution, executor_owner, allow_default, *_ = await _resolve_executor_scope(
             session,
             consumer,
             "other@example.com",

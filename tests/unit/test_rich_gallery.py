@@ -165,11 +165,25 @@ def test_links_refuse_multi_select_and_unknown_params(kind: str, param: str) -> 
         ({"image": None}, "items.title"),
         ({"image": None, "title": "Octavia", "badge": 3}, "items.badge"),
         ({"image": None, "title": "Octavia", "tone": "loud"}, "items.tone"),
+        # One rectangle instead of a list of them, three corners, reversed, outside, text.
+        ({"image": None, "title": "Octavia", "regions": [1, 2, 3, 4]}, "items.regions"),
+        ({"image": None, "title": "Octavia", "regions": [[1, 2, 3]]}, "items.regions"),
+        ({"image": None, "title": "Octavia", "regions": [[30, 2, 10, 4]]}, "items.regions"),
+        ({"image": None, "title": "Octavia", "regions": [[1, 2, 3, 101]]}, "items.regions"),
+        ({"image": None, "title": "Octavia", "regions": "[[1, 2, 3, 4]]"}, "items.regions"),
     ],
 )
 def test_invalid_gallery_rows_fail(row: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         validate_rows("gallery", {"items": [row]})
+
+
+@pytest.mark.parametrize(
+    "regions", [None, [], [[0, 0, 100, 100]], [[1.5, 2, 30, 4], [50, 60, 70, 80]]]
+)
+def test_gallery_regions_are_optional_rectangles_in_percent(regions: list | None) -> None:
+    validate_rows("gallery", {"items": [{"image": None, "title": "Octavia"}]})
+    validate_rows("gallery", {"items": [{"image": None, "title": "Octavia", "regions": regions}]})
 
 
 @pytest.mark.asyncio
@@ -208,8 +222,17 @@ async def test_gallery_rows_and_their_picture_grant(actions):  # noqa: F811
             "caption": "2019",
             "badge": "Oil due",
             "tone": "warning",
+            "regions": [[12.5, 20, 60, 28]],
         },
-        {"id": "c2", "image": None, "title": "Fabia", "caption": None, "badge": None, "tone": None},
+        {
+            "id": "c2",
+            "image": None,
+            "title": "Fabia",
+            "caption": None,
+            "badge": None,
+            "tone": None,
+            "regions": None,
+        },
         {
             "id": "c3",
             "image": other_purpose,
@@ -217,6 +240,7 @@ async def test_gallery_rows_and_their_picture_grant(actions):  # noqa: F811
             "caption": None,
             "badge": None,
             "tone": None,
+            "regions": None,
         },
         {
             "id": "c4",
@@ -225,6 +249,7 @@ async def test_gallery_rows_and_their_picture_grant(actions):  # noqa: F811
             "caption": None,
             "badge": None,
             "tone": None,
+            "regions": None,
         },
         {
             "id": "c5",
@@ -233,11 +258,16 @@ async def test_gallery_rows_and_their_picture_grant(actions):  # noqa: F811
             "caption": None,
             "badge": None,
             "tone": None,
+            "regions": None,
         },
     ]
     source = await h.source(json.dumps(cars).encode(), "application/json", "cars.json")
     document = payload(
-        {"link": {"param": "picked", "value": "id"}}, source=source.source.content_ref
+        {
+            "link": {"param": "picked", "value": "id"},
+            "items": {"query": "SELECT * FROM cars ORDER BY id"},
+        },
+        source=source.source.content_ref,
     )
     published = await publish(h, body=document, project_id=project.project_id)
     key = "media_" + picture.removeprefix("art_")

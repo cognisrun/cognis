@@ -1,6 +1,7 @@
 import { writable, type Readable } from 'svelte/store';
 
 import { classifyCognisLink } from '$lib/cognis-links';
+import { isSharedDocumentHref } from '$lib/federation';
 import { auth } from '$lib/stores/auth';
 
 /**
@@ -20,7 +21,7 @@ import { auth } from '$lib/stores/auth';
  */
 
 export interface RecentItem {
-  /** The in-app link that reopens it: `/d/<id>` for a document, `/apps/<id>` for an app. */
+  /** The in-app link that reopens it: `/d/<id>` for a document, `/apps/<id>` for an app, `/library/shared/<item>` for a document of another instance. */
   href: string;
   /** Epoch milliseconds of the latest open. */
   at: number;
@@ -75,6 +76,7 @@ export const recentItems: Readable<RecentItem[]> = {
 
 /** The link a document or app is remembered by, or null for any other address. */
 export function recentHref(href: string, origin = window.location.origin): string | null {
+  if (isSharedDocumentHref(href)) return href;
   const link = classifyCognisLink(href, origin);
   if (!link) return null;
   return link.kind === 'document' ? `/d/${link.id}` : `/apps/${link.id}`;

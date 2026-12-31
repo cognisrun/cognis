@@ -134,6 +134,8 @@ def test_native_provider_endpoints_and_model_names_are_unchanged():
             == base
         )
     assert (
-        LiteLLMProvider._apply_model_prefix("gpt-4o", SimpleNamespace(config={"preset": "openai"}))
+        LiteLLMProvider._apply_model_prefix(
+            "gpt-4o", SimpleNamespace(config={"preset": "openai"}, owner_email=None)
+        )
         == "gpt-4o"
     )

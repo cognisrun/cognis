@@ -45,6 +45,7 @@ from cognis.store.models import (
     ProjectAgentRow,
     ProjectGrantRow,
     ProjectRow,
+    RetiredUsernameRow,
     Session,
     StepRun,
     Task,
@@ -119,6 +120,7 @@ def core_tables() -> list[sa.Table]:
     """Canonical ACL/persistence tables plus their actual FK dependencies."""
     models = (
         User,
+        RetiredUsernameRow,
         Agent,
         AgentGrantRow,
         AgentSecondaryBinding,

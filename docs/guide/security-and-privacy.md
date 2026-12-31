@@ -20,6 +20,8 @@ Secrets are encrypted at rest using the Cognis secrets key. Credential and secre
 
 Instead, Cognis uses reference-style values such as `value_ref` identifiers. The model can see that a credential reference exists when a workflow needs it, but not the raw value. The executor resolves the reference only when an authorized tool actually needs the value at execution time.
 
+In the browser, a credential that names a site is entered only on that site. See [Where the browser enters a credential](tools-and-skills.md#where-the-browser-enters-a-credential).
+
 This gives agents enough information to complete a task without leaking API keys, passwords, browser storage state, or token values into prompt text.
 
 ## Password login and TOTP MFA
@@ -56,6 +58,88 @@ There is no remote administrator bypass.
 WebAuthn and passkeys are intentionally deferred. The challenge responses
 include a method discriminator so a future release can add another method
 without changing the password-login contract.
+
+## Signing in with your home Cognis
+
+Some people have an account on two Cognis instances: at home, and here because they
+work with somebody here. They can link the two once and then sign in here with
+**Sign in with your home Cognis** instead of the password they have here.
+
+An administrator here has to add the home instance to the
+[trusted instances](settings.md#federation) first. Then:
+
+1. Open **Settings → Account** here and choose **Link your home Cognis**.
+2. Enter your handle there, such as `@karel@k.example.org`, your password here, and an
+   authentication code if you use one here.
+3. Your home Cognis opens and names the instance that asks. Sign in there if you have
+   to, and choose **Continue**.
+
+To sign in, choose **Sign in with your home Cognis**, enter your handle or the address
+of your home Cognis, and continue there. Your home Cognis asks every time.
+
+- It replaces only your password here. If your account has MFA, or
+  `security.mfa_policy` is `required`, Cognis still asks for the code here.
+- It never creates an account and never picks one by email or username. Your role and
+  everything else stay as they are, and your password keeps working.
+- Your home Cognis tells the other one your handle and nothing else. From the first
+  time on, your username there can no longer change.
+- **Unlink** in **Settings → Account** ends it at once, also when your home Cognis does
+  not answer. It signs you out everywhere here.
+- An administrator sees the linked handle in **Settings → Users** and can unlink it, but
+  cannot link one.
+- API keys, agents and the native apps cannot link, unlink or sign in this way. In the
+  apps, use your password.
+
+What to know before you trust an instance or link an account:
+
+- Whoever runs your home Cognis can sign in to your account here. Protect the account
+  with MFA here if that matters.
+- A new password does not remove the link. If somebody had access to your account, look
+  at **Home Cognis** in **Settings → Account** as well as at your API keys.
+- When an administrator stops trusting or blocks the home instance, the next sign-in
+  fails, also one that is under way. People who are signed in already stay signed in.
+
+A failed sign-in always gives the same message after about eight seconds. It does not
+say whether the instance is trusted, whether it answered, or whether an account is
+linked. Administrators find the reason in the log (`A sign-in with a home instance
+failed`).
+
+## Single sign-on
+
+An operator can let people sign in with Google, Microsoft, GitHub, GitLab or a
+company identity provider; the [deployment guide](deployment.md#single-sign-on)
+has the setup.
+
+- **Accounts without a password** (created by an administrator for single sign-on)
+  sign in with any configured provider that confirms their address. The first
+  sign-in links the provider account; after that only the link counts, so a
+  changed or reassigned address at the provider moves nobody to another account.
+- **Accounts with a password** are never linked by address, because that would
+  get past their own MFA. Link a provider in **Settings → Account → Single
+  sign-on** after entering your password and, if your account has MFA, your
+  authentication code. With `security.mfa_policy=required` the account needs MFA
+  before it can link one. Afterwards either way signs you in, and your password
+  and MFA keep working as before.
+- A provider vouches for an address only where it is authoritative: Google for
+  Gmail and Workspace accounts, Microsoft for the configured tenant (or with
+  `xms_edov`). Other accounts there sign in after their owner linked them.
+- The provider owns the second factor: after single sign-on Cognis does not ask
+  for its own code, also not under `security.mfa_policy=required`. If your
+  account has MFA here, link only providers that protect your account as well.
+- Nobody gets an account by signing in unless an administrator lists their email
+  domain in `security.sso_auto_provision_domains`. Such accounts get the role
+  `user`.
+- **Unlink** signs you out everywhere. You cannot unlink the only way into an
+  account without a password; an administrator can, but the account links again
+  at its next sign-in. To end somebody's access, disable the account.
+- Signing out ends the Cognis session, not the one at the provider.
+- Whoever administers a provider can sign in to the accounts it vouches for.
+
+In the macOS app the providers open in a system sign-in window, which knows your
+sign-ins from Safari. Link providers in a browser.
+
+Cognis keeps no provider tokens. It reads who signed in once and logs failed
+sign-ins with a reason code only.
 
 ## What the LLM can still see
 

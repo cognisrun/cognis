@@ -386,8 +386,8 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .openMain(let path): openMain(); navigate(path)
         case .openWindow(let id): openConversationWindow(id)
         case .openResourceWindow(let target): openStandaloneWindow(target)
-        case .saveDiagnostic, .openReference, .keepAwake:
-            break // File saves and display assertions belong to the trusted originating WebView.
+        case .saveDiagnostic, .openReference, .keepAwake, .signIn:
+            break // File saves, display assertions and sign-ins belong to the trusted originating WebView.
         case .panelState:
             break // Panel state is accepted only from the panel document.
         case .appearance(let theme, let background):

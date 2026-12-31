@@ -201,8 +201,8 @@ class ArtifactBackend(Protocol):
         """Whether a stored form exists; storage errors other than absence raise."""
         ...
 
-    def iter_objects(self) -> Iterator[StoredObject]:
-        """Yield every object in the store, in any order."""
+    def iter_objects(self, namespace: str | None = None) -> Iterator[StoredObject]:
+        """Yield every object, or those of one namespace, in any order."""
         ...
 
     def object_size(self, namespace: str, object_id: str, filename: str) -> int | None:
@@ -562,8 +562,12 @@ class FilesystemArtifactBackend:
         raw, encoded = self._forms(namespace, object_id, filename, None)
         return raw.is_file() or (encoded is not None and encoded.is_file())
 
-    def iter_objects(self) -> Iterator[StoredObject]:
-        for directory, _subdirectories, files in os.walk(self._base):
+    def iter_objects(self, namespace: str | None = None) -> Iterator[StoredObject]:
+        root = self._base
+        if namespace is not None:
+            _validate_path_component(namespace)
+            root = self._base / namespace
+        for directory, _subdirectories, files in os.walk(root):
             relative = Path(directory).relative_to(self._base)
             for name in files:
                 try:
@@ -1020,9 +1024,13 @@ class S3ArtifactBackend:
         keys = self._forms(namespace, object_id, filename, None)
         return any(self._head(key) is not None for key in keys if key is not None)
 
-    def iter_objects(self) -> Iterator[StoredObject]:
+    def iter_objects(self, namespace: str | None = None) -> Iterator[StoredObject]:
+        prefix = ""
+        if namespace is not None:
+            _validate_path_component(namespace)
+            prefix = f"{namespace}/"
         paginator = self._client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self._bucket):
+        for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
             for item in page.get("Contents", []):
                 yield StoredObject(str(item["Key"]), int(item["Size"]), item["LastModified"])
 
@@ -1397,9 +1405,9 @@ class ArtifactStore:
         """Delete all files for an object (sync)."""
         self._backend.delete_object(namespace, object_id)
 
-    def iter_objects(self) -> Iterator[StoredObject]:
-        """Yield every stored object (sync; lists the whole store, run it off the loop)."""
-        return self._backend.iter_objects()
+    def iter_objects(self, namespace: str | None = None) -> Iterator[StoredObject]:
+        """Yield stored objects, of one namespace if given (sync; run it off the loop)."""
+        return self._backend.iter_objects(namespace)
 
     def is_stored(self, namespace: str, object_id: str, filename: str) -> bool:
         """Whether a stored form exists; storage errors other than absence raise (sync)."""

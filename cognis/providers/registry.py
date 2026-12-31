@@ -56,6 +56,11 @@ class ProviderRegistry:
     recipient_resolution_service: Any | None = None
     user_preferences: Any | None = None
     dock_open_items: Any | None = None
+    federation_sharing: Any | None = None
+    # Agents of other instances: which ones a person can use, and the messages to them.
+    accepted_agents: Any | None = None
+    external_agents: Any | None = None
+    remote_tasks: Any | None = None
     # Clients of the users' vault connections; closed by the application lifespan.
     vault_connections: VaultwardenConnections | None = None
 

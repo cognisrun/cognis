@@ -12,7 +12,7 @@
   import Panel from '$lib/components/ui/Panel.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import { appLaunchHref, canSetUpInProject, planFailure } from '$lib/packages';
-  import { categoryLabel, comesWithText, formatBytes, languageNames, orderShots, readmeParts, shotShape, type ShotShape, webUrl, withoutTitle } from '$lib/store';
+  import { blockedLabel, categoryLabel, comesWithText, formatBytes, languageNames, orderShots, readmeParts, shotShape, type ShotShape, webUrl, withoutTitle } from '$lib/store';
   import { lifecycleFailure, versionOf } from '$lib/store-lifecycle';
   import { renderPackageMarkdown } from '$lib/store-markdown';
   import { auth } from '$lib/stores/auth';
@@ -22,9 +22,11 @@
   import AvailableSheet from './AvailableSheet.svelte';
   import CapabilityList from './CapabilityList.svelte';
   import GetSheet from './GetSheet.svelte';
+  import InstanceOffer from './InstanceOffer.svelte';
   import ListingCard from './ListingCard.svelte';
   import PublisherAvatar from './PublisherAvatar.svelte';
   import PublisherControls from './PublisherControls.svelte';
+  import RemotePublisher from './RemotePublisher.svelte';
   import StoreAudiences from './StoreAudiences.svelte';
   import UpdatePanel from './UpdatePanel.svelte';
 
@@ -87,11 +89,18 @@
   }
   // Getting is for oneself and only offered for an instance package the person does not have yet.
   const canGet = $derived(product !== null && product.source !== 'bundled' && product.got === null && product.can_install.some((item) => item.type === 'user'));
-  // A store version that needs a newer Cognis is shown, but cannot be got: the button says which Cognis it needs.
-  const requiresCognis = $derived.by(() => {
-    if (!product || product.install_blocked !== 'requires_cognis' || product.got !== null || $auth.user?.role === 'viewer') return null;
-    const needed = versionOf(product, product.latest_version)?.requires_cognis ?? product.information.requires_cognis;
-    return needed ? `Requires Cognis ${needed}` : 'Requires a newer Cognis';
+  // A version that needs a newer Cognis, or an app whose instance is silent, is shown but cannot be got: the button says why.
+  const blocked = $derived.by(() => {
+    if (!product?.install_blocked || product.got !== null || $auth.user?.role === 'viewer') return null;
+    return blockedLabel(product.install_blocked, versionOf(product, product.latest_version)?.requires_cognis ?? product.information.requires_cognis);
+  });
+  // What someone who has an app from another instance should know about its updates.
+  const remoteNote = $derived.by(() => {
+    if (!product?.remote) return null;
+    const { instance, offered } = product.remote;
+    if (product.install_blocked === 'instance_unreachable') return `${instance} isn’t answering right now.${product.got ? ' The app keeps working, without updates.' : ''}`;
+    if (product.install_blocked === 'not_usable') return `The version that ${instance} offers can’t be used with this Cognis.`;
+    return offered ? null : `${instance} doesn’t offer this app any more. It keeps working, without updates.`;
   });
   const comesWith = $derived(product ? comesWithText(product) : null);
   const canMakeAvailable = $derived(product?.can_install.some((item) => item.type !== 'user') ?? false);
@@ -172,7 +181,7 @@
 
   async function start(kind: 'setup' | 'adopt'): Promise<void> {
     // An instance app's form follows the release the person has now: read it again so the form is never an old one.
-    if ((product?.source === 'instance' || !detail) && !(await loadDetail())) return;
+    if ((product?.source === 'instance' || product?.source === 'federated' || !detail) && !(await loadDetail())) return;
     flow = kind;
   }
 
@@ -246,16 +255,25 @@
         <p class="m-0 text-base text-secondary [overflow-wrap:anywhere] sm:text-lg">{product.tagline}</p>
         <p class="m-0 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-sm text-muted" data-testid="product-publisher">
           <PublisherAvatar publisher={product.publisher} class="h-6 w-6 shrink-0 text-xs" />
-          <span class="min-w-0 [overflow-wrap:anywhere]">{product.publisher.name}</span>
-          {#if product.publisher.verified}<BadgeCheck class="h-4 w-4 shrink-0 text-accent" aria-label="Verified publisher" />{/if}
-          <span aria-hidden="true">·</span>
-          <span class="min-w-0" data-testid="product-source">{product.information.source_label}</span>
+          {#if product.remote}
+            <!-- Takes the rest of the line, so a long handle breaks beside the avatar and not below it. -->
+            <span class="min-w-0 flex-1"><RemotePublisher listing={product} /></span>
+          {:else}
+            <span class="min-w-0 [overflow-wrap:anywhere]">{product.publisher.name}</span>
+            {#if product.publisher.verified}<BadgeCheck class="h-4 w-4 shrink-0 text-accent" aria-label="Verified publisher" />{/if}
+            <span aria-hidden="true">·</span>
+            <span class="min-w-0" data-testid="product-source">{product.information.source_label}</span>
+          {/if}
         </p>
+        {#if product.remote}
+          <p class="m-0 text-sm text-muted" data-testid="product-remote">From another Cognis. Cognis Store has not reviewed it.</p>
+          {#if remoteNote}<p class="m-0 text-sm text-secondary" role="status" data-testid="product-remote-note">{remoteNote}</p>{/if}
+        {/if}
         {#if comesWith}<p class="m-0 pt-1 text-sm text-secondary" data-testid="comes-with">{comesWith}</p>{/if}
-        {#if !flow && (canGet || canMakeAvailable || requiresCognis)}
+        {#if !flow && (canGet || canMakeAvailable || blocked)}
           <div class="flex flex-wrap items-center gap-2 pt-2" data-testid="product-lifecycle">
             {#if canGet}<Button class="rounded-full px-7 font-semibold" onclick={() => { notice = ''; getOpen = true; }}>Get</Button>{/if}
-            {#if requiresCognis}<Button variant="secondary" class="rounded-full" disabled>{requiresCognis}</Button>{/if}
+            {#if blocked}<Button variant="secondary" class="rounded-full" disabled>{blocked}</Button>{/if}
             {#if canMakeAvailable}<Button variant="secondary" class="rounded-full" onclick={() => { notice = ''; availableOpen = true; }}>Make available to…</Button>{/if}
           </div>
         {/if}
@@ -430,7 +448,7 @@
             <dt class="text-muted">License</dt><dd class="text-foreground">{product.information.license}</dd>
             {#if product.information.languages.length}<dt class="text-muted">Languages</dt><dd class="text-foreground" data-testid="product-languages">{languageNames(product.information.languages)}</dd>{/if}
             {#if product.information.requires_cognis}<dt class="text-muted">Requires</dt><dd class="text-foreground">Cognis {product.information.requires_cognis}</dd>{/if}
-            {#each [['Website', webUrl(product.information.homepage)], ['Support', webUrl(product.information.support)]] as [label, url] (label)}
+            {#each [['Website', webUrl(product.information.homepage)], ['Support', webUrl(product.information.support)], ['Source code', webUrl(product.information.source_code)]] as [label, url] (label)}
               {#if url}<dt class="text-muted">{label}</dt><dd class="min-w-0 [overflow-wrap:anywhere]"><a href={url} rel="noopener noreferrer" target="_blank" class="text-accent hover:underline">{url}<ExternalLinkMark href={url} /></a></dd>{/if}
             {/each}
           </dl>
@@ -441,6 +459,7 @@
 
     {#if product.publisher_can_manage}
       <PublisherControls {product} onChanged={(text) => void changed(text)} />
+      {#if product.offered_to_instances !== null}<InstanceOffer {product} onChanged={(text) => void changed(text)} />{/if}
     {/if}
 
     {#if catalog && sameName.length}

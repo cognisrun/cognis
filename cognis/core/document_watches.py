@@ -15,6 +15,7 @@ from cognis.core.rich_sources import resolve_sources
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_data import WatchDocument
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
+from cognis.store.models import ArtifactRecordRow
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ _ACCESS_NEUTRAL_KINDS = frozenset(
         ClusterSignalKind.TURN_CANCEL_REQUESTED,
         ClusterSignalKind.USAGE_CHANGED,
         ClusterSignalKind.USAGE_PRICING_CHANGED,
+        ClusterSignalKind.FEDERATION_CHANGED,
     }
 )
 _MAX_DECLARATIONS = 512
@@ -55,14 +57,20 @@ class _Watch:
     definition: WatchDocument
     resolve: Callable[[], Awaitable[Any]]
     send: Callable[[dict[str, Any]], Awaitable[None]]
+    # Whether this reader hears that somebody commented, and whether ``send`` asks for the access.
+    comments: bool = False
+    send_checks_access: bool = False
+    # What was announced last.
+    last: dict[str, Any] = field(default_factory=dict)
     heads: dict[str, str | None] = field(default_factory=dict)
     dependencies: set[str] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: bool = False
     action_runs_changed: bool = False
+    commented: bool = False
     reading: bool = False
-    # Lineages changed during a read, before that read's dependencies are known.
-    observed: dict[str, bool] = field(default_factory=dict)
+    # Lineages changed during a read, before that read's dependencies are known, by signal.
+    observed: set[tuple[str, Any]] = field(default_factory=set)
     task: asyncio.Task[None] | None = None
 
 
@@ -91,8 +99,17 @@ class DocumentWatches:
         definition: WatchDocument,
         resolve: Callable[[], Awaitable[Any]],
         send: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        comments: bool = False,
+        send_checks_access: bool = False,
     ) -> None:
-        """Install a view and deliver its initial snapshot before returning."""
+        """Install a view and deliver its initial snapshot before returning.
+
+        ``comments`` is only for readers who may read all discussions of the document: a
+        guest with a comment link must not even learn when others write. A comment changes
+        nothing that is shown, so it costs no snapshot, only the question whether the reader
+        still has access, and not even that when ``send_checks_access``.
+        """
         key = connection_id, definition.view_id
         if key not in self._watches and (
             sum(owner == connection_id for owner, _ in self._watches) >= 32
@@ -102,7 +119,7 @@ class DocumentWatches:
         previous = self._watches.get(key)
         if previous is not None:
             self._cancel(previous)
-        watch = _Watch(definition, resolve, send)
+        watch = _Watch(definition, resolve, send, comments, send_checks_access)
         # Install first: a concurrent commit can only add a redundant reconciliation.
         self._watches[key] = watch
         await self._reconcile(key, watch, initial=True)
@@ -138,14 +155,30 @@ class DocumentWatches:
                 return
         else:
             return
-        action = kind == ClusterSignalKind.ACTION_RUN_CHANGED
         for key, watch in list(self._watches.items()):
-            if not lineage or lineage in watch.dependencies:
-                watch.pending = True
-                watch.action_runs_changed = watch.action_runs_changed or action
+            if kind == ClusterSignalKind.COMMENTS_CHANGED and not watch.comments:
+                continue
+            if not lineage or self._concerns(watch, lineage, kind):
+                self._mark(watch, kind)
                 self._schedule(key, watch)
             elif watch.reading:
-                watch.observed[lineage] = watch.observed.get(lineage, False) or action
+                watch.observed.add((lineage, kind))
+
+    @staticmethod
+    def _concerns(watch: _Watch, lineage: str, kind: Any) -> bool:
+        # A source can be a document with discussions of its own, for its own readers.
+        if kind == ClusterSignalKind.COMMENTS_CHANGED:
+            return bool(lineage == watch.last.get("lineage_id"))
+        return lineage in watch.dependencies
+
+    @staticmethod
+    def _mark(watch: _Watch, kind: Any) -> None:
+        if kind == ClusterSignalKind.COMMENTS_CHANGED:
+            watch.commented = True
+            return
+        watch.pending = True
+        if kind == ClusterSignalKind.ACTION_RUN_CHANGED:
+            watch.action_runs_changed = True
 
     def _schedule(self, key: tuple[str, str], watch: _Watch) -> None:
         if watch.task is None or watch.task.done():
@@ -171,41 +204,60 @@ class DocumentWatches:
     ) -> None:
         async with watch.lock:
             retries = 0
-            while self._watches.get(key) is watch and (initial or watch.pending):
-                action = watch.action_runs_changed
-                watch.pending = watch.action_runs_changed = False
+            while self._watches.get(key) is watch and (initial or watch.pending or watch.commented):
+                if not initial and not watch.pending:
+                    if not await self._comments_changed(key, watch):
+                        return
+                    continue
+                action, commented = watch.action_runs_changed, watch.commented
+                watch.pending = watch.action_runs_changed = watch.commented = False
                 snapshot = await self._read(watch)
                 if self._watches.get(key) is not watch:
                     return
                 if snapshot is None:
                     await self._unavailable(key, watch)
                     return
-                lineage, head_id, heads, dependencies = snapshot
-                raced = [run for changed, run in watch.observed.items() if changed in dependencies]
+                lineage, head_id, heads, watch.dependencies = snapshot
+                watch.last = {
+                    "type": "document_changed",
+                    "view_id": watch.definition.view_id,
+                    "lineage_id": lineage,
+                    "head_id": head_id,
+                    "heads": heads,
+                    "action_runs_changed": False,
+                    **({"comments_changed": False} if watch.comments else {}),
+                }
+                for changed, kind in watch.observed:
+                    if self._concerns(watch, changed, kind):
+                        self._mark(watch, kind)
                 watch.observed.clear()
-                if raced:
-                    watch.pending = True
-                    watch.action_runs_changed = watch.action_runs_changed or any(raced)
                 if watch.pending and retries < _MAX_RETRIES_BEFORE_SEND:
                     # A relevant commit landed during the read; re-read before notifying.
                     retries += 1
                     watch.action_runs_changed = watch.action_runs_changed or action
+                    watch.commented = watch.commented or commented
                     continue
                 retries = 0
-                changed = heads != watch.heads
-                watch.heads, watch.dependencies = heads, dependencies
-                if initial or changed or action:
-                    await watch.send(
-                        {
-                            "type": "document_changed",
-                            "view_id": watch.definition.view_id,
-                            "lineage_id": lineage,
-                            "head_id": head_id,
-                            "heads": heads,
-                            "action_runs_changed": action,
-                        }
-                    )
+                moved = heads != watch.heads
+                watch.heads = heads
+                if initial or moved or action or commented:
+                    news = {"action_runs_changed": action, "comments_changed": commented}
+                    told = {name: True for name, happened in news.items() if happened}
+                    await watch.send({**watch.last, **told})
                 initial = False
+
+    async def _comments_changed(self, key: tuple[str, str], watch: _Watch) -> bool:
+        """Announce that somebody commented. False when the view is gone."""
+        watch.commented = False
+        if not watch.send_checks_access:
+            row = await watch.resolve()
+            if self._watches.get(key) is not watch:
+                return False
+            if row is None:
+                await self._unavailable(key, watch)
+                return False
+        await watch.send({**watch.last, "comments_changed": True})
+        return True
 
     async def _read(self, watch: _Watch) -> tuple[str, str, dict[str, str | None], set[str]] | None:
         """Resolve the authorized document and its source heads; None when unavailable."""
@@ -219,6 +271,10 @@ class DocumentWatches:
                     extra={"extra_data": {"deliverable_id": watch.definition.deliverable_id}},
                 )
                 return None
+            if isinstance(row, ArtifactRecordRow):
+                # A file is all there is: no definition, and nothing that it shows.
+                lineage = row.lineage_id or row.artifact_id
+                return lineage, row.artifact_id, {lineage: row.artifact_id}, {lineage}
             lineage = row.lineage_id or row.deliverable_id
             heads: dict[str, str | None] = {lineage: row.deliverable_id}
             declarations = await self._data_sources(row)

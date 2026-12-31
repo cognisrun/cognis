@@ -6,7 +6,7 @@ import contextlib
 from collections.abc import Collection, Mapping
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, cast
 
 from cognis.api.models import (
     AgentResponse,
@@ -42,11 +42,16 @@ from cognis.api.models import (
     WorkflowRunResponse,
 )
 from cognis.api.package_models import ProjectApp
+from cognis.api.remote_agent_identity import remote_agent_identity
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.credential_stores import CredentialStoreConnection
 from cognis.core.event_timestamps import history_event_timestamp
+from cognis.core.executor_rules import chosen_by_rule, without_executor_rules
+from cognis.core.federation.grants import ACTIVE, FederationGrant
+from cognis.core.federation.projects import role_of
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.managed_conversations import project_managed_conversation_state
+from cognis.core.management_access import ManagementActor
 from cognis.core.project_access import normalize_project_role, project_assignment_refusal
 from cognis.core.questions import user_visible_workflow_state
 from cognis.core.untrusted_content import strip_tool_result_framing
@@ -58,10 +63,16 @@ from cognis.models.skill import ProjectSkill
 from cognis.models.task import TaskModel, board_controlled
 from cognis.models.tool import stable_tool_id
 from cognis.models.workflow import Workflow, canonical_workflow_digest
-from cognis.ownership import normalize_executor_scope
+from cognis.ownership import is_shared_owner_email, normalize_executor_scope
 from cognis.providers.credentials.vaultwarden_connection import ConnectionTestResult
 from cognis.providers.credentials.vaultwarden_servers import VaultwardenServer
+from cognis.providers.llm.config_masking import mask_provider_config
 from cognis.providers.llm.fast_mode import enrich_fast_mode
+from cognis.providers.llm.harness_presets import (
+    catalog_preset,
+    harness_kind_for_preset,
+    harness_model_entry,
+)
 from cognis.providers.llm.reasoning import enrich_model_entry
 
 logger = get_logger(__name__)
@@ -126,6 +137,22 @@ def _session_result_sections(
     return sections
 
 
+def active_executor_fields(row: Any) -> dict[str, Any]:
+    """The executor choice of a conversation or task, as its user may see it.
+
+    A choice that an executor rule made is empty: the user can be somebody whom the
+    agent's owner does not tell about the rule. The owner reads it with ``/executor``.
+    """
+    names = (
+        "active_executor_id",
+        "active_executor_assigned_at",
+        "active_executor_expires_at",
+        "active_executor_source",
+    )
+    hidden = chosen_by_rule(getattr(row, "active_executor_source", None))
+    return {name: None if hidden else getattr(row, name, None) for name in names}
+
+
 def conversation_to_response(
     row: Any,
     *,
@@ -151,6 +178,9 @@ def conversation_to_response(
         # Another reader's document chat is the owner's audit, never unread for them.
         binding = platform_data.get("document_chat") or {}
         has_unread = has_unread and binding.get("reader_key") == f"user:{row.user_email}"
+    elif platform_data.get("kind") == "a2a":
+        # The same for what a person on another instance asked the owner's agent.
+        has_unread = False
     managed_projection = (
         project_managed_conversation_state(
             managed_link,
@@ -161,6 +191,7 @@ def conversation_to_response(
     )
     response = ConversationResponse(
         conversation_id=row.conversation_id,
+        remote_agent=remote_agent_identity(row),
         user_email=row.user_email,
         agent_id=row.agent_id,
         agent_profile_id=getattr(row, "agent_profile_id", None),
@@ -182,10 +213,7 @@ def conversation_to_response(
             else row.context.memory_labels,
         ),
         active_session_id=getattr(row, "active_session_id", None),
-        active_executor_id=getattr(row, "active_executor_id", None),
-        active_executor_assigned_at=getattr(row, "active_executor_assigned_at", None),
-        active_executor_expires_at=getattr(row, "active_executor_expires_at", None),
-        active_executor_source=getattr(row, "active_executor_source", None),
+        **active_executor_fields(row),
         active_session_status=getattr(active_session, "status", None),
         active_session_completion_reason=getattr(active_session, "completion_reason", None),
         active_session_updated_at=getattr(active_session, "updated_at", None),
@@ -333,7 +361,12 @@ def session_to_response(row: Any, *, include_result_content: bool = False) -> Se
     )
 
 
-def agent_to_response(row: Any) -> AgentResponse:
+def agent_to_response(row: Any, *, viewer_email: str | None = None) -> AgentResponse:
+    """Serialize an agent.
+
+    Its executor rules are only for its owner, so they are there only when
+    ``viewer_email`` is the owner's.
+    """
     sync_metadata = (
         row.sync_metadata if isinstance(getattr(row, "sync_metadata", None), dict) else {}
     )
@@ -366,6 +399,7 @@ def agent_to_response(row: Any) -> AgentResponse:
     capabilities = getattr(row, "capabilities", None)
     if capabilities is not None and hasattr(capabilities, "model_dump"):
         capabilities = capabilities.model_dump(mode="json", exclude_none=True)
+    execution = strip_retired_execution_settings(getattr(row, "execution", None))
     return AgentResponse(
         agent_id=row.agent_id,
         owner_email=row.owner_email,
@@ -381,7 +415,9 @@ def agent_to_response(row: Any) -> AgentResponse:
         capabilities=capabilities,
         agent_profiles=agent_profiles,
         default_agent_profile_id=getattr(row, "default_agent_profile_id", None),
-        execution=strip_retired_execution_settings(getattr(row, "execution", None)),
+        execution=execution
+        if viewer_email is not None and viewer_email == row.owner_email
+        else without_executor_rules(execution),
         personality_synced=bool(sync_metadata.get("personality_synced", True)),
         personality_sync_error=(
             str(sync_metadata.get("personality_sync_error"))
@@ -439,6 +475,7 @@ def project_agent_to_response(
         is_default=bool(assignment.is_default),
         executor_scope=normalize_executor_scope(str(assignment.executor_scope)),
         shared_with_members=bool(assignment.shared_with_members),
+        shared_with_remote_members=bool(assignment.shared_with_remote_members),
         added_by=str(assignment.added_by),
         is_owned_by_caller=viewer_email is not None and viewer_email == agent.owner_email,
         created_at=getattr(assignment, "created_at", None),
@@ -462,19 +499,39 @@ def project_source_to_response(row: Any) -> ProjectSourceResponse:
     )
 
 
-def project_grant_to_response(row: Any, *, disabled: Collection[str] = ()) -> ProjectGrantResponse:
+def project_grant_to_response(
+    row: Any, *, disabled: Collection[str] = (), usernames: Mapping[str, str] | None = None
+) -> ProjectGrantResponse:
     return ProjectGrantResponse(
         grantee_disabled=row.grantee_user_email in disabled,
         grant_id=row.grant_id,
         project_id=row.project_id,
         grantee_type=row.grantee_type,
         grantee_user_email=row.grantee_user_email,
+        grantee_username=(usernames or {}).get(row.grantee_user_email or ""),
         grantee_group_id=row.grantee_group_id,
         permission=normalize_project_role(row.permission) or str(row.permission),
         granted_by=row.granted_by,
         granted_at=row.granted_at,
         revoked_at=row.revoked_at,
         note=row.note,
+    )
+
+
+def remote_project_grant_to_response(
+    grant: FederationGrant, *, project_id: str, owner_email: str
+) -> ProjectGrantResponse:
+    """Describe a person on another instance next to the members with an account here."""
+    return ProjectGrantResponse(
+        grant_id=grant.grant_id,
+        project_id=project_id,
+        grantee_type="remote_person",
+        permission=role_of(grant.capabilities) or "viewer",
+        granted_by=owner_email,
+        granted_at=grant.created_at,
+        revoked_at=None if grant.status == ACTIVE else grant.updated_at,
+        person=grant.person,
+        status=cast(Literal["active", "declined", "revoked"], grant.status),
     )
 
 
@@ -485,10 +542,12 @@ def project_to_response(
     workflow_ids: list[str] | None = None,
     active_schedule_count: int = 0,
     grants: list[Any] | None = None,
+    remote_grants: list[FederationGrant] | None = None,
     agents: list[ProjectAgentResponse] | None = None,
     skills: list[ProjectSkill] | None = None,
     apps: list[ProjectApp] | None = None,
     disabled: Collection[str] = (),
+    usernames: Mapping[str, str] | None = None,
 ) -> ProjectResponse:
     from cognis.core.project_identity import project_color
 
@@ -496,6 +555,7 @@ def project_to_response(
         color=project_color(row.project_id, getattr(row, "metadata_json", None)),
         project_id=row.project_id,
         owner_email=row.owner_email,
+        owner_username=(usernames or {}).get(row.owner_email),
         owner_disabled=row.owner_email in disabled,
         name=row.name,
         description=row.description,
@@ -512,7 +572,16 @@ def project_to_response(
         sources=[project_source_to_response(source) for source in sources or []],
         workflow_ids=workflow_ids or [],
         active_schedule_count=active_schedule_count,
-        grants=[project_grant_to_response(grant, disabled=disabled) for grant in grants or []],
+        grants=[
+            project_grant_to_response(grant, disabled=disabled, usernames=usernames)
+            for grant in grants or []
+        ]
+        + [
+            remote_project_grant_to_response(
+                grant, project_id=row.project_id, owner_email=row.owner_email
+            )
+            for grant in remote_grants or []
+        ],
         agents=agents or [],
         skills=skills or [],
         apps=apps or [],
@@ -549,12 +618,37 @@ def setting_to_response(row: Any, spec: Any | None = None) -> SettingResponse:
     )
 
 
-def llm_provider_to_response(row: Any) -> LLMProviderResponse:
+def may_see_provider_configuration(reader: ManagementActor, owner_email: str | None) -> bool:
+    """The owner sees a personal provider whole; a shared one only administrators, who manage it."""
+    if is_shared_owner_email(owner_email):
+        return reader.role == "admin"
+    return reader.email == owner_email
+
+
+def _readable_provider_configuration(config: dict[str, Any]) -> dict[str, Any]:
+    """A shared provider as other users see it: no variable or secret names either."""
+    shown = {
+        key: value
+        for key, value in config.items()
+        if not (isinstance(value, str) and value.strip().startswith("os.environ/"))
+    }
+    auth = shown.get("auth_config")
+    if isinstance(auth, dict):
+        shown["auth_config"] = {
+            key: value for key, value in auth.items() if key not in {"env_var", "secret_name"}
+        }
+    return shown
+
+
+def llm_provider_to_response(row: Any, *, reader: ManagementActor) -> LLMProviderResponse:
+    """Serialize a provider as ``reader`` may see it."""
     from cognis.providers.llm.cache_policy import supported_cache_ttls
 
     config = dict(row.config or {})
+    shown, masked = mask_provider_config(config)
     last_test = getattr(row, "last_test", None)
-    preset = str(config.get("preset", "") or "").lower()
+    harness = harness_kind_for_preset(config.get("preset"))
+    preset = catalog_preset(str(config.get("preset", "") or "").lower())
     raw_models = config.get("models", [])
     enriched_models: list[dict[str, Any]] = []
     if isinstance(raw_models, list):
@@ -570,6 +664,8 @@ def llm_provider_to_response(row: Any) -> LLMProviderResponse:
                 )
                 enriched.setdefault("primary_cache_ttl", "1h")
                 enriched.setdefault("auxiliary_cache_ttl", "5m")
+                if harness is not None:
+                    enriched = harness_model_entry(harness, enriched)
                 enriched_models.append(enriched)
             else:
                 enriched_models.append(entry)
@@ -579,7 +675,12 @@ def llm_provider_to_response(row: Any) -> LLMProviderResponse:
         location=row.location,
         backend=row.backend,
         owner_email=getattr(row, "owner_email", None),
-        config=config,
+        config=(
+            shown
+            if may_see_provider_configuration(reader, getattr(row, "owner_email", None))
+            else _readable_provider_configuration(shown)
+        ),
+        masked_config=masked,
         is_default=getattr(row, "is_default", False),
         status=row.status,
         created_at=row.created_at,

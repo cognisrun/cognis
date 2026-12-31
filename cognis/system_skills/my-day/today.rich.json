@@ -60,6 +60,11 @@
         "rows":{"query":"SELECT *, '${q:news}' AS preview FROM (${stories}) selected ORDER BY image_ref IS NULL,rank LIMIT 3"}
       },
       {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"notice","columns":["heading","notice"],
+        "when":{"query":"SELECT phase IN ('morning','day') AS value FROM (${sky}) sky"},
+        "rows":{"query":"SELECT '${q:news}' AS heading, '${q:news_missing}' AS notice FROM ledger.editions e JOIN ledger.meta m ON m.key='news_missing:'||e.edition_id WHERE e.phase='morning' AND e.local_date=${date}"}
+      },
+      {
         "type":"accordion",
         "when":{"query":"SELECT phase IN ('evening','past') AND EXISTS (SELECT 1 FROM ledger.editions WHERE phase='morning' AND local_date=viewed) AS value FROM (${sky}) sky"},
         "items":[{"type":"section","title":"${t:morning}","blocks":[
@@ -83,7 +88,7 @@
       {"type":"date_range","param":"day","title":"${t:day}"},
       {
         "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"notice","columns":["notice"],
-        "rows":{"query":"SELECT CASE WHEN ${published} THEN '${q:no_news}' WHEN ${scheduled} AND now()<timezone('${timezone}', ${date} + TIME '${clock}') THEN '${q:soon} ${clock}' ELSE '${q:empty}' END AS notice WHERE NOT EXISTS (${stories})"}
+        "rows":{"query":"SELECT CASE WHEN EXISTS (SELECT 1 FROM ledger.editions e JOIN ledger.meta m ON m.key='news_missing:'||e.edition_id WHERE e.phase='morning' AND e.local_date=${date}) THEN '${q:news_missing}' WHEN ${published} THEN '${q:no_news}' WHEN ${scheduled} AND now()<timezone('${timezone}', ${date} + TIME '${clock}') THEN '${q:soon} ${clock}' ELSE '${q:empty}' END AS notice WHERE NOT EXISTS (${stories})"}
       },
       {
         "type":"data_table","layout":"news","row_key":"rank","hide_when_empty":true,

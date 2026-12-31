@@ -36,6 +36,7 @@ from cognis.api.chat_v2.schemas import (
     QuestionSetTimelineItem,
     QuestionSpec,
     RecapTimelineItem,
+    RemoteAnswerMark,
     SourceRef,
     StrictModel,
     TaskTimelineItem,
@@ -50,6 +51,7 @@ from cognis.api.chat_v2.schemas import (
     UserInteractionTimelineItem,
 )
 from cognis.api.chat_v2.status import normalize_timeline_status
+from cognis.core.a2a_remote import REMOTE_ANSWER_KEY
 from cognis.core.command_notices import is_profile_switch_notice
 from cognis.core.untrusted_content import strip_tool_result_framing
 from cognis.models.artifact import ArtifactKind, AttachmentRef
@@ -428,6 +430,9 @@ def _message_item(event: NormalizedChatEvent, *, role: str) -> MessageTimelineIt
         attempt=_nonnegative_int(data.get("attempt")),
         partial=bool(data.get("partial", False)),
         attachments=_attachments(data.get("attachments")),
+        remote_answer=RemoteAnswerMark.model_validate(data[REMOTE_ANSWER_KEY])
+        if data.get(REMOTE_ANSWER_KEY)
+        else None,
         chat_mode=_chat_mode(data),
         chat_mode_source=_str_or_none(data.get("chat_mode_source")),
     )

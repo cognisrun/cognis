@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.27.0"
+version = "0.28.0"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -23,6 +23,8 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "httpx>=0.27.0",
+    # Canonical federation host names (UTS 46); already pinned through httpx.
+    "idna>=3.7",
     "google-auth>=2.0.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
@@ -71,11 +73,13 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.27.0",
+    "cognis-common==0.28.0",
     "zstandard>=0.23",
     # Lifecycle rule regex conditions match with a per-call timeout.
     "regex>=2026.2.28",
     "quickjs-ng==0.18.0.2",
+    # A2A messages, their validation and errors. Pinned to a minor version (spec 08, 11.3).
+    "a2a-sdk>=1.4.1,<1.5",
 ]
 
 [project.optional-dependencies]
@@ -254,4 +258,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.27.0"
+next_version = "0.29.0"

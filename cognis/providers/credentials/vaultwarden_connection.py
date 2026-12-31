@@ -37,8 +37,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from cognis.logging import get_logger
 from cognis.models.credential import CredentialAccessError, SourceConfirmation
 from cognis.providers.credentials.external import (
+    ExternalConnectionChangedError,
     ExternalConnectionHealth,
+    ReadOnlyExternalConnectionError,
     UnknownExternalConnectionError,
+    vault_identity,
 )
 from cognis.providers.credentials.vaultwarden import (
     VaultwardenAuthError,
@@ -257,9 +260,21 @@ class _Binding:
     revision: int
     enabled: bool
     credential_id: str
+    # The row of the account credential: a new one under the same ID is another account.
+    account_row: str | None
     credential_version: int | None
     server: str
     base_url: str | None
+    read_only: bool
+    # How many times Cognis wrote to the vault. Not a reason to replace the client, only to
+    # look at the vault again.
+    writes: int = field(compare=False)
+
+    @property
+    def vault(self) -> str:
+        """See ``vault_identity``."""
+
+        return vault_identity(self.server, self.base_url, self.account_row, self.credential_version)
 
 
 @dataclass(frozen=True)
@@ -295,6 +310,9 @@ class _Connection:
         self.settled = asyncio.Event()
         self.last_used = now
         self.last_checked: float | None = None
+        # The latest number of writes known, and the one the last check covered.
+        self.writes = binding.writes
+        self.checked_writes: int | None = None
         # The unit of work the last check was made for, if one needed its own.
         self.confirmed: SourceConfirmation | None = None
         # The last check did not confirm the snapshot: it is served as stale or not at all.
@@ -408,6 +426,50 @@ class VaultwardenConnections:
         await self._ensure_fresh(connection, confirm)
         self._require_current(connection)
         return connection
+
+    async def acquire_writable(
+        self, connection_id: str, *, user_email: str, vault: str
+    ) -> _Connection:
+        """Like ``acquire``, for a connection its owner opened for writing."""
+
+        connection = await self.acquire(connection_id, user_email=user_email)
+        if connection.binding.read_only:
+            raise ReadOnlyExternalConnectionError("The vault connection is read-only")
+        if connection.binding.vault != vault:
+            raise ExternalConnectionChangedError("The connection opens another vault now")
+        return connection
+
+    async def note_write(self, connection_id: str) -> None:
+        """Make every replica look at the vault before it serves the next value.
+
+        The owner can have several connections to one server, and each holds a copy of the vault.
+        """
+
+        row = CredentialStoreConnectionRow
+        async with self._session_factory() as session:
+            server = (
+                await session.execute(
+                    select(row.user_email, row.server, row.base_url).where(
+                        row.connection_id == connection_id
+                    )
+                )
+            ).one_or_none()
+        if server is None:
+            return  # deleted meanwhile: nobody can use it any more
+        user_email, name, base_url = server
+        same_server = (
+            select(row.connection_id)
+            .where(row.user_email == user_email, row.server == name, row.base_url == base_url)
+            .order_by(row.connection_id)
+            .with_for_update()
+        )
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                update(row)
+                .where(row.connection_id.in_(same_server))
+                .execution_options(synchronize_session=False)
+                .values(writes=row.writes + 1, updated_at=row.updated_at)
+            )
 
     async def peek(self, connection_id: str, *, user_email: str) -> VaultwardenClient:
         """The client of a connection that is already unlocked; never builds or contacts anything."""
@@ -558,6 +620,9 @@ class VaultwardenConnections:
                         CredentialStoreConnectionRow.server,
                         CredentialStoreConnectionRow.base_url,
                         CredentialRow.version,
+                        CredentialStoreConnectionRow.read_only,
+                        CredentialStoreConnectionRow.writes,
+                        CredentialRow.row_id,
                     )
                     .select_from(CredentialStoreConnectionRow)
                     .outerjoin(
@@ -578,9 +643,12 @@ class VaultwardenConnections:
             revision=int(row[1]),
             enabled=bool(row[2]),
             credential_id=row[3],
+            account_row=row[9],
             credential_version=None if row[6] is None else int(row[6]),
             server=row[4],
             base_url=row[5],
+            read_only=bool(row[7]),
+            writes=int(row[8]),
         )
 
     @staticmethod
@@ -620,6 +688,7 @@ class VaultwardenConnections:
         binding = self._authorize(binding, user_email)
         existing = self._connections.get(connection_id)
         if existing is not None and self._usable(existing, binding):
+            existing.writes = max(existing.writes, binding.writes)
             return existing
         async with self._lock(connection_id):
             if self._closed:
@@ -632,6 +701,7 @@ class VaultwardenConnections:
             binding = self._authorize(binding, user_email)
             existing = self._connections.get(connection_id)
             if existing is not None and self._usable(existing, binding):
+                existing.writes = max(existing.writes, binding.writes)
                 return existing
             if existing is not None:
                 await self._retire(existing)
@@ -834,17 +904,19 @@ class VaultwardenConnections:
     async def _ensure_fresh(
         self, connection: _Connection, confirm: SourceConfirmation | None = None
     ) -> None:
-        """Re-verify the snapshot at most once per interval and once per ``confirm``.
+        """Re-verify the snapshot at most once per interval, per ``confirm`` and per write.
 
-        Parallel callers share the check of the interval.
+        Parallel callers share the check of the interval. A write of any replica ends the
+        interval: the value a person just entered must not lose to an older snapshot.
         """
 
         async with connection.fresh_lock:
             self._require_current(connection)
             last = connection.last_checked
             lately = last is not None and self._clock() - last < self._min_check_interval
+            writes = connection.writes
             if confirm is None:
-                if lately:
+                if lately and (connection.unconfirmed or connection.checked_writes == writes):
                     return
             elif connection.confirmed is confirm or (lately and connection.unconfirmed):
                 # A vault that confirmed nothing lately is not asked again for every reader.
@@ -873,6 +945,8 @@ class VaultwardenConnections:
                 raise
             # Retired while refreshing: neither the snapshot nor a state is for anyone.
             self._require_current(connection)
+            if code is None:
+                connection.checked_writes = writes
             connection.confirmed = confirm
             connection.last_checked = self._clock()
             await self._persist(connection.connection_id, connection.binding.revision, code)

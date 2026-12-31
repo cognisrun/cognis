@@ -60,6 +60,12 @@ from cognis.core.credential_grants import (
     turn_credential_owner_email,
 )
 from cognis.core.credential_search import similar_credentials
+from cognis.core.credential_sites import (
+    CallCredentialSites,
+    challenge_message,
+    unreadable_site_error,
+)
+from cognis.core.executor_rules import work_audience
 from cognis.core.feedback.agents import FeedbackAgents
 from cognis.core.feedback.authoring import prepare_result_write
 from cognis.core.feedback.comment_links import COMMENT_LINK_FIELDS, publication_comment_link
@@ -87,7 +93,10 @@ from cognis.core.step_profiles import (
     step_profile_scope_admits,
 )
 from cognis.core.tool_arguments import validate_tool_arguments
-from cognis.core.tool_output_presentation import present_tool_output
+from cognis.core.tool_output_presentation import (
+    paged_output_continuation,
+    present_tool_output,
+)
 from cognis.core.untrusted_content import frame_tool_result
 from cognis.core.workflow_step_scope import (
     DeclaredWorkflowCall,
@@ -98,7 +107,13 @@ from cognis.core.workflow_step_scope import (
     evaluation_binding,
 )
 from cognis.logging import get_logger
-from cognis.login_binding import has_login_binding, login_binding_for, same_origin
+from cognis.login_binding import (
+    LoginBinding,
+    UnreadableSiteError,
+    admitting_binding,
+    login_bindings,
+    same_origin,
+)
 from cognis.mcp_runtime import (
     HTTP_MCP_TRANSPORTS,
     MCPClientError,
@@ -119,6 +134,7 @@ from cognis.models.program import (
 )
 from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
 from cognis.models.tool import (
+    DEFAULT_TOOL_RESULT_MAX_CHARS,
     EvaluationResult,
     ExecutorHandle,
     MCPAuthConfig,
@@ -140,6 +156,7 @@ from cognis.providers.guardrails.errors import IntarisDependencyError
 from cognis.runtime_context import (
     RuntimeAccessContext,
     current_agent_id,
+    current_memory_subject,
     current_runtime_access_context,
     current_user_email,
 )
@@ -182,6 +199,7 @@ from cognis.tools.builtin.memory import handle_memory_tool, is_memory_tool
 from cognis.tools.builtin.orchestration import handle_delegate_tool_call, is_orchestration_tool
 from cognis.tools.builtin.schedule import handle_schedule_tool, is_schedule_tool
 from cognis.tools.builtin.skill_management import (
+    SKILL_LOAD_TOOL,
     handle_skill_management_tool,
     is_skill_management_tool,
 )
@@ -197,6 +215,8 @@ from cognis.tools.native_validation import NativeValidationContext
 from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
 
 if TYPE_CHECKING:
+    from cognis.core.a2a.access_keys import AccessKeys
+    from cognis.core.a2a.agents import RemoteAgents
     from cognis.core.rich_actions import RichActions
 
 TOOL_ROUTE_DECISIONS = Counter(
@@ -642,13 +662,15 @@ class ToolScope:
     def admits_arguments(self, tool_name: str, arguments: Mapping[str, Any]) -> bool:
         """Return whether an admitted call's arguments stay inside the profile.
 
-        ``list_credentials`` was admitted by hard profiles before it could list an external
-        credential store; under a hard scope it keeps listing the built-in store only.
+        ``list_credentials`` and ``request_credential`` were admitted by hard profiles before
+        they knew external credential stores; under a hard scope they keep to the built-in ones.
         """
 
         if tool_name == "list_credentials":
             store = arguments.get("store")
             return store is None or store == "cognis"
+        if tool_name == "request_credential":
+            return arguments.get("store") in {None, "credentials", "secrets"}
         return True
 
     def rejection_payload(self, tool_name: str) -> str:
@@ -922,6 +944,9 @@ class ToolRouter:
         self._mcp_oauth_service = mcp_oauth_service
         self._session_cache = session_cache
         self.system_management: Any | None = None
+        # Agents of owners here for people on other instances; set by the application.
+        self.remote_agents: RemoteAgents | None = None
+        self.access_keys: AccessKeys | None = None
         self._scheduler: Any | None = None
         self.non_bypassable_patterns = non_bypassable_patterns or []
         self._decision_cache_ttl_seconds = 15.0
@@ -1714,6 +1739,7 @@ class ToolRouter:
         output_chunk_callback: ToolOutputChunkCallback | None = None,
         before_executor_send: Callable[[str, str | None], Coroutine[Any, Any, None]] | None = None,
         after_executor_send: Callable[[str, str | None], Coroutine[Any, Any, None]] | None = None,
+        admit_executor_send: Callable[[str, str | None], Coroutine[Any, Any, None]] | None = None,
         workflow_step_scope: WorkflowStepScope | None = None,
         workflow_executor_id: str | None = None,
         admission_attempt: int = 0,
@@ -1733,6 +1759,9 @@ class ToolRouter:
         only a reconciled replay reserves a non-zero attempt.
         ``tool_scope`` is the turn's hard step-profile limit: a call outside it
         is rejected here, before evidence collection, Intaris or any route.
+        ``admit_executor_send`` refuses an executor that the agent's executor rules
+        keep out of the turn. ``before_executor_send`` includes it; the sends that no
+        dispatch fence covers call it themselves.
         """
 
         cid = tool_call.call_id
@@ -1894,7 +1923,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 ToolResult(output="Unknown tool.", is_error=True),
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2075,7 +2104,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 result,
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2100,7 +2129,9 @@ class ToolRouter:
                     arguments=dict(tool_call.arguments),
                     memory_provider=self.memory,
                     agent_id=agent.agent_id if agent else None,
-                    user_email=current_user_email.get() or session.user_email,
+                    user_email=current_memory_subject.get()
+                    or current_user_email.get()
+                    or session.user_email,
                     aliases=(
                         self._session_cache.get_memory_aliases(session.session_id)
                         or MemoryAliasState()
@@ -2122,7 +2153,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 result,
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2142,7 +2173,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"code": "invalid_tool_arguments"},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2171,7 +2202,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 result,
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2195,7 +2226,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"code": "invalid_tool_arguments"},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2216,7 +2247,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"evaluation": _evaluation_metadata(decision)},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2370,7 +2401,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"code": "agent_management_not_enabled"},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2389,7 +2420,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"code": "invalid_tool_arguments"},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2420,7 +2451,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"evaluation": eval_meta},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2446,7 +2477,10 @@ class ToolRouter:
                         access_context=self._runtime_access_from_tool_call(tool_call),
                     ),
                     caller_agent_id=current_id,
+                    caller_conversation_id=session.conversation_id,
                     credentials=self.credentials_provider,
+                    remote_agents=self.remote_agents,
+                    access_keys=self.access_keys,
                 )
                 assert registered_tool is not None
                 domain_validation = await validate_available_tool_call_with_context(
@@ -2623,6 +2657,12 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
+        # An in-process executor starts the work itself, without a dispatch fence.
+        send_hook = (
+            admit_executor_send
+            if runs_in_process(executor)
+            else before_executor_send or admit_executor_send
+        )
         if route is ToolRoute.SKILL_MANAGEMENT:
             validation_error = validate_tool_arguments(
                 tool_call.name,
@@ -2659,7 +2699,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"evaluation": eval_meta},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2672,7 +2712,7 @@ class ToolRouter:
                         is_error=True,
                         metadata={"evaluation": eval_meta},
                     ),
-                    50_000,
+                    _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
@@ -2691,7 +2731,7 @@ class ToolRouter:
                     expected_version_id=tool_call.runtime_metadata.get(
                         "skill_preparation_version_id"
                     ),
-                    before_asset_prepare=before_executor_send,
+                    before_asset_prepare=send_hook,
                     session_id=session.session_id,
                     planned_skill_versions=_planned_skill_versions(agent),
                 )
@@ -2718,7 +2758,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 result,
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2744,21 +2784,29 @@ class ToolRouter:
                         metadata={"code": "invalid_tool_arguments"},
                     )
                 else:
+                    actor_email = current_user_email.get() or session.user_email
+                    async with self._session_factory() as db_session:
+                        audience = await work_audience(
+                            db_session,
+                            user_email=actor_email,
+                            conversation_id=session.conversation_id,
+                        )
                     result = await handle_schedule_tool(
                         tool_name=tool_call.name,
                         arguments=dict(tool_call.arguments),
                         session_factory=self._session_factory,
                         scheduler=self._scheduler,
-                        user_email=current_user_email.get() or session.user_email,
+                        user_email=actor_email,
                         agent_id=agent.agent_id if agent else None,
                         creation_origin=tool_call.runtime_metadata.get("agent_creation_origin"),
+                        audience=audience,
                     )
             outcome = "success" if not result.is_error else "failure"
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome=outcome).inc()
             return self._sanitize_result(
                 tool_call.name,
                 result,
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
@@ -2878,6 +2926,9 @@ class ToolRouter:
         # this frame, in bounded process memory for recovery, and in the
         # dispatch to the executor that runs the call.
         resolved_secrets = ResolvedSecrets()
+        credential_sites = CallCredentialSites(
+            tool_call.name, enforced=self._supports_credential_sites(executor)
+        )
         masking_executor = self._supports_credential_masking(executor)
         if (
             route is ToolRoute.LOCAL
@@ -2916,6 +2967,7 @@ class ToolRouter:
                     agent,
                     binary_transfers=self._supports_binary_transfer(executor),
                     secrets=resolved_secrets,
+                    sites=credential_sites,
                 )
         except CredentialAccessError as exc:
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="failure").inc()
@@ -2962,7 +3014,7 @@ class ToolRouter:
             return self._sanitize_result(
                 tool_call.name,
                 ToolResult(output="Unknown tool.", is_error=True),
-                50_000,
+                _tool_max_size(registry, tool_call.name),
                 runtime_metadata=tool_call.runtime_metadata,
             )
         scoped_tool_call = tool_call.model_copy(
@@ -2982,6 +3034,7 @@ class ToolRouter:
                     # executor that this controller masks, so "no secrets" is
                     # distinguishable from an older controller that sent nothing.
                     **resolved_secrets.dispatch_metadata(),
+                    **credential_sites.dispatch_metadata(),
                     "expected_process": (
                         process_binding.declaration
                         if process_binding is not None
@@ -3066,6 +3119,7 @@ class ToolRouter:
                 )
             program_secrets = list(secret_env.values())
             scoped_tool_call = skill_program_dispatch_call(scoped_tool_call, dispatch, secret_env)
+
         if route is ToolRoute.DATA_SQL:
             from cognis.core.artifact_revisions import ContentActor
             from cognis.core.data_sql import controller_sql, sql_error
@@ -3084,7 +3138,8 @@ class ToolRouter:
                     executor,
                     initiated_by=sql_initiated_by,
                     transaction_fence=transaction_fence,
-                    before_send=before_executor_send,
+                    before_send=send_hook,
+                    admit_send=admit_executor_send,
                     on_sent=after_executor_send,
                 )
             else:
@@ -3121,6 +3176,7 @@ class ToolRouter:
                     session=session,
                     local_handler=True,
                     output_chunk_callback=output_chunk_callback,
+                    before_send=send_hook if runs_in_process(executor) else None,
                 )
                 result = await self._persist_browser_auth_state_if_needed(
                     result, session, agent, tool_call
@@ -3178,7 +3234,7 @@ class ToolRouter:
                     session=session,
                     timeout_seconds=inner_timeout,
                     output_chunk_callback=output_chunk_callback,
-                    before_send=before_executor_send,
+                    before_send=send_hook,
                     on_sent=after_executor_send,
                 )
                 if scoped_tool_call.name == "python_execute":
@@ -3208,6 +3264,7 @@ class ToolRouter:
                     timeout_seconds=inner_timeout,
                     outer_timeout=outer_timeout,
                     output_chunk_callback=output_chunk_callback,
+                    admit_send=admit_executor_send,
                 )
                 result = await self._persist_browser_auth_state_if_needed(
                     result, session, agent, tool_call
@@ -3437,6 +3494,7 @@ class ToolRouter:
         outer_timeout: int,
         output_chunk_callback: Any | None,
         allow_replay: bool = True,
+        admit_send: Any = None,
     ) -> ToolResult:
         if not allow_replay:
             return result
@@ -3537,17 +3595,46 @@ class ToolRouter:
                     }
                 }
             )
-        retried = cast(
-            ToolResult,
-            await asyncio.wait_for(
-                executor.tool_execute(
-                    tool_call,
-                    timeout_seconds=timeout_seconds,
-                    output_chunk_callback=output_chunk_callback,
+        refused = False
+
+        async def admit_replay(replay_executor_id: str, instance_id: str | None) -> None:
+            nonlocal refused
+            try:
+                await admit_send(replay_executor_id, instance_id)
+            except Exception:
+                refused = True
+                raise
+
+        retried = result
+        try:
+            retried = cast(
+                ToolResult,
+                await asyncio.wait_for(
+                    executor.tool_execute(
+                        tool_call,
+                        timeout_seconds=timeout_seconds,
+                        output_chunk_callback=output_chunk_callback,
+                        **({"before_send": admit_replay} if admit_send is not None else {}),
+                    ),
+                    timeout=outer_timeout,
                 ),
-                timeout=outer_timeout,
-            ),
-        )
+            )
+        except Exception:
+            # Some transports raise a refusal, others return it as a failed result.
+            if not refused:
+                raise
+        if refused:
+            # The first attempt ran, so its result stays the outcome.
+            return result.model_copy(
+                update={
+                    "metadata": {
+                        **metadata,
+                        "code": "mcp_oauth_refreshed_retry_required",
+                        "reason": "executor_not_assigned",
+                        "mcp_oauth_refresh_succeeded": True,
+                    }
+                }
+            )
         retry_metadata = retried.metadata if isinstance(retried.metadata, dict) else {}
         second_auth_failure = bool(
             retried.is_error
@@ -4155,6 +4242,13 @@ class ToolRouter:
         return getattr(capabilities, "credential_masking", False) is True
 
     @staticmethod
+    def _supports_credential_sites(executor: Any) -> bool:
+        capabilities = getattr(executor, "capabilities", None)
+        if capabilities is None:
+            capabilities = getattr(getattr(executor, "handle", None), "capabilities", None)
+        return getattr(capabilities, "credential_sites", False) is True
+
+    @staticmethod
     def _supports_binary_transfer(executor: Any) -> bool:
         capabilities = getattr(executor, "capabilities", None)
         if capabilities is None:
@@ -4170,6 +4264,7 @@ class ToolRouter:
         initiated_by: str | None,
         transaction_fence: DocumentWriteFence | None,
         before_send: Any,
+        admit_send: Any,
         on_sent: Any,
     ) -> ToolResult:
         from cognis.core.artifact_revisions import ContentActor
@@ -4207,7 +4302,7 @@ class ToolRouter:
                         if item["url"].startswith("transfer:")
                     ),
                     timeout_seconds=120,
-                    before_send=before_send if attempt in {"", ".sql-rebase"} else None,
+                    before_send=before_send if attempt in {"", ".sql-rebase"} else admit_send,
                     on_sent=on_sent if not attempt else None,
                 )
             except ExecutorDeliveryError as exc:
@@ -4283,6 +4378,8 @@ class ToolRouter:
             )
         try:
             if local_handler:
+                if before_send is not None:
+                    await before_send(str(getattr(executor, "executor_id", "")), None)
                 result = await self._execute_local_handler(
                     tool_call,
                     registered_tool=registered_tool,
@@ -4485,8 +4582,13 @@ class ToolRouter:
         *,
         binary_transfers: bool = False,
         secrets: ResolvedSecrets | None = None,
+        sites: CallCredentialSites | None = None,
     ) -> ToolCall:
-        """Resolve a local call's refs; values resolved from sensitive refs go into ``secrets``."""
+        """Resolve a local call's refs; values resolved from sensitive refs go into ``secrets``.
+
+        ``sites`` collects where those values may be entered and refuses what this call's
+        executor cannot check; without it nothing bound to a site is resolved.
+        """
         arguments = dict(tool_call.arguments)
         if tool_call.name == "artifact_publish":
             # Reject before the executor reads or uploads the file.
@@ -4654,7 +4756,7 @@ class ToolRouter:
             arguments["assets"] = resolved_assets
         arguments = await self._resolve_artifact_value_refs(arguments, session, tool_call)
         arguments = await self._resolve_sensitive_refs(
-            arguments, session, agent, tool_call, secrets=secrets
+            arguments, session, agent, tool_call, secrets=secrets, sites=sites
         )
         return tool_call.model_copy(update={"arguments": arguments})
 
@@ -4836,13 +4938,24 @@ class ToolRouter:
         tool_call: ToolCall,
         *,
         secrets: ResolvedSecrets | None = None,
+        sites: CallCredentialSites | None = None,
     ) -> dict[str, Any]:
-        """Resolve sensitive refs, adding every resolved value's strings to ``secrets``."""
+        """Resolve sensitive refs, adding every resolved value's strings to ``secrets``.
+
+        Every ``value_ref`` also records its sites in ``sites`` before its value is read.
+        """
         collected = secrets if secrets is not None else ResolvedSecrets()
+        if sites is None:
+            sites = CallCredentialSites(tool_call.name, enforced=False)
         resolved = dict(arguments)
         if tool_call.name == WEB_FETCH_TOOL:
             await self._resolve_web_fetch_credentials(
-                resolved, session=session, agent=agent, tool_call=tool_call, secrets=collected
+                resolved,
+                session=session,
+                agent=agent,
+                tool_call=tool_call,
+                secrets=collected,
+                sites=sites,
             )
         value_ref = resolved.get("value_ref")
         if isinstance(value_ref, str) and self._is_sensitive_value_ref(value_ref):
@@ -4851,6 +4964,7 @@ class ToolRouter:
                 session=session,
                 agent=agent,
                 tool_call=tool_call,
+                sites=sites,
                 challenge_payload=resolved.get("auth_challenge")
                 if isinstance(resolved.get("auth_challenge"), dict)
                 else None,
@@ -4868,6 +4982,7 @@ class ToolRouter:
                     agent=agent,
                     tool_call=tool_call,
                     secrets=collected,
+                    sites=sites,
                 )
                 for item in args
             ]
@@ -4894,6 +5009,8 @@ class ToolRouter:
                 raise safe_credential_error(
                     exc, operation="read_auth_state", credential_id=credential_id
                 ) from exc
+            if record is not None:
+                _require_revision(record, cred)
             if record is None or record.kind != "browser_storage_state":
                 raise CredentialAccessError(
                     "credential_wrong_kind",
@@ -4954,6 +5071,7 @@ class ToolRouter:
         agent: AgentDefinition,
         tool_call: ToolCall,
         secrets: ResolvedSecrets,
+        sites: CallCredentialSites,
     ) -> None:
         """Turn ``web_fetch`` ``credential_ref``/``totp_ref`` into ``auth_state`` or ``login``.
 
@@ -4962,7 +5080,8 @@ class ToolRouter:
         equal the fetched URL's, as for ``auth_state_ref``. A ``username_password``
         credential needs a ``domain`` or ``origin`` binding that admits the URL,
         checked before any value is read; ``login["binding"]`` carries it so the
-        executor types into no page outside it. Every failure is a fixed text.
+        executor types into no page outside it, and ``sites`` refuses an executor
+        that cannot check that. Every failure is a fixed text.
         """
 
         resolved.pop("login", None)
@@ -4990,7 +5109,7 @@ class ToolRouter:
             ):
                 raise _web_fetch_ref_error("totp_ref must be $credential:<id>.otp.")
         target_url = str(resolved.get("url") or "")
-        record = await self._web_fetch_credential_record(
+        record, bindings = await self._credential_and_sites(
             credential_id, session=session, agent=agent, tool_call=tool_call
         )
         if record.kind == "browser_storage_state":
@@ -5012,7 +5131,7 @@ class ToolRouter:
             resolution = await self._resolve_credential_value(
                 credential_ref, session=session, agent=agent, tool_call=tool_call
             )
-            _require_checked_revision(record, resolution)
+            _require_checked_revision(record, bindings, resolution)
             auth_state = _storage_state_from_value(resolution.value)
             if auth_state is None:
                 raise _invalid_credential(credential_id, operation="web_fetch_auth_state")
@@ -5029,21 +5148,21 @@ class ToolRouter:
                 credential_id=credential_id,
                 hint=_WEB_FETCH_CREDENTIAL_HINT,
             )
-        metadata = record.metadata or {}
-        if not has_login_binding(metadata):
+        if not bindings:
             raise CredentialAccessError(
                 "credential_domain_required",
                 f"Credential '{credential_id}' is not bound to a site: it needs a domain "
                 "or origin before web_fetch may send it.",
                 credential_id=credential_id,
             )
-        binding = login_binding_for(metadata, target_url)
+        binding = admitting_binding(bindings, target_url)
         if binding is None:
             raise CredentialAccessError(
                 "credential_origin_mismatch",
                 f"Credential '{credential_id}' is bound to another site than the URL.",
                 credential_id=credential_id,
             )
+        sites.admit_login(credential_id, bindings)
         login: dict[str, Any] = {"binding": binding}
         for field_name in ("username", "password"):
             resolution = await self._resolve_credential_value(
@@ -5053,14 +5172,14 @@ class ToolRouter:
                 tool_call=tool_call,
             )
             # Each field is a separate read; all must be the revision whose binding passed.
-            _require_checked_revision(record, resolution)
+            _require_checked_revision(record, bindings, resolution)
             value = resolution.value
             if not isinstance(value, str) or not value:
                 raise _invalid_credential(credential_id, operation="web_fetch_login")
             secrets.add(value)
             login[field_name] = value
         if totp_id is not None and totp_ref is not None:
-            totp_record = await self._web_fetch_credential_record(
+            totp_record, totp_bindings = await self._credential_and_sites(
                 totp_id, session=session, agent=agent, tool_call=tool_call
             )
             if totp_record.kind not in {"totp_seed", "username_password"}:
@@ -5071,9 +5190,8 @@ class ToolRouter:
                     hint=_WEB_FETCH_CREDENTIAL_HINT,
                 )
             # A seed without a site may serve any login; one bound elsewhere may not.
-            totp_metadata = totp_record.metadata or {}
-            if has_login_binding(totp_metadata):
-                totp_binding = login_binding_for(totp_metadata, target_url)
+            if totp_bindings:
+                totp_binding = admitting_binding(totp_bindings, target_url)
                 if totp_binding is None:
                     raise CredentialAccessError(
                         "credential_origin_mismatch",
@@ -5082,10 +5200,11 @@ class ToolRouter:
                     )
                 # The executor types the code only where this binding admits the page too.
                 login["totp_binding"] = totp_binding
+            sites.admit_login(totp_id, totp_bindings)
             totp_resolution = await self._resolve_credential_value(
                 totp_ref, session=session, agent=agent, tool_call=tool_call
             )
-            _require_checked_revision(totp_record, totp_resolution)
+            _require_checked_revision(totp_record, totp_bindings, totp_resolution)
             code = totp_resolution.value
             if not isinstance(code, str) or not code:
                 raise _invalid_credential(totp_id, operation="web_fetch_totp")
@@ -5093,15 +5212,15 @@ class ToolRouter:
             login["totp"] = code
         resolved["login"] = login
 
-    async def _web_fetch_credential_record(
+    async def _credential_and_sites(
         self,
         credential_id: str,
         *,
         session: SessionModel,
         agent: AgentDefinition,
         tool_call: ToolCall,
-    ) -> Any:
-        """The call owner's record of an allowlisted credential, read before any value."""
+    ) -> tuple[Any, list[LoginBinding]]:
+        """The call owner's record of an allowlisted credential and its sites, read before any value."""
 
         allowed = agent.permissions.allowed_credentials if agent.permissions else []
         try:
@@ -5116,11 +5235,14 @@ class ToolRouter:
             record = await self.credentials_provider.get_credential(credential_id, owner_email)
             if record is None:
                 raise CredentialAccessError("credential_not_found", "")
+            bindings = await self.credentials_provider.site_bindings(record)
+        except UnreadableSiteError:
+            raise unreadable_site_error(credential_id) from None
         except Exception as exc:
             raise safe_credential_error(
-                exc, operation="read_web_fetch_credential", credential_id=credential_id
+                exc, operation="read_credential", credential_id=credential_id
             ) from exc
-        return record
+        return record, bindings
 
     async def _resolve_nested_sensitive_refs(
         self,
@@ -5130,6 +5252,7 @@ class ToolRouter:
         agent: AgentDefinition,
         tool_call: ToolCall,
         secrets: ResolvedSecrets,
+        sites: CallCredentialSites,
     ) -> Any:
         if isinstance(value, dict):
             value_ref = value.get("value_ref")
@@ -5139,6 +5262,7 @@ class ToolRouter:
                     session=session,
                     agent=agent,
                     tool_call=tool_call,
+                    sites=sites,
                     challenge_payload=value.get("auth_challenge")
                     if isinstance(value.get("auth_challenge"), dict)
                     else None,
@@ -5152,6 +5276,7 @@ class ToolRouter:
                     agent=agent,
                     tool_call=tool_call,
                     secrets=secrets,
+                    sites=sites,
                 )
                 for key, item in value.items()
             }
@@ -5163,6 +5288,7 @@ class ToolRouter:
                     agent=agent,
                     tool_call=tool_call,
                     secrets=secrets,
+                    sites=sites,
                 )
                 for item in value
             ]
@@ -5180,8 +5306,17 @@ class ToolRouter:
         agent: AgentDefinition,
         tool_call: ToolCall,
         challenge_payload: dict[str, Any] | None = None,
+        sites: CallCredentialSites | None = None,
     ) -> Any:
+        """The value of a sensitive ref; ``sites`` is given when a page may receive it.
+
+        ``sites`` decides before the value is read and before anybody is asked for one.
+        """
+
         if ref.startswith("$auth_challenge:"):
+            if sites is not None:
+                challenge_id = ref[len("$auth_challenge:") :].partition(".")[0].strip()
+                sites.admit_answer(f"auth challenge {challenge_id}", challenge_payload or {})
             return await self._resolve_auth_challenge_value_ref(
                 ref,
                 session=session,
@@ -5189,9 +5324,23 @@ class ToolRouter:
                 tool_call=tool_call,
                 challenge_payload=challenge_payload,
             )
+        record: Any = None
+        bindings: list[LoginBinding] = []
+        if sites is not None:
+            credential_id = ref[len("$credential:") :].partition(".")[0]
+            challenge = await self._answered_auth_challenge(ref, credential_id, session)
+            if challenge is not None:
+                sites.admit_answer(credential_id, challenge.payload or {})
+            else:
+                record, bindings = await self._credential_and_sites(
+                    credential_id, session=session, agent=agent, tool_call=tool_call
+                )
+                sites.admit(credential_id, bindings)
         cred = await self._resolve_credential_value(
             ref, session=session, agent=agent, tool_call=tool_call
         )
+        if record is not None:
+            _require_checked_revision(record, bindings, cred)
         return cred.value
 
     async def _resolve_auth_challenge_value_ref(
@@ -5237,6 +5386,7 @@ class ToolRouter:
         payload.setdefault(
             "required_fields", [field] if field not in {"response", "completed"} else []
         )
+        payload["message"] = challenge_message(str(payload["message"]), payload)
         payload["expires_at"] = (datetime.now(UTC) + timedelta(seconds=timeout_seconds)).isoformat()
         pause_id = f"auth_{uuid.uuid4().hex[:12]}"
         metadata = dict(tool_call.runtime_metadata or {})
@@ -5331,10 +5481,10 @@ class ToolRouter:
         try:
             if self.credentials_provider is None:
                 raise CredentialAccessError(CREDENTIAL_UNAVAILABLE, "")
-            challenge_id = await self._resolved_auth_challenge_id(ref, credential_id, session)
-            if challenge_id is not None:
+            challenge = await self._answered_auth_challenge(ref, credential_id, session)
+            if challenge is not None:
                 resolution = await self.credentials_provider.resolve_auth_challenge_response(
-                    challenge_id, user_email=session.user_email
+                    credential_id[len("challenge_") :], user_email=session.user_email
                 )
             else:
                 owner_email = self._credential_owner_email(session, agent, tool_call)
@@ -5352,10 +5502,10 @@ class ToolRouter:
             ) from exc
         return cast(CredentialResolution, resolution)
 
-    async def _resolved_auth_challenge_id(
+    async def _answered_auth_challenge(
         self, ref: str, credential_id: str, session: SessionModel
-    ) -> str | None:
-        """The notification ID when ``ref`` is the answer to this user's resolved challenge."""
+    ) -> Any | None:
+        """The notification when ``ref`` is the answer to this user's resolved challenge."""
 
         if not credential_id.startswith("challenge_") or self.notification_service is None:
             return None
@@ -5369,7 +5519,7 @@ class ToolRouter:
             or (notification.resolution or {}).get("response_ref") != ref
         ):
             return None
-        return notification_id
+        return notification
 
     async def _persist_browser_auth_state_if_needed(
         self,
@@ -6602,7 +6752,7 @@ class ToolRouter:
         return self._sanitize_result(
             tool_call.name,
             result,
-            50_000,
+            DEFAULT_TOOL_RESULT_MAX_CHARS,
             call_id=tool_call.call_id,
             runtime_metadata=tool_call.runtime_metadata,
         )
@@ -6624,7 +6774,7 @@ class ToolRouter:
         return self._sanitize_result(
             tool_call.name,
             updated,
-            50_000,
+            SKILL_LOAD_TOOL.max_result_size,
             call_id=tool_call.call_id,
             runtime_metadata=tool_call.runtime_metadata,
         )
@@ -6713,6 +6863,7 @@ class ToolRouter:
             token_counter=token_counter,
             max_tokens=max_tokens,
             anchors=anchor_names,
+            continuation=paged_output_continuation(tool_name),
         )
         rendered_output = presentation.result
         metadata = dict(result.metadata or {})
@@ -6825,6 +6976,11 @@ def _guardrails_session_id(session: SessionModel) -> str:
     return session.intaris_session_id or session.session_id
 
 
+def runs_in_process(executor: Any) -> bool:
+    """Whether an executor runs in the controller, under an ID of its own for each run."""
+    return getattr(getattr(executor, "handle", None), "executor_type", None) == "in_process"
+
+
 def _planned_skill_versions(agent: Any) -> dict[str, str]:
     """The turn's runtime skill plan as skill ID to version ID (the turn's one pin)."""
     summaries = agent.skills.get("_runtime_skill_summaries") if agent.skills else None
@@ -6844,7 +7000,7 @@ def _coerce_patterns(value: object) -> list[str]:
 def _tool_max_size(registry: ToolRegistry, tool_name: str) -> int:
     registered_tool = registry.get(tool_name)
     if registered_tool is None:
-        return 50_000
+        return DEFAULT_TOOL_RESULT_MAX_CHARS
     return registered_tool.definition.max_result_size
 
 
@@ -6875,15 +7031,40 @@ def _web_fetch_ref(arguments: dict[str, Any], key: str) -> str | None:
     return value
 
 
-def _require_checked_revision(record: Any, resolution: CredentialResolution) -> None:
-    """Refuse a value read from another revision than the record whose binding passed."""
+def _require_checked_revision(
+    record: Any, bindings: list[LoginBinding], resolution: CredentialResolution
+) -> None:
+    """Refuse a value read from another revision than the one whose sites were checked.
 
-    if resolution.version != record.version:
-        raise CredentialAccessError(
-            "credential_changed",
-            f"Credential '{record.credential_id}' changed while it was read; retry the call.",
-            credential_id=record.credential_id,
-        )
+    A vault item can change without its link, so the value names the websites its item listed
+    when it was read.
+    """
+
+    _require_revision(record, resolution)
+    try:
+        unchanged = login_bindings(record.metadata or {}, resolution.linked_websites) == bindings
+    except UnreadableSiteError:
+        unchanged = False
+    if not unchanged:
+        raise _credential_changed(record.credential_id)
+
+
+def _require_revision(record: Any, resolution: CredentialResolution) -> None:
+    """Refuse a value that was not stored with the metadata in ``record``.
+
+    The version starts again when a credential is deleted and stored under the same ID.
+    """
+
+    if (resolution.instance_id, resolution.version) != (record.instance_id, record.version):
+        raise _credential_changed(record.credential_id)
+
+
+def _credential_changed(credential_id: str) -> CredentialAccessError:
+    return CredentialAccessError(
+        "credential_changed",
+        f"Credential '{credential_id}' changed while it was read; retry the call.",
+        credential_id=credential_id,
+    )
 
 
 def _web_fetch_ref_error(message: str) -> CredentialAccessError:

@@ -1,9 +1,12 @@
 <script lang="ts">
+  import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import CredentialLinkSummary from '$lib/components/credentials/CredentialLinkSummary.svelte';
-  import { credentialLinkOf } from '$lib/credential-link';
+  import CredentialSiteNotice from '$lib/components/credentials/CredentialSiteNotice.svelte';
+  import CredentialVaultSummary from '$lib/components/credentials/CredentialVaultSummary.svelte';
+  import { credentialFieldLabel, credentialLinkOf, credentialVaultOf, vaultFieldInput } from '$lib/credential-link';
   import { api, asApiError } from '$lib/api/client';
   import { decidePending } from '$lib/chat-v2/pending-interactions.svelte';
   import type { Notification } from '$lib/types/api';
@@ -29,10 +32,13 @@
 
   const payload = $derived(notification.payload ?? {});
   const link = $derived(credentialLinkOf(payload));
+  const vault = $derived(credentialVaultOf(payload));
   const credentialId = $derived(typeof payload.credential_id === 'string' ? payload.credential_id : '');
   const kind = $derived(typeof payload.kind === 'string' ? payload.kind : 'text');
   const label = $derived(typeof payload.label === 'string' ? payload.label : 'Credential required');
   const message = $derived(
+    // The summary already says where the value goes; only the agent's reason adds something.
+    vault ? (typeof payload.description === 'string' ? payload.description : '') :
     typeof payload.message === 'string' && payload.message.trim()
       ? payload.message
       : typeof payload.description === 'string'
@@ -56,6 +62,7 @@
   );
 
   function inputType(field: string): string {
+    if (vault) return vaultFieldInput(field);
     const lower = field.toLowerCase();
     if (lower.includes('password') || lower.includes('token') || lower.includes('secret') || lower.includes('seed')) {
       return 'password';
@@ -133,17 +140,26 @@
       <p class="text-xs font-semibold uppercase tracking-[0.25em] text-warning">Credential required</p>
       <h3 class="mt-1 text-base font-semibold text-strong">{label}</h3>
     </div>
-    <span class="rounded-full border border-warning-border px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.2em] text-warning">{kind}</span>
+    <Badge class="border-warning-border text-warning">{vault ? 'Vault' : kind}</Badge>
   </div>
 
-  <p class="mt-3 text-sm leading-6 text-foreground">{message}</p>
-  <p class="mt-2 text-xs leading-5 text-secondary">Values are sent directly to Cognis encrypted credential storage and are not shown to the model.</p>
+  {#if message}<p class="mt-3 text-sm leading-6 text-foreground">{message}</p>{/if}
+  {#if notification.credential_site}
+    <div class="mt-3"><CredentialSiteNotice site={notification.credential_site} /></div>
+  {/if}
+  {#if vault}
+    <div class="mt-3"><CredentialVaultSummary {vault} /></div>
+  {:else}
+    <p class="mt-2 text-xs leading-5 text-secondary">Values are sent directly to Cognis encrypted credential storage and are not shown to the model.</p>
+  {/if}
 
   <div class="mt-4 space-y-3">
-    <label class="flex items-center gap-2 text-xs text-secondary">
-      <input bind:checked={useCustomInput} class="rounded border-control-border bg-surface accent-accent" type="checkbox" disabled={submitting} />
-      <span>Provide custom input instead of structured fields</span>
-    </label>
+    {#if !vault}
+      <label class="flex items-center gap-2 text-xs text-secondary">
+        <input bind:checked={useCustomInput} class="rounded border-control-border bg-surface accent-accent" type="checkbox" disabled={submitting} />
+        <span>Provide custom input instead of structured fields</span>
+      </label>
+    {/if}
 
     {#if useCustomInput}
       <textarea bind:value={customInput} class="min-h-[110px] w-full rounded-2xl border border-control-border bg-surface px-4 py-3 text-sm text-foreground placeholder:text-quiet focus:border-accent" placeholder="Paste the credential in the requested format"></textarea>
@@ -151,14 +167,24 @@
       <div class="grid gap-3 sm:grid-cols-2">
         {#each fields as field}
           <label class="space-y-1.5 text-sm font-medium text-foreground">
-            <span class="capitalize">{field.replaceAll('_', ' ')}</span>
-            <Input
-              autocomplete={autocomplete(field)}
-              type={inputType(field)}
-              value={values[field] ?? ''}
-              disabled={submitting}
-              oninput={(event: Event) => setField(field, (event.currentTarget as HTMLInputElement).value)}
-            />
+            <span>{credentialFieldLabel(field)}</span>
+            {#if inputType(field) === 'multiline'}
+              <textarea
+                autocomplete="off"
+                value={values[field] ?? ''}
+                disabled={submitting}
+                class="min-h-28 w-full rounded-xl border border-control-border bg-inset px-3 py-2 text-base text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:text-sm"
+                oninput={(event) => setField(field, event.currentTarget.value)}
+              ></textarea>
+            {:else}
+              <Input
+                autocomplete={vault && field !== 'username' ? 'new-password' : autocomplete(field)}
+                type={inputType(field)}
+                value={values[field] ?? ''}
+                disabled={submitting}
+                oninput={(event: Event) => setField(field, (event.currentTarget as HTMLInputElement).value)}
+              />
+            {/if}
           </label>
         {/each}
       </div>

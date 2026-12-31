@@ -64,7 +64,12 @@ class ExecutorUsageRequest(UsageRequest):
         semantic_profile: Literal["openai", "anthropic", "unknown"] = "unknown",
         emit_start: bool = True,
         attribution: UsageAttribution | None = None,
+        beside: bool = False,
     ) -> UsageAttempt:
+        if beside:
+            # The controller accepts only the chain of attempts it seeded from here; it
+            # books work beside the answer itself.
+            raise ValueError("An executor cannot book usage beside the answer")
         if self.first_attempt:
             self.first_attempt = False
             self.ordinal = self.seed.trace.attempt_ordinal

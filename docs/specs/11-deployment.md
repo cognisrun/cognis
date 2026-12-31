@@ -67,11 +67,21 @@ COGNIS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS=30  # OAuth refresh wall-clock timeout 
 COGNIS_JWT_PRIVATE_KEY_PATH=~/.cognis/keys/private.pem
 COGNIS_JWT_PUBLIC_KEY_PATH=~/.cognis/keys/public.pem
 COGNIS_SECRETS_KEY_PATH=~/.cognis/secrets.key
+COGNIS_FEDERATION_KEYS_PATH=~/.cognis/keys/federation.json
 COGNIS_REQUIRE_EXTERNAL_CRYPTO=false  # true = fail fast if keys missing
 ```
 
 For production: provide your own keys and set
 `COGNIS_REQUIRE_EXTERNAL_CRYPTO=true`. For local: auto-generation is fine.
+A missing federation key set never stops startup; federation is unavailable then
+([Federation](08-federation.md), section 6.2).
+
+#### Federation
+
+```bash
+COGNIS_FEDERATION_PRIVATE_DESTINATIONS=  # host=CIDR,... instances on private networks
+COGNIS_FEDERATION_CA_FILE=               # PEM bundle, trusted in addition to public authorities
+```
 
 #### Redis (session cache L2)
 

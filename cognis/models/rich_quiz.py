@@ -142,3 +142,27 @@ def reader_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return result
 
     return project(payload)
+
+
+def without_instructions(payload: dict[str, Any]) -> dict[str, Any]:
+    """The definition without the prompts and tool calls that only its owner's side runs.
+
+    A reader starts an action by its name, so its workflow or chat prompt becomes a
+    placeholder of the same kind: the page still tells the two apart. Of the document chat
+    it remains known that there is one. What the chat offers a reader is in its state.
+    """
+    shown = dict(payload)
+    if "chat" in shown:
+        shown["chat"] = {}
+    actions = shown.get("actions")
+    if isinstance(actions, dict):
+        shown["actions"] = {
+            name: {**action, **({"chat": "-"} if action.get("chat") else {"workflow": "-"})}
+            for name, action in actions.items()
+        }
+    return shown
+
+
+def outside_reader_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """What a reader gets who is neither the document's owner nor a member of its project."""
+    return without_instructions(reader_payload(payload))

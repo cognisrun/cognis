@@ -1,4 +1,5 @@
 import AppKit
+import CompanionContract
 import Foundation
 import RecordingCore
 import Security
@@ -45,6 +46,12 @@ struct KeychainUploaderCredentials: UploaderCredentialStore {
     }
 }
 
+/// An identity provider the server offers for signing in.
+struct SignInProvider: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
 /// Native sign-in (mode=native, MFA supported) spent once for this Mac's uploader key (D13).
 @MainActor
 final class UploaderSignIn {
@@ -53,18 +60,56 @@ final class UploaderSignIn {
         case message(String)
         var description: String { if case .message(let text) = self { return text }; return "" }
     }
+    typealias SingleSignOnRunner = @MainActor (SingleSignOnRequest, ServerProfile) async -> SingleSignOnRequest.Outcome
 
     let scope: RecordingScope
     private let transport: RecordingTransport
     private let credentials: UploaderCredentialStore
+    private let singleSignOn: SingleSignOnRunner
     let deviceID: String
 
     init(scope: RecordingScope, transport: RecordingTransport, credentials: UploaderCredentialStore,
-         deviceID: String = UploaderSignIn.installationDeviceID()) {
+         deviceID: String = UploaderSignIn.installationDeviceID(),
+         singleSignOn: @escaping SingleSignOnRunner = { request, profile in
+             await SingleSignOnSession.run(request, profile: profile, anchor: NSApp.keyWindow)
+         }) {
         self.scope = scope
         self.transport = transport
         self.credentials = credentials
         self.deviceID = deviceID
+        self.singleSignOn = singleSignOn
+    }
+
+    /// The identity providers of the server; none when it cannot say.
+    func providers() async -> [SignInProvider] {
+        guard let url = URL(string: scope.serverOrigin)?.appendingPathComponent("api/auth/methods"),
+              let result = try? await transport.send("GET", url: url, headers: [:], body: nil),
+              (200..<300).contains(result.status),
+              let object = (try? JSONSerialization.jsonObject(with: result.body)) as? [String: Any],
+              let list = object["sso"] as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String, let name = item["name"] as? String,
+                  SingleSignOnRequest.isProviderID(id),
+                  !name.isEmpty, name.count <= 60 else { return nil }
+            return SignInProvider(id: id, name: name)
+        }
+    }
+
+    /// Sign in at an identity provider in a system web authentication session, then exchange the
+    /// result, with the secret only this flow knows, for a native session.
+    func signIn(provider: String) async throws -> Step {
+        guard let profile = try? ServerProfile(scope.serverOrigin),
+              let (request, secret) = SingleSignOnRequest.make(provider: provider) else {
+            throw SignInError.message("Invalid server address.")
+        }
+        switch await singleSignOn(request, profile) {
+        case .result(let result):
+            return try await finish(post("/api/auth/sso/finish", ["result": result, "secret": secret, "mode": "native"], bearer: nil))
+        case .cancelled:
+            throw SignInError.message("You cancelled the sign-in.")
+        case .failed:
+            throw SignInError.message("The sign-in did not work. Try again.")
+        }
     }
 
     /// Stable per installation; a repeated exchange from this Mac replaces its earlier key.
@@ -140,6 +185,7 @@ struct UploaderSignInView: View {
     @State private var step = UploaderSignIn.Step.password
     @State private var error: String?
     @State private var busy = false
+    @State private var providers: [SignInProvider] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -149,7 +195,11 @@ struct UploaderSignInView: View {
             LabeledContent("Server", value: server)
             LabeledContent("Account", value: account)
             switch step {
-            case .password: SecureField("Password", text: $password).onSubmit(submit)
+            case .password:
+                SecureField("Password", text: $password).onSubmit(submit)
+                ForEach(providers) { provider in
+                    Button("Continue with \(provider.name)") { continueWith(provider) }.disabled(busy)
+                }
             case .code: TextField("Authentication code", text: $code).onSubmit(submit)
             case .done: EmptyView()
             }
@@ -162,6 +212,21 @@ struct UploaderSignInView: View {
         }
         .padding(18)
         .frame(width: 400)
+        .task { providers = await signIn.providers() }
+    }
+
+    private func continueWith(_ provider: SignInProvider) {
+        busy = true
+        error = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                step = try await signIn.signIn(provider: provider.id)
+                if step == .done { finished(true) }
+            } catch {
+                self.error = "\(error)"
+            }
+        }
     }
 
     private func submit() {

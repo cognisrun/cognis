@@ -114,6 +114,7 @@ from cognis.store.queries import (
     update_knowledgebase_artifact_metadata,
     upsert_knowledgebase_grant,
 )
+from cognis.store.usernames import RemotePersonError, person_email
 
 logger = logging.getLogger(__name__)
 
@@ -1037,6 +1038,7 @@ class KnowledgebaseService:
                         grant_id=grant.grant_id,
                         user_email=grant.grantee_user_email,
                         user_name=user.name if user else None,
+                        user_username=user.username if user else None,
                         user_disabled=user is not None and not user.is_active,
                         permission="view",
                         granted_at=grant.granted_at,
@@ -1066,7 +1068,12 @@ class KnowledgebaseService:
             users = await list_knowledgebase_share_candidates(
                 session, owner_email=owner_email, query=normalized_query, limit=20
             )
-            return [KnowledgebaseShareCandidate(email=user.email, name=user.name) for user in users]
+            return [
+                KnowledgebaseShareCandidate(
+                    email=user.email, name=user.name, username=user.username
+                )
+                for user in users
+            ]
 
     async def grant_share(
         self,
@@ -1076,8 +1083,6 @@ class KnowledgebaseService:
         payload: KnowledgebaseShareRequest,
     ) -> KnowledgebaseShareModel | None:
         self.require_enabled()
-        if payload.user_email == owner_email:
-            raise KnowledgebaseRequestError("owner cannot share with self")
         async with self._session_factory() as session:
             resolved = await resolve_knowledgebase_access(
                 session,
@@ -1087,7 +1092,13 @@ class KnowledgebaseService:
             )
             if resolved is None or resolved.knowledgebase.status != "active":
                 return None
-            user = await get_active_user(session, payload.user_email)
+            try:
+                recipient = await person_email(session, payload.user_email)
+            except RemotePersonError as exc:
+                raise KnowledgebaseRequestError(str(exc)) from exc
+            if recipient == owner_email:
+                raise KnowledgebaseRequestError("owner cannot share with self")
+            user = await get_active_user(session, recipient)
             if user is None:
                 raise KnowledgebaseRequestError("share recipient is unavailable")
             if not await lock_knowledgebase_share_transition(
@@ -1120,6 +1131,7 @@ class KnowledgebaseService:
                 grant_id=row.grant_id,
                 user_email=user.email,
                 user_name=user.name,
+                user_username=user.username,
                 permission="view",
                 granted_at=row.granted_at,
                 note=row.note,

@@ -91,8 +91,14 @@ async def create_mfa_challenge(
     login_mode: Literal["browser", "native"],
     auth_version: int,
     pending_secret: bytes | None = None,
+    home_origin: str | None = None,
     now: datetime | None = None,
 ) -> ChallengeIssue:
+    """Ask for a second factor. ``home_origin`` vouched for the person instead of a password.
+
+    Such a challenge has a purpose of its own, ``home_`` and the usual one. An older controller
+    beside this one does not know it. It would not check that the instance is still trusted.
+    """
     issued_at = now or datetime.now(UTC)
     await cleanup_mfa_challenges(session, now=issued_at)
     token = secrets.token_urlsafe(32)
@@ -100,11 +106,12 @@ async def create_mfa_challenge(
         challenge_id=f"mfc_{uuid.uuid4().hex}",
         token_hash=hash_mfa_token(token),
         user_email=user_email,
-        purpose=purpose,
+        purpose=purpose if home_origin is None else f"home_{purpose}",
         method="totp",
         login_mode=login_mode,
         auth_version=auth_version,
         pending_secret=pending_secret,
+        home_origin=home_origin,
         attempts=0,
         max_attempts=CHALLENGE_MAX_ATTEMPTS,
         expires_at=issued_at + CHALLENGE_TTL,
@@ -247,7 +254,7 @@ async def invalidate_other_setup_challenges(
         .where(
             MfaChallenge.user_email == user_email,
             MfaChallenge.challenge_id != keep_challenge_id,
-            MfaChallenge.purpose.in_({"login_setup", "account_setup"}),
+            MfaChallenge.purpose.in_({"login_setup", "home_login_setup", "account_setup"}),
             MfaChallenge.consumed_at.is_(None),
         )
         .values(consumed_at=now or datetime.now(UTC))

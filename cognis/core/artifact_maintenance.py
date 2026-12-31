@@ -11,6 +11,7 @@ import sqlalchemy as sa
 
 from cognis.core.content_dependencies import TrashSet, content_uses
 from cognis.core.content_references import references_ready
+from cognis.core.federation.grants import revoke_grants_for_resource
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.logging import get_logger
 from cognis.store.content_liveness import artifact_live_clause
@@ -120,9 +121,11 @@ async def expire_unused_uploads(
             "expired uploads kept because they are in use",
             extra={"extra_data": {"kept": len(kept)}},
         )
+    surviving = {row.lineage_id or row.artifact_id for row in current if row.artifact_id in kept}
     for row in current:
         if row.artifact_id not in kept:
             await claim_artifact_cleanup(session, row, now=now)
+    await revoke_grants_for_resource(session, "document", lineages - staying - surviving)
     return kept
 
 

@@ -396,10 +396,13 @@ class HookSubsessions:
         execution = internal_execution(run) or {}
         source, conversation, agent, definition = await runtime._load_prompt_execution(run)
         snapshot = await runtime._source_snapshot(run, source)
-        prompt = snapshot["data"]["input"]["prompt"]
-        if definition.mode == "fork":
-            prompt += await runtime.handoffs.input(run, source)
-        prompt = runtime._prompt_envelope(run, definition, prompt)
+        prompt = await runtime._child_prompt(
+            run,
+            definition,
+            snapshot["data"]["input"]["prompt"],
+            source,
+            fork=definition.mode == "fork",
+        )
         await fence.assert_current()
         task_description = f"Background hook: {definition.name}"
         # Current configured purpose is authoritative. Prior outcomes are

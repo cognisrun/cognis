@@ -1,4 +1,4 @@
-"""Migration 231 and its startup bootstrap twin add the vault connections table."""
+"""Migrations 231 and 250 and their startup bootstrap twins: the vault connections table."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from cognis.bootstrap import run_schema_bootstrap
 from cognis.store.database import create_engine as create_async_engine
 
 PREVIOUS = "230_credential_external_source"
-LATEST = "231_credential_store_connections"
+CREATED = "231_credential_store_connections"
+LATEST = "251_command_descriptions"
 TABLE = "credential_store_connections"
 
 
@@ -145,21 +146,42 @@ async def _exercise_constraints(engine: AsyncEngine) -> None:
             )
 
 
+async def _all_read_only(engine: AsyncEngine) -> None:
+    async with engine.connect() as connection:
+        rows = (
+            await connection.execute(
+                sa.text(
+                    "SELECT read_only, new_items_collection_id, writes "
+                    "FROM credential_store_connections"
+                )
+            )
+        ).all()
+    assert rows
+    assert {tuple(row) for row in rows} == {(True, None, 0)}
+
+
 async def _exercise(engine: AsyncEngine) -> None:
     await _alembic(engine, "upgrade", PREVIOUS)
     assert await _shape(engine) == {}
     await _insert_previous_data(engine)
 
-    await _alembic(engine, "upgrade", LATEST)
-    migrated = await _shape(engine)
-    assert migrated["foreign_keys"] == [
+    await _alembic(engine, "upgrade", CREATED)
+    created = await _shape(engine)
+    assert created["foreign_keys"] == [
         (["user_email"], "users", ["email"]),
         (["user_email", "credential_id"], "credentials", ["user_email", "credential_id"]),
     ]
-    assert ("user_email", "name") in migrated["unique"]
-    assert migrated["columns"]["base_url"][0] is True
-    assert migrated["columns"]["credential_id"][0] is False
+    assert ("user_email", "name") in created["unique"]
+    assert created["columns"]["base_url"][0] is True
+    assert created["columns"]["credential_id"][0] is False
     await _exercise_constraints(engine)
+
+    # Connections made before writes existed stay read-only.
+    await _alembic(engine, "upgrade", LATEST)
+    migrated = await _shape(engine)
+    await _all_read_only(engine)
+    await _alembic(engine, "downgrade", CREATED)
+    assert await _shape(engine) == created
 
     # Downgrade refuses to drop configured connections, then drops the empty table.
     with pytest.raises(RuntimeError, match="connection"):
@@ -168,6 +190,20 @@ async def _exercise(engine: AsyncEngine) -> None:
         await connection.execute(sa.text("DELETE FROM credential_store_connections"))
     await _alembic(engine, "downgrade", PREVIOUS)
     assert await _shape(engine) == {}
+
+    # So does the bootstrap, for a table that exists already.
+    await _alembic(engine, "upgrade", CREATED)
+    async with engine.begin() as connection:
+        await connection.execute(_INSERT, _values())
+    await run_schema_bootstrap(engine)
+    await run_schema_bootstrap(engine)
+    assert await _shape(engine) == migrated
+    await _all_read_only(engine)
+    async with engine.begin() as connection:
+        # Migration 232 owns this table; the bootstrap created it as well.
+        await connection.execute(sa.text("DROP TABLE credential_store_operators"))
+        await connection.execute(sa.text("DELETE FROM credential_store_connections"))
+    await _alembic(engine, "downgrade", PREVIOUS)
 
     # Bootstrap on the previous schema creates the table, and twice changes nothing.
     await run_schema_bootstrap(engine)

@@ -7,6 +7,7 @@
   import type { StoreCategory, StoreListing } from '$lib/types/api';
   import BadgeCheck from 'lucide-svelte/icons/badge-check';
   import PublisherAvatar from './PublisherAvatar.svelte';
+  import RemotePublisher from './RemotePublisher.svelte';
   import './store.css';
 
   let { listing, categories, projectId = null, action = null }: {
@@ -42,6 +43,8 @@
             <span class="truncate">{listing.publisher.name}</span>
             {#if listing.publisher.verified}<BadgeCheck class="h-3.5 w-3.5 shrink-0 text-accent" aria-label="Verified publisher" />{/if}
           </span>
+        {:else if listing.remote}
+          <RemotePublisher {listing} />
         {:else}
           <span class="truncate">{categoryLabel(categories, listing.category)} · {sourceLabels[listing.source]}</span>
         {/if}

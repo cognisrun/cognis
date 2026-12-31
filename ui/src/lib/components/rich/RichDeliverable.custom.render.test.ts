@@ -301,6 +301,16 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     expect(vi.mocked(request).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
   });
 
+  it('starts the code of another instance only when asked, where the browser cannot seal it', async () => {
+    render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', foreignInstance: 'a.example.org',
+      standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    const start = await screen.findByRole('button', { name: 'Show Brew planner' });
+    expect(screen.queryByTestId('rich-custom-frame')).toBeNull();
+    await fireEvent.click(start);
+    await connectedFrame();
+    expect((posted[0] as { source: string }).source).toBe('<p>planner</p>');
+  });
+
   it('opens a declared link in a new tab once per gesture inside the view', async () => {
     const linked = { ...payload, blocks: [{ ...payload.blocks[0], links: ['kofio.cz'] }, payload.blocks[1]] };
     const open = vi.spyOn(window, 'open').mockReturnValue(null);

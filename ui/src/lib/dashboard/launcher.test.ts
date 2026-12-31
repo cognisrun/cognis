@@ -16,6 +16,19 @@ const input: DashboardLaunchInput = {
   project_id: null, href: '/library/artifact/art_exact_revision',
 };
 
+describe('opening a document of another instance from the dashboard', () => {
+  it('opens it in a window by the item that it was shared as', async () => {
+    const open = vi.fn();
+    const stop = registerDashboardLauncher({ projectId: null, open });
+    try {
+      await openHrefInWorkspace('/library/shared/fit_1');
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ kind: 'shared', id: 'fit_1', href: '/library/shared/fit_1' }));
+    } finally {
+      stop();
+    }
+  });
+});
+
 describe('opening a project from the dashboard', () => {
   it('navigates to the project page instead of opening a window over the dashboard', async () => {
     const open = vi.fn();

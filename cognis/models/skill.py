@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from cognis.models.program import ProgramLimits
+from cognis.models.tool import DEFAULT_TOOL_RESULT_MAX_CHARS
 
 PROGRAM_RECIPE_MODE = "program"
 SKILL_TOOL_FILE_SUFFIX = ".cognis.py"
@@ -172,7 +173,7 @@ class SkillToolSpec(BaseModel):
     read_only: bool = False
     non_bypassable: bool = True  # server-enforced default for executable tools
     timeout_seconds: int = 60
-    max_result_size: int = 50_000
+    max_result_size: int = DEFAULT_TOOL_RESULT_MAX_CHARS
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +379,8 @@ class SkillShare(BaseModel):
     audience_type: SkillShareAudience
     audience_id: str | None = None
     audience_label: str
+    # Only a person has one.
+    audience_username: str | None = None
     granted_by: str
     granted_at: datetime
 

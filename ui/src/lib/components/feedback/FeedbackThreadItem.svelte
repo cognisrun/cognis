@@ -9,6 +9,8 @@
   import FeedbackPublicOutcome from './FeedbackPublicOutcome.svelte';
   import TargetQuote from './TargetQuote.svelte';
   import CommentEntry from './CommentEntry.svelte';
+  import CommentReplies from './CommentReplies.svelte';
+  import UnsentReply from './UnsentReply.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   /** One comment: what it targets, what was said, where it stands, and the few actions that matter. */
@@ -29,7 +31,12 @@
   const sourceState = $derived(feedbackSourceState(anchor, $snapshot.source));
   const target = $derived(targetSummary({ locator: anchor.locator, source: anchor.source, sourceTitle: sourceState === 'current' ? $snapshot.source?.title ?? null : null }));
   const writtenOn = $derived(thread.placement?.revision);
+  /** The revision a comment was written on, when it is not the one that is shown. */
+  const original = $derived(sourceState !== 'current' && thread.anchor.source.kind === 'document' ? thread.anchor.source.content_ref : null);
+  const originalHref = $derived(original && (port.revisionHref ? port.revisionHref(original)
+    : libraryHref({ kind: original.startsWith('dlv_') ? 'deliverable' : 'artifact', id: original })));
   const status = $derived(commentStatus(thread));
+  const showsStatus = $derived(port.showsDelivery !== false || status === 'resolved');
   const own = $derived(thread.entries[0]?.author.is_self ?? false);
   const canChange = $derived(!!authority && !!$snapshot.source?.capabilities.comment && ($snapshot.source.capabilities.moderate || own));
   const canRemove = $derived(!!port.moderate && !!authority && !thread.hidden && ($snapshot.source?.capabilities.moderate || own));
@@ -54,7 +61,7 @@
 <article class="border-b border-separator py-2 last:border-b-0" class:opacity-70={thread.state === 'resolved'} aria-label={`${thread.state === 'resolved' ? 'Resolved' : 'Open'} comment`} data-comment-status={status}>
   {#if showTarget}<div class="mb-1"><TargetQuote summary={target} onLocate={() => void port.locate(thread)} /></div>{/if}
   {#each thread.entries as entry, index (entry.entry_version_id)}
-    {#snippet badge()}{#if index === 0}<StatusBadge status={`comment_${status}`} />{/if}{/snippet}
+    {#snippet badge()}{#if index === 0 && showsStatus}<StatusBadge status={`comment_${status}`} />{/if}{/snippet}
     <div class="py-1">
       <div class="flex items-start gap-2">
         {#if selectable && thread.state === 'open' && sendableEntry(entry)}<input class="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[rgb(var(--color-accent))] disabled:cursor-not-allowed" aria-label={`Include in message: ${entry.body}`} title="Send this comment" type="checkbox" disabled={!$snapshot.source?.capabilities.dispatch} checked={selected.includes(entry.entry_version_id)} onchange={(event) => onSelect(entry.entry_version_id, event.currentTarget.checked)} />{/if}
@@ -62,7 +69,7 @@
           {#if editId === entry.entry_id}
             <CommentEntry {entry} body={false} />
             <label class="mt-1 block"><span class="sr-only">Edit comment</span><textarea class="w-full rounded-md border border-separator bg-canvas p-2 text-sm text-foreground focus:border-accent focus:outline-none" bind:value={edited} maxlength="16384"></textarea></label>
-            <div class="flex justify-end gap-1">
+            <div class="mt-2 flex justify-end gap-2">
               <Button variant="ghost" size="sm" onclick={() => editId = null}>Cancel</Button>
               <Button size="sm" disabled={busy || !edited.trim() || edited === entry.body} onclick={() => saveEdit(entry)}>Save</Button>
             </div>
@@ -79,6 +86,16 @@
       </div>
     </div>
   {/each}
+  {#if port.offersReply && authority && $snapshot.source?.capabilities.comment}
+    {@const draft = $snapshot.reply_drafts?.[thread.thread_id] ?? ''}
+    {#if thread.state === 'open'}
+      <CommentReplies {thread} showReplies={false} onReply={(body) => port.reply(thread, body)}
+        bind:draft={() => draft, (body) => port.setReplyDraft?.(thread.thread_id, body)} />
+    {:else if draft}
+      <!-- It was written before the discussion was resolved. Reopening the discussion brings the input back. -->
+      <UnsentReply body={draft} onDiscard={() => port.setReplyDraft?.(thread.thread_id, '')} />
+    {/if}
+  {/if}
   <div class="-ml-2 flex flex-wrap items-center">
     {#if port.resolve && canChange}<Button variant="ghost" size="sm" class={status === 'answered' ? 'text-accent' : 'text-muted'} disabled={busy} onclick={() => run(() => port.resolve?.(thread))}>{thread.state === 'open' ? 'Resolve' : 'Reopen'}</Button>{/if}
     {#if canRemove}
@@ -87,7 +104,8 @@
         <Button variant="ghost" size="sm" class="text-muted" onclick={() => removing = false}>Keep</Button>
       {:else}<Button variant="ghost" size="sm" class="text-muted" onclick={() => removing = true}>Remove</Button>{/if}
     {/if}
-    {#if sourceState !== 'current' && thread.anchor.source.kind === 'document'}<a class="feedback-action text-accent" href={libraryHref({ kind: thread.anchor.source.content_ref.startsWith('dlv_') ? 'deliverable' : 'artifact', id: thread.anchor.source.content_ref })}>{writtenOn ? `On revision ${writtenOn}` : 'View original revision'}</a>{/if}
+    {#if originalHref}<a class="feedback-action text-accent" href={originalHref}>{writtenOn ? `On revision ${writtenOn}` : 'View original revision'}</a>
+    {:else if original && writtenOn}<span class="feedback-action text-muted">On revision {writtenOn}</span>{/if}
     {#if thread.anchor.locator.kind === 'html' && thread.anchor.locator.capture_id}
       <Button variant="ghost" size="sm" class="text-accent" onclick={() => observation = !observation}>{observation ? 'Hide' : 'Show'} capture</Button>
     {/if}

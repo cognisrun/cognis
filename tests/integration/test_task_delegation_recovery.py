@@ -283,6 +283,99 @@ async def test_task_followup_backlog_does_not_starve_interactive_recovery(databa
 
 
 @pytest.mark.asyncio
+async def test_a_task_step_reads_a_parked_work_notice_only_while_that_wait_lasts(database):
+    from cognis.core.events import Event, EventType
+    from cognis.core.parked_turns import build_parked_turn_follow_up, parked_turn_of
+    from cognis.core.task_execution import bind_task_execution_fence, reset_task_execution_fence
+    from cognis.core.task_followups import pending_task_follow_ups
+    from cognis.store.models import (
+        Conversation,
+        DirectTurnRequestRow,
+        ManagedConversationLink,
+        StepRun,
+    )
+    from tests.unit.test_turn_scheduler import _scheduler_for_redo_invalidation
+
+    task_id, parent_id, _, turn_id, conversation_id = await _seed(database)
+    fence = await _claim(database, task_id, "controller-one")
+    async with database() as db:
+        db.add(
+            StepRun(
+                step_run_id=turn_id,
+                task_id=task_id,
+                step_name="execute",
+                step_type="run",
+                agent_id="primary",
+                status="running",
+                session_id=parent_id,
+                conversation_id=conversation_id,
+                attempt_number=1,
+            )
+        )
+        (await db.get(Conversation, conversation_id)).active_session_id = parent_id
+        worker = await create_conversation(
+            db, user_email="user@example.com", agent_id="primary", context_type="agent_work"
+        )
+        parked = DirectTurnRequestRow(
+            turn_id="worker-turn",
+            conversation_id=worker.conversation_id,
+            agent_id="primary",
+            user_id="user@example.com",
+            idempotency_scope="test",
+            idempotency_key="worker-turn",
+            admission_hash="hash",
+            payload_hash="hash",
+            payload={},
+            status="recoverable",
+            attempt_count=1,
+            next_attempt_at=datetime.now(UTC) + timedelta(hours=17),
+        )
+        db.add(parked)
+        await db.commit()
+    notice = build_parked_turn_follow_up(
+        ManagedConversationLink(
+            link_id="link-1",
+            controller_conversation_id=conversation_id,
+            target_conversation_id=worker.conversation_id,
+        ),
+        parked_turn_of(parked),
+    )
+    await _scheduler_for_redo_invalidation(database)._event_bus.publish(
+        Event(
+            type=EventType.FOLLOW_UP_TURN_REQUESTED,
+            data={
+                "conversation_id": conversation_id,
+                "origin_session_id": parent_id,
+                "origin_turn_id": turn_id,
+                "follow_up": notice.model_dump(mode="json"),
+            },
+        )
+    )
+
+    async def readable() -> list[str]:
+        async with database() as db:
+            items = await pending_task_follow_ups(
+                db, task_id=task_id, attempt_number=1, step_run_id=turn_id
+            )
+        return [item["follow_up_id"] for item in items]
+
+    token = bind_task_execution_fence(fence)
+    try:
+        assert await readable() == [notice.follow_up_id]
+        # The turn went on and waits again: the notice describes the earlier wait.
+        async with database() as db:
+            await db.execute(
+                update(DirectTurnRequestRow)
+                .where(DirectTurnRequestRow.turn_id == "worker-turn")
+                .values(attempt_count=2)
+            )
+            await db.commit()
+        assert await readable() == []
+    finally:
+        reset_task_execution_fence(token)
+
+
+@pytest.mark.asyncio
 async def test_task_followup_stays_pending_across_rotation_takeover_and_duplicate_delivery(
     database,
 ):

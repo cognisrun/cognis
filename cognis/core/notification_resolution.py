@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.core.credential_grants import grant_credential_to_agent
 from cognis.core.credential_link import prepare_link
 from cognis.core.credential_request import SECRET_FIELD, SECRET_KIND
+from cognis.core.credential_vault_request import VAULT_ITEM_KIND, resolve_vault_request
 from cognis.core.notifications import (
     Notification,
     NotificationService,
@@ -135,6 +136,25 @@ def _credential_request_write(
         "description": getattr(credential, "description", None) if credential is not None else None,
         "expires_at": getattr(credential, "expires_at", None) if credential is not None else None,
     }
+
+
+def _submitted_values(
+    fields: list[str],
+    *,
+    credential: Any | None,
+    response: str | None,
+    response_payload: dict[str, object] | None,
+) -> dict[str, Any]:
+    """The values of the form, or of a plain text answer that can only mean one thing."""
+
+    submitted = getattr(credential, "payload", None) or response_payload
+    if submitted is not None:
+        return dict(submitted)
+    if len(fields) == 1:
+        return {fields[0]: response}
+    if set(fields) == {"username", "password"}:
+        return dict(_parse_credential_response("username_password", str(response or "")))
+    raise ValueError("This request cannot be answered here; open it in Cognis")
 
 
 def _secret_resolution(
@@ -289,7 +309,7 @@ async def resolve_credential_notification(
     2. ``NotificationService.resolve`` claims the notification (pending ->
        resolving, compare-and-set) with no input in the claim.
     3. Under the claim, outside any transaction, the input is validated and
-       encrypted.
+       encrypted, or written to the user's vault (``credential_vault_request``).
     4. One transaction moves the claim to resolved (compare-and-set on the claim
        token) and, only if that matched, writes the credential and the grants.
        A resolver that lost its claim therefore writes nothing.
@@ -348,6 +368,9 @@ async def resolve_credential_notification(
     requested = notification.payload if isinstance(notification.payload, dict) else {}
     is_link = notification_type == "credential_request" and "link" in requested
     is_secret = notification_type == "credential_request" and requested.get("kind") == SECRET_KIND
+    is_vault = (
+        notification_type == "credential_request" and requested.get("kind") == VAULT_ITEM_KIND
+    )
     if (
         notification_type == "credential_request"
         and not is_link
@@ -359,10 +382,11 @@ async def resolve_credential_notification(
     # The requesting agent is granted too; `agent_id` is the payload's optional scope
     # override. Both are owner-checked by the grant. Lock order inside the resolved
     # transaction is notification CAS, credential row, then agents sorted by ID.
-    # A link request is granted to its recorded requester only; its `agent_id` is never read.
+    # A link or vault request is granted to its recorded requester only; its `agent_id` is
+    # never read.
     grantee_candidates = (
         (requested.get("origin_agent_id"),)
-        if is_link
+        if is_link or is_vault
         else (requested.get("agent_id"), requested.get("origin_agent_id"))
     )
     grant_agent_ids = (
@@ -386,6 +410,23 @@ async def resolve_credential_notification(
                 credential=credential,
                 response=response,
                 response_payload=response_payload,
+            )
+        if is_vault:
+            vault_commit = await resolve_vault_request(
+                credentials_provider,
+                requested=requested,
+                request_id=notification.notification_id,
+                user_email=user_email,
+                submitted=_submitted_values(
+                    list(requested["required_fields"]),
+                    credential=credential,
+                    response=response,
+                    response_payload=response_payload,
+                ),
+                grant_agent_ids=grant_agent_ids,
+            )
+            return PreparedResolution(
+                safe_data={"credential_id": requested["credential_id"]}, commit=vault_commit
             )
         if is_link:
             link_write = await prepare_link(

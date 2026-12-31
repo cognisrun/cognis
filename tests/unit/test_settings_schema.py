@@ -8,6 +8,7 @@ from cognis.settings_schema import (
     SETTINGS_REGISTRY,
     exposed_setting_keys,
     known_setting_keys,
+    normalize_setting_value,
     validate_setting_value,
 )
 
@@ -136,3 +137,41 @@ def test_web_browser_knobs_have_reliability_first_defaults_and_ranges(
     for value in rejected:
         with pytest.raises(ValueError):
             validate_setting_value(key, value)
+
+
+def test_single_sign_on_creates_no_accounts_until_domains_are_listed() -> None:
+    domains = SETTINGS_REGISTRY["security.sso_auto_provision_domains"]
+
+    assert (domains.default, domains.value_type, domains.application_scope) == (
+        [],
+        "string_list",
+        "next_operation",
+    )
+    assert domains.key in exposed_setting_keys()
+    assert normalize_setting_value(domains.key, [" Example.com ", "sub.example.org"]) == [
+        "example.com",
+        "sub.example.org",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "example.com",
+        [1],
+        ["@example.com"],
+        ["ada@example.com"],
+        ["example .com"],
+        [""],
+        ["localhost"],
+        [".example.com"],
+        ["example.com."],
+        ["example..com"],
+        ["example.com", "EXAMPLE.com"],
+        ["a" * 254],
+        [f"d{index}.example.com" for index in range(201)],
+    ],
+)
+def test_single_sign_on_account_domains_must_be_plain_email_domains(value: object) -> None:
+    with pytest.raises(ValueError, match="security.sso_auto_provision_domains"):
+        validate_setting_value("security.sso_auto_provision_domains", value)

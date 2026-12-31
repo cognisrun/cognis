@@ -23,6 +23,9 @@
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
+  import PeoplePicker from '$lib/components/federation/PeoplePicker.svelte';
+  import RemoteIdentity from '$lib/components/federation/RemoteIdentity.svelte';
+  import { federationAvailable, type PickedPerson } from '$lib/federation';
   import ProjectEntityWorkspace from '$lib/components/projects/ProjectEntityWorkspace.svelte';
   import ConversationsSection from '$lib/components/dashboard/ConversationsSection.svelte';
   import { WaitingActivity } from '$lib/complete-waiting';
@@ -256,6 +259,12 @@
   const canManage = $derived(role === 'owner' || role === 'manager');
   const isOwner = $derived(role === 'owner');
   const activeGrants = $derived((project?.grants ?? []).filter((grant: ProjectGrant) => !grant.revoked_at));
+  /** People on other instances who said no or left, and were not added again. */
+  const declinedGrants = $derived((project?.grants ?? []).filter((grant: ProjectGrant) => grant.status === 'declined' && grant.person
+    && !activeGrants.some((other) => other.person?.target_ref === grant.person?.target_ref)));
+  // Without federation there is nobody to look up elsewhere, and an email or username is enough.
+  let invited = $state<PickedPerson | null>(null);
+  const invitee = $derived($federationAvailable ? invited?.ref ?? '' : grantForm.grantee_user_email.trim());
   const projectAgents = $derived<ProjectAgent[]>(project?.agents ?? []);
   // The project dashboard's dock: this project's agents (none for a viewer, as in the strip) and apps.
   const projectDock = $derived<ProjectDockInput | null>(project ? {
@@ -491,6 +500,24 @@
     }
   }
 
+  async function allowRemoteMembers(agent: ProjectAgent, allowed: boolean): Promise<void> {
+    if (!project) return;
+    if (allowed && !(await confirmAction({
+      title: `Let members on other instances use ${agent.agent_display_name ?? agent.agent_name}?`,
+      message: `${authorLabel(project.owner_email)} decides who they are. The agent works for them on your executors and at your expense, within its federation profile.`,
+      confirmLabel: 'Allow', variant: 'primary'
+    }))) return;
+    savingAgent = true;
+    try {
+      await api.projects.allowRemoteMembers(agent.agent_id, project.project_id, allowed);
+      await load();
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : 'Failed to update the agent', 'error');
+    } finally {
+      savingAgent = false;
+    }
+  }
+
   async function changeGrantRole(grant: ProjectGrant, permission: ProjectGrantRole): Promise<void> {
     if (!project) return;
     try {
@@ -699,15 +726,16 @@
   }
 
   async function createGrant(): Promise<void> {
-    if (!project || readonly || !grantForm.grantee_user_email.trim()) return;
+    if (!project || readonly || !invitee) return;
     savingGrant = true;
     try {
       await api.projects.createGrant(project.project_id, {
         grantee_type: 'user',
-        grantee_user_email: grantForm.grantee_user_email.trim(),
+        grantee_user_email: invitee,
         permission: grantForm.permission,
         note: grantForm.note.trim() || null
       });
+      invited = null;
       grantForm = { grantee_user_email: '', note: '', permission: 'member' };
       await load();
       addToast('Project shared', 'success');
@@ -753,7 +781,11 @@
       {waitingConversations} {waitingError} waitingScope={JSON.stringify([projectId, conversationAgentFilter])}
       onOpenAttention={(action) => { selectedAttention = action; }}
       onSelectAgent={selectStripAgent}
-      metadataForItem={(item) => item.is_readonly_for_caller ? `${authorLabel(item.user_email)} · Read-only` : ''}
+      metadataForItem={(item) => [
+        // Somebody elsewhere wrote it with an agent here, whose owner it is kept under.
+        item.author ? `${item.author.display_name} (${item.author.handle})` : item.is_readonly_for_caller ? authorLabel(item.user_email) : null,
+        item.is_readonly_for_caller ? 'Read-only' : null
+      ].filter(Boolean).join(' · ')}
       loading={conversationFeed.loading} error={conversationFeed.items.length ? null : conversationFeed.error}
       onRetry={() => { void conversationFeed.refresh(); refreshWaiting(); }}
       onNewChat={role !== 'viewer' ? () => startChat() : undefined}
@@ -912,9 +944,16 @@
                 {#if role !== 'viewer' && (agent.shared_with_members || agent.is_owned_by_caller)}
                   <Button size="sm" variant="secondary" onclick={() => startChat(agent.agent_id)}>New project chat</Button>
                 {/if}
+                {#snippet remoteConsent()}
+                  <!-- Its owner decides, whatever their role here is: it works at their expense. -->
+                  {#if agent.is_owned_by_caller && !isOwner && agent.shared_with_members && ($federationAvailable || agent.shared_with_remote_members)}
+                  <label class="flex items-center gap-1.5 text-xs text-secondary"><input type="checkbox" checked={agent.shared_with_remote_members} disabled={savingAgent} onchange={(event) => { const allowed = event.currentTarget.checked; event.currentTarget.checked = Boolean(agent.shared_with_remote_members); void allowRemoteMembers(agent, allowed); }} /> Also members on other Cognis instances</label>
+                  {/if}
+                {/snippet}
                 {#if agent.is_owned_by_caller && canManage}
                   <div class="flex flex-wrap items-center gap-2">
                     <label class="flex items-center gap-1.5 text-xs text-secondary"><input type="checkbox" checked={agent.shared_with_members} disabled={savingAgent} onchange={(event) => { event.currentTarget.checked = agent.shared_with_members; void toggleAgentSharing(agent); }} /> Share with members</label>
+                    {@render remoteConsent()}
                     {#if agent.shared_with_members}
                       <select class="rounded-lg border border-control-border bg-canvas/80 px-2 py-1.5 text-xs text-foreground" value={agent.executor_scope} disabled={savingAgent} onchange={(event) => void saveAgentAssignment(agent.agent_id, { executor_scope: (event.currentTarget as HTMLSelectElement).value as ExecutorScope })} aria-label="Executor">
                         <option value="owner_executor">Owner's executor</option>
@@ -926,6 +965,8 @@
                   </div>
                 {:else if isOwner}
                   <Button size="sm" variant="danger" onclick={() => void removeAgent(agent)}>Remove</Button>
+                {:else}
+                  {@render remoteConsent()}
                 {/if}
               </div>
             {/each}
@@ -1084,20 +1125,22 @@
           <p class="mt-1 text-sm text-muted">Viewers read project work. Members also chat with project agents. Managers edit settings, sources, workflows, and assign their own agents. Only the owner shares the project.</p>
           <div class="mt-4 space-y-2" data-testid="project-members">
             <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary">
-              <span class="flex min-w-0 items-center gap-2"><AgentAvatar name={authorLabel(project.owner_email)} avatarUrl={userAvatarUrl(project.owner_email)} draggable={false} class="h-6 w-6 rounded-full text-xs" /><UserIdentity class="truncate" label={authorLabel(project.owner_email)} disabled={project.owner_disabled} /></span><span class="text-xs text-quiet">Owner</span>
+              <span class="flex min-w-0 items-center gap-2"><AgentAvatar name={authorLabel(project.owner_email)} avatarUrl={userAvatarUrl(project.owner_email)} draggable={false} class="h-6 w-6 rounded-full text-xs" /><UserIdentity class="truncate" label={authorLabel(project.owner_email)} username={project.owner_username} disabled={project.owner_disabled} /></span><span class="text-xs text-quiet">Owner</span>
             </div>
             {#each activeGrants as grant (grant.grant_id)}
-              <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary">
+              <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary" data-testid={grant.person ? 'remote-member' : undefined}>
                 <span class="flex min-w-0 items-center gap-2">
+                  {#if grant.person}<RemoteIdentity person={grant.person} />{:else}
                   {#if grant.grantee_user_email}<AgentAvatar name={authorLabel(grant.grantee_user_email)} avatarUrl={userAvatarUrl(grant.grantee_user_email)} draggable={false} class="h-6 w-6 rounded-full text-xs" />{/if}
-                  <UserIdentity class="truncate" label={authorLabel(grant.grantee_user_email ?? grant.grantee_group_id ?? '')} disabled={grant.grantee_disabled} />
+                  <UserIdentity class="truncate" label={authorLabel(grant.grantee_user_email ?? grant.grantee_group_id ?? '')} username={grant.grantee_username} disabled={grant.grantee_disabled} />
+                  {/if}
                 </span>
                 {#if isOwner}
                   <div class="flex items-center gap-2">
                     <select class="rounded-lg border border-control-border bg-canvas/80 px-2 py-1 text-xs text-foreground" value={grant.permission} onchange={(event) => void changeGrantRole(grant, (event.currentTarget as HTMLSelectElement).value as ProjectGrantRole)} aria-label="Role">
                       <option value="viewer">Viewer</option>
                       <option value="member">Member</option>
-                      <option value="manager">Manager</option>
+                      {#if !grant.person}<option value="manager">Manager</option>{/if}
                     </select>
                     <Button size="sm" variant="secondary" onclick={() => revokeGrant(grant)}>Remove</Button>
                   </div>
@@ -1106,17 +1149,35 @@
                 {/if}
               </div>
             {/each}
+            {#each declinedGrants as grant (grant.grant_id)}
+              <div class="flex items-center justify-between gap-2 rounded-lg bg-canvas/60 px-3 py-2 text-sm text-secondary">
+                <RemoteIdentity person={grant.person!} /><span class="text-xs text-muted">Declined or left</span>
+              </div>
+            {/each}
           </div>
           {#if isOwner}
-            <form class="mt-5 grid gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)_auto]" onsubmit={(event) => { event.preventDefault(); void createGrant(); }} data-testid="project-invite">
-              <Input bind:value={grantForm.grantee_user_email} placeholder="user@example.com" />
+            <form class={`mt-5 grid gap-2 ${$federationAvailable ? 'items-start' : ''} md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,2fr)_auto]`} onsubmit={(event) => { event.preventDefault(); void createGrant(); }} data-testid="project-invite">
+              {#if $federationAvailable}
+              <PeoplePicker bind:value={invited} remote label="Person" disabled={savingGrant} />
+              <label class="block min-w-0 space-y-1.5 text-sm text-secondary"><span class="block">Role</span>
+                <select bind:value={grantForm.permission} class="h-9 w-full rounded-xl border border-control-border bg-canvas/80 px-3 text-sm text-foreground">
+                  <option value="viewer">Viewer</option>
+                  <option value="member">Member</option>
+                  <!-- Managing needs an account on this instance. -->
+                  <option value="manager" disabled={invited?.scope === 'remote'}>{invited?.scope === 'remote' ? 'Manager (only people on this Cognis)' : 'Manager'}</option>
+                </select>
+              </label>
+              {#if invited?.scope !== 'remote'}<label class="block min-w-0 space-y-1.5 text-sm text-secondary"><span class="block">Note</span><Input bind:value={grantForm.note} placeholder="Optional" /></label>{/if}
+              {:else}
+              <Input bind:value={grantForm.grantee_user_email} placeholder="Email or username" aria-label="Email or username" autocapitalize="none" spellcheck="false" />
               <select bind:value={grantForm.permission} class="rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" aria-label="Role">
                 <option value="viewer">Viewer</option>
                 <option value="member">Member</option>
                 <option value="manager">Manager</option>
               </select>
               <Input bind:value={grantForm.note} placeholder="Note (optional)" />
-              <Button type="submit" disabled={savingGrant || !grantForm.grantee_user_email.trim()}>{savingGrant ? 'Inviting…' : 'Invite'}</Button>
+              {/if}
+              <Button class={$federationAvailable ? 'md:mt-[26px]' : ''} type="submit" disabled={savingGrant || !invitee || (invited?.scope === 'remote' && grantForm.permission === 'manager')}>{savingGrant ? 'Inviting…' : 'Invite'}</Button>
             </form>
             <p class="mt-2 text-xs text-quiet">New chats in a shared project are visible to members by default; each chat can be made private from its header.</p>
           {/if}

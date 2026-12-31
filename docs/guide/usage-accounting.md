@@ -104,7 +104,9 @@ Unauthenticated HTTP failures are not attributed to a personal usage log.
 Agents with the `query_usage` tool read usage with the authority of the user they
 act for: the same personal, project, admin and provider quota-history visibility
 that user has in the Usage page and REST API, across all of the user's agents.
-Give the tool only to agents that should see that usage.
+Give the tool only to agents that should see that usage. By default, agents find
+it through `search_tools`: its schema is large, and a direct copy would be part of
+every model request.
 
 ### Safe metadata
 

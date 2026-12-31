@@ -178,6 +178,109 @@ def test_trusted_evidence_allowlist_uses_optional_secret_reference() -> None:
     }
 
 
+def _controller_env(*values: Path) -> dict[str, dict[str, Any]]:
+    args = ["template", "cognis", str(CHART), "--namespace", "cognis"]
+    for path in values:
+        args.extend(["-f", str(path)])
+    resources = [item for item in yaml.safe_load_all(_helm(*args).stdout) if isinstance(item, dict)]
+    container = _one(resources, "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
+    return {item["name"]: item for item in container["env"]}
+
+
+def test_single_sign_on_providers_become_environment_variables(tmp_path: Path) -> None:
+    values = tmp_path / "sso.yaml"
+    values.write_text(
+        yaml.safe_dump(
+            {
+                "config": {"publicBaseUrl": "https://cognis.example.com"},
+                "sso": {
+                    "providers": [
+                        {
+                            "id": "google",
+                            "clientId": "g.apps.example",
+                            "existingSecret": "cognis-sso",
+                            "clientSecretKey": "google",
+                            "hostedDomain": "example.com",
+                        },
+                        {
+                            "id": "company-id",
+                            "type": "oidc",
+                            "name": "Company account",
+                            "issuer": "https://id.example.com/realms/main",
+                            "clientId": "cognis",
+                            "trustEmail": True,
+                        },
+                    ]
+                },
+            }
+        )
+    )
+    off = _controller_env(EXAMPLES / "values-ha.yaml")
+    assert not [name for name in off if name.startswith("COGNIS_SSO_")]
+
+    env = _controller_env(EXAMPLES / "values-ha.yaml", values)
+    sso = {name: item for name, item in env.items() if name.startswith("COGNIS_SSO_")}
+
+    assert sso == {
+        "COGNIS_SSO_PROVIDERS": {"name": "COGNIS_SSO_PROVIDERS", "value": "google,company-id"},
+        "COGNIS_SSO_GOOGLE_CLIENT_ID": {
+            "name": "COGNIS_SSO_GOOGLE_CLIENT_ID",
+            "value": "g.apps.example",
+        },
+        "COGNIS_SSO_GOOGLE_HOSTED_DOMAIN": {
+            "name": "COGNIS_SSO_GOOGLE_HOSTED_DOMAIN",
+            "value": "example.com",
+        },
+        "COGNIS_SSO_GOOGLE_CLIENT_SECRET": {
+            "name": "COGNIS_SSO_GOOGLE_CLIENT_SECRET",
+            "valueFrom": {"secretKeyRef": {"name": "cognis-sso", "key": "google"}},
+        },
+        "COGNIS_SSO_COMPANY_ID_TYPE": {"name": "COGNIS_SSO_COMPANY_ID_TYPE", "value": "oidc"},
+        "COGNIS_SSO_COMPANY_ID_NAME": {
+            "name": "COGNIS_SSO_COMPANY_ID_NAME",
+            "value": "Company account",
+        },
+        "COGNIS_SSO_COMPANY_ID_ISSUER": {
+            "name": "COGNIS_SSO_COMPANY_ID_ISSUER",
+            "value": "https://id.example.com/realms/main",
+        },
+        "COGNIS_SSO_COMPANY_ID_CLIENT_ID": {
+            "name": "COGNIS_SSO_COMPANY_ID_CLIENT_ID",
+            "value": "cognis",
+        },
+        "COGNIS_SSO_COMPANY_ID_TRUST_EMAIL": {
+            "name": "COGNIS_SSO_COMPANY_ID_TRUST_EMAIL",
+            "value": "true",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("set_values", "message"),
+    [
+        (
+            ["sso.providers[0].id=company", "sso.providers[0].clientId=cognis"],
+            "sso.providers requires config.publicBaseUrl",
+        ),
+        (
+            [
+                "config.publicBaseUrl=https://cognis.example.com",
+                "sso.providers[0].id=github",
+                "sso.providers[0].clientId=cognis",
+            ],
+            "sso provider github requires existingSecret",
+        ),
+    ],
+)
+def test_incomplete_single_sign_on_values_are_rejected(set_values: list[str], message: str) -> None:
+    args = ["template", "cognis", str(CHART), "-f", str(EXAMPLES / "values-simple.yaml")]
+    for value in set_values:
+        args.extend(["--set", value])
+    result = _helm(*args, check=False)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
 def test_ha_migration_job_is_preinstall_preupgrade_hook() -> None:
     job = _one(_render("values-ha.yaml"), "Job")
     annotations = job["metadata"]["annotations"]
@@ -296,3 +399,53 @@ def test_invalid_ha_values_are_rejected(set_values: list[str], message: str) -> 
     result = _helm(*args, check=False)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def _controller(resources: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return the controller's plain environment and the files of its crypto Secret."""
+    workload = next(item for item in resources if item["kind"] in {"Deployment", "StatefulSet"})
+    pod = workload["spec"]["template"]["spec"]
+    env = {item["name"]: item.get("value") for item in pod["containers"][0]["env"]}
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    items = volumes.get("crypto", {"secret": {"items": []}})["secret"]["items"]
+    return env, {item["key"]: item["path"] for item in items}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        "values-simple.yaml",
+        "values-single-production.yaml",
+        "values-ha.yaml",
+        "values-ha-redis.yaml",
+    ],
+)
+def test_federation_key_is_mounted_only_when_the_operator_names_it(values: str) -> None:
+    env, files = _controller(_render(values))
+    assert "COGNIS_FEDERATION_KEYS_PATH" not in env
+    assert not [path for path in files.values() if "federation" in path]
+
+    result = _helm(
+        "template",
+        "cognis",
+        str(CHART),
+        "-f",
+        str(EXAMPLES / values),
+        "--set",
+        "crypto.existingSecret=cognis-crypto,crypto.federationKeysKey=federation-keys",
+    )
+    resources = [item for item in yaml.safe_load_all(result.stdout) if isinstance(item, dict)]
+    env, files = _controller(resources)
+    assert env["COGNIS_FEDERATION_KEYS_PATH"] == "/var/run/cognis/crypto/federation.json"
+    assert files["federation-keys"] == "federation.json"
+    # The migration hook runs no federation, so it does not get the key.
+    for job in (item for item in resources if item["kind"] == "Job"):
+        assert "federation" not in yaml.safe_dump(job)
+
+
+def test_federation_key_needs_the_crypto_secret() -> None:
+    result = _helm(
+        "template", "cognis", str(CHART), "--set", "crypto.federationKeysKey=x", check=False
+    )
+    assert result.returncode != 0
+    assert "crypto.federationKeysKey requires crypto.existingSecret" in result.stderr

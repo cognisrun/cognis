@@ -5,6 +5,7 @@ import { isNativeHost, isNativeRoute, nativeConfiguration, nativeComposerFocus, 
 import { installResidentNotifications } from './notifications';
 import { receiveNotificationStatus } from './notification-status';
 import { installAgentCatalogue, nativeAgents, nativeAgentsReady } from './catalogue';
+import { receiveNativeSignIn } from '$lib/auth/sso';
 
 
 /** One shell/runtime and one web-owned pin collection per native profile. */
@@ -99,6 +100,8 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
       if (get(auth).status === 'authenticated' && !get(auth).offline) wsClient.reconnectNow();
     } else if (command.type === 'navigate' && isNativeRoute(command.path)) {
       void navigate(command.path);
+    } else if (command.type === 'sign-in-result') {
+      receiveNativeSignIn(command);
     }
   };
   const escape = (event: KeyboardEvent) => {

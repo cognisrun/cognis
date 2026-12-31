@@ -1,7 +1,7 @@
 import { conversationActivityState, type ActivityAvatarState } from '$lib/conversation-activity';
 import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
 import type { BackgroundWorkItem, Conversation } from '$lib/types/api';
-import type { WorkspaceWindowState } from './workspace';
+import { isDocumentKind, type WorkspaceWindowState } from './workspace';
 
 const ACTIVE_STATUSES = new Set(['active', 'queued', 'ready', 'running', 'starting']);
 const ATTENTION_STATUSES = new Set(['attention', 'blocked', 'paused', 'waiting']);
@@ -35,7 +35,7 @@ export function entityActivityState(status: string | null | undefined): Activity
 
 /** The title-bar status line: never a document's lifecycle value, and never a raw enum spelling. */
 export function workspaceWindowStatusLabel(window: Pick<WorkspaceWindowState, 'kind' | 'status'>): string | null {
-  if (window.kind === 'artifact' || window.kind === 'deliverable') return null;
+  if (isDocumentKind(window.kind)) return null;
   const text = window.status?.replace(/[_-]+/g, ' ').trim();
   return text ? text.charAt(0).toUpperCase() + text.slice(1) : null;
 }

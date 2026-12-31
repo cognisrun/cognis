@@ -36,6 +36,8 @@ from cognis.models.channel import (
     InboundMessage,
 )
 from cognis.models.config import ProviderHealth
+from cognis.ownership import is_shared_owner_email
+from cognis.providers.secrets.protocol import SystemSecretNotAvailable
 from cognis.store.coordination import (
     DatabaseLeaseStore,
     Lease,
@@ -60,6 +62,10 @@ _ACTIVE_CHANNEL_OPERATION: ContextVar[tuple[int, str, int, int] | None] = Contex
 
 class ExecutorChannelDeferred(RuntimeError):
     """Executor-hosted channel cannot start until its executor connects."""
+
+
+class ChannelExecutorNotAllowed(RuntimeError):
+    """The executor named by a channel may not receive its credentials."""
 
 
 class ChannelOwnershipLost(RuntimeError):
@@ -570,7 +576,7 @@ class ChannelManager:
         from cognis.channels.remote import RemoteChannelAdapterProxy
         from cognis.models.channel import ChannelCapabilities
 
-        conn = self._find_executor_connection(config)
+        conn = await self._eligible_executor_connection(config)
         if conn is None:
             msg = (
                 f"No connected executor available for channel account {config.account_id}. "
@@ -649,6 +655,59 @@ class ChannelManager:
 
         await proxy.start(config, credentials, on_message)
         return proxy
+
+    async def _eligible_executor_connection(self, config: ChannelAccountConfig) -> Any | None:
+        """Pick a connected executor that may receive the channel's credentials.
+
+        Whoever owns an executor can read what is sent to it. A channel of the instance, whose
+        credentials may be system secrets, runs only on executors of the instance; a user's
+        channel runs on those and on the user's own executors.
+        """
+        from cognis.store.queries import get_executor_row
+
+        if self._ws_provider is None:
+            return None
+        if config.executor_id:
+            candidates = [config.executor_id]
+        else:
+            candidates = [
+                handle.executor_id
+                for handle in self._ws_provider.iter_local_ready_handles()
+                if handle.capabilities.channels
+            ]
+        if not candidates:
+            return None
+        owners: dict[str, str | None] = {}
+        async with self._session_factory() as session:
+            for executor_id in candidates:
+                row = await get_executor_row(session, executor_id)
+                if row is not None:
+                    owners[executor_id] = row.owner_email
+
+        def allowed(executor_id: str) -> bool:
+            if executor_id not in owners:
+                return False
+            owner = owners[executor_id]
+            if is_shared_owner_email(owner):
+                return True
+            return not is_shared_owner_email(config.user_email) and owner == config.user_email
+
+        if config.executor_id:
+            if not allowed(config.executor_id):
+                recipients = (
+                    "executors of the instance"
+                    if is_shared_owner_email(config.user_email)
+                    else "executors of the instance or of its owner"
+                )
+                raise ChannelExecutorNotAllowed(
+                    f"Channel account {config.account_id} may not run on executor "
+                    f"{config.executor_id}: only {recipients} receive its credentials."
+                )
+            return self._ws_provider.get_local_connection(config.executor_id)
+        for executor_id in candidates:
+            if allowed(executor_id):
+                return self._ws_provider.get_connection(executor_id)
+        return None
 
     def _find_executor_connection(self, config: ChannelAccountConfig) -> Any | None:
         """Find a connected executor for an executor-hosted channel."""
@@ -1152,7 +1211,11 @@ class ChannelManager:
         self,
         config: ChannelAccountConfig,
     ) -> dict[str, str]:
-        """Resolve credential references to actual values."""
+        """Resolve credential references to actual values.
+
+        Only a channel the instance owns may name a system secret. A channel of a user that does
+        is not started, with a message that names the secret.
+        """
         credentials: dict[str, str] = {}
         for ref_name, secret_name in config.credential_refs.items():
             try:
@@ -1160,8 +1223,11 @@ class ChannelManager:
                     name=secret_name,
                     user_id=config.user_email,
                     agent_id=config.agent_id,
+                    include_system=is_shared_owner_email(config.user_email),
                 )
                 credentials[ref_name] = value
+            except SystemSecretNotAvailable:
+                raise
             except Exception:
                 logger.warning(
                     "channel manager: failed to resolve credential",

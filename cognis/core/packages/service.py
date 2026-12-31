@@ -17,7 +17,7 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
@@ -145,6 +145,9 @@ from cognis.store.package_fences import lock_package
 from cognis.store.queries import get_artifact_lineage_head, lock_project
 from cognis.store.schedule_fires import schedule_lease_key
 
+if TYPE_CHECKING:
+    from cognis.core.federation.service import FederationService
+
 logger = logging.getLogger(__name__)
 
 APPLY_LEASE = timedelta(minutes=10)
@@ -223,6 +226,8 @@ class PackageRuntime:
     controller_owner_id: str | None = None
     # Trash: an uninstall that deletes the app's data moves it there.
     content_lifecycle: Any = None
+    # For the apps of trusted instances, both ways. Without it there are none.
+    federation: FederationService | None = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -236,7 +241,10 @@ class PackageService:
         self.runtime = runtime
         self.factory = runtime.session_factory
         self.store = StoreOperations(
-            runtime.session_factory, runtime.artifact_store, runtime.official_store
+            runtime.session_factory,
+            runtime.artifact_store,
+            runtime.official_store,
+            runtime.federation,
         )
         # Rows of an app's health query by data file revision, which never changes.
         self._data_health: dict[tuple[str, str], list[DataAge]] = {}

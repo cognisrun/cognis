@@ -215,25 +215,55 @@ async def resolve_server_reference(
     server_owner_email: str,
     executor_owner_email: str,
     resolver: ValueReferenceResolver,
+    controller_sends: bool = False,
 ) -> tuple[ValueReference, ResolvedValue]:
-    """Resolve one reference of a server under its owner's authority."""
+    """Resolve one reference of a server under its owner's authority.
+
+    Only a shared server, which the instance owns, may name a system secret, and the value goes
+    only to a process the instance owns: the controller itself (``controller_sends``) or an
+    executor of the instance. On a personal executor a shared server reads only the executor
+    owner's own secret of that name, because the owner can read everything sent there.
+    """
 
     reference = parse_reference(raw)
     if reference is None:
         raise ValueReferenceError("value_reference_invalid", "This value must be a reference.")
-    if reference.kind == "credential" and (
-        server_owner_email != executor_owner_email or is_shared_owner_email(server_owner_email)
-    ):
+    shared = is_shared_owner_email(server_owner_email)
+    if reference.kind == "credential" and (server_owner_email != executor_owner_email or shared):
         raise ValueReferenceError("mcp_reference_shared_server", SHARED_SERVER_MESSAGE)
-    return reference, await resolver.resolve(reference, owner_email=executor_owner_email)
+    instance_recipient = controller_sends or is_shared_owner_email(executor_owner_email)
+    try:
+        value = await resolver.resolve(
+            reference,
+            owner_email=executor_owner_email,
+            instance_config=shared and instance_recipient,
+        )
+    except ValueReferenceError as exc:
+        if not (shared and exc.code == "value_system_secret"):
+            raise
+        failure = ValueReferenceError(
+            "mcp_system_secret_personal_executor",
+            f"The secret {reference.name} is a system secret, which only executors of the "
+            f"instance receive. Store your own secret named {reference.name}, or run this "
+            "server on a shared executor.",
+        )
+    else:
+        return reference, value
+    raise failure
 
 
 async def resolve_mcp_server_values(
-    server: Any, *, executor_owner_email: str, resolver: ValueReferenceResolver
+    server: Any,
+    *,
+    executor_owner_email: str,
+    resolver: ValueReferenceResolver,
+    controller_sends: bool = False,
 ) -> MCPServerValues:
     """Resolve the ``env`` and headers of ``server`` for an executor of ``executor_owner_email``.
 
-    Literals stay as they are. No database session may be open around this call.
+    ``controller_sends``: the controller itself sends the values to the server, on behalf of
+    ``executor_owner_email``. Literals stay as they are. No database session may be open around
+    this call.
     """
 
     sections: dict[str, dict[str, str]] = {
@@ -251,6 +281,7 @@ async def resolve_mcp_server_values(
                 server_owner_email=server.owner_email,
                 executor_owner_email=executor_owner_email,
                 resolver=resolver,
+                controller_sends=controller_sends,
             )
             problem = (_header_problem if section == "headers" else _env_problem)(value.text)
             if problem is not None:

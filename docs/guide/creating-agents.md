@@ -415,6 +415,11 @@ only the named field; clearing the last primary binding leaves the agent unable
 to run until configured again. Other execution settings, including additional
 executors and workflows, are preserved.
 
+The agent can use other executors when it works for somebody else. Choose them under
+**When working for others** in the agent's **Access & delegation** tab, or set
+`settings.executor_rules`. See [Another executor for work that serves
+others](executors.md#another-executor-for-work-that-serves-others).
+
 This operation does not change sharing. A `grantee_executor` share continues to
 use the grantee's override or their default executor, never the owner's binding.
 Grantees cannot change the owner's settings through `manage_agents`; they can
@@ -470,6 +475,186 @@ editing raw blobs. `settings_update.delegation` supports the same delegation
 policy shown in the agent editor. Use
 `search_tools`, `describe_tool`, and `validate_tool_call` for authorized discovery,
 operation semantics, and mutation preflight.
+
+#### People on other Cognis instances
+
+While [federation](deployment.md#federation) is active, you can let a person on
+another Cognis instance use an agent. Share it with their handle, such as
+`@bob@cognis.example.org`, in the agent's **Collaboration** tab, with
+`manage_agents` (`share_create`) or with the REST API. Only an active primary agent
+of your own can be shared this way.
+
+An agent can also reach people elsewhere through a project. If you own the project, sharing
+the agent with its members includes [members on other
+instances](projects.md#people-on-other-cognis-instances). In a project of somebody else you
+allow it with **Also members on other Cognis instances**.
+
+The person sends messages from their instance. The agent runs here, on your executor
+and with your credentials, and you pay for the inference. They see their own messages,
+the answer while the agent writes it, and what kind of work it does in fixed words such as
+"web search". They never see its reasoning, the names, arguments and results of its
+tools, or your agent's instructions.
+
+Like a person here who uses a shared agent, they can also see text that the agent writes
+before it calls a tool. It disappears when the tool starts. Cognis keeps the first 240
+characters of every response back until it is clear that no tool follows, so short remarks
+are not shown. The agent knows that the person can read along. Still, do not give an agent
+for other people information that they must not get.
+
+The agent can ask the person questions with `request_user_input`, and their answer comes
+back as untrusted content. A tool approval, a credential request or a sign-in goes to you,
+as in your own chats with the agent. The person reads only that the agent waits for its
+owner.
+
+They are not trusted. Whatever the agent may do for them, they can ask for:
+
+- The agent's **federation profile** decides which tools it has for them. The default,
+  `system:federation`, allows `web_search`, `web_fetch` and the clock and nothing else, and
+  in a project also the knowledge bases and skills of the project. You can choose another
+  [step profile](settings.md) if it is hard. Then only that profile decides.
+- The agent's **executor** decides what those tools reach. In a private network,
+  `web_fetch` reads internal pages, and so does a shell or a browser if the profile
+  allows one. Choose an isolated executor for **People and programs elsewhere** under
+  **When working for others**, whose network policy allows only what these people may
+  reach. The agent keeps its normal executor for you. The guide has [a complete
+  example](executors.md#example-an-isolated-executor-for-shared-agents).
+- No profile gives them credentials, other agents and tasks, tool discovery, changes of
+  memories, or management tools.
+- They can attach up to 10 files with 10 MB together to a message. The files are stored
+  as your files in the conversation. Pictures and PDFs reach the model like other
+  attachments, and the content of text files is added to the message.
+- Results contain documents and files only if you allow it. Then the agent can return
+  what it made for the message that it answers, and nothing else that it can read.
+  Generated videos are never returned, because they are made in the background.
+
+Use `federation_get` and `federation_update` of `manage_agents` to see and change
+the profile (`step_profile_id`) and the documents (`returns_documents`). They hold for
+everybody on other instances who has the agent. If the profile is deleted or no longer
+hard, their messages fail before the model is asked.
+
+The agent remembers each of these people separately. It keeps what it knows as an
+agent, never sees your personal memories in their conversations, and writes what they
+say only into their own.
+
+You find the conversations in your chat list when you choose the channel **Remote person** in
+its filter. You can read them and not write into them. To end access, revoke the share, block the person,
+suspend the agent, or turn federation off. This applies to the next request, and work
+that runs for them stops, usually at once and within about 15 seconds. In Usage, the work
+has the type **Federation**.
+
+#### Agents on other Cognis instances
+
+Your agents can also work with an agent that somebody on another instance shared with you
+and that you accepted. It is a target of `agent_conversation_create`, with the ID
+`fed_<item_id>`. `incoming_shares` lists the accepted agents with their names.
+
+The other agent gets the messages and the files in `artifact_ids`, and nothing of yours
+besides: no instructions, memories or history. The calling agent must therefore write
+everything it needs into the message. It can attach only files that it can read itself and
+that belong to you. Profiles, chat modes, projects and feedback are refused.
+
+`wait`, `agent_conversation_send`, `_wait`, `_interrupt`, `_retry` and `_close` work as for
+your other agents. The answer is untrusted content. The agent reads it in the result of the
+tool; the notice that the work finished says only that there is an answer. Files in an
+answer have a `content_ref`, which `artifact_read` accepts.
+
+When the other agent asks something, the question goes to your agent, as from its other
+workers. It answers with `answer_question`, or passes the question on to you with
+`forward_question`. The text of the question is untrusted content too.
+
+#### Agents outside Cognis
+
+You can add an agent that does not run on Cognis if it speaks
+[A2A 1.0](https://a2a-protocol.org). [Federation](deployment.md#federation) must be
+active. Open **Agents → External agents → Add external agent** and enter the address of its
+Agent Card, or only its host. Cognis shows what the card says before anything is saved: the
+name, the host, what the agent offers, and how it wants to know who asks. The card is what
+the agent claims about itself. The host is where it really is, and everything that you or
+your agents send to it leaves this Cognis and goes there.
+
+The agent then belongs to you. It appears where you choose an agent, with its host next to
+the name, and your agents can give it work like
+an agent on another Cognis, with the ID
+`fed_<external_agent_id>`. **Details** lets you rename, refresh or remove it.
+
+**Sign-in.** Cognis can send nothing, a bearer token, an API key in a header, or OAuth 2.0
+client credentials. You choose one of your stored
+[credentials](security-and-privacy.md#secrets-and-credential-references); its value is read for each request and
+goes only to the host of the card. OAuth client credentials go only to the token address
+that you see in the dialog. A credential that is bound to another website cannot be chosen.
+
+**When the agent changes.** Cognis reads the card again every 10 minutes while you use the
+agent. If it asks for another way to sign in, another token address or more rights, nothing
+is sent any more, and the agent shows **Needs review** until you agree. It also does that
+when its card cannot be used.
+
+**What can be missing.** Such an agent may do less than one on Cognis, and Cognis works with
+what there is:
+
+| The agent | What you see |
+|---|---|
+| Has no streaming | The answer appears when it is complete |
+| Takes no files of a type | A message with such a file is not sent, and the chat says why |
+| Asks something | One question with a free answer |
+| Wants somebody to sign in there | The turn ends. Cognis cannot do that for it |
+| Returns a file at another address | The answer says that there is a file that cannot be opened here |
+| Answers at once, without a task | Files inside the answer are kept in your chat |
+
+**When it is not known whether a message arrived.** An agent outside Cognis can do its work
+twice if it gets a message twice. So Cognis does not repeat a message that may have arrived.
+The chat says that the outcome is unknown. Check what the agent did before you try again. If
+the agent had asked you something, trying again first shows you its question again.
+
+Your own agent can do this for you with `external_agents`: `list`, `preview`, `add`,
+`rename`, `refresh` and `remove`. It can choose a credential only if you granted it to that
+agent and the credential is bound to the host of the card (`domain` or `origin`), with OAuth
+also to the host of the token address. Otherwise the agent is added and waits until you choose
+one on the Agents page. Only you can agree to a changed card.
+
+#### Access keys for programs outside Cognis
+
+A program that speaks A2A 1.0 can use one of your agents with an access key. Federation must be
+active. Open the agent, then **Collaboration → Access keys → New key**:
+
+- **Program that gets the key:** a name for yourself.
+- **Expires:** after that the key stops working. 90 days is the default.
+- **Tools it can ask for** and **Send documents and files with results** start with what
+  people on other instances get from the agent.
+- **Address of the program** (optional): the only place where Cognis tells the program that
+  its work is done. If your administrator allows only trusted instances, a key needs an address
+  that is one of them.
+
+Cognis shows the key **once**, with the address of the Agent Card. Copy both into the program.
+Cognis keeps only a hash of the key, so nobody can show it again.
+
+Whoever has the key can use the agent, on your executor, with your credentials and at your cost.
+Everything above about people on other instances holds: what they are shown, the profile,
+the executor for **People and programs elsewhere**, the limits, and separate memories for each
+key. A program is not a person. It cannot be found or invited, and it reaches no document,
+channel or project.
+
+**Revoke** ends the access and stops what runs for the program. The same happens when the key
+expires, you suspend the agent, or federation is turned off. You find these conversations under
+**Remote person** as well, marked **External program**.
+
+Your agent can issue, list and revoke keys with `manage_agents` (`access_key_issue`,
+`access_keys_list`, `access_key_revoke`). It never sees the key: a new one waits in the same place
+until you choose **Show key**.
+
+For whoever writes the program:
+
+- Send the key with every request, also for the card: `Authorization: Bearer cak_…`.
+- The binding is HTTP+JSON. With the official Python SDK, set
+  `supported_protocol_bindings=["HTTP+JSON"]`, or the client looks only for JSON-RPC.
+- `message:send` waits up to 50 seconds for the result. Then it returns the task as it is, and
+  `tasks/{id}` or `tasks/{id}:subscribe` tells the rest. With `returnImmediately` it does not
+  wait.
+- Send files inside the message (`raw`), not as addresses.
+- A push notification has the task ID, the context ID and the state, and no text. Any 2xx answer
+  confirms it. One can arrive twice.
+- The same `messageId` starts the work only once.
+- 401 means that the key does not work, for whatever reason. After several wrong keys the
+  answer is 429 for up to a minute.
 
 #### Secondary and shipped system agents
 

@@ -5,28 +5,39 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from typing import Any, cast
 
 from sqlalchemy import or_, select
 
 from cognis.core.executor_resolution import labels_match
+from cognis.core.harness_executors import harness_host_refusal, selector_matches
 from cognis.json_stream import merge_incremental_json_fragment
 from cognis.models.config import ImageGenerationResult, SpeechToTextResult, TextToSpeechResult
 from cognis.models.executor_inference import executor_local_inference_routable
 from cognis.models.speech import MAX_SPEECH_FRAME_BYTES, SpeechStreamEvent
+from cognis.models.tool import ExecutorHandle
 from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
 from cognis.providers.executor.websocket import (
     ExecutorDisconnectedError,
     WebSocketExecutorConnection,
     WebSocketExecutorProvider,
 )
+from cognis.providers.llm.harness_contracts import (
+    HARNESS_BACKEND,
+    HARNESS_REQUEST_KEY,
+    HARNESS_USAGE_KEY,
+    HarnessExchangeRequest,
+    HarnessKind,
+)
+from cognis.providers.llm.litellm_environment import ENVIRONMENT_REFERENCES_KEY
 from cognis.providers.llm.ollama import OllamaToolCallSequencer, ollama_model_name
 from cognis.providers.llm.terminal import (
     ResponseIncompleteDetails,
     response_incomplete_details,
 )
-from cognis.providers.llm.usage_binding import take_binding
+from cognis.providers.llm.usage_binding import UsageBinding, take_binding
 from cognis.providers.llm.usage_executor import (
     executor_metadata,
     ingest_executor,
@@ -66,6 +77,30 @@ def _provider_safe_kwargs(request_kwargs: dict[str, Any] | None) -> dict[str, An
     }
 
 
+def _for_connection(conn: Any, request_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Request options as this executor understands them.
+
+    An executor that did not announce ``ENVIRONMENT_REFERENCES_PROTOCOL`` gets the options
+    without the marker, as before the protocol: its LiteLLM resolves the references itself, and
+    would otherwise forward the unknown option to the provider.
+    """
+    if ENVIRONMENT_REFERENCES_KEY not in request_kwargs or (
+        getattr(getattr(conn, "capabilities", None), "environment_references", False) is True
+    ):
+        return request_kwargs
+    return {
+        key: value for key, value in request_kwargs.items() if key != ENVIRONMENT_REFERENCES_KEY
+    }
+
+
+def _discovery_options(conn: Any, environment_references: list[str] | None) -> dict[str, Any]:
+    """The marker of a discovery request's environment references, as ``conn`` understands it."""
+
+    if not environment_references:
+        return {}
+    return _for_connection(conn, {ENVIRONMENT_REFERENCES_KEY: list(environment_references)})
+
+
 def _provider_safe_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     return {
         key: value
@@ -78,6 +113,129 @@ def _provider_safe_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
             "_cognis_executor_affinity_id",
         }
     }
+
+
+async def collect_stream(
+    chunks: AsyncIterator[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Collect a streamed answer into one response and its backend metadata."""
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    reasoning_summary_parts: list[str] = []
+    refusal_parts: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] = {}
+    finish_reason = "stop"
+    response_status = "completed"
+    incomplete_details: ResponseIncompleteDetails | None = None
+    response_backend_metadata: dict[str, Any] | None = None
+    anthropic_native_envelope: dict[str, Any] | None = None
+    async for chunk in chunks:
+        if chunk.get("mid_stream_failure"):
+            from cognis.providers.llm.errors import (
+                LLMStreamProviderError,
+                MidStreamErrorCategory,
+                MidStreamErrorPayload,
+            )
+
+            details = chunk.get("response_error")
+            if not isinstance(details, dict):
+                details = {
+                    "category": MidStreamErrorCategory.OTHER.value,
+                    "message": str(chunk.get("error") or "Inference failed"),
+                }
+            raise LLMStreamProviderError(
+                str(chunk.get("error") or details.get("message") or "Inference failed"),
+                payload=cast(MidStreamErrorPayload, details),
+            )
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta", {})
+            if delta.get("content") is not None:
+                content_parts.append(_coerce_text_field(delta.get("content")))
+            if delta.get("reasoning_content") is not None:
+                reasoning_parts.append(_coerce_text_field(delta.get("reasoning_content")))
+            if delta.get("reasoning") is not None:
+                reasoning_summary_parts.append(_coerce_text_field(delta.get("reasoning")))
+            if delta.get("refusal") is not None:
+                refusal_parts.append(_coerce_text_field(delta.get("refusal")))
+            # Streamed tool calls arrive as index-keyed fragments (a
+            # name-only fragment plus N argument fragments). Merge by
+            # index so the final message carries one complete call per
+            # tool instead of a list of partial fragments.
+            for tool_delta in delta.get("tool_calls") or []:
+                if not isinstance(tool_delta, dict):
+                    continue
+                index = int(tool_delta.get("index") or 0)
+                entry = tool_calls.setdefault(
+                    index,
+                    {
+                        # A provider without call IDs must not reuse one: saved outputs are
+                        # found by call ID.
+                        "id": str(tool_delta.get("id") or f"call_{uuid.uuid4().hex}"),
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if tool_delta.get("id"):
+                    entry["id"] = str(tool_delta["id"])
+                function_delta = tool_delta.get("function")
+                if not isinstance(function_delta, dict):
+                    continue
+                function = entry["function"]
+                if function_delta.get("name"):
+                    function["name"] = str(function_delta["name"])
+                if function_delta.get("arguments"):
+                    merged = merge_incremental_json_fragment(
+                        str(function["arguments"]),
+                        str(function_delta["arguments"]),
+                    )
+                    function["arguments"] = merged.merged
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        if chunk.get("response_status"):
+            response_status = str(chunk["response_status"])
+        terminal_details = response_incomplete_details(chunk.get("response_incomplete_details"))
+        if terminal_details is not None:
+            incomplete_details = terminal_details
+        envelope = chunk.get("anthropic_native_envelope")
+        if isinstance(envelope, dict):
+            anthropic_native_envelope = envelope
+        metadata = chunk.get("backend_metadata")
+        if isinstance(metadata, dict):
+            response_backend_metadata = metadata
+    normalized_tool_calls = [
+        tool_call
+        for _index, tool_call in sorted(tool_calls.items())
+        if (tool_call.get("function") or {}).get("name")
+    ]
+    response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(content_parts) or None,
+                    "tool_calls": normalized_tool_calls or None,
+                    "reasoning_content": "".join(reasoning_parts) or None,
+                    "reasoning": "".join(reasoning_summary_parts) or None,
+                    "refusal": "".join(refusal_parts) or None,
+                },
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": usage,
+        "response_status": response_status,
+        **(
+            {"anthropic_native_envelope": anthropic_native_envelope}
+            if anthropic_native_envelope is not None
+            else {}
+        ),
+    }
+    if incomplete_details is not None:
+        response["response_incomplete_details"] = incomplete_details
+    return response, response_backend_metadata
 
 
 class InferenceRouter:
@@ -103,8 +261,13 @@ class InferenceRouter:
         provider_id: str | None = None,
         owner_email: str | None = None,
         aws_config: dict[str, str] | None = None,
+        environment_references: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Run read-only model discovery from a selected executor."""
+        """Run read-only model discovery from a selected executor.
+
+        ``environment_references``: the names of ``base_url`` and ``api_key`` when they are
+        ``os.environ/NAME`` references of an instance provider, which the executor resolves.
+        """
 
         if not executor_id and not executor_labels:
             raise RuntimeError("No executor selector was provided for executor-routed discovery")
@@ -125,6 +288,7 @@ class InferenceRouter:
                     "ensure a connected executor has matching labels and is visible to this provider"
                 )
             raise RuntimeError("No executor selector was provided for executor-routed discovery")
+        options = _discovery_options(conn, environment_references)
         return cast(
             list[dict[str, Any]],
             await conn.llm_discover_models(
@@ -134,6 +298,7 @@ class InferenceRouter:
                 provider_id=provider_id,
                 owner_email=owner_email,
                 **({"aws_config": aws_config} if aws_config else {}),
+                **({"connection_options": options} if options else {}),
             ),
         )
 
@@ -145,6 +310,7 @@ class InferenceRouter:
         api_key: str,
         executor_id: str | None,
         executor_labels: dict[str, str] | None,
+        environment_references: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Keep voice discovery on the configured executor, without local fallback."""
         if not executor_id and not executor_labels:
@@ -154,7 +320,12 @@ class InferenceRouter:
             raise RuntimeError("The speech provider executor is unavailable")
         result = await conn.rpc_call(
             "llm.discover_voices",
-            {"preset": preset, "base_url": base_url, "api_key": api_key},
+            {
+                "preset": preset,
+                "base_url": base_url,
+                "api_key": api_key,
+                **_discovery_options(conn, environment_references),
+            },
             timeout=35,
         )
         return cast(list[dict[str, Any]], result.get("voices", []))
@@ -172,17 +343,8 @@ class InferenceRouter:
         owner_email: str | None = None,
         backend_metadata: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        affinity = (request_kwargs or {}).get("_cognis_executor_affinity_id")
-        if isinstance(affinity, str) and affinity.strip():
-            pinned_id = affinity.strip()
-            if executor_id and executor_id != pinned_id:
-                yield {
-                    "error": "Frozen executor affinity conflicts with configured executor_id",
-                    "mid_stream_failure": True,
-                }
-                return
-            executor_id = pinned_id
         request_kwargs = dict(request_kwargs or {})
+        preferred_executor_id = request_kwargs.get("_cognis_executor_affinity_id")
         usage_binding = take_binding(request_kwargs, model=model)
         request_kwargs = _provider_safe_kwargs(request_kwargs)
         backend_metadata = _provider_safe_metadata(backend_metadata)
@@ -193,6 +355,7 @@ class InferenceRouter:
                 model=model,
                 provider_id=provider_id,
                 owner_email=owner_email,
+                preferred_executor_id=preferred_executor_id,
             )
             conn = selection[0] if selection is not None else None
             handle = selection[1] if selection is not None else None
@@ -215,22 +378,6 @@ class InferenceRouter:
             }
             return
         assert handle is not None
-        if isinstance(affinity, str) and affinity.strip():
-            if handle.executor_id != affinity.strip():
-                yield {
-                    "error": "Resolved executor does not match frozen executor affinity",
-                    "mid_stream_failure": True,
-                }
-                return
-            if executor_labels:
-                metadata = handle.metadata if isinstance(handle.metadata, dict) else {}
-                labels = metadata.get("labels")
-                if not isinstance(labels, dict) or not labels_match(labels, executor_labels):
-                    yield {
-                        "error": "Frozen executor fails configured executor_labels",
-                        "mid_stream_failure": True,
-                    }
-                    return
 
         backend_metadata, usage_context = executor_metadata(
             usage_binding,
@@ -249,7 +396,7 @@ class InferenceRouter:
                 request_id=request_id,
                 messages=messages,
                 model=model,
-                request_kwargs=_provider_safe_kwargs(request_kwargs),
+                request_kwargs=_for_connection(conn, _provider_safe_kwargs(request_kwargs)),
                 backend=backend,
                 provider_id=provider_id,
                 owner_email=owner_email,
@@ -375,7 +522,8 @@ class InferenceRouter:
             }
 
         finally:
-            if not terminal_received and usage_binding is not None:
+            # Only the executor's own end ("done") proves that nothing runs there any more.
+            if not terminal_received:
                 cancelled = await conn.cancel_inference(request_id)
                 if isinstance(cancelled, dict):
                     ingest_executor(cancelled, usage_binding, usage_context)
@@ -405,6 +553,7 @@ class InferenceRouter:
                 model=model,
                 provider_id=provider_id,
                 owner_email=owner_email,
+                preferred_executor_id=request_kwargs.get("_cognis_executor_affinity_id"),
             )
             if conn is None:
                 raise RuntimeError("No executor matches the provider selector")
@@ -425,7 +574,9 @@ class InferenceRouter:
                         "stream": False,
                         "messages": messages,
                         "model": model,
-                        "request_kwargs": _provider_safe_kwargs(request_kwargs),
+                        "request_kwargs": _for_connection(
+                            conn, _provider_safe_kwargs(request_kwargs)
+                        ),
                         "backend": backend,
                         "provider_id": provider_id,
                         "owner_email": owner_email,
@@ -451,132 +602,19 @@ class InferenceRouter:
             if response.get("status") == "streaming":
                 raise RuntimeError("Executor upgrade required for nonstreaming inference")
             return response
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        reasoning_summary_parts: list[str] = []
-        refusal_parts: list[str] = []
-        tool_calls: dict[int, dict[str, Any]] = {}
-        usage: dict[str, Any] = {}
-        finish_reason = "stop"
-        response_status = "completed"
-        incomplete_details: ResponseIncompleteDetails | None = None
-        response_backend_metadata: dict[str, Any] | None = None
-        anthropic_native_envelope: dict[str, Any] | None = None
-        async for chunk in self.route_stream(
-            messages=messages,
-            model=model,
-            executor_id=executor_id,
-            executor_labels=executor_labels,
-            request_kwargs=request_kwargs,
-            backend=backend,
-            provider_id=provider_id,
-            owner_email=owner_email,
-            backend_metadata=backend_metadata,
-        ):
-            if chunk.get("mid_stream_failure"):
-                from cognis.providers.llm.errors import (
-                    LLMStreamProviderError,
-                    MidStreamErrorCategory,
-                    MidStreamErrorPayload,
-                )
-
-                details = chunk.get("response_error")
-                if not isinstance(details, dict):
-                    details = {
-                        "category": MidStreamErrorCategory.OTHER.value,
-                        "message": str(chunk.get("error") or "Inference failed"),
-                    }
-                raise LLMStreamProviderError(
-                    str(chunk.get("error") or details.get("message") or "Inference failed"),
-                    payload=cast(MidStreamErrorPayload, details),
-                )
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta", {})
-                if delta.get("content") is not None:
-                    content_parts.append(_coerce_text_field(delta.get("content")))
-                if delta.get("reasoning_content") is not None:
-                    reasoning_parts.append(_coerce_text_field(delta.get("reasoning_content")))
-                if delta.get("reasoning") is not None:
-                    reasoning_summary_parts.append(_coerce_text_field(delta.get("reasoning")))
-                if delta.get("refusal") is not None:
-                    refusal_parts.append(_coerce_text_field(delta.get("refusal")))
-                # Streamed tool calls arrive as index-keyed fragments (a
-                # name-only fragment plus N argument fragments). Merge by
-                # index so the final message carries one complete call per
-                # tool instead of a list of partial fragments.
-                for tool_delta in delta.get("tool_calls") or []:
-                    if not isinstance(tool_delta, dict):
-                        continue
-                    index = int(tool_delta.get("index") or 0)
-                    entry = tool_calls.setdefault(
-                        index,
-                        {
-                            # A provider without call IDs must not reuse one: saved outputs are
-                            # found by call ID.
-                            "id": str(tool_delta.get("id") or f"call_{uuid.uuid4().hex}"),
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if tool_delta.get("id"):
-                        entry["id"] = str(tool_delta["id"])
-                    function_delta = tool_delta.get("function")
-                    if not isinstance(function_delta, dict):
-                        continue
-                    function = entry["function"]
-                    if function_delta.get("name"):
-                        function["name"] = str(function_delta["name"])
-                    if function_delta.get("arguments"):
-                        merged = merge_incremental_json_fragment(
-                            str(function["arguments"]),
-                            str(function_delta["arguments"]),
-                        )
-                        function["arguments"] = merged.merged
-                if choice.get("finish_reason"):
-                    finish_reason = choice["finish_reason"]
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            if chunk.get("response_status"):
-                response_status = str(chunk["response_status"])
-            terminal_details = response_incomplete_details(chunk.get("response_incomplete_details"))
-            if terminal_details is not None:
-                incomplete_details = terminal_details
-            envelope = chunk.get("anthropic_native_envelope")
-            if isinstance(envelope, dict):
-                anthropic_native_envelope = envelope
-            metadata = chunk.get("backend_metadata")
-            if isinstance(metadata, dict):
-                response_backend_metadata = metadata
-        self.last_backend_metadata = response_backend_metadata
-        normalized_tool_calls = [
-            tool_call
-            for _index, tool_call in sorted(tool_calls.items())
-            if (tool_call.get("function") or {}).get("name")
-        ]
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": "".join(content_parts) or None,
-                        "tool_calls": normalized_tool_calls or None,
-                        "reasoning_content": "".join(reasoning_parts) or None,
-                        "reasoning": "".join(reasoning_summary_parts) or None,
-                        "refusal": "".join(refusal_parts) or None,
-                    },
-                    "finish_reason": finish_reason,
-                }
-            ],
-            "usage": usage,
-            "response_status": response_status,
-            **(
-                {"anthropic_native_envelope": anthropic_native_envelope}
-                if anthropic_native_envelope is not None
-                else {}
-            ),
-        }
-        if incomplete_details is not None:
-            response["response_incomplete_details"] = incomplete_details
+        response, self.last_backend_metadata = await collect_stream(
+            self.route_stream(
+                messages=messages,
+                model=model,
+                executor_id=executor_id,
+                executor_labels=executor_labels,
+                request_kwargs=request_kwargs,
+                backend=backend,
+                provider_id=provider_id,
+                owner_email=owner_email,
+                backend_metadata=backend_metadata,
+            )
+        )
         return response
 
     async def route_video(
@@ -691,7 +729,7 @@ class InferenceRouter:
             model=model,
             speech_operation=operation,
             provider_preset=provider_preset,
-            request_kwargs=_provider_safe_kwargs(kwargs),
+            request_kwargs=_for_connection(conn, _provider_safe_kwargs(kwargs)),
             **({"backend_metadata": metadata} if context is not None else {}),
             **parameters,
         )
@@ -861,7 +899,7 @@ class InferenceRouter:
         params = dict(params)
         kwargs = dict(params.get("request_kwargs") or {})
         binding = take_binding(kwargs, model=params.get("model"))
-        params["request_kwargs"] = _provider_safe_kwargs(kwargs)
+        params["request_kwargs"] = _for_connection(conn, _provider_safe_kwargs(kwargs))
         metadata, context = executor_metadata(
             binding,
             None,
@@ -884,6 +922,117 @@ class InferenceRouter:
             raise failure
         return result
 
+    async def harness_targets(
+        self,
+        harness: HarnessKind,
+        *,
+        executor_id: str | None,
+        executor_labels: dict[str, str] | None,
+        provider_owner: str | None,
+        preferred_executor_id: str | None = None,
+    ) -> list[tuple[Any, ExecutorHandle]]:
+        """Return the connected executors that may host this harness, preferred one first.
+
+        The caller tries the next one when an executor is full or still installing.
+        """
+
+        handles = {handle.executor_id: handle for handle in await self._ws_provider.list_active()}
+        if self._session_factory is None or not handles:
+            return []
+        async with self._session_factory() as session:
+            rows = list(
+                await session.scalars(
+                    select(ExecutorRow)
+                    .where(ExecutorRow.executor_id.in_(handles))
+                    .options(executor_observed_tools_deferred())
+                )
+            )
+        rows.sort(key=lambda row: (row.executor_id != preferred_executor_id, row.executor_id))
+        targets: list[tuple[Any, ExecutorHandle]] = []
+        for row in rows:
+            handle = handles[row.executor_id]
+            if (
+                not selector_matches(row, executor_id=executor_id, executor_labels=executor_labels)
+                or harness_host_refusal(
+                    row,
+                    provider_owner=provider_owner,
+                    harness=harness,
+                    capabilities=handle.capabilities,
+                )
+                is not None
+            ):
+                continue
+            try:
+                targets.append((await self._ws_provider.get_executor(handle), handle))
+            except ExecutorDisconnectedError:
+                continue
+        return targets
+
+    async def route_harness(
+        self,
+        target: tuple[Any, ExecutorHandle],
+        request: HarnessExchangeRequest,
+        *,
+        provider_id: str,
+        owner_email: str | None,
+        usage_binding: UsageBinding | None,
+        on_cancelled_usage: Callable[[list[dict[str, Any]]], None],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream one exchange with a harness session on ``target``, chunk by chunk.
+
+        ``on_cancelled_usage`` gets the usage events of an exchange that was cancelled,
+        delivered chunks included.
+        """
+
+        conn, handle = target
+        model = request.config.model
+        backend_metadata, usage_context = executor_metadata(
+            usage_binding,
+            None,
+            executor_id=handle.executor_id,
+            parameters={"model": model, "effort": request.config.effort},
+            streaming=True,
+        )
+        request_id = uuid.uuid4().hex
+        ended = False
+        try:
+            async with aclosing(
+                conn.llm_complete_stream(
+                    request_id=request_id,
+                    messages=[],
+                    model=model,
+                    request_kwargs={HARNESS_REQUEST_KEY: request.model_dump(mode="json")},
+                    backend=HARNESS_BACKEND,
+                    provider_id=provider_id,
+                    owner_email=owner_email,
+                    backend_metadata=backend_metadata or {},
+                )
+            ) as chunks:
+                async for chunk in chunks:
+                    chunk = ingest_executor(chunk, usage_binding, usage_context)
+                    # Only the executor's own end proves that its exchange is over; after a
+                    # failure made on the way (a timeout, a lost bridge) it may still run.
+                    ended = bool(chunk.get("done"))
+                    if chunk.get("error") and not ended:
+                        yield chunk
+                        return
+                    if usage_binding is not None and (
+                        chunk.get("content")
+                        or chunk.get("tool_calls")
+                        or chunk.get("reasoning_content")
+                    ):
+                        usage_binding.request.mark_generated()
+                    yield chunk
+                    if ended:
+                        return
+        finally:
+            if not ended:
+                # A harness goes on until it is interrupted, also when nobody listens.
+                cancelled = await conn.cancel_inference(request_id)
+                if isinstance(cancelled, dict):
+                    ingest_executor(cancelled, usage_binding, usage_context)
+                    on_cancelled_usage(cancelled.get(HARNESS_USAGE_KEY) or [])
+
     async def _find_executor(
         self,
         executor_id: str | None,
@@ -893,6 +1042,7 @@ class InferenceRouter:
         provider_id: str | None = None,
         owner_email: str | None = None,
         readiness_aware: bool = True,
+        preferred_executor_id: str | None = None,
     ) -> Any | None:
         selection = await self._find_executor_selection(
             executor_id,
@@ -901,6 +1051,7 @@ class InferenceRouter:
             provider_id=provider_id,
             owner_email=owner_email,
             readiness_aware=readiness_aware,
+            preferred_executor_id=preferred_executor_id,
         )
         return selection[0] if selection is not None else None
 
@@ -913,7 +1064,13 @@ class InferenceRouter:
         provider_id: str | None = None,
         owner_email: str | None = None,
         readiness_aware: bool = True,
+        preferred_executor_id: str | None = None,
     ) -> tuple[Any, Any] | None:
+        """Select an eligible executor for the provider selector.
+
+        ``preferred_executor_id`` only orders the candidates; it never admits an
+        executor that the selector or an eligibility check rejects.
+        """
         ready_executor_ids: set[str] | None = None
         rollout_summary: dict[str, Any] | None = None
         if readiness_aware and model is not None and provider_id is not None:
@@ -940,7 +1097,7 @@ class InferenceRouter:
                     .scalars()
                     .all()
                 }
-        for handle in active:
+        for handle in sorted(active, key=lambda item: item.executor_id != preferred_executor_id):
             if executor_id and handle.executor_id != executor_id:
                 continue
             if ready_executor_ids is not None and handle.executor_id not in ready_executor_ids:

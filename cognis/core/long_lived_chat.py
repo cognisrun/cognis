@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from typing import Final
 
+from cognis.core.a2a_remote import REMOTE_CONTEXT_TYPE
 from cognis.core.agent_direct import is_agent_direct_context
 from cognis.models.session import ConversationContext
 
 AGENT_DIRECT_CONTEXT_REF_PREFIX: Final = "web:agent_direct:"
 WEB_MAIN_CONTEXT_REF_PREFIX: Final = "web:user:"
 WEB_MAIN_CONTEXT_REF_SUFFIX: Final = ":default"
-NON_CHANNEL_CONTEXT_TYPES: Final = frozenset({"api", "chat", "direct", "task", "web"})
+NON_CHANNEL_CONTEXT_TYPES: Final = frozenset(
+    {"a2a", REMOTE_CONTEXT_TYPE, "api", "chat", "direct", "task", "web"}
+)
 
 
 def is_agent_direct_context_ref(ref: str | None) -> bool:

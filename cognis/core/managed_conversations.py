@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from cognis import json_codec as json
 from cognis.core.chat_modes import CHAT_MODES, ChatMode
+from cognis.core.executor_rules import ExecutorAudience, with_recorded_audience
 from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.message_envelope import message_metadata
 from cognis.core.project_access import (
@@ -234,6 +235,8 @@ class ManagedConversationRetryMessage:
     content: str
     one_shot_chat_mode: ChatMode | None = None
     turn_id: str | None = None
+    # References of the files that belonged to it. An agent here finds them in its history.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ManagedConversationTurnObserver:
@@ -458,6 +461,7 @@ def _last_user_message_from_events(events: list[Any]) -> ManagedConversationRetr
                 content=content,
                 one_shot_chat_mode=_one_shot_chat_mode_from_event_data(data),
                 turn_id=str(data.get("turn_id") or "").strip() or None,
+                attachments=list(data.get("attachments") or []),
             )
     return None
 
@@ -644,6 +648,7 @@ class ManagedWork:
         external: WorkExternal,
         title: str,
         brief: str,
+        audience: frozenset[ExecutorAudience] = frozenset(),
         started_by: str | None = None,
     ) -> tuple[WorkItem, bool]:
         """Start one conversation with ``target_agent_id`` whose first message is ``brief``.
@@ -681,16 +686,19 @@ class ManagedWork:
         context = ConversationContext(
             type="agent_work",
             ref=controller_conversation_id,
-            platform_data={
-                "kind": "agent_work",
-                "controller_agent_id": controller_agent_id,
-                "controller_conversation_id": controller_conversation_id,
-                "target_agent_id": target_agent_id,
-                "managed_depth": 1,
-                "managed_depth_limit": 1,
-                "work_origin": origin.model_dump(mode="json"),
-                "provenance_in_prefix": True,
-            },
+            platform_data=with_recorded_audience(
+                {
+                    "kind": "agent_work",
+                    "controller_agent_id": controller_agent_id,
+                    "controller_conversation_id": controller_conversation_id,
+                    "target_agent_id": target_agent_id,
+                    "managed_depth": 1,
+                    "managed_depth_limit": 1,
+                    "work_origin": origin.model_dump(mode="json"),
+                    "provenance_in_prefix": True,
+                },
+                audience,
+            ),
             memory_labels={},
         )
         conversation, session = await self._sessions.create_conversation_with_root_session(

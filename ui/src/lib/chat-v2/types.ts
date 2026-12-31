@@ -445,6 +445,12 @@ export interface GoalNoticeDetails {
   feedback?: string | null;
 }
 
+/** Says that an agent of another instance wrote a message, whose files stay there. */
+export interface RemoteAnswer {
+  instance: string;
+  files: Array<{ ref: string; name: string }>;
+}
+
 export interface MessageTimelineItem extends TimelineItemBase {
   kind: 'message';
   role: 'user' | 'assistant' | 'system';
@@ -479,6 +485,7 @@ export interface MessageTimelineItem extends TimelineItemBase {
   follow_up_conversation_id?: string | null;
   follow_up_session_id?: string | null;
   attachments: AttachmentRef[];
+  remote_answer?: RemoteAnswer | null;
   partial: boolean;
   text_streaming?: boolean | null;
   chat_mode?: ChatMode | null;
@@ -795,6 +802,14 @@ export interface RuntimeActiveTurn {
   retry_reason?: string | null;
   provider_id?: string | null;
   model?: string | null;
+  /** What an agent of another instance does right now. Everything in it is a fixed word. */
+  remote_activity?: RemoteTurnActivity | null;
+}
+
+export interface RemoteTurnActivity {
+  working_on: string[];
+  /** The work stands still until the owner of the agent decides something. */
+  waits_for_owner: boolean;
 }
 
 export interface BoundaryReceipt {
@@ -840,6 +855,7 @@ export interface ConversationSummary {
   last_message_at?: string | null;
   last_read_at?: string | null;
   has_message_history?: boolean;
+  remote_agent?: import('$lib/types/api').RemoteAgentIdentity | null;
 }
 
 export interface QueueMessage {

@@ -71,7 +71,7 @@ for (const width of [390, 1440]) {
           chat_groups: [], dashboard: { total: 0, critical: 0, warning: 0, info: 0, truncated: false }, tasks: 0, schedules: 0,
         });
         if (path.endsWith('/sharing')) return json({ agents: [], project_id: null, owner_agent_id: null });
-        if (path.endsWith('/people')) return json({ kind: 'deliverable', lineage_id: deliverableId, items: [] });
+        if (path.endsWith('/people')) return json({ kind: 'deliverable', lineage_id: deliverableId, items: [], remote: [] });
         if (path === '/api/v1/library/agents') return json([]);
         if (path === `/api/v1/library/items/deliverable/${deliverableId}`) return json({ ...libraryItem('deliverable'), format: 'rich', title: rich.title, open_comments: 2 });
         if (path.endsWith('/revisions')) return json({ revisions: [] });

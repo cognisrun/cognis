@@ -22,6 +22,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.config import CognisConfig
+from cognis.core.a2a_remote import (
+    REMOTE_CONTEXT_TYPE,
+    is_remote_agent_conversation,
+    remote_agent_of,
+)
 from cognis.core.events import Event, EventBus, EventType
 from cognis.logging import get_logger
 from cognis.store.models import Agent, Conversation, PushSubscriptionRow
@@ -30,6 +35,8 @@ from cognis.store.queries import get_agent, get_conversation, get_user_ui_state_
 logger = get_logger(__name__)
 
 _PUSH_SEND_TIMEOUT_SECONDS = 5.0
+# A person reads the replies of these chats here, and nowhere else.
+_CHAT_CONTEXT_TYPES = {"web", REMOTE_CONTEXT_TYPE}
 _ALLOWED_PUSH_ENDPOINT_HOSTS = {
     "fcm.googleapis.com",
     "updates.push.services.mozilla.com",
@@ -193,6 +200,14 @@ def _agent_notification_title(agent: Agent | None) -> str:
         or _push_label(agent.name if agent else None)
         or "Cognis"
     )
+
+
+def _chat_notification_title(conversation: Conversation, agent: Agent | None) -> str:
+    """Name who answers, and for an agent of another instance also where it works."""
+    if not is_remote_agent_conversation(conversation):
+        return _agent_notification_title(agent)
+    remote = remote_agent_of(conversation)
+    return f"{_push_label(remote.name) or 'Agent'} · {remote.instance}"
 
 
 def _is_same_origin_relative_icon(value: str) -> bool:
@@ -751,12 +766,12 @@ class WebPushService:
             async with self._session_factory() as session:
                 conversation = await get_conversation(session, conversation_id)
                 agent = await get_agent(session, conversation.agent_id) if conversation else None
-            if conversation is None or conversation.context_type != "web":
+            if conversation is None or conversation.context_type not in _CHAT_CONTEXT_TYPES:
                 return None
             url = f"/chat/{conversation_id}"
             tag = conversation_id
             user_email = conversation.user_email
-            title = _agent_notification_title(agent)
+            title = _chat_notification_title(conversation, agent)
             icon = await self._agent_notification_icon(agent)
             if event.data.get("task_id") or event.data.get("channel_deliverable"):
                 return None
@@ -792,9 +807,9 @@ class WebPushService:
             async with self._session_factory() as session:
                 conversation = await get_conversation(session, conversation_id)
                 agent = await get_agent(session, conversation.agent_id) if conversation else None
-            if conversation is None or conversation.context_type != "web":
+            if conversation is None or conversation.context_type not in _CHAT_CONTEXT_TYPES:
                 return None
-            title = _agent_notification_title(agent)
+            title = _chat_notification_title(conversation, agent)
             icon = await self._agent_notification_icon(agent)
             status = "Reply failed"
             return {

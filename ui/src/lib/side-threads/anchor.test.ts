@@ -20,8 +20,19 @@ describe('explainRequest', () => {
     });
   });
 
-  it('rejects non-text locators and non-transcript sources', () => {
+  it('maps a selection of a document to the document and, in a Rich document, to its block field', () => {
+    const document: FeedbackSourceRef = { kind: 'document', content_ref: 'dlv_report' };
+    expect(explainRequest(candidate('text'), document)).toMatchObject({
+      anchor: { source_item_id: 'dlv_report', source_event_id: null, field_path: [], start: 12, end: 20 }, quote: 'the quote',
+    });
+    const { locator } = candidate('text');
+    const rich = { locator: { kind: 'rich', block_id: 'risks', identity: 'semantic', item_key: null, field_path: ['content'],
+      range: 'range' in locator ? locator.range : null } } as FeedbackAnchorCandidate;
+    expect(explainRequest(rich, document)?.anchor.field_path).toEqual(['risks', 'content']);
+  });
+
+  it('rejects selections without a text range', () => {
     expect(explainRequest(candidate('whole'), source)).toBeNull();
-    expect(explainRequest(candidate('text'), { kind: 'document', content_ref: 'x' })).toBeNull();
+    expect(explainRequest(candidate('whole'), { kind: 'document', content_ref: 'dlv_report' })).toBeNull();
   });
 });

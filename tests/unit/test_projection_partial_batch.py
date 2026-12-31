@@ -132,15 +132,82 @@ def test_projection_of_a_batch_keeps_the_interrupted_sibling_marker(protected: b
     batch = _batch(INTERRUPTED)
     if protected:
         batch[3][PROTECTED_TOOL_OUTPUT] = True
-        # A protected result protects its whole group.
-        assert not _project(batch).changed
-        return
     first = _project(batch)
     second = _project(first.messages)
 
     assert first.messages[3]["content"] == INTERRUPTED
     assert first.messages[2]["content"] != batch[2]["content"]
     assert not second.changed
+
+
+@pytest.mark.parametrize(
+    ("newer_results", "cleared"),
+    [
+        # The whole batch may still be unread while it holds one of the newest ten results.
+        (0, set()),
+        (9, set()),
+        (10, {"read-a", "read-b"}),
+    ],
+)
+def test_a_protected_result_does_not_keep_its_old_batch_siblings(
+    newer_results: int, cleared: set[str]
+) -> None:
+    events: list[dict] = [{"type": "user_message", "data": {"content": "Fix the bug."}}]
+    calls = [("todo", "todo_write"), ("read-a", "read"), ("read-b", "read")]
+    for call_id, name in calls:
+        data = {"call_id": call_id, "name": name, "arguments": {}}
+        events.append({"type": "tool_call", "data": data})
+    for call_id, name in calls:
+        data = {"call_id": call_id, "name": name, "result": f"{call_id} line\n" * 1000}
+        if call_id == "todo":
+            data["protect_from_pruning"] = True
+        events.append({"type": "tool_result", "data": data})
+    for index in range(newer_results):
+        data = {"call_id": f"newer-{index}", "name": "read"}
+        events.append({"type": "tool_call", "data": {**data, "arguments": {}}})
+        events.append({"type": "tool_result", "data": {**data, "result": "new line\n" * 1000}})
+    events = [{"seq": seq, **event} for seq, event in enumerate(events, 1)]
+    messages = events_to_messages(events)
+
+    projection = project_tool_history(messages, required_savings_tokens=10**9, token_counter=len)
+
+    before = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    after = {m["tool_call_id"]: m["content"] for m in projection.messages if m["role"] == "tool"}
+    assert {call_id for call_id in before if after[call_id] != before[call_id]} == cleared
+    for call_id in cleared:
+        assert f"read_tool_output(call_id='{call_id}')" in after[call_id]
+    assert projection.cleared_call_ids == cleared
+    # The next turn and every other replica render the same bytes.
+    decisions = projection_decisions_from_diff(messages, projection.messages)
+    replayed = events_to_messages(events, projection_decisions=decisions)
+    assert messages_to_responses_input(replayed) == messages_to_responses_input(projection.messages)
+
+
+def test_a_protected_result_keeps_only_its_own_attachments() -> None:
+    def image(call_id: str) -> dict:
+        url = f"data:image/png;base64,{base64.b64encode(call_id.encode()).decode()}"
+        return {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": url}}],
+            "_tool_attachment_context": True,
+            "_tool_attachment_artifact_ids": [f"att_{call_id}"],
+            "_tool_call_id": call_id,
+        }
+
+    batch = _batch("Protected output\n" * 4000)
+    batch[3][PROTECTED_TOOL_OUTPUT] = True
+    batch[4:4] = [image(LARGE_CALL), image(SIBLING_CALL)]
+
+    projection = _project(batch)
+
+    changed = [i for i, message in enumerate(batch) if projection.messages[i] != message]
+    assert changed == [2, 4]
+    assert "att_" + LARGE_CALL in str(projection.messages[4]["content"])
+    assert projection.cleared_call_ids == {LARGE_CALL}
+    decisions = projection_decisions_from_diff(batch, projection.messages)
+    assert messages_to_responses_input(
+        apply_projection_decisions(batch, decisions)
+    ) == messages_to_responses_input(projection.messages)
 
 
 def _batch(sibling: str) -> list[dict]:

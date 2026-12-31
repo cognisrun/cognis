@@ -946,7 +946,10 @@ async def test_embedding_normalization_preserves_input_indices(monkeypatch):
     # real route store in test_inference_execution.py.
     llm = implementation.LiteLLMProvider(None)
     llm._resolve_model_target = AsyncMock(
-        return_value=("text-embedding-3-small", SimpleNamespace(config={}, location="controller"))
+        return_value=(
+            "text-embedding-3-small",
+            SimpleNamespace(config={}, location="controller", owner_email=None),
+        )
     )
     llm._resolve_provider_kwargs = AsyncMock(return_value={})
     monkeypatch.setattr(llm, "_apply_model_prefix", lambda model, provider: model)

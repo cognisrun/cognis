@@ -19,10 +19,10 @@ describe('KnowledgePeopleAccess', () => {
   it('gates candidate search at two characters and grants access', async () => {
     vi.spyOn(api.knowledgebases, 'shares').mockResolvedValue([]);
     const search = vi.spyOn(api.knowledgebases, 'shareCandidates').mockResolvedValue([
-      { email: 'reader@example.com', name: 'Reader' }
+      { email: 'reader@example.com', name: 'Reader', username: 'read.er' }
     ]);
     vi.spyOn(api.knowledgebases, 'grantShare').mockResolvedValue({
-      grant_id: 'kbg_1', user_email: 'reader@example.com', user_name: 'Reader',
+      grant_id: 'kbg_1', user_email: 'reader@example.com', user_name: 'Reader', user_username: 'read.er',
       permission: 'view', granted_at: '2026-01-01T00:00:00Z', note: null
     });
     render(KnowledgePeopleAccess, { kb });
@@ -32,8 +32,9 @@ describe('KnowledgePeopleAccess', () => {
     expect(search).not.toHaveBeenCalled();
     await fireEvent.input(input, { target: { value: 're' } });
     await waitFor(() => expect(search).toHaveBeenCalledWith('kb_1', 're', expect.objectContaining({ signal: expect.any(AbortSignal) })));
+    expect(await screen.findByText('@read.er · reader@example.com')).toBeInTheDocument();
     await fireEvent.click(await screen.findByRole('button', { name: 'Grant access to Reader' }));
-    expect(await screen.findByText('reader@example.com · Read/query')).toBeInTheDocument();
+    expect(await screen.findByText('@read.er · reader@example.com · Read/query')).toBeInTheDocument();
   });
 
   it('revokes an active share after confirmation', async () => {

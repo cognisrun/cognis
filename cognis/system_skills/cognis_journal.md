@@ -16,7 +16,10 @@ Memory adds context; it does not replace the journal.
 
 - Map the journal lineage as alias `j` and address tables as `j.items`,
   `j.events`, `j.checks`, `j.cursors`, `j.source_rules`, `j.notify_log`,
-  `j.meta`. A lineage ID always resolves to the current head.
+  `j.meta`. A lineage ID always resolves to the current head. Outside the
+  app's own work, find it among the resources of the person's Journal setup:
+  `package_get` of `cognis.journal` lists the setup, `package_get` of its
+  `configuration_id` shows the resources.
 - Write in one `data_sql` batch with `commit` set to a short message. Use
   `$params` for every value; never interpolate user content into SQL. On a
   `conflict` error, re-read and retry once.
@@ -455,6 +458,10 @@ gives the agent brief with the values to agree on, and an existing journal is
 taken over with `action` `adopt` and `adopt.journal`. Applying a plan also
 installs newer views and the guard.
 
+- The app's hook `app:cognis.journal:capture` ("Capture open loops") writes
+  the open loops of a chat into the journal when the chat goes quiet. It runs
+  on the agents it is enabled for (`manage_agents` `hook_assignments_put`),
+  together with their other idle hooks.
 - `journal_migrate`: brings an older journal to the current schema in one
   commit; `dry_run` first, and pass `expected_head`.
 - `journal_add_check`: adds or changes one check.

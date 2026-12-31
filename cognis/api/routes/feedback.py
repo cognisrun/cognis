@@ -51,7 +51,7 @@ from cognis.models.rich_actions import (
 from cognis.models.rich_custom import CustomSourceResponse
 from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse
 from cognis.models.rich_details import RichDetailsResponse
-from cognis.models.rich_quiz import reader_payload
+from cognis.models.rich_quiz import outside_reader_payload
 from cognis.rendering.deliverables import render_standalone_shell
 from cognis.store import feedback_models as rows
 from cognis.store.content_liveness import deliverable_row_is_readable
@@ -180,7 +180,7 @@ async def public_rich_definition(request: Request) -> RichDefinitionResponse:
     return RichDefinitionResponse(
         deliverable_id=head.deliverable_id,
         title=head.title or "",
-        rich_payload=reader_payload(head.rich_payload),
+        rich_payload=outside_reader_payload(head.rich_payload),
     )
 
 
@@ -398,11 +398,14 @@ async def feedback_error_response(request: Request, exc: Exception) -> JSONRespo
         content={
             "detail": {"code": exc.code, "message": str(exc), "details": exc.details},
         },
-        headers=(
-            {"Retry-After": str(exc.details["retry_after"])}
-            if "retry_after" in exc.details
-            else None
-        ),
+        headers={
+            "Cache-Control": "no-store",
+            **(
+                {"Retry-After": str(exc.details["retry_after"])}
+                if "retry_after" in exc.details
+                else {}
+            ),
+        },
     )
 
 
@@ -494,11 +497,11 @@ def public_thread(thread: dto.FeedbackThread, share_id: str) -> dto.FeedbackThre
     )
 
 
-@router.post("/sources/resolve", response_model=dto.ResolvedFeedbackSource)
+@router.post("/sources/resolve", response_model=dto.OwnResolvedFeedbackSource)
 async def resolve(
     request: Request, payload: dto.ResolveSourceRequest
-) -> dto.ResolvedFeedbackSource:
-    source = await service(request).sources.resolve(signed(request), payload)
+) -> dto.OwnResolvedFeedbackSource:
+    source = await service(request).sources.resolve_own(signed(request), payload)
     if not can_mutate(request):
         caps = source.capabilities.model_copy(update={"dispatch": False})
         return source.model_copy(update={"capabilities": caps})
@@ -794,14 +797,14 @@ async def public_source(
 
 
 async def public_document(request: Request) -> tuple[rows.FeedbackShareRow, SourceEvidence]:
-    """Revalidate the capability and exact bytes before document side operations."""
+    """Revalidate the capability and the exact bytes; return what a link reader may read."""
     _, share = await public_source(request)
     evidence = await service(request).sources.load(
         share.owner_email, SOURCE_ADAPTER.validate_python(share.source)
     )
     if evidence.content_digest != share.content_digest:
         raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
-    return share, evidence
+    return share, evidence.for_outside_reader()
 
 
 @public_router.get("/audio/source", response_model=DocumentAudioContext)
@@ -875,7 +878,11 @@ async def public_document_download(
         return await source_bytes(request, download=True)
     if not share.source["content_ref"].startswith("dlv_"):
         raise FeedbackError(422, "unsupported_format", "Use the original artifact download.")
-    from cognis.api.routes.deliverables import _cached_pdf, _single_html_response
+    from cognis.api.routes.deliverables import (
+        _cached_pdf,
+        _for_link_reader,
+        _single_html_response,
+    )
     from cognis.store.deliverable_storage import hydrate_deliverable_payload
     from cognis.store.models import DeliverableRow
 
@@ -886,7 +893,7 @@ async def public_document_download(
     await hydrate_deliverable_payload(row, request.app.state.artifact_store)
     note_content_access("deliverable", row.deliverable_id, "public")
     if format == "html":
-        return await _single_html_response(request, row, cache_control="no-store")
+        return await _single_html_response(request, _for_link_reader(row), cache_control="no-store")
     data = (
         await _cached_pdf(request, row, access_scope=f"feedback:{share.share_id}")
         if format == "pdf"
@@ -905,12 +912,7 @@ async def public_document_download(
 
 @public_router.get("/source", response_model=dto.PublicContentResponse)
 async def source_content(request: Request) -> dto.PublicContentResponse:
-    _, share = await public_source(request)
-    evidence = await service(request).sources.load(
-        share.owner_email, SOURCE_ADAPTER.validate_python(share.source)
-    )
-    if evidence.content_digest != share.content_digest:
-        raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    share, evidence = await public_document(request)
     _note_shared_source(share)
     content = evidence.text
     if evidence.format == "html":
@@ -920,7 +922,7 @@ async def source_content(request: Request) -> dto.PublicContentResponse:
         mime_type=evidence.mime_type or source_mime(evidence.format),
         filename=evidence.title,
         content=content,
-        rich_payload=reader_payload(evidence.rich_payload) if evidence.rich_payload else None,
+        rich_payload=evidence.rich_payload or None,
         theme_family=await theme_family_for_user(
             service(request).sources.factory, share.owner_email
         ),
@@ -944,24 +946,17 @@ def source_mime(format_: str) -> str:
 
 @public_router.get("/source/bytes")
 async def source_bytes(request: Request, download: bool = False) -> Response:
-    _, share = await public_source(request)
-    evidence = await service(request).sources.load(
-        share.owner_email, SOURCE_ADAPTER.validate_python(share.source)
-    )
-    if evidence.content_digest != share.content_digest:
-        raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    share, evidence = await public_document(request)
     _note_shared_source(share)
     data = evidence.data
     mime = evidence.mime_type or source_mime(evidence.format)
     if not download and evidence.rich_payload:
         from cognis.core.feedback.primitives import encode
 
-        payload = reader_payload(evidence.rich_payload)
-        if payload is not evidence.rich_payload:
-            data = encode({**json.loads(data), "rich_payload": payload})
+        data = encode({**json.loads(data), "rich_payload": evidence.rich_payload})
     if download and share.source["content_ref"].startswith("dlv_"):
         if evidence.format == "rich":
-            from cognis.api.routes.deliverables import _single_html_response
+            from cognis.api.routes.deliverables import _for_link_reader, _single_html_response
             from cognis.store.deliverable_storage import hydrate_deliverable_payload
             from cognis.store.models import DeliverableRow
 
@@ -970,7 +965,9 @@ async def source_bytes(request: Request, download: bool = False) -> Response:
             if row is None or not deliverable_row_is_readable(row):
                 raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
             await hydrate_deliverable_payload(row, request.app.state.artifact_store)
-            return await _single_html_response(request, row, cache_control="no-store")
+            return await _single_html_response(
+                request, _for_link_reader(row), cache_control="no-store"
+            )
         else:
             data = (evidence.text or "").encode()
             mime = "text/markdown"
@@ -988,12 +985,7 @@ async def source_bytes(request: Request, download: bool = False) -> Response:
 
 @public_router.get("/viewer")
 async def viewer(request: Request) -> Response:
-    _, share = await public_source(request)
-    evidence = await service(request).sources.load(
-        share.owner_email, SOURCE_ADAPTER.validate_python(share.source)
-    )
-    if evidence.content_digest != share.content_digest:
-        raise FeedbackError(410, "source_unavailable", "Exact shared source is unavailable")
+    share, evidence = await public_document(request)
     _note_shared_source(share)
     payload = evidence.rich_payload or {
         "blocks": [{"type": "markdown", "content": evidence.text or ""}]

@@ -95,10 +95,13 @@ from cognis.api.package_models import (
     StoreComesWith,
     StoreExportResult,
     StoreInstallRequest,
+    StoreInstance,
     StoreListing,
+    StoreOfferRequest,
     StoreProduct,
     StorePublisher,
     StorePublishResult,
+    StoreRemoteSource,
     StoreUpdateResult,
     StoreVersion,
     ValidationReport,
@@ -114,6 +117,7 @@ from cognis.core.library import (
     LibraryItem,
     LibraryPage,
 )
+from cognis.core.management_access import ManagementActor
 from cognis.core.speech_models import AudioJobView, SpeechCapabilities, SpeechPart, SpeechResponse
 from cognis.core.untrusted_content import frame_untrusted
 from cognis.core.usage.query_models import (
@@ -201,7 +205,11 @@ def test_store_catalog_and_product_wire_contract() -> None:
         "store_status",
         "new_on_store",
         "heroes",
+        "instances",
     }
+    assert set(StoreInstance.model_fields) == {"instance", "status", "asking"}
+    assert set(StoreRemoteSource.model_fields) == {"instance", "publisher_handle", "offered"}
+    assert set(StoreOfferRequest.model_fields) == {"offered"}
     assert set(StoreInstallRequest.model_fields) == {"version", "audience", "release_digest"}
     assert set(StoreComesWith.model_fields) == {"version", "requires_cognis"}
     media = paths["/api/v1/store/media/store/{package_id}/{version}/{name}"]["get"]
@@ -237,6 +245,7 @@ def test_store_catalog_and_product_wire_contract() -> None:
         "install_blocked",
         "requires_cognis",
         "comes_with",
+        "remote",
     }
     assert StoreProduct.model_fields.keys() - StoreListing.model_fields.keys() == {
         "description_md",
@@ -252,6 +261,7 @@ def test_store_catalog_and_product_wire_contract() -> None:
         "can_install",
         "publisher_can_manage",
         "publisher_visibility",
+        "offered_to_instances",
     }
     assert StoreCapability.model_json_schema()["properties"]["detail"] == {
         "items": {"type": "string"},
@@ -385,6 +395,68 @@ def test_skill_share_contracts_match_ui_types() -> None:
     assert ui_fields("SkillShare") == set(SkillShare.model_fields)
     assert ui_fields("ProjectSkill") == set(ProjectSkill.model_fields)
     assert "skills" in ui_fields("Project") and "skills" in ProjectResponse.model_fields
+
+
+def test_profile_and_sharing_contracts_match_ui_types() -> None:
+    from cognis.api.models import (
+        AgentGrantResponse,
+        ProfileResponse,
+        ProfileUpdateRequest,
+        ProjectGrantResponse,
+        ProjectResponse,
+        UserResponse,
+        UserUpdateRequest,
+    )
+    from cognis.core.document_people import PersonGrant
+    from cognis.models.knowledgebase import (
+        KnowledgebaseShareCandidate,
+        KnowledgebaseShareModel,
+    )
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+    people_source = Path("ui/src/lib/document-people.ts").read_text()
+
+    def ui_fields(name: str, source: str = source) -> set[str]:
+        body = re.search(rf"export interface {name}(?: extends (\w+))? \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        inherited = ui_fields(body.group(1), source) if body.group(1) else set()
+        return inherited | set(re.findall(r"^\s+(\w+)\??:", body.group(2), re.M))
+
+    for name, model in (
+        ("UserProfile", ProfileResponse),
+        ("UserProfileUpdate", ProfileUpdateRequest),
+        ("UserDetail", UserResponse),
+        ("UserUpdatePayload", UserUpdateRequest),
+        ("ProjectGrant", ProjectGrantResponse),
+        ("AgentGrant", AgentGrantResponse),
+        ("KnowledgebaseShareModel", KnowledgebaseShareModel),
+        ("KnowledgebaseShareCandidate", KnowledgebaseShareCandidate),
+    ):
+        assert ui_fields(name) == set(model.model_fields), name
+    assert ui_fields("DocumentPersonGrant", people_source) == set(PersonGrant.model_fields)
+    assert "owner_username" in ui_fields("Project") & set(ProjectResponse.model_fields)
+
+
+def test_federation_status_contract_matches_ui_types() -> None:
+    from cognis.api.models import FederationStatusResponse
+    from cognis.core.federation.local import FederationUnavailableReason
+    from cognis.core.federation.policy import FederationMode
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+    body = re.search(r"export interface FederationStatus \{(.*?)\n\}", source, re.S)
+    assert body is not None
+    fields = set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+    assert fields == set(FederationStatusResponse.model_fields)
+
+    def ui_values(name: str) -> set[str]:
+        union = re.search(rf"export type {name} =(.*?);", source, re.S)
+        assert union is not None, name
+        return set(re.findall(r"'([^']+)'", union.group(1)))
+
+    assert ui_values("FederationMode") == {mode.value for mode in FederationMode}
+    assert ui_values("FederationUnavailableReason") == {
+        reason.value for reason in FederationUnavailableReason
+    }
 
 
 def test_gallery_fallback_image_ui_type_matches_the_model() -> None:
@@ -968,6 +1040,58 @@ def test_task_tools_expose_delivery_and_finish_instruction_updates():
         assert "in_app_notifications" in properties["delivery_mode"]["enum"]
         assert "on_finish_instructions" in properties
         assert "direct" in properties["completion_mode_family"]["enum"]
+
+
+def test_single_sign_on_contracts_match_the_ui() -> None:
+    from typing import get_args
+
+    from fastapi import FastAPI
+
+    from cognis.api.models import (
+        AuthMethodsResponse,
+        ProfileResponse,
+        SsoIdentityResponse,
+        SsoProviderResponse,
+        UserCreateRequest,
+        UserResponse,
+    )
+    from cognis.api.routes import auth_sso, users
+    from cognis.sso_config import SsoProviderType
+
+    app = FastAPI()
+    app.include_router(auth_sso.router)
+    app.include_router(users.router)
+    paths = app.openapi()["paths"]
+
+    def returned(path: str, method: str) -> dict[str, object]:
+        return paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+
+    assert returned("/api/auth/methods", "get") == {
+        "$ref": "#/components/schemas/AuthMethodsResponse"
+    }
+    assert returned("/api/v1/admin/users/{email}/sso/{provider}", "delete") == {
+        "$ref": "#/components/schemas/UserResponse"
+    }
+    # A browser follows these two; they are not operations of the API.
+    assert not {"/api/auth/sso/{provider}/start", "/api/auth/sso/{provider}/callback"} & set(paths)
+
+    types = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name}(?: extends \w+)? \{{(.*?)\n\}}", types, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("AuthMethodsResponse") == set(AuthMethodsResponse.model_fields)
+    assert ui_fields("SsoProvider") == set(SsoProviderResponse.model_fields)
+    assert ui_fields("SsoIdentity") == set(SsoIdentityResponse.model_fields)
+    assert ui_fields("UserCreatePayload") == set(UserCreateRequest.model_fields)
+    assert {"has_password"} <= ui_fields("UserProfile") & set(ProfileResponse.model_fields)
+    assert ui_fields("UserSummary") | ui_fields("UserDetail") == set(UserResponse.model_fields)
+    assert not UserCreateRequest.model_fields["password"].is_required()
+    ui_types = re.search(r"export type SsoProviderType = ([^;]+);", types)
+    assert ui_types is not None
+    assert set(re.findall(r"'(\w+)'", ui_types.group(1))) == set(get_args(SsoProviderType))
 
 
 def test_identity_payloads_mark_disabled_users() -> None:
@@ -2258,6 +2382,9 @@ class TestModelRoutingContracts:
         assert response.speech_to_text.model == "gpt-4o-transcribe"
 
 
+ADMIN_READER = ManagementActor("admin@example.com", "admin")
+
+
 class TestLLMProviderSerializer:
     """Provider list enriches stored models with derived capability fields."""
 
@@ -2291,7 +2418,7 @@ class TestLLMProviderSerializer:
         )
 
     def test_reasoning_model_gets_reasoning_efforts_populated(self) -> None:
-        response = llm_provider_to_response(self._provider_row())
+        response = llm_provider_to_response(self._provider_row(), reader=ADMIN_READER)
 
         reasoning_model = next(m for m in response.models if m["model_id"] == "gpt-5.4")
         assert reasoning_model["reasoning_efforts"] == [
@@ -2304,7 +2431,7 @@ class TestLLMProviderSerializer:
         ]
 
     def test_non_reasoning_model_keeps_empty_reasoning_efforts(self) -> None:
-        response = llm_provider_to_response(self._provider_row())
+        response = llm_provider_to_response(self._provider_row(), reader=ADMIN_READER)
 
         standard_model = next(m for m in response.models if m["model_id"] == "gpt-4o-mini")
         assert standard_model.get("reasoning_efforts", []) == []
@@ -2319,7 +2446,8 @@ class TestLLMProviderSerializer:
                         "reasoning_efforts": ["default", "low", "high"],
                     }
                 ]
-            )
+            ),
+            reader=ADMIN_READER,
         )
 
         reasoning_model = next(m for m in response.models if m["model_id"] == "gpt-5.4")
@@ -2748,6 +2876,8 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
         "agent_name",
         "agent_avatar_url",
         "sender_email",
+        # Who the agent acts for in a chat of another instance: handle and public profile.
+        "sender",
         "sender_disabled",
         "title",
         "state",
@@ -2757,6 +2887,7 @@ def test_app_contact_contract_has_no_sender_runtime_or_agent_permissions() -> No
         "conversation_id",
         "main_conversation_id",
         "messages",
+        "shortened",
         "working",
         "queued",
     }
@@ -2805,6 +2936,7 @@ def test_document_people_and_public_link_contracts() -> None:
     assert set(PersonGrantRequest.model_fields) == {
         "principal_email",
         "expected_version",
+        "reviewed_email",
         "allow_comments",
         "allow_actions",
         "revoked",
@@ -2949,6 +3081,24 @@ def test_side_thread_contract_matches_producers_and_ui() -> None:
     assert SideThread.model_validate(started.data["thread"]).kind == "btw"
     with pytest.raises(ValidationError):
         SideThreadCreateRequest.model_validate({"kind": "btw", "anchor": None, "quote": "x"})
+
+
+def test_command_description_contract_matches_ui() -> None:
+    from cognis.api.routes.command_descriptions import (
+        CommandDescription,
+        CommandDescriptionList,
+        CommandDescriptionRequest,
+    )
+
+    # The UI's requests and responses in ui/src/lib/command-descriptions.svelte.ts.
+    for scope in (
+        {"conversation_id": "conv_a"},
+        {"session_id": "sess_a"},
+        {"step_run_id": "run_a"},
+    ):
+        CommandDescriptionRequest.model_validate({**scope, "call_id": "call_a", "command": "ls"})
+    assert set(CommandDescription.model_fields) == {"call_id", "description"}
+    assert set(CommandDescriptionList.model_fields) == {"conversation_id", "descriptions"}
 
 
 def test_trash_service_models_represent_every_entry_and_denial() -> None:
@@ -3749,3 +3899,100 @@ def test_credential_store_models_match_the_ui_types() -> None:
         2,
         "https://vault.example.org",
     )
+
+
+def test_federated_sharing_models_match_the_routes_and_the_ui_types() -> None:
+    from typing import get_args
+
+    from cognis.api.routes.federated_sharing import router
+    from cognis.core.federation.incoming import (
+        FederationBlock,
+        IncomingItem,
+        IncomingItemPage,
+        ItemKind,
+        ItemStatus,
+    )
+    from cognis.core.federation.people import PeopleResult, RemotePerson
+    from cognis.core.federation.short_handles import ShortHandleCheck, ShortHandleState
+
+    source = (
+        Path(__file__).resolve().parents[2] / "ui" / "src" / "lib" / "types" / "api.ts"
+    ).read_text(encoding="utf-8")
+
+    def ui_fields(name: str) -> set[str]:
+        found = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert found is not None, name
+        return set(re.findall(r"^  (\w+):", found.group(1), re.M))
+
+    def ui_values(pattern: str) -> set[str]:
+        found = re.search(pattern, source, re.S)
+        assert found is not None, pattern
+        return set(re.findall(r"'(\w+)'", found.group(1)))
+
+    assert ui_values(r"type IncomingItemKind =(.*?);") == set(get_args(ItemKind))
+    assert ui_values(r"type IncomingItemStatus =(.*?);") == set(get_args(ItemStatus))
+    assert ui_values(r"lookup: ('found'.*?);") == {"found", "not_found", "unreachable"}
+    assert ui_values(r"state: ('works'.*?);") == set(get_args(ShortHandleState))
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    person = RemotePerson(
+        target_ref="fpr_1",
+        handle="@bob@a.example.org",
+        display_name="Bob",
+        instance="a.example.org",
+    )
+    item = IncomingItem(
+        item_id="fit_1",
+        kind="document",
+        title="Trip plan",
+        status="pending",
+        available=True,
+        owner=person,
+        capabilities=["comment"],
+        local_conversation_id=None,
+        created_at=now,
+        updated_at=now,
+    )
+    for ui_name, produced in (
+        ("RemotePerson", person),
+        ("RemotePeopleResult", PeopleResult(people=[person], lookup="found")),
+        ("IncomingItem", item),
+        ("IncomingItemPage", IncomingItemPage(items=[item], pending_count=1)),
+        (
+            "FederationBlock",
+            FederationBlock(
+                block_id="fbl_1", person=None, instance="a.example.org", created_at=now
+            ),
+        ),
+        (
+            "ShortHandleCheck",
+            ShortHandleCheck(
+                short_handle="@bob@example.org",
+                state="elsewhere",
+                points_to="@ben@a.example.org",
+                url="https://example.org/.well-known/webfinger",
+                answer={},
+            ),
+        ),
+    ):
+        dumped = produced.model_dump(mode="json")
+        assert set(dumped) == ui_fields(ui_name)
+        assert type(produced).model_validate(dumped) == produced
+
+    routes = {
+        (method, route.path.removeprefix("/api/v1/federation")): route.response_model
+        for route in router.routes
+        for method in route.methods
+    }
+    assert routes == {
+        ("GET", "/items"): IncomingItemPage,
+        ("GET", "/items/{item_id}"): IncomingItem,
+        ("PATCH", "/items/{item_id}"): IncomingItem,
+        ("POST", "/items/{item_id}/accept"): IncomingItem,
+        ("POST", "/items/{item_id}/decline"): IncomingItem,
+        ("GET", "/blocks"): list[FederationBlock],
+        ("POST", "/blocks"): FederationBlock,
+        ("DELETE", "/blocks/{block_id}"): dict[str, bool],
+        ("GET", "/people"): PeopleResult,
+        ("GET", "/short-handle"): ShortHandleCheck | None,
+    }

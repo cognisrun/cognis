@@ -14,8 +14,9 @@
   import { getRichViewerContext } from '../viewer-context';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from '../lightbox';
   import PersonAvatar from './PersonAvatar.svelte';
+  import EvidenceChip from './EvidenceChip.svelte';
   import ProfileAction from './ProfileAction.svelte';
-  import { genealogyCopy, lifeSpan, photoSource, photoUrl, profileDocument, rowsOf, toPerson, type Row } from './genealogy';
+  import { evidenceOf, genealogyCopy, lifeSpan, photoSource, photoUrl, profileDocument, rowsOf, toPerson, type Row } from './genealogy';
   import { knownPerson } from './registry';
 
   /** The selected person's card: a side panel on wide screens and a sheet on phones. */
@@ -162,13 +163,15 @@
               {#each group.rows as row, index (rowKey(row, index))}
                 {@const relative = toPerson(row, copy)}
                 {#if relative}
+                  {@const evidence = evidenceOf(row.evidence)}
                   <li>
                     <Button class="profile-relative" variant="ghost" size="inline" onclick={() => openPerson(relative.id)}
-                      aria-label={`${relative.name}${lifeSpan(relative) ? `, ${lifeSpan(relative)}` : ''}`}>
+                      aria-label={[relative.name, lifeSpan(relative), evidence && copy.evidence[evidence]].filter(Boolean).join(', ')}>
                       <PersonAvatar photo={relative.photo} crop={relative.crop} gender={relative.gender} size={40} {mediaUrlFor} round />
                       <span class="profile-relative-text">
                         <span class="profile-relative-name">{relative.name}</span>
                         <span class="profile-muted">{[lifeSpan(relative), text(row.note)].filter(Boolean).join(' · ')}</span>
+                        {#if evidence}<EvidenceChip {evidence} {copy} />{/if}
                       </span>
                     </Button>
                     {@render rowButtons('relatives', row, relative.name)}
@@ -185,10 +188,11 @@
           {@render sectionHeader(copy.events, 'events', events.length)}
           <ol class="profile-timeline">
             {#each events as row, index (rowKey(row, index))}
+              {@const evidence = evidenceOf(row.evidence)}
               <li>
                 <span class="profile-event-date">{text(row.date)}</span>
                 <span class="profile-event-body">
-                  <span class="profile-event-label">{text(row.label)}</span>
+                  <span class="profile-event-label">{text(row.label)}{#if evidence}{' '}<EvidenceChip {evidence} {copy} />{/if}</span>
                   {#if text(row.place)}<span class="profile-muted">{text(row.place)}</span>{/if}
                   {#if text(row.description)}<span class="profile-event-description">{text(row.description)}</span>{/if}
                 </span>

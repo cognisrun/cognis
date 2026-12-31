@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any, Protocol
 
 from cognis.executor.inference_types import CognisInferenceRequest
@@ -17,7 +17,9 @@ class ExecutorInferenceBackend(Protocol):
 
     name: str
 
-    def stream_complete(self, request: CognisInferenceRequest) -> AsyncIterator[dict[str, Any]]: ...
+    def stream_complete(
+        self, request: CognisInferenceRequest
+    ) -> AsyncGenerator[dict[str, Any], None]: ...
 
     async def generate(self, request: CognisInferenceRequest) -> dict[str, Any]: ...
 

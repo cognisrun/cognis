@@ -90,6 +90,8 @@ export function closeQuickChat(): void {
 export function quickChatAgents(agents: Agent[], projectId: string | null, only: string[] | null = null): Agent[] {
   return agents.filter((agent) => agent.status === 'active' && agent.agent_type === 'primary'
     && !agent.is_contact_only
+    // Its chats belong to the person alone, so never to a project.
+    && !(agent.remote_agent && projectId)
     && (!only || only.includes(agent.agent_id))
     && (!projectId || !agent.shared_via_project_ids?.length || agent.shared_via_project_ids.includes(projectId)));
 }
@@ -104,16 +106,20 @@ export function profileChoiceFor(choice: QuickChatProfileChoice, agentId: string
   return choice.agentId === agentId ? choice : { agentId, profileId: '', mode: null };
 }
 
-/** Agents for the picker: the router's suggestions first, then the rest; the chosen agent is left out. */
+/**
+ * Agents for the picker: the chosen agent, then the router's close runners-up, then the rest.
+ * The router only returns runners-up that scored close to its choice.
+ */
 export function quickChatAgentChoices(
   eligible: Agent[], alternatives: Array<{ agent_id: string }>, chosenId: string,
-): { suggested: Agent[]; others: Agent[] } {
+): { chosen: Agent | null; suggested: Agent[]; others: Agent[] } {
+  const chosen = eligible.find((item) => item.agent_id === chosenId) ?? null;
   const suggested = alternatives
     .map((item) => eligible.find((candidate) => candidate.agent_id === item.agent_id))
     .filter((item): item is Agent => Boolean(item) && item!.agent_id !== chosenId);
   const others = eligible.filter((item) => item.agent_id !== chosenId
     && !suggested.some((candidate) => candidate.agent_id === item.agent_id));
-  return { suggested, others };
+  return { chosen, suggested, others };
 }
 
 let unsentText = '';

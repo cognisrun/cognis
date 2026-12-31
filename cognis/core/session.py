@@ -26,9 +26,11 @@ from cognis.core.delegate_configuration import (
     delegated_configuration,
 )
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.execution_liveness import sessions_with_live_execution
 from cognis.core.followups import FollowUpPolicy
 from cognis.core.immutable_prefix import (
     PREFIX_EVENT_TYPES,
+    SKILL_CATALOG,
     ImmutablePrefixEntry,
     build_context_snapshot_event,
     build_prefix_message_events,
@@ -42,7 +44,6 @@ from cognis.core.initial_profile_selection import (
 from cognis.core.session_cache import CachedEvent, drop_prompt_token_calibration_if_oversized
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.core.session_fork import fork_session_events
-from cognis.core.task_execution import task_lease_key
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import (
@@ -66,10 +67,10 @@ from cognis.runtime_context import (
     scoped_runtime_context,
 )
 from cognis.store import queries
-from cognis.store.coordination import DatabaseLeaseStore, Lease, live_lease_keys_holding_expired
-from cognis.store.direct_turns import conversation_lease_key
+from cognis.store.coordination import DatabaseLeaseStore, Lease
+from cognis.store.direct_turns import roots_with_interrupted_turns
 from cognis.store.models import Session as SessionRow
-from cognis.store.schedule_fires import schedule_lease_key
+from cognis.store.schedule_fires import schedules_with_claimed_fire
 
 SessionCreationParticipant = Callable[[AsyncSession, SessionRow, bool], Awaitable[None]]
 
@@ -2456,8 +2457,11 @@ class SessionManager:
                 extra={"extra_data": {"session_id": new_session.session_id}},
                 exc_info=True,
             )
+        # The successor's first turn records the skills as they are then.
         rotated_prefix: list[ImmutablePrefixEntry] = [
-            entry for entry in prefix_entries if entry.source != "compaction_summary"
+            entry
+            for entry in prefix_entries
+            if entry.source not in {"compaction_summary", SKILL_CATALOG}
         ]
         if transition is not SessionTransition.RESET and compaction_summary:
             rotated_prefix.append(
@@ -2726,9 +2730,11 @@ class SessionManager:
         """Mark stale active sessions idle on controller startup.
 
         Sessions whose execution another live replica still owns are kept.
+        Returns, and announces, only sessions whose work the restart interrupted.
         """
 
-        updated_before = datetime.now(UTC) - timedelta(seconds=stale_after_seconds)
+        recovered_at = datetime.now(UTC)
+        updated_before = recovered_at - timedelta(seconds=stale_after_seconds)
         for attempt in range(1, _STALE_RECOVERY_ATTEMPTS + 1):
             try:
                 (
@@ -2736,7 +2742,8 @@ class SessionManager:
                     recovered_ids,
                     recovered_rows,
                     recovered_child_sessions,
-                ) = await self._recover_stale_rows(updated_before)
+                    quiet_ids,
+                ) = await self._recover_stale_rows(updated_before, recovered_at)
                 break
             except DBAPIError as exc:
                 # Only an owner whose lease already expired can hold a row the
@@ -2757,7 +2764,12 @@ class SessionManager:
         for recovered_id in recovered_ids:
             recovered_row = recovered_rows[recovered_id]
             target_session_id = recovered_row.intaris_session_id or recovered_id
-            notice_id = f"{target_session_id}:session-recovered:controller_restart"
+            # One notice per recovery: a session interrupted again later must
+            # not be deduplicated against an earlier notice.
+            notice_id = (
+                f"{target_session_id}:session-recovered:controller_restart:"
+                f"{recovered_at.isoformat()}"
+            )
             try:
                 with scoped_runtime_context(
                     user_email=recovered_row.user_email,
@@ -2805,16 +2817,21 @@ class SessionManager:
                     exc_info=True,
                 )
 
-        for recovered_id in recovered_ids:
+        for recovered_id in (*recovered_ids, *quiet_ids):
             await self._evict_session_state(recovered_id)
         # Re-read committed rows so recursively recovered descendants are synced too.
-        for recovered_id in recovered_ids:
+        for recovered_id in (*recovered_ids, *quiet_ids):
             await self._sync_intaris_status(
                 recovered_id,
                 "idle"
                 if recovered_id
                 in {row.session_id for row in stale_sessions if row.parent_session_id is None}
                 else "failed",
+            )
+        if quiet_ids:
+            logger.info(
+                "Idled stale sessions without interrupted work",
+                extra={"extra_data": {"idled_count": len(quiet_ids)}},
             )
         if recovered_ids:
             logger.info(
@@ -3008,11 +3025,17 @@ class SessionManager:
         return f"{description_prefix}{task_description}".strip()
 
     async def _recover_stale_rows(
-        self, updated_before: datetime
-    ) -> tuple[list[SessionRow], list[str], dict[str, Any], list[Any]]:
-        """Mark abandoned stale roots idle and fail their active descendants in one transaction."""
+        self, updated_before: datetime, recovered_at: datetime
+    ) -> tuple[list[SessionRow], list[str], dict[str, Any], list[Any], list[str]]:
+        """Mark abandoned stale roots idle and fail their active descendants in one transaction.
+
+        A direct chat's root stays ``active`` between turns, so most stale roots
+        are open chats with nothing running. Only roots with interrupted work
+        are returned as recovered; the rest are idled quietly.
+        """
 
         recovered_ids: list[str] = []
+        quiet_ids: list[str] = []
         recovered_child_sessions: list[Any] = []
         recovered_rows: dict[str, Any] = {}
         async with self.session_factory() as db_session:
@@ -3020,30 +3043,34 @@ class SessionManager:
                 stale_sessions = await queries.list_stale_active_sessions(
                     db_session, updated_before
                 )
-                live_session_ids = await self._sessions_with_live_execution(
+                live_session_ids, interrupted_session_ids = await self._classify_stale_roots(
                     db_session,
                     [row for row in stale_sessions if row.parent_session_id is None],
                 )
                 for stale_session in stale_sessions:
                     if stale_session.parent_session_id is not None:
                         continue
-                    if stale_session.session_id in recovered_ids:
-                        continue
                     if stale_session.session_id in live_session_ids:
                         continue
-                    await queries.set_session_idle(
+                    # Another controller starting at the same time may have
+                    # recovered this root since it was listed; it announces it.
+                    if not await queries.claim_active_session_idle(
                         db_session,
                         stale_session.session_id,
-                        idle_since=datetime.now(UTC),
-                    )
-                    recovered_ids.append(stale_session.session_id)
-                    recovered_rows[stale_session.session_id] = stale_session
+                        idle_since=recovered_at,
+                    ):
+                        continue
                     child_ids = await self._fail_active_descendants(
                         db_session,
                         parent_session_id=stale_session.session_id,
-                        completed_at=datetime.now(UTC),
+                        completed_at=recovered_at,
                         recovered_children=recovered_child_sessions,
                     )
+                    if not child_ids and stale_session.session_id not in interrupted_session_ids:
+                        quiet_ids.append(stale_session.session_id)
+                        continue
+                    recovered_ids.append(stale_session.session_id)
+                    recovered_rows[stale_session.session_id] = stale_session
                     recovered_ids.extend(child_ids)
                     recovered_rows.update(
                         {
@@ -3056,36 +3083,39 @@ class SessionManager:
             except Exception:
                 await db_session.rollback()
                 raise
-        return stale_sessions, recovered_ids, recovered_rows, recovered_child_sessions
+        return stale_sessions, recovered_ids, recovered_rows, recovered_child_sessions, quiet_ids
 
-    async def _sessions_with_live_execution(
+    async def _classify_stale_roots(
         self, db_session: AsyncSession, sessions: Sequence[SessionRow]
-    ) -> set[str]:
-        """Return sessions whose turn, task step or precheck a live controller still owns.
+    ) -> tuple[set[str], set[str]]:
+        """Return roots whose work a live controller owns, and roots whose work was interrupted.
 
-        ``updated_at`` moves only on status changes, so a long run on another
-        replica looks stale by age alone. Its owner holds the conversation's
-        direct-turn lease, the task's lease or the schedule's fire lease for the
-        whole run and stops renewing it when it dies. Expired leases stay locked
-        until the sweep commits, so a replica that takes one over reads the
-        recovered session instead of resuming it while it is being marked idle.
+        Liveness comes from the owners' leases (``sessions_with_live_execution``).
+        A root that is not live was interrupted only when it still has work
+        that never settled: an unfinished step run, an unsettled or
+        drain-cancelled direct turn, or a claimed schedule fire.
         """
 
+        live = await sessions_with_live_execution(db_session, sessions)
         refs = await queries.list_session_execution_refs(db_session, sessions)
-        lease_keys: dict[str, set[str]] = {}
-        for row in sessions:
-            task_ids, task_context_ref = refs[row.session_id]
-            keys = {conversation_lease_key(row.conversation_id)}
-            keys.update(task_lease_key(task_id) for task_id in task_ids)
-            if task_context_ref is not None:
-                # A precheck conversation's ref is its schedule; a task's is the
-                # task ID, which no schedule lease uses.
-                keys.add(schedule_lease_key(task_context_ref))
-            lease_keys[row.session_id] = keys
-        live_keys = await live_lease_keys_holding_expired(
-            db_session, {key for keys in lease_keys.values() for key in keys}
+        candidates = [row for row in sessions if row.session_id not in live]
+        turn_roots = await roots_with_interrupted_turns(db_session, candidates)
+        fired_schedules = await schedules_with_claimed_fire(
+            db_session,
+            [
+                task_context_ref
+                for row in candidates
+                if (task_context_ref := refs[row.session_id][1]) is not None
+            ],
         )
-        return {session_id for session_id, keys in lease_keys.items() if keys & live_keys}
+        interrupted = {
+            row.session_id
+            for row in candidates
+            if refs[row.session_id][0]
+            or row.session_id in turn_roots
+            or refs[row.session_id][1] in fired_schedules
+        }
+        return live, interrupted
 
     async def _fail_active_descendants(
         self,

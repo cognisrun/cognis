@@ -19,6 +19,7 @@ from cognis.api.models import (
     QuestionSetAnswer,
 )
 from cognis.api.validation_routes import SanitizedValidationRoute
+from cognis.core.credential_request import CredentialRequestSite, credential_request_sites
 from cognis.core.gate_drafts import GateDraftConflict, GateDraftError, draft_resolution_data
 from cognis.core.management import resolve_task_pause_action, respond_task_input
 from cognis.core.notification_resolution import (
@@ -56,6 +57,8 @@ class NotificationResponse(BaseModel):
     resolved_at: str | None = None
     #: The task the request belongs to, by title and origin, for a task request.
     work: TaskWorkContext | None = None
+    #: The site a requested credential will be bound to, and the one it is taken from.
+    credential_site: CredentialRequestSite | None = None
 
 
 class ResolveRequest(BaseModel):
@@ -96,9 +99,34 @@ class AttentionActionResolveResponse(BaseModel):
     convergence_id: str
 
 
-def _to_response(n: Notification, work: TaskWorkContext | None = None) -> NotificationResponse:
+async def _to_responses(
+    request: Request, owner_email: str, notifications: list[Notification]
+) -> list[NotificationResponse]:
+    async with request.app.state.session_factory() as db:
+        work = await task_work_contexts(
+            db, owner_email, (n.task_id for n in notifications if n.task_id)
+        )
+        sites = await credential_request_sites(
+            db,
+            owner_email,
+            {
+                n.notification_id: n.payload
+                for n in notifications
+                if n.notification_type == "credential_request" and n.status != "resolved"
+            },
+        )
+    return [
+        _to_response(n, work.get(n.task_id or ""), sites.get(n.notification_id))
+        for n in notifications
+    ]
+
+
+def _to_response(
+    n: Notification, work: TaskWorkContext | None, credential_site: CredentialRequestSite | None
+) -> NotificationResponse:
     return NotificationResponse(
         work=work,
+        credential_site=credential_site,
         notification_id=n.notification_id,
         notification_type=n.notification_type,
         conversation_id=n.conversation_id,
@@ -137,11 +165,7 @@ async def list_notifications(
         task_id=task_id,
         session_id=session_id,
     )
-    async with request.app.state.session_factory() as db:
-        work = await task_work_contexts(
-            db, user.email, (n.task_id for n in notifications if n.task_id)
-        )
-    return [_to_response(n, work.get(n.task_id or "")) for n in notifications]
+    return await _to_responses(request, user.email, notifications)
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)
@@ -159,11 +183,7 @@ async def get_notification(
         or notification.notification_type == "agent_question"
     ):
         raise HTTPException(status_code=404, detail="Notification not found")
-    work: dict[str, TaskWorkContext] = {}
-    if notification.task_id:
-        async with request.app.state.session_factory() as db:
-            work = await task_work_contexts(db, user.email, [notification.task_id])
-    return _to_response(notification, work.get(notification.task_id or ""))
+    return (await _to_responses(request, user.email, [notification]))[0]
 
 
 async def resolve_notification(
@@ -365,8 +385,18 @@ async def get_attention_action(request: Request, action_id: str) -> AttentionAct
         if row is None:
             raise HTTPException(status_code=404, detail="Attention action not found")
         work = await task_work_contexts(session, user.email, [row.task_id]) if row.task_id else {}
+        sites = (
+            await credential_request_sites(
+                session, user.email, {row.notification_id: row.payload or {}}
+            )
+            if row.notification_type == "credential_request" and row.status != "resolved"
+            else {}
+        )
         return project_attention_detail(
-            row, can_mutate=user.role != "viewer", work=work.get(row.task_id or "")
+            row,
+            can_mutate=user.role != "viewer",
+            work=work.get(row.task_id or ""),
+            credential_site=sites.get(row.notification_id),
         )
 
 

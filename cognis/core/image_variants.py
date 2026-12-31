@@ -162,9 +162,46 @@ async def downscaled_image(
     if mime_type.split(";", 1)[0].strip().lower() not in _RESIZABLE_MIME_TYPES:
         return None
     box = (max_width, max_height if max_height is not None else 2**31)
+    return await _in_resize_slot(_downscale, content, box)
+
+
+async def _in_resize_slot(
+    work: Callable[[bytes, tuple[int, int]], bytes | None], content: bytes, box: tuple[int, int]
+) -> bytes | None:
     await _RESIZE_SLOTS.acquire()
     # A cancelled request cannot stop its worker thread, so the slot stays
     # taken until the thread itself finishes.
-    worker = asyncio.ensure_future(asyncio.to_thread(_downscale, content, box))
+    worker = asyncio.ensure_future(asyncio.to_thread(work, content, box))
     worker.add_done_callback(lambda _: _RESIZE_SLOTS.release())
     return await asyncio.shield(worker)
+
+
+def reencode(content: bytes, box: tuple[int, int]) -> bytes | None:
+    """Do what :func:`reencoded_image` says (blocking). The caller limits how often at once."""
+    try:
+        with Image.open(BytesIO(content), formats=("PNG", "JPEG", "WEBP")) as image:
+            # From the header, so nothing is decoded yet. A JPEG then decodes reduced.
+            if image.size[0] * image.size[1] > _MAX_DECODED_PIXELS:
+                return None
+            image.draft("RGB", box)
+            still = ImageOps.exif_transpose(image).convert("RGBA")
+        still.thumbnail(box, Image.Resampling.LANCZOS)
+        # A new image: the old one could carry its metadata into the copy.
+        copy = Image.new("RGBA", still.size)
+        copy.paste(still)
+        output = BytesIO()
+        copy.save(output, "WEBP", quality=_WEBP_QUALITY, method=4)
+    except Exception:
+        # The decoders were given hostile bytes on purpose, and what they raise for them
+        # is not limited to documented types.
+        return None
+    return output.getvalue()
+
+
+async def reencoded_image(content: bytes, size: int) -> bytes | None:
+    """Return a WebP copy at most ``size`` pixels wide and high, or None.
+
+    For images that cross a trust boundary: only the pixels of a still PNG, JPEG or WebP
+    image survive, no metadata and no other bytes. Of an animation only the first frame.
+    """
+    return await _in_resize_slot(reencode, content, (size, size))

@@ -14,13 +14,16 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from cognis.core.events import Event, EventType
+from cognis.core.executor_rules import executor_rules_of
 from cognis.logging import get_logger
 from cognis.models.session import SessionEvent
 from cognis.store.models import (
+    Agent,
     Conversation,
     ExecutorPinNoticeOutboxRow,
     ExecutorPinTransitionRow,
     ExecutorRecoveryNoticeRow,
+    ExecutorRow,
 )
 from cognis.store.queries import get_session_row
 
@@ -37,6 +40,27 @@ def recovery_notice_idempotency_key(session_id: str, notice_id: str) -> str:
     # Hash the persisted identity, not a reconstructed timestamp or payload.
     digest = hashlib.sha256(notice_id.encode()).hexdigest()
     return f"{session_id}:executor_recovery_sha256:{digest}"
+
+
+async def _executor_name_is_hidden(
+    session: Any, *, agent_id: str | None, user_email: str | None, executor_id: str
+) -> bool:
+    """Whether a notice would name an executor to somebody whom its owner keeps it from.
+
+    An owner who sets executor rules decides where the agent runs for others, and those
+    people read the notices of their own conversations.
+    """
+    agent = await session.get(Agent, agent_id)
+    if (
+        agent is None
+        or agent.owner_email == user_email
+        or executor_rules_of(agent.execution) is None
+    ):
+        return False
+    owner = await session.scalar(
+        select(ExecutorRow.owner_email).where(ExecutorRow.executor_id == executor_id)
+    )
+    return bool(owner != user_email)
 
 
 class ExecutorPinNoticeDispatcher:
@@ -128,10 +152,18 @@ class ExecutorPinNoticeDispatcher:
     async def _dispatch_recovery_notice(self, row: ExecutorRecoveryNoticeRow) -> bool:
         try:
             state = "recovered" if row.recovered else "unavailable"
+            async with self.session_factory() as session:
+                hidden = await _executor_name_is_hidden(
+                    session,
+                    agent_id=row.agent_id,
+                    user_email=row.user_email,
+                    executor_id=row.executor_id,
+                )
+            name = "The agent's executor" if hidden else f"Executor '{row.executor_id}'"
             message = (
-                f"Executor '{row.executor_id}' is available again. Recovery wait ended."
+                f"{name} is available again. Recovery wait ended."
                 if row.recovered
-                else f"Executor '{row.executor_id}' is unavailable. Waiting "
+                else f"{name} is unavailable. Waiting "
                 "for the same executor to recover; you can cancel this turn."
             )
             payload = {
@@ -140,7 +172,7 @@ class ExecutorPinNoticeDispatcher:
                 "scope": "session",
                 "notice_id": row.notice_id,
                 "session_id": row.session_id,
-                "executor_id": row.executor_id,
+                "executor_id": None if hidden else row.executor_id,
                 "state": state,
                 "message": message,
                 "text": message,
@@ -224,6 +256,19 @@ class ExecutorPinNoticeDispatcher:
             if not intaris_session_id:
                 return False
             payload = dict(row.payload or {})
+            if await _executor_name_is_hidden(
+                session,
+                agent_id=conversation.agent_id,
+                user_email=conversation.user_email,
+                executor_id=transition.new_executor_id,
+            ):
+                message = (
+                    f"The agent's executor changed: {payload.get('reason')}. "
+                    f"{payload.get('state_caveat')}"
+                )
+                payload.update(
+                    old_executor_id=None, new_executor_id=None, message=message, text=message
+                )
             payload.setdefault("session_id", intaris_session_id)
             payload.setdefault("message", payload.get("text") or "")
             payload.setdefault("text", payload.get("message") or "")

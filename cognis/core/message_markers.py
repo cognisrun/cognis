@@ -16,6 +16,10 @@ from __future__ import annotations
 # Used by _find_cache_breakpoint to locate the provider cache-hint boundary.
 IMMUTABLE_PREFIX = "_immutable_prefix"
 
+# Set beside it when the prefix ends with the compaction summary: the character offset
+# where that section starts. A harness reads the summary as history, not as prompt.
+PREFIX_SUMMARY_START = "_prefix_summary_start"
+
 # Set on system messages that represent a workflow-task or follow-up turn
 # boundary.  Replaces the fragile "## Workflow Task" string sniff in
 # _is_real_turn_boundary / _latest_real_user_index.
@@ -125,6 +129,10 @@ PROJECTED_COMPACTED = "_projected_compacted"
 # complete history groups.
 PROJECTION_EVENT_SEQS = "_projection_event_seqs"
 
+# Harness response an assistant message came from: the anchor of the harness session.
+# Stripped like every marker; only a request to a harness gets it back.
+HARNESS_RESPONSE_ID = "_harness_response_id"
+
 # Replay-local file references depend on their source presentation message.
 PRESENTATION_SOURCE = "_presentation_source"
 PRESENTATION_REFERENCE = "_presentation_reference"
@@ -142,10 +150,12 @@ TOKEN_ESTIMATE = "_token_estimate"
 #: to any LLM provider.  Add new markers here when they are introduced.
 ALL_INTERNAL_MARKERS: frozenset[str] = frozenset(
     {
+        HARNESS_RESPONSE_ID,
         PRESENTATION_SOURCE,
         PRESENTATION_REFERENCE,
         PRESENTATION_REFERENCE_TEXT,
         IMMUTABLE_PREFIX,
+        PREFIX_SUMMARY_START,
         TURN_BOUNDARY,
         ROUTING_REMINDER,
         PRIOR_CONTEXT,

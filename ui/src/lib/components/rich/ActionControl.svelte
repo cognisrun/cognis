@@ -17,13 +17,13 @@
   import { getContext, onDestroy, onMount, tick, type ComponentType } from 'svelte';
   import { claimActionFocus } from './action-focus';
   import {
-    ACTION_OVERLAY_TARGET, ACTIVE_PENDING_PHASES, FAILED_RUN_STATUSES, actionChoice, actionRunFinished, actionInputFilled, actionInputLabel,
+    ACTION_OVERLAY_TARGET, ACTIVE_PENDING_PHASES, DOCUMENT_ACTION_CLIENT, FAILED_RUN_STATUSES, actionChoice, actionRunFinished, actionInputFilled, actionInputLabel,
     actionRunCaption, actionRunHistory, failedOn, chatActionSubtitle, getActionsContext, repeatQuestion, unmetRequireAny,
   } from './actions';
   import { resolveNumberFormat } from '$lib/rich-value-format';
   import { getLiveContext } from './live-data';
   import ActionFilePicker from './ActionFilePicker.svelte';
-  import type { ActionFileRef, ActionInput, ActionRun, ImageCropPrefill, IntakeDraft } from './actions';
+  import type { ActionFileRef, ActionInput, ActionRun, DocumentActionClient, ImageCropPrefill, IntakeDraft } from './actions';
   import { getRichViewerContext } from './viewer-context';
   import { richMediaDisplayUrl } from '$lib/rich-deliverable';
   import { cropRegion, type Crop } from './image-crop';
@@ -192,7 +192,7 @@
   }
   async function refreshFix(runId: string, deliverableId: string) {
     try {
-      const next = await loadActionFix(deliverableId, runId);
+      const next = await (fixClient ? fixClient.load(runId) : loadActionFix(deliverableId, runId));
       if (fixRun === runId) fix = next;
     } catch {
       // A view that cannot ask (a public link) shows no agent action.
@@ -203,11 +203,13 @@
   async function askAgent() {
     if (!failedRun || fixBusy) return;
     fixBusy = true; fixError = '';
-    try { fix = await sendActionFix(failedRun.deliverable_id, failedRun.run_id, fixRequestText(cs())); }
+    const { deliverable_id, run_id } = failedRun, text = fixRequestText(cs());
+    try { fix = await (fixClient ? fixClient.send(run_id, text) : sendActionFix(deliverable_id, run_id, text)); }
     catch (value) { fixError = value instanceof Error ? value.message : 'Could not send.'; }
     finally { fixBusy = false; }
   }
   const openConversation = conversationOpener();
+  const fixClient = getContext<DocumentActionClient | undefined>(DOCUMENT_ACTION_CLIENT)?.fix;
   function discuss() {
     if (!fix?.conversation_id || !definition || !openConversation) return;
     detailOpen = false;

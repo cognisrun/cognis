@@ -1,4 +1,5 @@
 import XCTest
+import CompanionContract
 import RecordingCore
 @testable import CognisCompanion
 
@@ -50,6 +51,53 @@ final class UploaderSignInTests: XCTestCase {
         XCTAssertEqual(exchange.body["refresh_token"] as? String, "refresh-abcdefghijklmnop")
         XCTAssertEqual(exchange.body["device_id"] as? String, device)
         XCTAssertEqual(credentials.saved[scope], UploaderCredential(keyID: "key1", apiKey: "cognis_secret"))
+    }
+
+    func testSingleSignOnExchangesTheResultWithItsSecretForADeviceKey() async throws {
+        let transport = ScriptedTransport()
+        transport.responses["/api/auth/methods"] = (200, ["sso": [
+            ["id": "company", "name": "Company ID", "type": "oidc"],
+            ["id": "Bad ID", "name": "Dropped", "type": "oidc"],
+        ]])
+        transport.responses["/api/auth/sso/finish"] = (200, [
+            "status": "authenticated", "user": ["email": "filip@example.com"], "token": "access-jwt",
+            "refresh_token": "refresh-abcdefghijklmnop", "expires_in": 900,
+        ])
+        transport.responses["/api/v1/recordings/uploader-credentials"] = (201, ["key_id": "key2", "name": "x", "api_key": "cognis_sso"])
+        let credentials = Credentials()
+        var asked: (SingleSignOnRequest, ServerProfile)?
+        let flow = UploaderSignIn(scope: scope, transport: transport, credentials: credentials, deviceID: device) { request, profile in
+            asked = (request, profile)
+            return .result("sealed-result")
+        }
+
+        let providers = await flow.providers()
+        XCTAssertEqual(providers, [SignInProvider(id: "company", name: "Company ID")])
+        let step = try await flow.signIn(provider: "company")
+
+        XCTAssertEqual(step, .done)
+        let (request, profile) = try XCTUnwrap(asked)
+        XCTAssertEqual(request.provider, "company")
+        XCTAssertEqual(profile.origin.absoluteString, "https://cognis.example")
+        let finish = try XCTUnwrap(transport.received.first { $0.path == "/api/auth/sso/finish" })
+        XCTAssertEqual(finish.body["result"] as? String, "sealed-result")
+        XCTAssertEqual(finish.body["mode"] as? String, "native")
+        // Only the secret whose challenge started the session opens the result.
+        let secret = try XCTUnwrap(finish.body["secret"] as? String)
+        XCTAssertEqual(SingleSignOnRequest.challenge(of: secret), request.challenge)
+        XCTAssertEqual(credentials.saved[scope], UploaderCredential(keyID: "key2", apiKey: "cognis_sso"))
+    }
+
+    func testACancelledSingleSignOnSendsNothing() async throws {
+        let transport = ScriptedTransport()
+        let flow = UploaderSignIn(scope: scope, transport: transport, credentials: Credentials(), deviceID: device) { _, _ in .cancelled }
+        do {
+            _ = try await flow.signIn(provider: "company")
+            XCTFail("expected the cancellation")
+        } catch {
+            XCTAssertEqual("\(error)", "You cancelled the sign-in.")
+        }
+        XCTAssertTrue(transport.received.isEmpty)
     }
 
     func testAnotherAccountIsRefusedBeforeAnyKeyIsMinted() async throws {

@@ -43,6 +43,15 @@ helm upgrade --install cognis deploy/helm/cognis \
   -f deploy/helm/cognis/examples/values-ha.yaml
 ```
 
+Federation with other Cognis instances needs a signing key set. With
+`crypto.requireExternal=true` it stays unavailable until you provide one. Create the
+file as described in the deployment guide, add it to the Secret, and name its key:
+
+```yaml
+crypto:
+  federationKeysKey: federation.json
+```
+
 The chart does not install PostgreSQL, Redis, S3/MinIO, Mnemory, Intaris, or
 Qdrant.
 
@@ -78,6 +87,38 @@ and decompressed safety limit.
 Omit `redis.existingSecret` for the supported Redis-free profile. Remote
 observers then receive PostgreSQL-backed active-turn state and canonical
 Intaris recovery rather than owner-live token/thinking/tool detail.
+
+## Single sign-on
+
+List the identity providers people can sign in with, next to the password:
+
+```yaml
+config:
+  publicBaseUrl: https://cognis.example.com
+sso:
+  providers:
+    - id: google
+      clientId: "1234.apps.googleusercontent.com"
+      existingSecret: cognis-sso          # key client-secret unless clientSecretKey says otherwise
+    - id: company
+      type: oidc
+      name: Company account
+      issuer: https://id.example.com/realms/main
+      clientId: cognis
+      existingSecret: cognis-sso
+      clientSecretKey: company
+```
+
+```bash
+kubectl -n cognis create secret generic cognis-sso \
+  --from-literal=client-secret='REDACTED' --from-literal=company='REDACTED'
+```
+
+Register `<config.publicBaseUrl>/api/auth/sso/<id>/callback` as the redirect URI
+at each provider. The chart refuses providers without `config.publicBaseUrl`, and
+Google, Microsoft and GitHub without `existingSecret`. The
+[deployment guide](../../../docs/guide/deployment.md#single-sign-on) lists every
+setting and who can sign in.
 
 ## HA StatefulSet rollout, migration, and rollback
 

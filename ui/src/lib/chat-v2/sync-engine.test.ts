@@ -655,6 +655,52 @@ describe('authoritative runtime overlay ordering', () => {
     expect(settled).toBe(inactive);
     expect(maybeApplyRuntime(settled, current)).toBe(inactive);
   });
+
+  describe('text of an agent on another instance', () => {
+    const live = message({
+      id: 'assistant:turn-1', content: 'Let me look.', status: 'running', partial: true, stable: false,
+      turn_id: 'turn-1', source_refs: [], sort_key: '9998:000000000000001:000000:02:000000000',
+      remote_answer: { instance: 'a.example.org' },
+    } as Partial<TimelineItem>);
+    const running = (revision: number, items: TimelineItem[], fence = {}) => runtime(revision, {
+      has_active_turn: true,
+      active_turn: { turn_id: 'turn-1', session_id: 'sess-1', status: 'running' },
+      authority: authority({ source_revision: revision, ...fence }),
+      volatile_items_complete: true,
+      volatile_items: items,
+    });
+    const chat = (overlay: RuntimeOverlaySnapshot, previous?: Parameters<typeof applySnapshot>[1]) =>
+      applySnapshot(snapshot({
+        timeline: { items: [], has_more_before: false, before_cursor: null }, runtime: overlay,
+      }), previous);
+
+    it('disappears when it is taken back, and stays on no device', () => {
+      const writing = chat(running(1, [live]));
+      expect(visibleTimelineItems(writing)).toHaveLength(1);
+      const withdrawn = chat(running(2, []), writing);
+      expect(visibleTimelineItems(withdrawn)).toEqual([]);
+      expect(JSON.stringify(withdrawn)).not.toContain('Let me look.');
+    });
+
+    it.each([
+      ['the turn ended', runtime(3, {
+        authority: authority({ lifecycle: 'terminal', source_revision: 3 }), volatile_items_complete: true,
+      })],
+      ['another controller took the turn over', running(1, [], { fencing_token: 99 })],
+    ])('is not kept when %s before the device heard that it was taken back', (_, overlay) => {
+      const settled = chat(overlay, chat(running(1, [live])));
+      expect(visibleTimelineItems(settled)).toEqual([]);
+      expect(settled.localItems).toEqual([]);
+    });
+
+    it('stays as the finished answer until the history has it', () => {
+      const answer = { ...live, status: 'complete', partial: false } as TimelineItem;
+      const settled = chat(runtime(3, {
+        authority: authority({ lifecycle: 'terminal', source_revision: 3 }), volatile_items_complete: true,
+      }), chat(running(2, [answer]), chat(running(1, [live]))));
+      expect(visibleTimelineItems(settled).map((item) => item.id)).toEqual([live.id]);
+    });
+  });
 });
 
 describe('Chat v2 sync engine', () => {

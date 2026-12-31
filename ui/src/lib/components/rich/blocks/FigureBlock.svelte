@@ -7,12 +7,13 @@
     blockText,
     blockTitle,
     richMediaDisplayUrl,
-    safeImageUrl,
     safeUrl,
     type RichBlock,
     type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
+  import { pictureAddress } from '../viewer-context';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from '../lightbox';
+  const imageUrl = pictureAddress();
 
   export let block: RichBlock;
   export let mediaUrlFor: RichMediaUrlFor = () => '';
@@ -38,7 +39,7 @@
     : {};
   $: mediaKey = typeof media.key === 'string' ? media.key : '';
   $: mediaSource = block.src ?? block.url ?? media.src ?? (mediaKey ? mediaUrlFor(mediaKey) : undefined);
-  $: src = typeof mediaSource === 'string' && mediaSource ? safeImageUrl(mediaSource) : '';
+  $: src = typeof mediaSource === 'string' && mediaSource ? imageUrl(mediaSource) : '';
   $: alt = blockText(block, 'alt') || (typeof media.alt === 'string' ? media.alt : '');
   $: sourceUrl = safeUrl(block.source_url ?? media.source_url);
   $: sourceLabel = blockText(block, 'source')

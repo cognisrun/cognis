@@ -1,6 +1,6 @@
 import { getContext, setContext } from 'svelte';
 import type { ActionDefinition } from './actions';
-import type { RichMediaUrlFor } from '$lib/rich-deliverable';
+import { safeImageUrl, safeUrl, type RichMediaUrlFor } from '$lib/rich-deliverable';
 import type { DeclaredShortcut, KeyResolver } from '$lib/rich/keymap';
 import type { PageFilterScope } from '$lib/items/page-filter';
 
@@ -41,6 +41,8 @@ export interface RichViewerContext {
   mediaUrl: (mediaKey: string) => string;
   /** Basemap tile URL template of a live export; otherwise the map uses its document's tile route. */
   mapTileUrl?: string;
+  /** The host of the instance a document comes from, when it is not this one. What it wrote is hostile. */
+  foreignInstance?: () => string;
   /** The document the reader keeps view state for on this device (its filters, open groups). */
   documentId?: () => string;
   /** Resolves the document's key events: the reader's profile plus `shortcuts`. */
@@ -68,4 +70,18 @@ export function createRichViewerContext(
 }
 export function getRichViewerContext(): RichViewerContext | undefined {
   return getContext(key);
+}
+/**
+ * What a block may use as the address of a picture. In a document of another instance that is only the
+ * document's own media route: any other address would tell somebody that the document was opened. Its
+ * definition was cleaned before, but live data can put an address into any field of any block.
+ * Call it while the component is created.
+ */
+export function pictureAddress(): (value: unknown) => string {
+  const viewer = getRichViewerContext();
+  if (!viewer?.foreignInstance?.()) return safeImageUrl;
+  return value => {
+    const url = safeImageUrl(value), route = safeUrl(viewer.mediaRoute(''));
+    return url.startsWith('data:') || (route && url.startsWith(route)) ? url : '';
+  };
 }

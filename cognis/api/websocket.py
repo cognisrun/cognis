@@ -83,6 +83,7 @@ from cognis.core.chat_v2_runtime_relay import (
     ChatV2RuntimeRelayEnvelope,
     RelayKind,
     RuntimeAuthoritySource,
+    is_remote_draft,
 )
 from cognis.core.command_notices import persist_command_system_notice
 from cognis.core.commands import is_side_thread_command
@@ -91,7 +92,7 @@ from cognis.core.conversation_state import (
     linked_conversation_ids_for_task,
     snapshot_for_conversation,
 )
-from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
+from cognis.core.document_chat_policy import outside_chat_read_only
 from cognis.core.events import Event, EventType
 from cognis.core.notification_resolution import build_auth_challenge_resolution_data
 from cognis.core.question_sets import validate_reply_for_questions
@@ -1078,6 +1079,18 @@ class WebSocketTurnObserver:
             include_streams=True,
         )
 
+    async def on_remote_answer(self, conversation_id: str, session_id: str) -> None:
+        """Show what an agent of another instance writes and does now, and nothing older."""
+        scheduler = self._manager.app.state.turn_scheduler
+        await self._manager.send_chat_v2_runtime_to_conversation(
+            conversation_id,
+            volatile_items=runtime_items_from_snapshots(
+                active_streams=await scheduler.active_stream_snapshots(conversation_id)
+            ),
+            active_session_id=session_id,
+            replace_remote_draft=True,
+        )
+
     async def on_tool_call(
         self,
         conversation_id: str,
@@ -1285,6 +1298,7 @@ class WebSocketTurnObserver:
                 if result.chat_mode_source != "system_default"
                 else None,
                 turn_cycle_index=result.turn_cycle_index,
+                remote_instance=result.foreign,
             )
             await self._manager.send_chat_v2_runtime_to_conversation(
                 result.conversation_id,
@@ -1631,6 +1645,10 @@ class WebSocketConnectionManager:
         watches = getattr(self.app.state, "document_watches", None)
         if watches:
             watches.unwatch(connection.connection_id)
+        for name in ("shared_document_watches", "shared_project_watches"):
+            shared = getattr(self.app.state, name, None)
+            if shared:
+                shared.unwatch(connection.connection_id)
 
         if self._connections.pop(connection.connection_id, None) is None:
             return False
@@ -1784,6 +1802,16 @@ class WebSocketConnectionManager:
         turn_scheduler = getattr(self.app.state, "turn_scheduler", None)
         if turn_scheduler is not None:
             turn_scheduler.remove_observer(conversation_id, self._observer)
+        if getattr(self.app.state, "chat_v2_runtime_relay", None) is None:
+            # With a relay it still hears how the turn ends. Without one it does not, and
+            # nothing of an agent elsewhere may be left when the agent takes it back.
+            self._forget_remote_draft(conversation_id)
+
+    def _forget_remote_draft(self, conversation_id: str) -> None:
+        turn_id, items = self._relay_runtime_items.get(conversation_id, ("", {}))
+        kept = {item_id: item for item_id, item in items.items() if not is_remote_draft(item)}
+        if len(kept) < len(items):
+            self._relay_runtime_items[conversation_id] = (turn_id, kept)
 
     def subscribe(self, connection: AuthenticatedWebSocket, conversation_id: str) -> None:
         """Subscribe a connection to a conversation's events."""
@@ -2269,6 +2297,7 @@ class WebSocketConnectionManager:
         last_generation: dict[str, Any] | None = None,
         lifecycle: RuntimeLifecycle | None = None,
         retire_assistant_streams: bool = False,
+        replace_remote_draft: bool = False,
         active_turn: dict[str, Any] | None = None,
         runtime_authority: RuntimeAuthority | None = None,
     ) -> None:
@@ -2303,6 +2332,9 @@ class WebSocketConnectionManager:
         ):
             return
         effective_items = volatile_items
+        if replace_remote_draft:
+            # What an agent elsewhere took back must not stay on the screen.
+            self._forget_remote_draft(conversation_id)
         if context is not None:
             turn_id, cumulative = self._relay_runtime_items.get(
                 conversation_id,
@@ -2367,6 +2399,7 @@ class WebSocketConnectionManager:
                     "status": (running_state or {}).get("status") or "running",
                     "chat_mode": (running_state or {}).get("chat_mode"),
                     "chat_mode_source": (running_state or {}).get("chat_mode_source"),
+                    "remote_activity": (running_state or {}).get("remote_activity"),
                 }
                 if has_active_turn
                 else None
@@ -2806,6 +2839,7 @@ class WebSocketConnectionManager:
                 (running_state or {}).get("chat_mode_source")
                 or (runtime or {}).get("active_turn_chat_mode_source")
             ),
+            "remote_activity": (running_state or {}).get("remote_activity"),
         }
 
     async def send_to_user(self, user_email: str, payload: dict[str, Any]) -> None:
@@ -3586,7 +3620,7 @@ class WebSocketConnectionManager:
         raw_scope = event.data.get("scope")
         revision = event.data.get("revision")
         kind = event.data.get("kind")
-        if kind == "lineage_changed":
+        if kind in ("lineage_changed", "comments_changed"):
             return  # DocumentWatches owns per-view delivery, never user fanout.
         if not isinstance(raw_scope, dict) or not isinstance(revision, str):
             return
@@ -4702,6 +4736,15 @@ async def handle_websocket(websocket: WebSocket) -> None:
                 continue
 
             if message_type in {
+                "watch_shared_document",
+                "unwatch_shared_document",
+                "watch_shared_project",
+                "unwatch_shared_project",
+            }:
+                await _handle_shared_watch(websocket.app, manager, connection, message)
+                continue
+
+            if message_type in {
                 "speech_stt_start",
                 "speech_stt_audio",
                 "speech_stt_commit",
@@ -4985,8 +5028,10 @@ async def _handle_document_watch(
         DeliverablePayloadUnavailable,
         load_readable_document,
     )
+    from cognis.core.feedback.sources import document_ref
     from cognis.models.rich_data import WatchDocument
-    from cognis.store.queries import get_deliverable_lineage_head
+    from cognis.store.models import ArtifactRecordRow
+    from cognis.store.queries import get_artifact_lineage_head, get_deliverable_lineage_head
 
     watches = app.state.document_watches
     if message["type"] == "unwatch_document":
@@ -5001,7 +5046,17 @@ async def _handle_document_watch(
         )
         return
 
+    async def read_file(artifact_id: str) -> Any:
+        # A file is watched for its discussions, so by whoever may read those.
+        async with app.state.session_factory() as session:
+            sources = app.state.feedback.sources
+            if not await sources.document_access(session, connection.user_email, artifact_id):
+                return None
+            return await session.get(ArtifactRecordRow, artifact_id)
+
     async def read(deliverable_id: str) -> Any:
+        if deliverable_id.startswith("art_"):
+            return await read_file(deliverable_id)
         # The view's /data and /definition requests read with the same policy and accessor.
         try:
             return await load_readable_document(
@@ -5019,21 +5074,83 @@ async def _handle_document_watch(
         if row is None:
             return None
         if definition.mode == "follow":
+            lineage = row.lineage_id or document_ref(row)
             async with app.state.session_factory() as session:
-                head = await get_deliverable_lineage_head(
-                    session, row.lineage_id or row.deliverable_id
+                head = (
+                    await get_artifact_lineage_head(session, lineage)
+                    if isinstance(row, ArtifactRecordRow)
+                    else await get_deliverable_lineage_head(session, lineage)
                 )
             if head is None:
                 return None
-            if head.deliverable_id != row.deliverable_id:
-                row = await read(head.deliverable_id)
+            if document_ref(head) != document_ref(row):
+                row = await read(document_ref(head))
                 if row is None:
                     return None
-        note_content_access("deliverable", row.deliverable_id, "person")
+        note_content_access(
+            "artifact" if isinstance(row, ArtifactRecordRow) else "deliverable",
+            document_ref(row),
+            "person",
+        )
         return row
 
     try:
-        await watches.watch(connection.connection_id, definition, resolve, connection.send_json)
+        # Whoever may read a document in the Library may read its discussions. One that is only
+        # read through a chat is another matter.
+        await watches.watch(
+            connection.connection_id,
+            definition,
+            resolve,
+            connection.send_json,
+            comments=definition.accessor_conversation_id is None,
+        )
+    except ValueError:
+        await manager.send_error(
+            connection, code="watch_limit", message="Too many document views", recoverable=True
+        )
+
+
+async def _handle_shared_watch(
+    app: Any,
+    manager: WebSocketConnectionManager,
+    connection: AuthenticatedWebSocket,
+    message: dict[str, Any],
+) -> None:
+    """Watch a document or project that a person on another instance shared with the caller."""
+    from cognis.core.federation.shared_document_watches import (
+        SharedDocumentWatches,
+        SharedProjectWatches,
+    )
+    from cognis.models.rich_data import WatchSharedDocument, WatchSharedProject
+
+    is_project = message["type"].endswith("_project")
+    watches: SharedDocumentWatches | SharedProjectWatches = (
+        app.state.shared_project_watches if is_project else app.state.shared_document_watches
+    )
+    if message["type"].startswith("unwatch"):
+        if isinstance(message.get("view_id"), str):
+            watches.unwatch(connection.connection_id, message["view_id"])
+        return
+    try:
+        wanted = (WatchSharedProject if is_project else WatchSharedDocument).model_validate(
+            {k: v for k, v in message.items() if k != "type"}
+        )
+    except ValueError:
+        await manager.send_error(
+            connection,
+            code="validation_error",
+            message=f"Invalid {'project' if is_project else 'document'} watch",
+            recoverable=True,
+        )
+        return
+    try:
+        await watches.watch(
+            connection.connection_id,
+            wanted.view_id,
+            connection.user_email,
+            wanted.item_id,
+            connection.send_json,
+        )
     except ValueError:
         await manager.send_error(
             connection, code="watch_limit", message="Too many document views", recoverable=True
@@ -6394,6 +6511,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "metadata": payload.get("metadata"),
                 "required_fields": payload.get("required_fields"),
                 "link": payload.get("link"),
+                "vault": payload.get("vault"),
             }
     if event.type == EventType.NOTIFICATION_RESOLVED:
         ntype = event.data.get("notification_type")
@@ -6515,11 +6633,12 @@ async def _authorize_conversation_frame(
             recoverable=True,
         )
         return False
-    if require_mutation and is_document_chat(conversation_row):
+    read_only = outside_chat_read_only(conversation_row) if require_mutation else None
+    if read_only is not None:
         await manager.send_error(
             connection,
             code="managed_conversation_read_only",
-            message=DOCUMENT_CHAT_READ_ONLY,
+            message=read_only,
             recoverable=True,
         )
         return False
@@ -6795,6 +6914,7 @@ async def _load_pending_task_prompts(app: Any, conversation_id: str) -> list[dic
                             "metadata": payload.get("metadata"),
                             "required_fields": payload.get("required_fields"),
                             "link": payload.get("link"),
+                            "vault": payload.get("vault"),
                         }
                     )
                 elif notif.notification_type == "auth_challenge":

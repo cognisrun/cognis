@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.channels.addressing import ADDRESS_KINDS
+from cognis.channels.constants import ONE_SHOT_TO_REMOTE_PERSON
 from cognis.channels.route_admission import active_managed_binding_id, lock_channel_route
 from cognis.channels.target_refs import ChannelTargetRefCodec
 from cognis.models.channel import (
@@ -35,6 +36,7 @@ from cognis.store.queries import (
     create_or_get_channel_delivery_outbox,
     get_channel_recipient_intent,
 )
+from cognis.store.usernames import names_remote_person
 
 _E164 = re.compile(r"^\+[1-9]\d{6,14}$")
 _UUID = re.compile(
@@ -110,6 +112,8 @@ def normalize_recipient(recipient: ChannelRecipient) -> ChannelRecipient:
         raise RecipientNormalizationError(
             "address_kind_required", "Recipient address kind is unsupported"
         )
+    if kind == "cognis_user_email" and names_remote_person(address):
+        raise RecipientNormalizationError("remote_person_unsupported", ONE_SHOT_TO_REMOTE_PERSON)
     if not _address_matches(kind, address):
         raise RecipientNormalizationError("malformed_address", "Recipient address is malformed")
     if kind in {"signal_uuid", "telegram_public_username", "cognis_user_email"} or (

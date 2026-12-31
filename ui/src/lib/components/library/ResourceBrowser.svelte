@@ -32,6 +32,10 @@
   import Plus from 'lucide-svelte/icons/plus';
   import Star from 'lucide-svelte/icons/star';
   import TimeRangePicker from '$lib/components/ui/TimeRangePicker.svelte';
+  import IncomingShares from '$lib/components/federation/IncomingShares.svelte';
+  import SharedMatches from '$lib/components/federation/SharedMatches.svelte';
+  import WaitingShares from '$lib/components/federation/WaitingShares.svelte';
+  import { ensureFederationState, federationAvailable } from '$lib/federation';
   import { addDays, browserTimeRangeLocale, localToday } from '$lib/time-range';
   import { favoriteRevision } from '$lib/document-favorites';
   import { formatLabel, type LibraryFilters, type LibraryGrouping, type LibraryGroup, type LibraryItem, type LibraryKind } from '$lib/library';
@@ -92,6 +96,14 @@
   // Analysis and Trash are views of their own; they are not saved with the browsing preferences.
   const view = $derived(['analysis', 'trash', 'rules', 'apps'].includes(param('tab')) ? param('tab') as 'analysis' | 'trash' | 'rules' | 'apps' : null);
   const analysis = $derived(view === 'analysis');
+  // "Shared with me" is the ownership filter, or its own address (`lib_tab=shared`), which
+  // notifications use and which is not saved with the browsing preferences.
+  const sharedAddress = $derived(param('tab') === 'shared');
+  const ownership = $derived(sharedAddress ? 'shared' : param('ownership'));
+  const sharedWithMe = $derived(!view && ownership === 'shared');
+  // Shares of other instances belong to the person, not to a project.
+  const federated = $derived(!projectId && $federationAvailable);
+  $effect(() => { if (!projectId) ensureFederationState(); });
   const isAdmin = $derived($auth.user?.role === 'admin');
   // Lifecycle rules: Mine for everyone, Instance for admins (lib_rules=instance).
   const rulesScope = $derived(isAdmin && param('rules') === 'instance' ? 'instance' : 'user');
@@ -111,13 +123,15 @@
     project_id: projectId ?? (param('project') || undefined),
     agent_id: param('agent') || undefined,
     origin: kind === 'artifact' && ['user', 'agent', 'other'].includes(param('origin')) ? param('origin') as LibraryFilters['origin'] : 'all',
-    ownership: ['mine', 'shared'].includes(param('ownership')) ? param('ownership') as LibraryFilters['ownership'] : 'all',
+    ownership: ['mine', 'shared'].includes(ownership) ? ownership as LibraryFilters['ownership'] : 'all',
     format: param('format') || undefined,
     after: param('after') ? `${param('after')}T00:00:00Z` : undefined,
     before: param('before') ? `${param('before')}T23:59:59.999Z` : undefined,
     sort: param('sort') === 'created' ? 'created' : 'updated',
   }));
   const filters: LibraryFilters = $derived(JSON.parse(filterKey));
+  /** A search or the favorites, which also find documents of other instances. */
+  const narrowed = $derived(!!filters.q || !!filters.favorites);
   let search = $state('');
   let timer: ReturnType<typeof setTimeout>;
   let showFilters = $state(false);
@@ -125,7 +139,7 @@
   let agents = $state<LibraryGroup[]>([]);
   let formats = $state<LibraryGroup[]>([]);
   let facetError = $state('');
-  const activeFilterCount = $derived(['project', 'agent', 'origin', 'ownership', 'format', 'after', 'before'].filter((key) => param(key)).length);
+  const activeFilterCount = $derived(['project', 'agent', 'origin', 'ownership', 'format', 'after', 'before'].filter((key) => key === 'ownership' ? ownership : param(key)).length);
 
   let wide = $state(false);
   $effect(() => {
@@ -146,7 +160,7 @@
     };
     if (!projectId) add('project', `Project: ${projects.find((p) => p.id === param('project'))?.label ?? param('project')}`);
     add('agent', `Agent: ${agents.find((a) => a.id === param('agent'))?.label ?? param('agent')}`);
-    add('ownership', ownershipLabels[param('ownership')]);
+    if (ownershipLabels[ownership]) found.push({ key: 'ownership', label: ownershipLabels[ownership], clear: () => void change('ownership', '') });
     add('format', `Format: ${formatLabel(param('format'))}`);
     if (kind === 'artifact') add('origin', originLabels[param('origin')]);
     if (param('after') || param('before')) {
@@ -166,8 +180,10 @@
     if (name === 'kind') {
       url.searchParams.delete('lib_format');
       url.searchParams.delete('lib_origin');
-      url.searchParams.delete('lib_tab');
+      if (!sharedAddress) url.searchParams.delete('lib_tab');
     }
+    // Another choice of ownership leaves the "Shared with me" address.
+    if (name === 'ownership' && sharedAddress) url.searchParams.delete('lib_tab');
     await goto(url, { keepFocus: true, noScroll: true, replaceState: name === 'q' });
   }
   function searchChanged(value: string) {
@@ -264,7 +280,13 @@
 </script>
 
 <div class="min-w-0 space-y-3" data-testid="resource-browser">
-  {#if !view}<StorageStrip scope={projectId ? `project:${projectId}` : 'mine'} onOpen={openAnalysis} />{/if}
+  {#if federated && sharedWithMe && !narrowed}
+    {#key account}<IncomingShares />{/key}
+    <h2 class="pt-3 text-lg font-semibold text-strong">From people here</h2>
+  {:else if !view}
+    {#if federated}{#key account}<WaitingShares />{/key}{/if}
+    <StorageStrip scope={projectId ? `project:${projectId}` : 'mine'} onOpen={openAnalysis} />
+  {/if}
   <div class="flex items-end justify-between gap-3 border-b border-separator">
     <!-- The tabs scroll sideways on narrow screens so the actions stay in reach. -->
     <div class="min-w-0 flex-1">
@@ -339,7 +361,7 @@
       ] as field (field.key)}
         <label class="min-w-0 space-y-1 text-xs text-muted">
           <span class="block">{field.label}</span>
-          <select aria-label={field.label} value={param(field.key)} onchange={(event) => change(field.key, event.currentTarget.value)} class="min-h-11 w-full rounded-md border border-control-border bg-canvas px-2 text-sm text-foreground">
+          <select aria-label={field.label} value={field.key === 'ownership' ? ownership : param(field.key)} onchange={(event) => change(field.key, event.currentTarget.value)} class="min-h-11 w-full rounded-md border border-control-border bg-canvas px-2 text-sm text-foreground">
             <option value="">All</option>
             {#each field.choices as [value, label]}<option {value}>{label}</option>{/each}
           </select>
@@ -358,6 +380,7 @@
       </div>
     {/snippet}
   </Sheet>
+  {#if federated && narrowed && filters.ownership !== 'mine'}{#key account}<SharedMatches query={filters.q ?? ''} starred={filters.favorites ?? false} />{/key}{/if}
   <div class="min-w-0 overflow-hidden rounded-xl border border-separator bg-canvas/25" role="tabpanel" id={`library-kind-panel-${kind}`} aria-labelledby={`library-kind-tab-${kind}`}>
     {#if scope && readyScope === scope}{#key `${revision}:${filters.favorites ? $favoriteRevision : ''}`}<ResourceBranch {filters} levels={[...levels]} onOpen={openResource} />{/key}{:else}<p role="status" class="p-5 text-sm text-muted">Loading preferences…</p>{/if}
   </div>

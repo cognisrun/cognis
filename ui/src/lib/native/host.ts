@@ -36,7 +36,7 @@ export function isWorkspaceReplica(): boolean {
   return !!config?.surface && config.surface !== 'main';
 }
 
-export function postNative(type: 'snapshot' | 'route' | 'dismiss' | 'appearance' | 'top-chrome' | 'open-main' | 'open-window' | 'open-resource-window' | 'notification-scope' | 'notification' | 'notification-review' | 'notification-settings' | 'panel-state' | 'save-diagnostic' | 'open-reference' | 'keep-awake', payload: unknown): boolean {
+export function postNative(type: 'snapshot' | 'route' | 'dismiss' | 'appearance' | 'top-chrome' | 'open-main' | 'open-window' | 'open-resource-window' | 'notification-scope' | 'notification' | 'notification-review' | 'notification-settings' | 'panel-state' | 'save-diagnostic' | 'open-reference' | 'keep-awake' | 'sign-in', payload: unknown): boolean {
   const config = nativeConfiguration();
   if (!config) return false;
   const handler = window.webkit?.messageHandlers?.cognis;

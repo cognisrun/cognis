@@ -21,7 +21,8 @@ import {
 import { aggregatePinnedActivity, pinnedMessageActivityAt } from '$lib/dashboard/pinned-dock';
 import type { RecentItem } from '$lib/dashboard/recent-items';
 import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
-import type { Agent, BackgroundWorkItem, Conversation, PackageConfigurationSummary, Project } from '$lib/types/api';
+import type { ListedProject } from '$lib/projects/shared';
+import type { Agent, BackgroundWorkItem, Conversation, PackageConfigurationSummary } from '$lib/types/api';
 
 /** What a project dashboard gives its dock: only this project's agents, apps and chats. */
 export interface ProjectDockInput {
@@ -118,7 +119,7 @@ export function dockChangeSaved(change: Promise<unknown>, report: (caught: unkno
  * The projects the main dock offers. The server lists them by last activity, newest first, and gives no
  * timestamp, so that order is the activity: the first project ranks highest.
  */
-export function dockProjectEntries(projects: readonly Project[]): DockProjectEntry[] {
+export function dockProjectEntries(projects: readonly ListedProject[]): DockProjectEntry[] {
   return projects
     .filter((project) => project.status === 'active')
     .map((project, index, active) => ({

@@ -70,6 +70,16 @@ function resolveMermaidTheme(el: Element | undefined) {
   };
 }
 
+/**
+ * Whether a diagram of another instance can be drawn. Mermaid loads pictures that a diagram names (in
+ * shape data, in HTML labels) and takes styles and settings from it, and its links lead anywhere.
+ * One that uses any of that stays readable as source.
+ */
+export function plainDiagram(source: string): boolean {
+  const text = source.replace(/<<\s*[\w ]+\s*>>/g, ' ');
+  return !/^\s*---|%%\s*\{|^\s*(?:click|links?)\b|\$link|\bhref\b|\bimg\b|[\\]|&#?\w+;|<(?!br\s*\/?>)[a-z/!?]|(?:url|src|image|image-set|cross-fade)\(/im.test(text);
+}
+
 export async function renderMermaidPresentation(
   nodes: readonly HTMLElement[],
   themeRoot: Element | undefined,
@@ -77,6 +87,7 @@ export async function renderMermaidPresentation(
   isCurrent: (node: HTMLElement) => boolean,
   publish: (node: HTMLElement, presentation: HTMLDivElement) => void,
   open: (wrapper: HTMLElement) => void = () => {},
+  foreign = false,
 ): Promise<void> {
   if (!nodes.some(isCurrent)) return;
   // Keep Mermaid's preload catalog behind this presentation boundary too.
@@ -97,6 +108,7 @@ export async function renderMermaidPresentation(
     if (!isCurrent(node)) continue;
     // Decode persisted arrow brackets without interpreting authored HTML.
     const source = (node.textContent ?? '').replaceAll('&gt;', '>').replaceAll('&lt;', '<');
+    if (foreign && !plainDiagram(source)) continue;
     try {
       const renderId = node.dataset.mermaidId || `${instanceNamespace}-mermaid-${index}`;
       const result = await mermaid.render(renderId, source);

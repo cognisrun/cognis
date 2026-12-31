@@ -13,6 +13,7 @@ from starlette.responses import StreamingResponse
 from cognis import json_codec as json
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
 from cognis.knowledgebase.access import KnowledgebaseAccessContext
+from cognis.knowledgebase.extraction import KnowledgebaseExtractionUnavailable
 from cognis.knowledgebase.service import (
     KnowledgebaseFacetLimitError,
     KnowledgebaseNotReadyError,
@@ -597,6 +598,8 @@ async def knowledgebase_document_content(
         )
     except KnowledgebaseRequestError as exc:
         _raise_product_error(exc)
+    except KnowledgebaseExtractionUnavailable as exc:
+        raise api_exception(503, "extraction_worker_unavailable", str(exc)) from exc
     except RuntimeError as exc:
         _raise_disabled(exc)
     if row is None:

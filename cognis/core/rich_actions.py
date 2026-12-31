@@ -39,6 +39,7 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models import feedback as feedback_dto
 from cognis.models.rich_actions import (
     ACTION_ADAPTER,
+    ACTION_FILE_MAX_BYTES,
     ACTION_GUEST_FILE_MAX_BYTES,
     ActionDefinition,
     ActionFileRef,
@@ -57,6 +58,7 @@ from cognis.models.rich_actions import (
 from cognis.models.rich_data import SourceRevision
 from cognis.models.task import TaskDelivery, WorkOrigin
 from cognis.models.workflow import (
+    ActionSurface,
     CompletionDeliveryPolicy,
     CompletionModeFamily,
     DeliverableActionContext,
@@ -232,12 +234,14 @@ async def lock_act_authority(
     """Hold a reader's act permission and the lineage head until this transaction ends.
 
     Revisions and email-grant changes lock the lineage root; project grant
-    changes lock their project row (lock_resource_share_transition); share and
-    guest changes write their own rows. All are locked here, root first.
+    changes lock their project row (lock_resource_share_transition); share,
+    guest and federation grant changes write their own rows. All are locked here,
+    root first.
     ``project_ids`` names every project that can grant access: the feedback
     subject's (which authorization reads) and the document's.
     """
     from cognis.store.document_locks import lock_document_lineages
+    from cognis.store.federation_models import FederationGrantRow
     from cognis.store.feedback_models import FeedbackGuestSessionRow, FeedbackShareRow
     from cognis.store.models import ProjectRow
 
@@ -254,10 +258,19 @@ async def lock_act_authority(
             with_for_update=True,
             populate_existing=True,
         )
+    if actor.grant_row_id:
+        await db.get(
+            FederationGrantRow,
+            actor.grant_row_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
 
 
 def action_identity(actor: Actor) -> str:
     """Use the audit representation without changing feedback's actor identity."""
+    if actor.federated_principal_id:
+        return actor.identity
     return f"user:{actor.user_email}" if actor.user_email else f"guest:{actor.guest_session_id}"
 
 
@@ -371,7 +384,10 @@ def document_work_origin(app: Any, lineage_id: str, anchor: str | None = None) -
 
 
 def file_binding(actor: Actor, run_id: str, revision: str, name: str) -> str:
-    return digest(encode([run_id, revision, name, actor.share_id, actor.guest_session_id]))
+    reader = [actor.share_id, actor.guest_session_id]
+    if actor.federated_principal_id:
+        reader = [actor.identity]
+    return digest(encode([run_id, revision, name, *reader]))
 
 
 def _file_ref(row: ArtifactRecordRow) -> dict[str, Any]:
@@ -384,11 +400,17 @@ def _file_ref(row: ArtifactRecordRow) -> dict[str, Any]:
 
 
 def file_size_limit(actor: Actor, definition: FileInput | IntakeInput) -> int:
-    return (
-        min(definition.max_bytes, ACTION_GUEST_FILE_MAX_BYTES)
-        if actor.share_id
-        else definition.max_bytes
-    )
+    if actor.is_guest:
+        return min(definition.max_bytes, ACTION_GUEST_FILE_MAX_BYTES)
+    if actor.federated_principal_id:
+        # A request between instances is read whole before it is believed (its hash is signed).
+        return min(definition.max_bytes, ACTION_FILE_MAX_BYTES)
+    return definition.max_bytes
+
+
+def runs_per_minute(actor: Actor, definition: ActionDefinition) -> int:
+    limit = definition.limit_per_minute or 6
+    return min(limit, 4) if actor.is_guest else limit
 
 
 def file_mime_allowed(field: FileInput | IntakeInput, mime: str) -> bool:
@@ -459,7 +481,7 @@ class RichActions:
     ) -> tuple[
         Any,
         DeliverableRow,
-        Literal["owner", "grant", "project", "link"],
+        ActionSurface,
         feedback_dto.FeedbackCapabilities,
     ]:
         async with self.factory() as db:
@@ -471,8 +493,10 @@ class RichActions:
             head = await get_deliverable_lineage_head(db, subject.lineage_id)
             if head is None:
                 raise FeedbackError(404, "not_found", "Deliverable not found")
-            if actor.share_id:
-                surface: Literal["owner", "grant", "project", "link"] = "link"
+            if actor.federated_principal_id:
+                surface: ActionSurface = "federated"
+            elif actor.share_id:
+                surface = "link"
             elif actor.user_email == subject.owner_email:
                 surface = "owner"
             else:
@@ -819,7 +843,7 @@ class RichActions:
                     surface=surface,
                     share_id=actor.share_id,
                     guest_label=actor.label
-                    if actor.guest_session_id and actor.user_email is None
+                    if actor.is_external and actor.user_email is None
                     else None,
                     inputs=context.inputs,
                     params=context.params,
@@ -833,9 +857,7 @@ class RichActions:
             await self.feedback.public.rate(
                 actor,
                 f"action:{subject.lineage_id}:{action_name}",
-                min(definition.limit_per_minute or 6, 4)
-                if actor.share_id
-                else definition.limit_per_minute or 6,
+                runs_per_minute(actor, definition),
                 db=db,
             )
             await db.flush()
@@ -1059,15 +1081,10 @@ class RichActions:
             )
         # One submission may stage every upload slot it declares, so uploads have their own
         # action-wide budget: the action's rate times all its slots, apart from the run rate.
-        runs_per_minute = (
-            min(definition.limit_per_minute or 6, 4)
-            if actor.share_id
-            else definition.limit_per_minute or 6
-        )
         await self.feedback.public.rate(
             actor,
             f"action-upload:{subject.lineage_id}:{action}",
-            runs_per_minute
+            runs_per_minute(actor, definition)
             * sum(
                 slot.max_files
                 for slot in definition.inputs.values()
@@ -1187,15 +1204,8 @@ class RichActions:
         self, actor: Actor, subject_id: str, run_id: str, artifact_id: str
     ) -> dict[str, str]:
         """Expose only an input of a run the caller can currently read."""
-        run = await self.get(actor, subject_id, run_id)
-        if artifact_id not in action_file_ids(run.inputs):
-            raise FeedbackError(404, "not_found", "Action file not found")
-        async with self.factory() as db:
-            row = await db.get(ArtifactRecordRow, artifact_id)
-        if row is None or row.purpose != "action_input" or row.status != "attached":
-            raise FeedbackError(404, "not_found", "Action file not found")
         # Signed URLs count when issued; fetching them records nothing.
-        note_content_access("artifact", row.artifact_id, "public" if actor.share_id else "person")
+        row = await self._run_file(actor, subject_id, run_id, artifact_id)
         return {
             "url": self.store.get_public_url(
                 row.namespace,
@@ -1208,6 +1218,32 @@ class RichActions:
                 else "download",
             )
         }
+
+    async def file_content(
+        self, actor: Actor, subject_id: str, run_id: str, artifact_id: str
+    ) -> tuple[ActionFileRef, bytes]:
+        """Return the same file itself, for a reader who cannot open a URL of this instance."""
+        row = await self._run_file(actor, subject_id, run_id, artifact_id)
+        try:
+            content, _ = await self.store.async_load(row.namespace, row.object_id, row.filename)
+        except FileNotFoundError as exc:
+            raise FeedbackError(404, "not_found", "Action file not found") from exc
+        return ActionFileRef.model_validate(_file_ref(row)), content
+
+    async def _run_file(
+        self, actor: Actor, subject_id: str, run_id: str, artifact_id: str
+    ) -> ArtifactRecordRow:
+        run = await self.get(actor, subject_id, run_id)
+        if artifact_id not in action_file_ids(run.inputs):
+            raise FeedbackError(404, "not_found", "Action file not found")
+        async with self.factory() as db:
+            row: ArtifactRecordRow | None = await db.get(ArtifactRecordRow, artifact_id)
+        if row is None or row.purpose != "action_input" or row.status != "attached":
+            raise FeedbackError(404, "not_found", "Action file not found")
+        note_content_access(
+            "artifact", row.artifact_id, "public" if actor.is_external else "person"
+        )
+        return row
 
     @staticmethod
     def _validate_file(
@@ -1505,7 +1541,7 @@ class RichActions:
                 row is None
                 or row.lineage_id != subject.lineage_id
                 or (
-                    (actor.share_id is not None or actor.user_email != subject.owner_email)
+                    (actor.is_external or actor.user_email != subject.owner_email)
                     and row.triggered_by != action_identity(actor)
                 )
             ):
@@ -1813,7 +1849,7 @@ class RichActions:
     def _visible(actor: Actor, owner: str, run: ActionRunResponse) -> ActionRunResponse:
         # Action conversations are private to the document owner; other callers keep
         # their run status and summary without a link they could not open.
-        if actor.share_id is None and actor.user_email == owner:
+        if not actor.is_external and actor.user_email == owner:
             return run
         return run.model_copy(update={"conversation_id": None})
 
@@ -1836,14 +1872,14 @@ class RichActions:
         """
         subject, head, _, caps = await self.read(actor, subject_id)
         page = min(limit, HISTORY_PAGE_MAX) if limit is not None else 100
-        owner = actor.share_id is None and actor.user_email == subject.owner_email
+        owner = not actor.is_external and actor.user_email == subject.owner_email
         async with self.factory() as db:
             agent = await db.get(Agent, head.owner_agent_id) if head.owner_agent_id else None
             app = await app_owner(db, ("rich_document",), subject.lineage_id) if owner else None
             query = select(DeliverableActionRun).where(
                 DeliverableActionRun.lineage_id == subject.lineage_id
             )
-            if mine or actor.share_id is not None or actor.user_email != subject.owner_email:
+            if mine or actor.is_external or actor.user_email != subject.owner_email:
                 query = query.where(DeliverableActionRun.triggered_by == action_identity(actor))
             if action_names:
                 query = query.where(DeliverableActionRun.action.in_(list(action_names)))

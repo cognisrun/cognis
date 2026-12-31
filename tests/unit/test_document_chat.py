@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from cognis.core.document_people import PersonGrantRequest, set_person
 from cognis.core.evaluation_runtime import EvaluationRuntime
 from cognis.core.events import EventBus
 from cognis.core.external_managed_policy import restrict_external_memory_policy
+from cognis.core.feedback.primitives import Actor, encode
 from cognis.core.management_access import ManagementActor
 from cognis.core.project_access import (
     ProjectAssignmentError,
@@ -44,6 +46,7 @@ from cognis.models.feedback_routes import CAPABILITY_HEADER, GUEST_HEADER
 from cognis.models.session import ConversationContext
 from cognis.models.tool import NativeToolDefinition, ToolCall, ToolSource
 from cognis.providers.memory.policy import MemoryRuntimePolicy
+from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.feedback_models import FeedbackGuestSessionRow, FeedbackRateBucketRow
 from cognis.store.models import (
     Agent,
@@ -237,7 +240,9 @@ async def test_one_owner_conversation_per_reader_and_lineage_across_revisions(ch
     first = await client.post(url(row, "/messages"), headers=owner, json=message())
     assert first.status_code == 200, first.text
     conversation_id = first.json()["conversation_id"]
-    assert conversation_id == conversation_id_for(row.lineage_id, f"user:{OWNER}", h.agent_id)
+    assert conversation_id == conversation_id_for(
+        row.lineage_id, f"user:{OWNER}", h.agent_id, surface="owner"
+    )
     revised = await publish(h, supersedes=row.deliverable_id)
     again = await client.post(url(revised, "/messages"), headers=owner, json=message("And now?"))
     assert again.status_code == 200, again.text
@@ -321,31 +326,37 @@ async def test_reader_message_is_untrusted_input_in_the_owner_context(chat):
     # Readers never learn the owner's conversation id; it is the owner's to open.
     assert response.json()["conversation_id"] is None
     other = await reader_conversation(h, row, f"user:{OTHER}")
-    assert other.conversation_id != conversation_id_for(row.lineage_id, f"user:{OWNER}", h.agent_id)
+    assert other.conversation_id != conversation_id_for(
+        row.lineage_id, f"user:{OWNER}", h.agent_id, surface="owner"
+    )
 
 
-@pytest.mark.asyncio
-async def test_the_chat_reads_an_items_notes_only_for_the_projects_people(chat):
-    h, _, client = chat
+async def publish_with_notes(h: Harness, **chat):
+    """A document with a private note that OTHER, who is not in its project, may act on."""
     notes = json.dumps([{"id": "n", "text": "Secret plan", "author": OWNER}])
     source, _ = await write_artifact_document(
         session_factory=h.factory,
         artifact_store=h.store,
         actor=ContentActor(OWNER, h.agent_id, h.conversation_id, None),
-        content=json.dumps({"title": "Task", "notes": notes}).encode(),
+        content=json.dumps([{"title": "Task", "notes": notes, "day": "2026-01-02"}]).encode(),
         filename="state.json",
         mime_type="application/json",
         kind="file",
         purpose="artifact_write",
     )
-    body = payload()
+    body = payload(**chat)
     body["data_sources"] = {"state": {"artifact": source.artifact_id}}
+    body["params"] = {"tab": {"type": "text", "default": "", "max_length": 200}}
+    body["metadata"] = {
+        "unused": {"query": "SELECT CAST(notes AS VARCHAR) AS value FROM state", "param": "tab"}
+    }
     body["actions"]["note"] = {
         "label": "Note",
         "inputs": {"text": {"type": "text", "max_length": 200}},
         "workflow": {"steps": [{"name": "note", "type": "run", "prompt": "Note it."}]},
     }
     body["blocks"] = [
+        {"type": "markdown", "content": "Two are open."},
         {
             "type": "data_table",
             "layout": "items",
@@ -358,7 +369,22 @@ async def test_the_chat_reads_an_items_notes_only_for_the_projects_people(chat):
                     "notes": {"list_column": "notes", "add": {"run": "note", "text_input": "text"}}
                 },
             },
-        }
+        },
+        # A list that reads the notes too and shows only the titles.
+        {
+            "type": "data_table",
+            "row_key": "title",
+            "columns": [{"key": "title", "label": "title"}, {"label": "hint"}],
+            "rows": {
+                "query": "SELECT title, 'x' AS hint, CAST(notes AS VARCHAR) AS notes FROM state"
+            },
+        },
+        {
+            "type": "data_table",
+            "row_key": "title",
+            "columns": [{"key": "title", "label": "Title"}, {"key": "day", "label": "Day"}],
+            "rows": {"query": "SELECT title, CAST(CAST(day AS VARCHAR) AS DATE) AS day FROM state"},
+        },
     ]
     row = await publish(h, body)
     async with h.factory() as db:
@@ -370,12 +396,330 @@ async def test_the_chat_reads_an_items_notes_only_for_the_projects_people(chat):
             PersonGrantRequest(principal_email=OTHER, expected_version=0, allow_actions=True),
         )
         await db.commit()
+    return row
+
+
+@pytest.mark.asyncio
+async def test_the_chat_reads_an_items_notes_only_for_the_projects_people(chat):
+    h, _, client = chat
+    row = await publish_with_notes(h)
     for headers, reads in (({"x-test-user": OWNER}, True), ({"x-test-user": OTHER}, False)):
         response = await client.post(url(row, "/messages"), headers=headers, json=message())
         assert response.status_code == 200, response.text
         document = h.scheduler.calls[-1]["contextual_messages"][1]["content"]
         assert "Task" in document
         assert ("Secret plan" in document) is reads
+
+
+@pytest.mark.asyncio
+async def test_the_chat_may_not_show_a_page_that_its_reader_does_not_get(chat):
+    h, service, client = chat
+    row = await publish_with_notes(h, allow_revisions=True)
+    body = copy.deepcopy(row.rich_payload)
+    listed = body.pop("blocks")
+    body["params"] = {
+        "tab": {"type": "enum", "options": ["less", "more"], "default": "less"},
+        "row": {"type": "text", "default": "", "max_length": 200},
+    }
+    body.pop("metadata", None)
+    body["pages"] = [
+        {"id": "one", "title": "One", "blocks": listed[:2]},
+        {
+            "id": "two",
+            "title": "Two",
+            "when": {"param": "tab", "equals": "more"},
+            "blocks": [{"type": "grid", "blocks": listed[2:3]}],
+        },
+        {
+            "id": "again",
+            "title": "Again",
+            "blocks": [{"type": "grid", "blocks": listed[2:3]}],
+        },
+        {
+            "id": "three",
+            "title": "Three",
+            "repeat": {"query": "SELECT title AS value FROM state WHERE false", "param": "row"},
+            "blocks": [
+                {"type": "markdown", "content": "Each"},
+                {
+                    "type": "grid",
+                    "when": {"param": "tab", "equals": "more"},
+                    "blocks": listed[3:],
+                },
+            ],
+        },
+    ]
+    row = await publish(h, body, supersedes=row.deliverable_id)
+    chat_of = await _bound_conversation(h, client, row, {"x-test-user": OTHER})
+    for patch, refused in (
+        ([{"op": "remove", "path": "/pages/1/when"}], True),
+        ([{"op": "move", "from": "/pages/1/blocks/0", "path": "/pages/0/blocks/-"}], True),
+        ([{"op": "remove", "path": "/pages/3/blocks/1/when"}], True),
+        ([{"op": "move", "from": "/pages/3/blocks/1", "path": "/pages/0/blocks/-"}], True),
+        ([{"op": "move", "from": "/pages/1/when", "path": "/pages/1/blocks/0/when"}], True),
+        ([{"op": "move", "from": "/pages/1/when", "path": "/pages/2/when"}], True),
+        ([{"op": "replace", "path": "/pages/1/title", "value": "More"}], False),
+    ):
+        arguments = {"patch": patch, "summary": "Show"}
+        result = await service.handle(
+            ToolCall(call_id=uuid4().hex, name="document_revise", arguments=arguments), *chat_of
+        )
+        assert result.is_error is refused, (patch, result.output)
+        assert not refused or json.loads(result.output)["code"] == "private_notes"
+
+
+@pytest.mark.asyncio
+async def test_the_chat_may_not_go_around_the_notes_that_its_reader_does_not_get(chat):
+    """Neither a raw source nor a revision that shows it hands out what the page leaves out."""
+    h, service, client = chat
+    row = await publish_with_notes(h, allow_revisions=True)
+    source = row.rich_payload["data_sources"]["state"]["artifact"]
+
+    async def run(reader, name, **arguments):
+        result = await service.handle(
+            ToolCall(call_id=uuid4().hex, name=name, arguments=arguments), *chats[reader]
+        )
+        return result.is_error, result.output
+
+    chats = {
+        reader: await _bound_conversation(h, client, row, {"x-test-user": reader})
+        for reader in (OWNER, OTHER)
+    }
+    raw = ("document_read", {"part": "source", "source": "state"})
+    sql = ("data_sql", {"sources": {"state": source}, "sql": "SELECT notes FROM state"})
+    write = ("artifact_write", {"supersedes": source, "content": "{}"})
+    for name, arguments in (raw, sql, write):
+        error, output = await run(OTHER, name, **arguments)
+        assert error and json.loads(output)["code"] == "private_notes", (name, output)
+        assert "Secret plan" not in output
+    error, output = await run(OTHER, "document_read", part="data")
+    assert not error and "Task" in output and "Secret plan" not in output
+    # A search tells also by what it finds.
+    for reader, finds in ((OTHER, False), (OWNER, True)):
+        error, output = await run(reader, "document_read", part="data", find="Secret plan")
+        rows = json.loads(json.loads(output)["content"])["rows"]
+        assert not error and bool(rows) is finds, output
+
+    # Copies of the list without its declaration of notes, or without the list.
+    plain = {
+        key: row.rich_payload["blocks"][1][key] for key in ("type", "columns", "row_key", "rows")
+    }
+    plain_text = {"type": "markdown", "content": "Two"}
+    # A failed query quotes the value that it could not convert.
+    failing = {**plain, "rows": {"query": "SELECT title, CAST(notes AS INT) AS notes FROM state"}}
+    for patch in (
+        # The second list starts without the notes and gets a column for them.
+        [{"op": "add", "path": "/blocks/2/columns/-", "value": {"key": "notes", "label": "N"}}],
+        # A query that nothing evaluates becomes the tabs of a page.
+        [
+            {
+                "op": "add",
+                "path": "/pages",
+                "value": [
+                    {"id": "one", "title": "One", "blocks": row.rich_payload["blocks"]},
+                    {"id": "two", "title": "Two", "blocks": [plain_text]},
+                ],
+            },
+            {"op": "remove", "path": "/blocks"},
+            {"op": "move", "from": "/metadata/unused", "path": "/pages/1/repeat"},
+        ],
+        # Other rows are of today.
+        [{"op": "add", "path": "/timezone", "value": "Pacific/Auckland"}],
+        # A column without a key gets its data by the label.
+        [{"op": "replace", "path": "/blocks/2/columns/1/label", "value": "notes"}],
+        [{"op": "add", "path": "/blocks/-", "value": failing}],
+        [{"op": "add", "path": "/blocks/-", "value": plain}],
+        [{"op": "replace", "path": "/blocks/1", "value": plain}],
+        [{"op": "remove", "path": "/blocks/1/item/detail/notes"}],
+        [{"op": "remove", "path": "/blocks/1"}],
+        # Kept in the definition, but where no page shows it and nothing filters it.
+        [{"op": "move", "from": "/blocks/1", "path": "/spare"}],
+        [
+            {
+                "op": "add",
+                "path": "/params",
+                "value": {
+                    "tab": {"type": "text", "default": "", "max_length": 200},
+                    "x": {
+                        "type": "enum",
+                        "options": {"query": "SELECT CAST(notes AS VARCHAR) FROM state"},
+                    },
+                },
+            }
+        ],
+    ):
+        error, output = await run(OTHER, "document_revise", patch=patch, summary="Show")
+        assert error and json.loads(output)["code"] == "private_notes", (patch, output)
+        assert "Secret plan" not in output
+    # Text and labels stay open to revision, as for everybody.
+    error, output = await run(
+        OTHER,
+        "document_revise",
+        patch=[
+            {"op": "replace", "path": "/blocks/0/content", "value": "One is open."},
+            {"op": "replace", "path": "/blocks/1/columns/0/label", "value": "Task"},
+        ],
+        summary="Count again",
+    )
+    assert not error, output
+    assert "cannot read or change its data sources" in _notice_to(h, OTHER)
+
+    for name, arguments in (raw, sql):
+        error, output = await run(OWNER, name, **arguments)
+        assert not error and "Secret plan" in output, (name, output)
+    assert "part=source" in _notice_to(h, OWNER)
+
+    # An unchanged query can fail on newer data, and then quotes it.
+    await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=ContentActor(OWNER, h.agent_id, h.conversation_id, None),
+        content=json.dumps([{"title": "Task", "notes": "[]", "day": "Secret plan"}]).encode(),
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source,
+    )
+    again = [{"op": "replace", "path": "/blocks/0/content", "value": "None is open."}]
+    for reader in (OWNER, OTHER):
+        error, output = await run(reader, "document_revise", patch=again, summary="Count")
+        assert error and json.loads(output)["code"] == "rich_binding_failed", output
+        assert ("Secret plan" in output) is (reader == OWNER)
+
+
+def _notice_to(h: Harness, reader: str) -> str:
+    """What the last turn of this reader told the agent about the chat."""
+    calls = [
+        call
+        for call in h.scheduler.calls
+        if call["user_message_metadata"]["document_chat"]["reader"]["user_email"] == reader
+    ]
+    return calls[-1]["contextual_messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_the_chat_reads_the_documents_instructions_only_for_the_projects_people(chat):
+    """The agent repeats what it reads, so it reads the definition that its reader gets."""
+    h, service, client = chat
+    prompt, follow_up, guidance = "Skip the unpaid bag.", "Ask for a discount.", "Sell the Kenya."
+    body = payload(allow_revisions=True, instructions=guidance)
+    body["actions"]["add_bag"]["workflow"]["steps"][0]["prompt"] = prompt
+    body["actions"]["bargain"] = {"label": "Bargain", "chat": follow_up}
+    row = await publish(h, body)
+    async with h.factory() as db:
+        await set_person(
+            db,
+            OWNER,
+            "deliverable",
+            row.deliverable_id,
+            PersonGrantRequest(principal_email=OTHER, expected_version=0, allow_actions=True),
+        )
+        await db.commit()
+    for reader, reads in ((OWNER, True), (OTHER, False)):
+        bound = await _bound_conversation(h, client, row, {"x-test-user": reader})
+        sent = h.scheduler.calls[-1]["contextual_messages"]
+        # The owner's guidance is for the agent, whoever reads.
+        assert guidance in sent[0]["content"]
+        read = await service.handle(
+            ToolCall(call_id=uuid4().hex, name="document_read", arguments={"part": "payload"}),
+            *bound,
+        )
+        for text in (sent[1]["content"], read.output):
+            assert "Stock is fine." in text and "Add bag" in text
+            assert [value in text for value in (prompt, follow_up, guidance)] == [reads] * 3
+
+    async def revise(*patch):
+        result = await service.handle(
+            ToolCall(
+                call_id=uuid4().hex,
+                name="document_revise",
+                arguments={"patch": list(patch), "summary": "Move"},
+            ),
+            *bound,
+        )
+        assert not result.is_error, result.output
+        head = json.loads(result.output)["deliverable_id"]
+        async with h.factory() as db:
+            saved = await db.get(DeliverableRow, head)
+        await hydrate_deliverable_payload(saved, h.store)
+        return saved.rich_payload
+
+    # A revision copies no instruction into the text, and it loses none.
+    revised = await revise(
+        {"op": "copy", "from": "/actions/bargain/chat", "path": "/blocks/0/content"}
+    )
+    assert follow_up not in json.dumps(revised["blocks"])
+    assert (revised["actions"], revised["chat"]) == (
+        row.rich_payload["actions"],
+        row.rich_payload["chat"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_a_reader_outside_the_project_starts_an_old_chat_again(chat):
+    """The agent of an old chat read the whole definition, and could still repeat it."""
+    h, service, client = chat
+    row = await publish(h)
+    async with h.factory() as db:
+        await set_person(
+            db,
+            OWNER,
+            "deliverable",
+            row.deliverable_id,
+            PersonGrantRequest(principal_email=OTHER, expected_version=0, allow_actions=True),
+        )
+        old = {}
+        for reader in (OWNER, OTHER):
+            key = encode(["document_chat", row.lineage_id, f"user:{reader}", h.agent_id])
+            old[reader] = "conv_" + hashlib.sha256(key).hexdigest()[:32]
+            await create_conversation(
+                db,
+                OWNER,
+                h.agent_id,
+                "web",
+                title="Old",
+                context_data={"kind": "document_chat", "document_chat": {}},
+                conversation_id=old[reader],
+                visibility="private",
+            )
+        await db.commit()
+
+    async def talks_in(reader: str) -> set[str]:
+        """The chats that two messages of a reader reach, and whose items the reader gets."""
+        service.transcript.reset_mock()
+        for _ in range(2):
+            sent = await client.post(
+                url(row, "/messages"), headers={"x-test-user": reader}, json=message()
+            )
+            assert sent.status_code == 200, sent.text
+        shown = {call.args[0].conversation_id for call in service.transcript.await_args_list}
+        actor = Actor.user(reader)
+        subject = await service.actions.subject(actor, row.deliverable_id)
+        history = await service.reader_conversation(actor, subject)
+        async with h.factory() as db:
+            turns = await db.scalars(
+                select(DirectTurnRequestRow.conversation_id).where(
+                    DirectTurnRequestRow.idempotency_key.is_not(None)
+                )
+            )
+            used = set(turns) - reached
+        reached.update(used)
+        assert used == shown == {history.conversation_id}
+        return used
+
+    reached: set[str] = set()
+    before = (await client.get(url(row), headers={"x-test-user": OTHER})).json()
+    assert (before["can_chat"], before["items"]) == (True, [])
+    service.transcript.assert_not_awaited()
+    assert await talks_in(OWNER) == {old[OWNER]}
+    assert old[OTHER] not in await talks_in(OTHER)
+    member = conversation_id_for(row.lineage_id, f"user:{OTHER}", h.agent_id, surface="project")
+    assert member == old[OTHER]
+    async with h.factory() as db:
+        kept = await db.get(Conversation, old[OTHER])
+    # Its owner still finds it.
+    assert (kept.status, kept.user_email, kept.title) == ("active", OWNER, "Old")
 
 
 @pytest.mark.asyncio
@@ -420,7 +764,7 @@ async def test_permission_mirrors_actions_for_grants_and_project_members(chat):
     shared = await publish(h, project_id=project.project_id)
     member = await client.post(url(shared, "/messages"), headers=other, json=message())
     assert member.status_code == 200, member.text
-    conversation = await reader_conversation(h, shared, f"user:{OTHER}")
+    conversation = await reader_conversation(h, shared, f"user:{OTHER}", surface="project")
     assert (conversation.user_email, conversation.project_id, conversation.visibility) == (
         OWNER,
         project.project_id,
@@ -469,7 +813,7 @@ async def test_share_links_chat_only_with_allow_actions_and_a_guest_session(chat
         turn = await db.scalar(
             select(DirectTurnRequestRow.turn_id).where(
                 DirectTurnRequestRow.conversation_id
-                == conversation_id_for(row.lineage_id, reader, h.agent_id)
+                == conversation_id_for(row.lineage_id, reader, h.agent_id, surface="link")
             )
         )
     run = ToolCall(
@@ -487,7 +831,9 @@ async def test_share_links_chat_only_with_allow_actions_and_a_guest_session(chat
             .values(revoked=True)
         )
         await db.commit()
-    ended = await service.handle(run, conversation_id_for(row.lineage_id, reader, h.agent_id), turn)
+    ended = await service.handle(
+        run, conversation_id_for(row.lineage_id, reader, h.agent_id, surface="link"), turn
+    )
     assert ended.is_error
     async with h.factory() as db:
         assert (await db.scalar(select(func.count()).select_from(DeliverableActionRun))) == 0
@@ -519,6 +865,31 @@ async def test_message_rate_limits_for_members_and_guests(chat):
         (await client.post(endpoint, headers=guest, json=message())).status_code for _ in range(5)
     ]
     assert statuses == [200, 200, 200, 200, 429]
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_arrives_twice_at_once_is_one_message(chat, monkeypatch):
+    h, service, client = chat
+    row = await publish(h)
+    evaluate, both = service.data.evaluate, asyncio.Barrier(2)
+
+    async def together(*args, **kwargs):
+        # Both have passed the check for a resend. The times that they note have only seconds.
+        evaluated = await evaluate(*args, **kwargs)
+        await asyncio.sleep(1.1 * await both.wait())
+        return evaluated
+
+    monkeypatch.setattr(service.data, "evaluate", together)
+    body = message()
+    answers = await asyncio.gather(
+        *(
+            client.post(url(row, "/messages"), headers={"x-test-user": OWNER}, json=body)
+            for _ in range(2)
+        )
+    )
+    assert [answer.status_code for answer in answers] == [200, 200], [a.text for a in answers]
+    async with h.factory() as db:
+        assert await db.scalar(select(func.count()).select_from(DirectTurnRequestRow)) == 1
 
 
 async def _owner_and_member_chats(h: Harness, client, row) -> tuple[Conversation, Conversation]:
@@ -647,7 +1018,7 @@ async def test_owner_audits_every_reader_chat_and_nobody_else_reads_them(chat):
     row = await publish(h, project_id=project.project_id)
     sent = await client.post(url(row, "/messages"), headers={"x-test-user": OTHER}, json=message())
     assert sent.status_code == 200, sent.text
-    member_chat = await reader_conversation(h, row, f"user:{OTHER}")
+    member_chat = await reader_conversation(h, row, f"user:{OTHER}", surface="project")
     async with h.factory() as db:
         assert await can_read_conversation(db, member_chat, OWNER) is True
         # The member reads their chat through the document, not as a conversation;
@@ -720,24 +1091,29 @@ async def test_reader_history_shows_only_document_events(chat):
     assert (marker.summary, marker.summary_preview) == (None, "")
 
 
-async def reader_conversation(h: Harness, row, reader: str) -> Conversation:
+async def reader_conversation(
+    h: Harness, row, reader: str, *, surface: str | None = None
+) -> Conversation:
+    surface = surface or ("owner" if reader == f"user:{OWNER}" else "grant")
     async with h.factory() as db:
         conversation = await db.get(
-            Conversation, conversation_id_for(row.lineage_id, reader, h.agent_id)
+            Conversation,
+            conversation_id_for(row.lineage_id, reader, h.agent_id, surface=surface),
         )
     assert conversation is not None
     return conversation
 
 
 async def _bound_conversation(
-    h: Harness, client, row, headers, text="What is low?", params=None
+    h: Harness, client, row, headers, text="What is low?", params=None, surface=None
 ) -> tuple[str, str]:
     """Send one reader message; return its conversation and the admitted turn."""
     body = {**message(text), "params": params or {}}
     response = await client.post(url(row, "/messages"), headers=headers, json=body)
     assert response.status_code == 200, response.text
     reader = f"user:{headers['x-test-user']}"
-    conversation_id = (await reader_conversation(h, row, reader)).conversation_id
+    conversation = await reader_conversation(h, row, reader, surface=surface)
+    conversation_id = conversation.conversation_id
     async with h.factory() as db:
         turn_id = await db.scalar(
             select(DirectTurnRequestRow.turn_id)

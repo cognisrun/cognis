@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from cognis import json_codec as json
 from cognis.logging import get_logger
-from cognis.models.tool import ToolResult
+from cognis.models.tool import DEFAULT_TOOL_RESULT_MAX_CHARS, ToolResult
 from cognis.text_patches import (
     PatchFormatError,
     parse_patch_operations,
@@ -53,7 +53,9 @@ logger = get_logger(__name__)
 
 _MAX_READ_LINES = 2000
 _MAX_LINE_LENGTH = 2000
-_MAX_READ_OUTPUT_CHARS = 50_000
+# Stays below the read tool's output budget with room for the notices, so the
+# controller never cuts a file view in the middle.
+_MAX_READ_OUTPUT_CHARS = DEFAULT_TOOL_RESULT_MAX_CHARS - 1_000
 _MAX_INLINE_BINARY_READ_BYTES = 10 * 1024 * 1024
 _MAX_FORMATTER_DIFF_CHARS = 2000
 _TEXTUAL_BINARY_MIME_TYPES = {"image/svg+xml"}
@@ -651,6 +653,7 @@ async def handle_read(arguments: dict[str, Any], context: ToolExecutionContext) 
 
     output_lines: list[str] = []
     emitted = 0
+    budget_reached = False
     for i, line in enumerate(selected, start=offset):
         line_content = line.rstrip("\n\r")
         if len(line_content) > _MAX_LINE_LENGTH:
@@ -661,11 +664,13 @@ async def handle_read(arguments: dict[str, Any], context: ToolExecutionContext) 
             and sum(len(existing) + 1 for existing in output_lines) + len(candidate)
             > _MAX_READ_OUTPUT_CHARS
         ):
+            budget_reached = True
             break
         output_lines.append(candidate)
         emitted += 1
 
     result = "\n".join(output_lines)
+    returned_chars = len(result)
     next_offset = offset + emitted
     if requested_limit > limit:
         result += (
@@ -674,8 +679,13 @@ async def handle_read(arguments: dict[str, Any], context: ToolExecutionContext) 
         )
     if next_offset <= total:
         shown_end = offset + max(0, emitted - 1)
+        partial = (
+            f"PARTIAL view: {returned_chars:,} characters returned, the read output limit. "
+            if budget_reached
+            else ""
+        )
         result += (
-            f"\n\n(Showing lines {offset}-{shown_end} of {total}. "
+            f"\n\n({partial}Showing lines {offset}-{shown_end} of {total}. "
             f"Use offset={next_offset} and limit≤{limit} to continue.)"
         )
 

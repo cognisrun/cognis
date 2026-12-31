@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,13 +26,32 @@ async def get_app_contact_attachment(
 ) -> ArtifactRecordRow | None:
     """Authorize one published attachment, not its lineage or the sender's workspace."""
     publication = await session.get(AppChannelDeliveryRow, delivery_id)
-    outbox = await session.get(ChannelDeliveryOutboxRow, delivery_id)
-    if (
-        publication is None
-        or publication.recipient_email != user_email
-        or publication.published_at is None
-        or outbox is None
+    if publication is None or publication.recipient_email != user_email:
+        return None
+    published = await published_attachment(session, publication, artifact_id)
+    # Revoking the person in Library also closes the copies already delivered to them.
+    if published is None or await revoked_person_refs(
+        session, published.owner_email, user_email, [published.attachment]
     ):
+        return None
+    return published.artifact
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedAttachment:
+    """A file of a published message that its sender still has."""
+
+    owner_email: str
+    attachment: dict[str, Any]
+    artifact: ArtifactRecordRow
+
+
+async def published_attachment(
+    session: AsyncSession, publication: AppChannelDeliveryRow, artifact_id: str
+) -> PublishedAttachment | None:
+    """Find a file of a message. The caller checks who asks and whether access was revoked."""
+    outbox = await session.get(ChannelDeliveryOutboxRow, publication.delivery_id)
+    if publication.published_at is None or outbox is None:
         return None
     attachment = next(
         (
@@ -52,15 +73,12 @@ async def get_app_contact_attachment(
         or not await artifact_mirror_is_readable(session, artifact)
     ):
         return None
-    # Revoking the person in Library also closes the copies already delivered to them.
-    if await revoked_person_refs(session, outbox.user_email, user_email, [attachment]):
-        return None
     if artifact.expires_at is not None:
         expires = artifact.expires_at
         expires = expires.replace(tzinfo=UTC) if expires.tzinfo is None else expires
         if expires <= datetime.now(UTC):
             return None
-    return artifact
+    return PublishedAttachment(outbox.user_email, attachment, artifact)
 
 
 def app_contact_binding_id(conversation: Conversation) -> str | None:

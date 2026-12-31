@@ -136,7 +136,7 @@
         "output_schema": {"type": "object", "properties": {"sources": {"type": "array"}}, "required": ["sources"]},
         "tools": ["builtin:data_sql"],
         "allow_side_effects": true,
-        "limits": {"wall_seconds": 240, "max_calls": 120, "concurrency": 1}
+        "limits": {"wall_seconds": 420, "max_calls": 150, "concurrency": 1}
       }
     },
     {
@@ -168,6 +168,7 @@
     {
       "name": "merge",
       "type": "tool_call",
+      "on_error": "continue",
       "tool_call": {
         "tool": "data_sql",
         "allow_side_effects": true,
@@ -188,6 +189,19 @@
         },
         "fail_on_error": true
       }
+    },
+    {
+      "name": "merge_retry",
+      "type": "condition",
+      "description": "A conflict means another save came first and nothing was written: save again. A try that meets other saves takes about 10 to 20 seconds, so ten more outlast a quick sweep's check.",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.merge.error or '') }}", "then": "merge", "max_loop_iterations": 10, "on_exhausted": "continue"}
+    },
+    {
+      "name": "merge_failed",
+      "type": "tool_call",
+      "description": "Fails the sweep when its merge was not saved.",
+      "when": "{{ steps.merge.error is not none }}",
+      "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {"sql": "SELECT error('not saved')"}, "summary": "The sweep could not save its merge.", "fail_on_error": true}
     },
     {
       "name": "refresh_merged",
@@ -217,6 +231,7 @@
     {
       "name": "settle",
       "type": "tool_call",
+      "on_error": "continue",
       "tool_call": {
         "tool": "data_sql",
         "allow_side_effects": true,
@@ -231,6 +246,18 @@
       }
     },
     {
+      "name": "settle_retry",
+      "type": "condition",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.settle.error or '') }}", "then": "settle", "max_loop_iterations": 10, "on_exhausted": "continue"}
+    },
+    {
+      "name": "settle_failed",
+      "type": "tool_call",
+      "description": "Fails the sweep when its proposal was not saved.",
+      "when": "{{ steps.settle.error is not none }}",
+      "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {"sql": "SELECT error('not saved')"}, "summary": "The sweep could not save its proposed links and promises.", "fail_on_error": true}
+    },
+    {
       "name": "curate_gate",
       "type": "condition",
       "condition": {"if": "{{ steps.plan.outputs.mode == 'full' }}", "then": "curate_open", "else": "done"}
@@ -238,6 +265,7 @@
     {
       "name": "curate_open",
       "type": "tool_call",
+      "on_error": "continue",
       "tool_call": {
         "tool": "data_sql",
         "allow_side_effects": true,
@@ -264,6 +292,18 @@
       }
     },
     {
+      "name": "curate_open_retry",
+      "type": "condition",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.curate_open.error or '') }}", "then": "curate_open", "max_loop_iterations": 10, "on_exhausted": "continue"}
+    },
+    {
+      "name": "curate_open_failed",
+      "type": "tool_call",
+      "description": "Fails the sweep when the input of its curation was not saved.",
+      "when": "{{ steps.curate_open.error is not none }}",
+      "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {"sql": "SELECT error('not saved')"}, "summary": "The sweep could not save the input of its curation.", "fail_on_error": true}
+    },
+    {
       "name": "has_items",
       "type": "condition",
       "condition": {"if": "{{ steps.curate_open.outputs.items > 0 }}", "then": "curate", "else": "acts"}
@@ -280,6 +320,7 @@
     {
       "name": "curated",
       "type": "tool_call",
+      "on_error": "continue",
       "tool_call": {
         "tool": "data_sql",
         "allow_side_effects": true,
@@ -292,6 +333,18 @@
         },
         "fail_on_error": true
       }
+    },
+    {
+      "name": "curated_retry",
+      "type": "condition",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.curated.error or '') }}", "then": "curated", "max_loop_iterations": 10, "on_exhausted": "continue"}
+    },
+    {
+      "name": "curated_failed",
+      "type": "tool_call",
+      "description": "Fails the sweep when its curation was not saved.",
+      "when": "{{ steps.curated.error is not none }}",
+      "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {"sql": "SELECT error('not saved')"}, "summary": "The sweep could not save its curation.", "fail_on_error": true}
     },
     {
       "name": "refresh_curated",
@@ -324,6 +377,11 @@
         },
         "fail_on_error": true
       }
+    },
+    {
+      "name": "acts_retry",
+      "type": "condition",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.acts.error or '') }}", "then": "acts", "max_loop_iterations": 10, "on_exhausted": "continue"}
     },
     {
       "name": "recap_open",
@@ -395,6 +453,11 @@
         },
         "fail_on_error": true
       }
+    },
+    {
+      "name": "recaps_retry",
+      "type": "condition",
+      "condition": {"if": "{{ '{\"code\": \"conflict\"' in (steps.recaps.error or '') }}", "then": "recaps", "max_loop_iterations": 10, "on_exhausted": "continue"}
     },
     {
       "name": "done",

@@ -530,6 +530,8 @@ async def test_handoff_matches_direct_chat_controller_schemas_and_system_prefix(
         agent=f.agent,
         tool_registry=f.registry,
     )
+    # A direct chat turn captures its orchestration target catalog before exposure.
+    await f.loop._refresh_orchestration_target_snapshot(direct_ctx)
     controller = f.loop._build_controller_tool_exposure(direct_ctx)
     exposure, *_ = await f.loop.prepare_auxiliary_tools(
         direct_ctx,

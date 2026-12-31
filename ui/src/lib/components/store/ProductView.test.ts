@@ -6,7 +6,7 @@ import ProductView from './ProductView.svelte';
 // The page loads the lightbox on first use; load it up front so a test does not wait for its compilation.
 await import('$lib/components/ImageLightbox.svelte');
 
-const { showcaseProduct, household, journal, officialProduct, productOf, storeCatalog, followupSummary, notesApp, notesWithGrownUpdate } = storeFixtures(packagesSource());
+const { showcaseProduct, household, journal, officialProduct, productOf, storeCatalog, followupSummary, notesApp, notesWithGrownUpdate, federatedProduct } = storeFixtures(packagesSource());
 
 vi.mock('$lib/projects/icon-catalog', () => ({ projectIconCatalog: [] }));
 const { product, catalog, detail, projectDetail, projectList, session, install, withdraw } = vi.hoisted(() => ({
@@ -168,7 +168,7 @@ describe('product page', () => {
 
   it('shows the release date as written, and only web links from the package\u2019s own metadata', async () => {
     const listing = productOf(journal, []);
-    product.mockResolvedValue({ ...listing, information: { ...listing.information, homepage: 'https://example.org/journal', support: 'javascript:alert(1)' } });
+    product.mockResolvedValue({ ...listing, information: { ...listing.information, homepage: 'https://example.org/journal', support: 'javascript:alert(1)', source_code: 'https://example.org/apps/journal' } });
     render(ProductView, { packageId: journal.package_id });
     expect(await screen.findByTestId('whats-new')).toBeInTheDocument();
     // The recorded latest release is dated 2026-12-28.
@@ -177,6 +177,16 @@ describe('product page', () => {
     // The accessible name ends with the external-link mark's "(opens external site)".
     expect(information.getByRole('link', { name: /^https:\/\/example\.org\/journal/ })).toHaveAttribute('rel', 'noopener noreferrer');
     expect(information.queryByText('Support')).not.toBeInTheDocument();
+    expect(information.getByText('Source code')).toBeInTheDocument();
+    expect(information.getByRole('link', { name: /^https:\/\/example\.org\/apps\/journal/ })).toHaveAttribute('href', 'https://example.org/apps/journal');
+  });
+
+  it('shows no Source code link for an address that is not a web link', async () => {
+    const listing = productOf(journal, []);
+    product.mockResolvedValue({ ...listing, information: { ...listing.information, source_code: 'javascript:alert(1)' } });
+    render(ProductView, { packageId: journal.package_id });
+    const information = within(await screen.findByTestId('product-information'));
+    expect(information.queryByText('Source code')).not.toBeInTheDocument();
   });
 
   it('names the languages an app comes in, each in its own language, and nothing when it does not say', async () => {
@@ -468,6 +478,80 @@ describe('product page', () => {
       render(ProductView, { packageId: journal.package_id, projectId: 'proj_a' });
       expect(await screen.findByText('This project is no longer available to you.')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /^Set up/ })).not.toBeInTheDocument();
+    });
+  });
+
+  describe('an app from another Cognis instance', () => {
+    const show = (name: Parameters<typeof federatedProduct>[0]) => {
+      const value = federatedProduct(name);
+      product.mockResolvedValue(value);
+      render(ProductView, { packageId: value.package_id });
+      return value;
+    };
+
+    it('says who made it, where, and that Cognis Store has not reviewed it, also before getting it', async () => {
+      const value = show('get');
+      expect(await screen.findByTestId('product-publisher')).toHaveTextContent('Alice @alice@a.example.org');
+      expect(screen.getByTestId('product-remote')).toHaveTextContent('From another Cognis. Cognis Store has not reviewed it.');
+      expect(screen.queryByTestId('product-remote-note')).not.toBeInTheDocument();
+      expect(screen.getByRole('list', { name: 'What it can do' })).toHaveTextContent('Connects to the internet');
+      // Nothing technical on the page: its ID here is a digest.
+      expect(document.body.textContent).not.toContain(value.package_id);
+      await fireEvent.click(screen.getByRole('button', { name: 'Get' }));
+      const sheet = within(screen.getByRole('dialog', { name: 'Get Notes' }));
+      expect(sheet.getByTestId('get-remote')).toHaveTextContent('Made by Alice @alice@a.example.org. Cognis Store has not reviewed it.');
+      expect(sheet.getByTestId('get-trust')).toHaveTextContent('This app runs its own programs');
+      install.mockResolvedValue(federatedProduct('got'));
+      await fireEvent.click(sheet.getByRole('button', { name: 'Get' }));
+      expect(install).toHaveBeenCalledExactlyOnceWith(value.package_id, {
+        version: '1.0.0', audience: { type: 'user' }, release_digest: value.versions[0].release_digest,
+      });
+    });
+
+    it('cannot be got while its instance does not answer', async () => {
+      show('get_silent');
+      expect(await screen.findByTestId('product-remote-note')).toHaveTextContent('a.example.org isn’t answering right now.');
+      expect(screen.getByRole('button', { name: 'Not reachable' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Get' })).not.toBeInTheDocument();
+    });
+
+    it('keeps working without its instance for whoever has it', async () => {
+      const value = { ...federatedProduct('got_silent'), kind: 'app' as const };
+      product.mockResolvedValue(value);
+      render(ProductView, { packageId: value.package_id });
+      expect(await screen.findByTestId('product-remote-note')).toHaveTextContent('The app keeps working, without updates.');
+      expect(screen.getByRole('button', { name: 'Set up' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: 'Not reachable' })).not.toBeInTheDocument();
+    });
+
+    it('makes only what the page showed available to a project', async () => {
+      projectList.mockResolvedValue([{ project_id: 'proj_a', name: 'Marketing', status: 'active', caller_role: 'manager' }]);
+      const value = { ...federatedProduct('get'), can_install: [{ type: 'project' as const, id: 'proj_a' }] };
+      product.mockResolvedValue(value);
+      install.mockRejectedValue(new ApiError('internal text', { status: 409, code: 'pending_changed' }));
+      render(ProductView, { packageId: value.package_id });
+      await fireEvent.click(await screen.findByRole('button', { name: 'Make available to…' }));
+      const sheet = within(screen.getByRole('dialog', { name: /Make Notes available/ }));
+      const choice = await sheet.findByRole('option', { name: 'Marketing' });
+      await fireEvent.change(sheet.getByRole('combobox'), { target: { value: choice.getAttribute('value') } });
+      await fireEvent.click(sheet.getByRole('button', { name: 'Make available' }));
+      expect(install).toHaveBeenCalledExactlyOnceWith(value.package_id, {
+        version: '1.0.0', audience: { type: 'project', id: 'proj_a' }, release_digest: value.versions[0].release_digest,
+      });
+      expect(await sheet.findByRole('alert')).toHaveTextContent('This app changed while you were looking, so nothing was made available.');
+    });
+
+    it('offers the publisher the switch, and nobody else', async () => {
+      show('own');
+      expect(await screen.findByRole('switch', { name: 'Offer on trusted instances' })).not.toBeChecked();
+    });
+
+    it('has no switch where Cognis does not federate', async () => {
+      const value = { ...federatedProduct('own'), offered_to_instances: null };
+      product.mockResolvedValue(value);
+      render(ProductView, { packageId: value.package_id });
+      expect(await screen.findByTestId('publisher-controls')).toBeInTheDocument();
+      expect(screen.queryByTestId('instance-offer')).not.toBeInTheDocument();
     });
   });
 });

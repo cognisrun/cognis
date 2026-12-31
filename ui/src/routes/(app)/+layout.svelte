@@ -13,6 +13,8 @@
   import { provideConversationOpener } from '$lib/feedback/conversation-opener';
   provideConversationOpener(({ conversationId, ...rest }) =>
     openMiniChat({ href: `/chat/${encodeURIComponent(conversationId)}`, ...rest }));
+  import { provideDocumentExplainer } from '$lib/feedback/document-explainer';
+  provideDocumentExplainer((...args) => import('$lib/side-threads/document-explain').then(module => module.explainDocument(...args)));
   import CognisLogo from '$lib/components/CognisLogo.svelte';
   import PaletteHost from '$lib/components/palette/PaletteHost.svelte';
   import QuickChatHost from '$lib/components/chat/QuickChatHost.svelte';

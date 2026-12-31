@@ -21,6 +21,7 @@ from cognis.core.mcp_reference_access import configured_values
 from cognis.core.skill_access import skill_visibility_clause
 from cognis.core.value_references import ValueReferenceError, parse_reference
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.store.federation_models import ExternalAgentRow
 from cognis.store.models import (
     Agent,
     ChannelAccountRow,
@@ -109,6 +110,7 @@ async def find_stored_value_uses(
     await _add_mcp_servers(session, uses, owner_email)
     await _add_channels(session, uses, owner_email)
     await _add_llm_providers(session, uses, owner_email)
+    await _add_external_agents(session, uses, owner_email)
     for name, label in WEB_SEARCH_SECRETS.items():
         use = ValueUse("web_search", name.removesuffix("_api_key"), f"{label} web search")
         uses.secrets.append(SecretReference(SYSTEM_USER_EMAIL, name, None, use))
@@ -190,6 +192,25 @@ async def _add_llm_providers(
         for key in ("secret_name", "token_secret_name"):
             if isinstance(auth.get(key), str) and auth[key]:
                 uses.secrets.append(SecretReference(provider.owner_email, auth[key], None, use))
+
+
+async def _add_external_agents(
+    session: AsyncSession, uses: StoredValueUses, owner_email: str
+) -> None:
+    agents = await session.scalars(
+        select(ExternalAgentRow).where(
+            ExternalAgentRow.owner_email == owner_email, ExternalAgentRow.removed_at.is_(None)
+        )
+    )
+    for agent in agents:
+        for field_name in ("credential", "client_id"):
+            reference = None
+            with suppress(ValueReferenceError):
+                reference = parse_reference(str((agent.access or {}).get(field_name) or ""))
+            if reference is not None and reference.kind == "credential":
+                name = agent.name or str(agent.card.get("name") or agent.origin)
+                use = ValueUse("external_agent", agent.external_agent_id, name, field_name)
+                uses.credentials.append((reference.name, use))
 
 
 async def _add_skills(

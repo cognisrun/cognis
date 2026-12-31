@@ -18,9 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.channels.constants import (
+    APP_CHANNEL,
     EXPLICIT_CHANNEL_DELIVERY_SOURCES,
+    FEDERATED_CHANNEL,
     MANAGED_CHANNEL_FINAL_SOURCE,
     MANAGED_CHANNEL_OBJECTIVE_MAX_CHARS,
+    account_channel_type,
+    app_like_channel,
 )
 from cognis.channels.delivery_state import managed_delivery_outcome_uncertain
 from cognis.channels.group_context import (
@@ -44,12 +48,14 @@ from cognis.core.artifact_inputs import (
     resolve_owned_artifact_refs,
     safe_attachment_metadata,
 )
+from cognis.core.attachment_utils import without_attachment_note
 from cognis.core.external_managed_policy import (
     MANAGED_CHANNEL_CONTROL_TOOL_IDS,
     MEMORY_SEARCH_TOOLS,
     ChannelToolGrantError,
     resolve_channel_tool_grant,
 )
+from cognis.core.federation.channels import record_channel_change, remote_person_can_read
 from cognis.core.managed_conversations import ManagedConversationTurnObserver
 from cognis.core.message_envelope import message_metadata
 from cognis.core.step_profiles import StepProfileUnavailableError, step_profile_selects_tool
@@ -60,6 +66,8 @@ from cognis.models.tool import ToolResult
 from cognis.store import queries
 from cognis.store.direct_turns import NONTERMINAL_STATUSES
 from cognis.store.models import (
+    AppChannelDeliveryRow,
+    AppContactBlockRow,
     ChannelContextConsumptionRow,
     ChannelDeliveryOutboxRow,
     ChannelInboundLedgerRow,
@@ -69,6 +77,7 @@ from cognis.store.models import (
     ManagedConversationLink,
     ManagedConversationSignal,
     NotificationRow,
+    User,
 )
 from cognis.store.queries import create_or_get_channel_delivery_outbox, get_channel_account
 
@@ -104,16 +113,20 @@ async def managed_final_outbox_content(
         user_email=binding.user_email,
         conversation_id=conversation_id,
     )
-    if deliverable_id and binding.channel_type == "web":
+    if deliverable_id and app_like_channel(binding.channel_type):
         document = await authorize_channel_final_deliverable(
             session,
             str(deliverable_id),
             user_email=binding.user_email,
             conversation_id=conversation_id,
         )
+        # final_content mirrors the document body; the card carries the document.
+        message = str(getattr(result, "final_message", None) or "")
+        if binding.channel_type == FEDERATED_CHANNEL:
+            # It ends with a list of the files by their IDs here, which mean nothing elsewhere.
+            message = without_attachment_note(message, attachments)
         return {
-            # final_content mirrors the document body; the card carries the document.
-            "fallback_text": str(getattr(result, "final_message", None) or ""),
+            "fallback_text": message,
             "attachments": [document, *authorized],
             "deliverable_id": None,
         }
@@ -208,6 +221,15 @@ def _completion_request(
         return None
     summary = request.get("summary")
     return status, str(summary) if summary is not None else None
+
+
+def is_finishing(link: ManagedConversationLink) -> bool:
+    """Tell whether the agent has completed the chat and only its last message is missing."""
+    return any(
+        _completion_request(link, turn_id) is not None
+        for turn_id in (link.active_turn_id, link.last_result_turn_id)
+        if turn_id
+    )
 
 
 def build_managed_channel_developer_instruction(
@@ -649,6 +671,8 @@ class ManagedChannelService:
                     raise ValueError(
                         "A delivery is still settling. Retry termination after it settles."
                     )
+            else:
+                await record_channel_change(db, binding, end=True)
             conversation_id = link.target_conversation_id
             binding_id = binding.binding_id
             await db.commit()
@@ -765,6 +789,17 @@ class ManagedChannelService:
         now = datetime.now(UTC)
         thread_key = message.thread_id or ""
         async with self._session_factory() as session:
+            if message.channel_type == FEDERATED_CHANNEL:
+                # Our answer is a promise to the other instance, so nothing may change between
+                # the checks and the insert. SQLite only locks with a write.
+                await session.execute(
+                    update(ManagedChannelBinding)
+                    .where(
+                        ManagedChannelBinding.binding_id
+                        == message.platform_data.get("app_binding_id")
+                    )
+                    .values(updated_at=ManagedChannelBinding.updated_at)
+                )
             row = await _active_binding_for_message_route(
                 session,
                 message=message,
@@ -847,25 +882,20 @@ class ManagedChannelService:
             if row is None:
                 return None
             binding, link = row
-            if message.channel_type == "web":
-                from cognis.store.models import AppContactBlockRow, User
-
-                participant = await session.get(User, message.sender_id)
+            if app_like_channel(message.channel_type):
                 app_account = await get_channel_account(session, message.account_id)
                 if (
                     message.platform_data.get("app_binding_id") != binding.binding_id
-                    or participant is None
-                    or not participant.is_active
-                    or participant.role == "viewer"
                     or app_account is None
                     or not app_account.enabled
                     or app_account.user_email != user_email
-                    or app_account.channel_type != "web"
-                    or await session.get(
-                        AppContactBlockRow, (participant.email, binding.user_email)
-                    )
+                    or app_account.channel_type != APP_CHANNEL
+                    or not await _app_participant_may_reply(session, message, binding)
                 ):
                     return None
+            if message.channel_type == FEDERATED_CHANNEL and is_finishing(link):
+                # Nobody would read it, and the other instance takes our answer as a promise.
+                return None
             if _as_utc(binding.expires_at) <= now and binding.state not in {
                 "delivery_pending",
                 "delivery_sent",
@@ -874,6 +904,7 @@ class ManagedChannelService:
                 if _delivery_lease_active(binding, now):
                     return True
                 _release_binding(binding, link, state="expired", reason="binding_expired", now=now)
+                await record_channel_change(session, binding)
                 await session.commit()
                 self.notify_participant(binding.binding_id)
                 return None
@@ -914,7 +945,7 @@ class ManagedChannelService:
                     await session.flush()
             except IntegrityError:
                 await session.rollback()
-                if message.channel_type == "web":
+                if app_like_channel(message.channel_type):
                     previous = (
                         await session.execute(
                             select(ChannelInboundLedgerRow).where(
@@ -941,12 +972,18 @@ class ManagedChannelService:
                 return True
             # The binding goes idle before the finished turn settles its durable request,
             # possibly on another replica, and older replies may still wait. Hold this one
-            # too and drain in order once the predecessor released.
-            if await _drain_pending(
-                session, binding.binding_id, link.target_conversation_id, ledger.inbound_id
-            ) or (
-                self._turn_scheduler is not None
-                and self._turn_scheduler.has_active_turn(link.target_conversation_id)
+            # too and drain in order once the predecessor released. A reply from another
+            # instance always takes this way: its admission commits together with the turn,
+            # so a crash neither loses it nor makes its repetition start a second turn.
+            if (
+                message.channel_type == FEDERATED_CHANNEL
+                or await _drain_pending(
+                    session, binding.binding_id, link.target_conversation_id, ledger.inbound_id
+                )
+                or (
+                    self._turn_scheduler is not None
+                    and self._turn_scheduler.has_active_turn(link.target_conversation_id)
+                )
             ):
                 await session.commit()
                 self._drain_after_turn(binding.binding_id, link.target_conversation_id)
@@ -1565,17 +1602,20 @@ class ManagedChannelService:
                 outbox is None
                 or outbox.status != "sending"
                 or outbox.lease_token != lease_token
-                or outbox.managed_binding_version != binding.version
-                or outbox.managed_owner_epoch != link.owner_epoch
-                or binding.state != "delivery_pending"
-                or binding.active_route_key is None
-                or link.conversation_state != "open"
                 or outbox.projected_chunk_count is None
                 or outbox.completed_chunk_count != outbox.projected_chunk_count
             ):
                 return False
+            chat_waits = (
+                outbox.managed_binding_version == binding.version
+                and outbox.managed_owner_epoch == link.owner_epoch
+                and binding.state == "delivery_pending"
+                and binding.active_route_key is not None
+                and link.conversation_state == "open"
+            )
+            if not chat_waits and not await _is_published(session, outbox):
+                return False
             now = datetime.now(UTC)
-            completion = _completion_request(link, str(outbox.source_id))
             outbox.status = "sent"
             outbox.sent_at = now
             outbox.lease_token = None
@@ -1584,6 +1624,11 @@ class ManagedChannelService:
             outbox.inflight_idempotent = None
             outbox.last_error = None
             outbox.updated_at = now
+            if not chat_waits:
+                # It ended meanwhile, and stays as it is.
+                await session.commit()
+                return True
+            completion = _completion_request(link, str(outbox.source_id))
             binding.state = "delivery_sent"
             binding.last_error = None
             binding.delivery_lease_token = None
@@ -1605,6 +1650,8 @@ class ManagedChannelService:
                 )
                 if completed_link is None:
                     return False
+            else:
+                await record_channel_change(session, binding)
             await session.commit()
             binding_id = binding.binding_id
             conversation_id = link.target_conversation_id
@@ -1716,6 +1763,7 @@ class ManagedChannelService:
                 delivery_id=delivery_id,
                 reason=reason,
             )
+            await record_channel_change(session, binding)
             await session.commit()
             binding_id = binding.binding_id
         self.notify_participant(binding_id)
@@ -1810,6 +1858,7 @@ class ManagedChannelService:
                             )
                     else:
                         drain = True
+                        await record_channel_change(session, binding)
                     await session.commit()
                     reconciled += 1
                     self.notify_participant(binding_id)
@@ -1843,6 +1892,7 @@ class ManagedChannelService:
                             )
                     else:
                         drain = True
+                        await record_channel_change(session, binding)
                     await session.commit()
                     reconciled += 1
                     self.notify_participant(binding_id)
@@ -1864,6 +1914,7 @@ class ManagedChannelService:
                         delivery_id=outbox.delivery_id if outbox is not None else binding_id,
                         reason=reason,
                     )
+                    await record_channel_change(session, binding)
                     await session.commit()
                     drain = False
                     reconciled += 1
@@ -1914,24 +1965,33 @@ class ManagedChannelService:
             )
         return error
 
-    async def end_app_contact(self, *, binding_id: str, recipient_email: str) -> None:
-        """Let an exact in-app participant refuse only their own exchange."""
+    async def end_app_contact(self, *, binding_id: str, recipient_address: str) -> None:
+        """Let an exact in-app participant refuse only their own exchange.
+
+        The address is an email here, or the handle of a person on another instance. That
+        person also gives up reading a finished chat with it.
+        """
         async with self._session_factory() as db:
             row = await _binding_with_link(db, binding_id, lock=True)
             if row is None:
                 raise LookupError("Contact not found")
             binding, link = row
             if (
-                binding.channel_type != "web"
-                or binding.chat_id != recipient_email
-                or binding.sender_id != recipient_email
+                not app_like_channel(binding.channel_type)
+                or binding.chat_id != recipient_address
+                or binding.sender_id != recipient_address
+                # Nobody told a person on another instance about it yet.
+                or (binding.channel_type == FEDERATED_CHANNEL and not binding.federation_version)
             ):
                 raise LookupError("Contact not found")
             if binding.active_route_key is None:
+                await record_channel_change(db, binding, end=True)
+                await db.commit()
                 return
             _release_binding(
                 binding, link, state="closed", reason="participant_ended", now=datetime.now(UTC)
             )
+            await record_channel_change(db, binding)
             await queries.persist_managed_terminal_notification(db, link=link, status="completed")
             target_conversation_id = link.target_conversation_id
             await db.commit()
@@ -2132,6 +2192,7 @@ class ManagedChannelService:
                 reason=reason,
                 now=datetime.now(UTC),
             )
+            await record_channel_change(session, binding)
             from cognis.store.queries import persist_managed_terminal_notification
 
             await persist_managed_terminal_notification(session, link=link, status="failed")
@@ -2817,7 +2878,7 @@ async def _active_binding_for_message_route(
             ManagedConversationLink.conversation_state == "open",
         )
     )
-    if message.channel_type == "web":
+    if app_like_channel(message.channel_type):
         # A participant can hold several app topics; each reply names its own.
         statement = statement.where(
             ManagedChannelBinding.binding_id
@@ -2826,6 +2887,25 @@ async def _active_binding_for_message_route(
     if lock:
         statement = statement.with_for_update()
     return (await session.execute(statement)).tuples().one_or_none()
+
+
+async def _app_participant_may_reply(
+    session: AsyncSession, message: InboundMessage, binding: ManagedChannelBinding
+) -> bool:
+    """Check the person behind an in-app reply again, under the binding's lock."""
+    if (message.channel_type == FEDERATED_CHANNEL) != (binding.channel_type == FEDERATED_CHANNEL):
+        return False
+    if message.channel_type == FEDERATED_CHANNEL:
+        # Their instance answers for them, including whom they blocked.
+        owner = await session.get(User, binding.user_email)
+        return owner is not None and owner.is_active and remote_person_can_read(binding)
+    participant = await session.get(User, message.sender_id)
+    return (
+        participant is not None
+        and participant.is_active
+        and participant.role != "viewer"
+        and await session.get(AppContactBlockRow, (participant.email, binding.user_email)) is None
+    )
 
 
 async def _binding_with_link_id(
@@ -2921,6 +3001,7 @@ async def _expire_binding(
     if result.rowcount != 1:
         return None
     await session.refresh(binding)
+    await record_channel_change(session, binding)
     link.control_metadata = metadata
     link.conversation_state = "expired"
     link.turn_state = "expired"
@@ -2956,6 +3037,8 @@ async def managed_delivery_fence_valid(
     joined = await _binding_with_link(session, row.managed_binding_id, lock=lock)
     if joined is None:
         return False
+    if await _is_published(session, row):
+        return True
     binding, link = joined
     from cognis.store.queries import origin_session_is_in_active_scope
 
@@ -2977,6 +3060,22 @@ async def managed_delivery_fence_valid(
         and binding.chat_id == row.chat_id
         and (binding.thread_key or None) == row.thread_id
     )
+
+
+async def _is_published(session: AsyncSession, row: ChannelDeliveryOutboxRow) -> bool:
+    """Tell whether a message reached its reader on another instance already.
+
+    Publishing it again changes nothing. Only the record of its delivery is still open, also
+    after its chat ended.
+    """
+    if row.channel_type != FEDERATED_CHANNEL:
+        return False
+    published_at = await session.scalar(
+        select(AppChannelDeliveryRow.published_at).where(
+            AppChannelDeliveryRow.delivery_id == row.delivery_id
+        )
+    )
+    return published_at is not None
 
 
 async def acquire_managed_delivery_lease(
@@ -3122,8 +3221,21 @@ async def create_managed_channel_conversation(
         return error(
             "The target lacks exact participant identity. Receive a new message and search again."
         )
+    if target.channel_type == FEDERATED_CHANNEL:
+        sharing = getattr(loop.providers, "federation_sharing", None)
+        if sharing is None or not await sharing.channels.can_reach(target.chat_id):
+            return error(
+                "The Cognis instance of this person cannot be reached from here at the moment.",
+                code="federation_inactive",
+            )
     async with loop.session_manager.session_factory() as db:
         account = await queries.get_channel_account(db, target.account_id)
+        if target.channel_type == FEDERATED_CHANNEL and account is not None:
+            from cognis.channels.app_contact import observe_federated_recipient
+
+            await observe_federated_recipient(
+                db, account=account, user_email=user_email, address=target.chat_id
+            )
         observed = await queries.get_channel_observed_target(
             db,
             user_email=user_email,
@@ -3134,7 +3246,7 @@ async def create_managed_channel_conversation(
         account is None
         or account.user_email != user_email
         or not account.enabled
-        or account.channel_type != target.channel_type
+        or account.channel_type != account_channel_type(target.channel_type)
         or observed is None
         or observed.sender_id != target.sender_id
         or (observed.thread_id or None) != (target.thread_id or None)
@@ -3143,15 +3255,15 @@ async def create_managed_channel_conversation(
     target_agent = await require_target_agent(str(tc.arguments.get("agent_id") or "").strip())
     if isinstance(target_agent, ToolResult):
         return target_agent
-    if target.channel_type in {"matrix", "web"} and account.agent_id != target_agent.agent_id:
+    if (
+        target.channel_type == "matrix" or app_like_channel(target.channel_type)
+    ) and account.agent_id != target_agent.agent_id:
         return error(
             "The transport account does not match the requested agent identity. "
             "Use a target observed by that agent's account.",
             code="managed_channel_transport_identity_mismatch",
         )
-    if target.channel_type == "web":
-        from cognis.store.models import AppContactBlockRow, User
-
+    if target.channel_type == APP_CHANNEL:
         async with loop.session_manager.session_factory() as db:
             recipient = await db.get(User, target.chat_id)
             if (
@@ -3383,7 +3495,10 @@ async def create_managed_channel_conversation(
             session=child_session,
             content=build_managed_channel_developer_instruction(
                 objective=objective,
-                participant=participant,
+                # A remote person's name is their own words, which are no part of instructions.
+                participant=target.chat_id
+                if target.channel_type == FEDERATED_CHANNEL
+                else participant,
                 channel_type=target.channel_type,
                 safety_guidance=safety_guidance,
                 transcript_ref=transcript_ref,

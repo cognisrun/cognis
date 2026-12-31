@@ -11,10 +11,11 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.document_chat_policy import is_document_chat
+from cognis.core.document_chat_policy import outside_chat_read_only
 from cognis.core.feedback.admission import FeedbackTaskAdmission
 from cognis.core.feedback.lifecycle import child_work, task_work, turn_work
 from cognis.core.feedback.primitives import (
+    EXTERNAL_AUTHOR_KINDS,
     Actor,
     FeedbackError,
     Payloads,
@@ -202,7 +203,7 @@ class Submissions:
             or conversation.user_email != actor.user_email
             or conversation.status != "active"
             or conversation.context_type in {"agent_work", "managed_agent_conversation"}
-            or is_document_chat(conversation)
+            or outside_chat_read_only(conversation) is not None
         ):
             raise FeedbackError(404, "not_found", "Destination conversation is unavailable")
         await self._agent_access(db, actor, conversation.agent_id, conversation.project_id)
@@ -217,7 +218,7 @@ class Submissions:
         context: dto.FeedbackContext,
         evidence: list[SourceEvidence],
     ) -> tuple[dto.TaskConsequences | None, int | None]:
-        if actor.user_email is None or actor.share_id:
+        if actor.user_email is None or actor.is_external:
             raise FeedbackError(403, "feedback_forbidden", "Guests cannot dispatch feedback")
         if destination.kind == "task_revision":
             if context.kind == "chat" or any(
@@ -456,8 +457,8 @@ class Submissions:
                     raise FeedbackError(
                         403, "disclosure_forbidden", "Source disclosure is not authorized"
                     )
-                if entry.author_kind == "guest_unverified":
-                    # The moderator's explicit selection is the review of a guest comment.
+                if entry.author_kind in EXTERNAL_AUTHOR_KINDS:
+                    # The moderator's explicit selection is the review of an outside comment.
                     if not caps.moderate:
                         raise FeedbackError(
                             403,
@@ -716,7 +717,7 @@ class Submissions:
             _, written_caps = await self.sources.authorize(db, actor, thread.subject_id, "dispatch")
             if not written_caps.disclose:
                 raise FeedbackError(409, "source_changed", "Source access or content changed")
-            if entry.author_kind == "guest_unverified":
+            if entry.author_kind in EXTERNAL_AUTHOR_KINDS:
                 await self.sources.authorize(db, actor, thread.subject_id, "moderate")
             if review.request.context.kind == "chat":
                 staged = await db.get(
@@ -1251,7 +1252,7 @@ class Submissions:
     async def receipt(self, actor: Actor, submission_id: str) -> dto.SubmissionReceipt:
         async with self.factory() as db:
             row = await db.get(rows.FeedbackSubmissionRow, submission_id)
-            if row is None or row.sender_email != actor.identity or actor.share_id:
+            if row is None or row.sender_email != actor.identity or actor.is_external:
                 raise FeedbackError(404, "not_found", "Submission is unavailable")
             work: dto.FeedbackWorkState = "unavailable"
             admission: dto.AdmissionLink | None = None

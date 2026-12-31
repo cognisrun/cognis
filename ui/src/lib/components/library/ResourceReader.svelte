@@ -1,3 +1,11 @@
+<script lang="ts" module>
+  /**
+   * Revisions that the reader picked in a history. An older one of a live document then stays as it was; one that
+   * is opened by its address follows to the current revision.
+   */
+  const picked = new Set<string>();
+</script>
+
 <script lang="ts">
   import { documentLink } from '$lib/share-links';
   import FeedbackHost from '$lib/components/feedback/FeedbackHost.svelte';
@@ -91,6 +99,19 @@
   let loading = $state(true);
   let revisions = $state<{ id: string; revision: number; is_latest: boolean; created_at: string | null; author_email?: string | null; author_disabled?: boolean; author_agent_id?: string | null }[]>([]);
   let deliverable = $state<Deliverable | null>(null);
+  /** Whether the reader picked this revision, and whether it is an older one, which then stays. */
+  let chosen = $state(false);
+  const pinned = $derived(chosen && deliverable?.is_latest === false);
+  /** The revision that a live document moved on to, for its history. */
+  let followed = $state.raw<Deliverable | null>(null);
+  async function follow(id: string) {
+    const opened = deliverable;
+    const history = (await api.deliverables.revisions(id).catch(() => null))?.revisions ?? [];
+    const here = history.find(revision => revision.deliverable_id === id);
+    if (!here || !opened || deliverable !== opened || pinned) return;
+    followed = { ...opened, deliverable_id: id, revision: here.revision, is_latest: here.is_latest,
+      revision_count: history.length, latest_revision: history[0].revision, latest_deliverable_id: history[0].deliverable_id };
+  }
   let RichView = $state<typeof import('$lib/components/rich/RichDeliverable.svelte')['default'] | null>(null);
   let editing = $state(false);
   let preview = $state(false);
@@ -214,7 +235,15 @@
     finally { busy = false; }
   }
   async function selectRevision(id: string) {
-    if (!id || id === item.id || busy) return;
+    if (!id || id === (followed?.deliverable_id ?? item.id) || busy) return;
+    picked.add(id);
+    // The page was opened with this revision, which was the current one then, and has moved on.
+    if (id === item.id && deliverable && followed) {
+      const { revision_count, latest_revision, latest_deliverable_id } = followed;
+      deliverable = { ...deliverable, is_latest: false, revision_count, latest_revision, latest_deliverable_id };
+      chosen = true; followed = null;
+      return;
+    }
     busy = true; error = '';
     try {
       const selected = await api.library.item(item.kind, id);
@@ -231,6 +260,7 @@
     const controller = new AbortController();
     let cancelled = false;
     error = ''; mediaUrl = ''; htmlSource = null; text = ''; richPayload = null; deliverable = null; revisions = [];
+    chosen = picked.has(current.id); followed = null;
     editing = false; preview = false; loading = true;
     // A recording loads its own view; its artifact bytes are only a manifest.
     if (current.recording) { loading = false; return; }
@@ -348,7 +378,7 @@
 
 <svelte:window onbeforeunload={(event) => { if (dirty || busy || feedbackBusy) { event.preventDefault(); event.returnValue = ''; } }} />
 
-<FeedbackHost source={{ kind: 'document', content_ref: item.id }} onBusyChange={(value) => { feedbackBusy = value; }}>
+<FeedbackHost live source={{ kind: 'document', content_ref: item.id }} onBusyChange={(value) => { feedbackBusy = value; }}>
 {#if statusShell}
   <!-- A fullscreen Rich reader has no frame of its own until its content is in: loading and failure keep a small modal
        with the shared overlay lifecycle (Escape, focus containment, the page behind it blocked). -->
@@ -385,7 +415,11 @@
       <FeedbackWorkspace>
       {#if loading}<p role="status" class="p-6 text-sm text-muted">Loading document…</p>
       {:else if item.kind === 'deliverable' && deliverable && RichView}
-        <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} {accessorConversationId} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key, accessorConversationId)}
+        <!-- The revision that the page was opened with can come back after a newer one. As any other revision it gets a new
+             viewer, because the old one keeps its custom views closed for good. -->
+        {#key pinned}
+        <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} {accessorConversationId}
+          liveMode={pinned ? 'pinned' : 'follow'} onFollow={id => void follow(id)} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key, accessorConversationId)}
           surface="embedded" hosted showHostedHeader conversational inLibrary
           fullscreenOnly={fullscreen || (!inWindow && $isRichPhoneViewport)}
           dockInset={docked}
@@ -399,7 +433,7 @@
           audioClient={appDocumentAudioClient} sidePanel={sidebar} details={{ open: !!detailsOpen, onToggle: toggleDetails, onLive: () => { if (detailsOpen) toggleDetails(); else { detailsOpen = true; if (!inWindow) rememberPanel('details', true); detailsReveal += 1; } } }}>
           {#snippet revisionControls(menu = false)}
             {#if deliverable}
-            <DeliverableRevisionBar part="switcher" {menu} current={deliverable} anchorId={item.id} onSelect={(revision) => void selectRevision(revision.deliverable_id)} />
+            <DeliverableRevisionBar part="switcher" {menu} current={followed ?? deliverable} anchorId={item.id} onSelect={(revision) => void selectRevision(revision.deliverable_id)} />
             {/if}
           {/snippet}
           {#snippet extraActions(showLabel = false)}<DocumentFavoriteButton kind={item.kind} id={item.id} initial={item} {showLabel} />{/snippet}
@@ -417,6 +451,7 @@
             {@render deleteActions('sm')}
           {/snippet}
         </RichView>
+        {/key}
       {:else if item.kind === 'artifact'}
         {#if editing || (isText && !isHTML)}
           <TextDocument bind:text={displayed} mime={item.format} filename={editing ? filename : item.title ?? ''} {editing} {preview} {truncated} {richPayload} htmlLease={editHtmlLease} fill />

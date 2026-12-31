@@ -10,7 +10,9 @@ earlier thinking blocks are present, equals what the model saw when it produced
 the block. Dropping a block therefore also drops every later block produced
 after it, and a block produced after an earlier drop keeps the predecessor it
 was produced with, so the kept run never has a gap (Anthropic's "unbroken run"
-rule in build-with-claude/preserved-thinking/prefix-checks).
+rule in build-with-claude/preserved-thinking/prefix-checks). A block without a
+prefix proof cannot show that it was produced after the drop, so it is left out
+too, until a later block's proof matches the wire without the dropped one.
 
 This applies to the open tool loop too. Once a projection or compaction has
 rewritten content before a block, Anthropic drops that block itself, with or
@@ -34,7 +36,8 @@ rule over a request that still carried another account's account-bound block
 no longer matches its proof once that block is left out, so it is dropped with
 every later block of that run. The API accepts a request without them, so this
 costs reasoning continuity for one open tool loop, not an error, and only in
-sessions that alternated accounts.
+sessions that alternated accounts. A block sealed over an unproven block that
+now follows a broken run stops matching in the same way, once.
 
 Account identity here is the Cognis provider and endpoint (``native_chain_id``),
 not the credential principal behind it. Two providers using the same Anthropic
@@ -149,6 +152,10 @@ def _project_prefix(
     projected: list[dict[str, Any]] = []
     thinking_index = 0
     removed = 0
+    # A failed proof breaks the run until a later proof matches the shorter wire.
+    # A ``None`` expectation does not: that block was never sent here, so later
+    # blocks of this destination were produced without it.
+    run_broken = False
     for message in messages:
         role = message.get("role")
         if "output_config" in message:
@@ -175,9 +182,16 @@ def _project_prefix(
                     else None
                 )
                 thinking_index += 1
-                if expected is not None and proof not in (candidate, NO_PREFIX_PROOF):
-                    removed += 1
-                    continue
+                if expected is not None:
+                    if proof == candidate:
+                        run_broken = False
+                    elif proof != NO_PREFIX_PROOF:
+                        run_broken = run_broken or proof is not None
+                        removed += 1
+                        continue
+                    elif run_broken:
+                        removed += 1
+                        continue
                 fingerprints.append(candidate)
             digest = candidate
             previous_role = role

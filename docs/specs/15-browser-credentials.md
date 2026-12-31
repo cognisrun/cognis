@@ -179,7 +179,9 @@ source whenever `$credential:<id>.<field>` is resolved. Linked rows:
 
 - never copy a value into Cognis; they keep only the connection and item IDs,
   the label (by default the item name) and `domain`/`origin` metadata taken from
-  the first website of the item;
+  the first website of the item. That metadata names the site in listings; where the
+  value may be entered follows every website of the item
+  ([Where a credential may be entered](#where-a-credential-may-be-entered));
 - are resolved through the same grant, scope, status and expiry checks as
   built-in rows (a grant is always required, and `ephemeral` never applies);
 - refuse `upsert_credential`, auth-challenge answers and browser auth-state
@@ -205,8 +207,8 @@ source whenever `$credential:<id>.<field>` is resolved. Linked rows:
   `credential_source_unavailable`.
 
 `CredentialResponse.source` (API) and the credential list in the UI show the
-source; the UI marks linked rows with a Vaultwarden badge and offers no way to
-change their value.
+source; the UI marks linked rows with a Vaultwarden badge. Their value changes through a
+request ([Writing to a vault](#writing-to-a-vault)) or in the vault itself.
 
 ### Vault connections
 
@@ -222,7 +224,10 @@ another user's connection is `not_found` (the `admin` role grants nothing extra)
 | `server` | `bitwarden_us`, `bitwarden_eu` or `custom` |
 | `base_url` | set exactly when `server = custom`; `https` only, no credentials, query or fragment |
 | `credential_id` | the user's active `bitwarden_account` credential (composite FK, `ON DELETE RESTRICT`) |
-| `enabled`, `revision` | `revision` grows on every real change (name, server, URL, account or `enabled`) |
+| `enabled`, `revision` | `revision` grows on every real change (name, server, URL, account, `read_only`, collection or `enabled`) |
+| `read_only` | true unless the owner opened the connection for changes (migration 235; older connections stay read-only) |
+| `new_items_collection_id` | the collection of new items; `NULL` keeps them among the account's own items. Cleared when the server or the account changes |
+| `writes` | counts writes of Cognis, see [Writing to a vault](#writing-to-a-vault) |
 | `last_ok_at`, `last_error_code`, `last_error_at` | persisted health, see below |
 
 The account credential has kind `bitwarden_account` and exactly four non-empty
@@ -237,8 +242,8 @@ Servers: `bitwarden_us` and `bitwarden_eu` use `identity.`, `api.` and `events.`
 under `bitwarden.com` / `bitwarden.eu`; they are marked `verified: false` because
 they have never been tested against a live cloud account. `custom` takes any
 `https` base URL and serves the same services under `/identity`, `/api` and
-`/events`; it is verified against Vaultwarden 1.38.0 by a contract test
-(`tests/contract/test_vaultwarden_contract.py`).
+`/events`; it is verified against Vaultwarden 1.38.0 by contract tests
+(`tests/contract/test_vaultwarden_contract.py` and `test_vaultwarden_writes_contract.py`).
 
 REST (`/api/v1/credential-stores`, see [API spec](10-api-spec.md#credential-stores)):
 list, get, create, patch, `enabled`, delete (`remove_links=true` is required when
@@ -345,7 +350,8 @@ resolved owner `credential_owner_unavailable`, before anything is read, exactly 
 - an unknown, foreign or disabled store is `store_not_found`, the same answer for
   each.
 
-The result has `store` (`connection_id`, `name`), `collections` (`id`, `name`) and
+The result has `store` (`connection_id`, `name`, `read_only`: whether the owner keeps Cognis from
+changing the vault), `collections` (`id`, `name`) and
 `items`. Each item has `connection_id`, `item_id`, `name`, `type` (`login`,
 `secure_note`, `ssh_key`), `field_names`, `uri_origins`, `collections` (`id`,
 `name`), `operator_mode` when the calling agent operates the connection, and
@@ -362,7 +368,8 @@ organization key; a collection whose name cannot be decrypted is left out of
 `collections` (its items keep the ID, with a null name).
 
 A hard step profile that admits `list_credentials` blocks only live browsing of a
-vault: any `store` other than `cognis` is rejected (`store_not_in_profile` in the
+vault: any `store` other than `cognis` is rejected, as is a `request_credential` that names a
+vault or the ID of a linked credential (`store_not_in_profile` in the
 agent loop, `tool_not_in_profile` from the tool router) and the vault is not read.
 It does not hide granted linked credentials from the default listing, which shows
 them like any granted credential. A hard profile without the tool rejects it with
@@ -437,6 +444,63 @@ set (see [spec 06](06-tool-system.md#stored-credentials-and-secrets)).
 
 Without `link`, the user types the value.
 
+### Writing to a vault
+
+Cognis writes to a vault only through a connection its owner opened (`read_only` false).
+That is the whole policy of Cognis; which items and collections may change is decided by
+the rights of the vault account. There are three writes: create an item, set fields of an
+item, move an item to the trash. None deletes an item for good.
+
+**From the call to the vault.** `core/credential_vault_request.py` plans a request before
+anybody is asked: with `store` naming a vault it creates an item, with the ID of a linked
+credential it sets fields of its item. Everything that is known then is refused as a tool
+error. The notification has the kind `vault_item`, which no credential can have, so a
+controller from before this feature refuses the answer, and `vault`: the action, vault,
+item, collection, website, the mapping of form fields to item fields and, for a change,
+the revision of the item. Never a value. It also has a digest of the server, the URL and the
+account credential (row and version). A connection switched to another vault since then refuses
+the answer (`vault_connection_changed`), because the person typed the value into a form that
+named the first one. An item ID and revision would not tell: a restored copy of a vault has the
+same ones. The confirmation of a trashing is bound to the same digest.
+
+The transaction that records a write checks the digest again under the connection lock, so a
+connection switched during the write gets no link to an item it cannot reach.
+
+The answer goes through the same fenced resolution as any credential request. The vault is
+written under the claim, before the transaction that resolves the notification, inserts
+the link (or renews it: active, next `version`) and grants the requesting agent. A failure
+after the vault write leaves the request open and the item without a link; sending the
+form again completes it.
+
+**Writes of the client** (`VaultwardenClient.create_item`, `update_item`, `trash_item`):
+
+- They start from a snapshot verified at that moment, never from a stale copy.
+- An update reads the item, compares its revision with the one the request saw, and sends
+  the whole item back with `lastKnownRevisionDate`, so a concurrent change is refused by
+  the client or by the server (`vault_item_changed`). Fields the client does not know are
+  returned unchanged. The previous password goes to the item's history (at most five).
+- The server has no idempotency key. The first eight bytes of every IV a request writes
+  are an HMAC of its notification ID under the item's parent key. After a lost answer and
+  on a repeated call the client finds its own write by them, and a repetition replaces
+  only what the request wrote itself. An official client encrypts the whole item anew when
+  it saves it, so nothing in it tells whose it was; an item of the same name that was
+  added after the person was asked therefore refuses the creation (`vault_item_exists`).
+- After a write without an answer the client looks at the vault for up to 20 s. If that
+  settles nothing the outcome is `vault_write_uncertain`, which is safe to repeat.
+- An item whose passwords the account may not see is not changed, because the whole item
+  is sent.
+
+**Other replicas.** Every write, also a failed one, increments `writes` on the owner's
+connections to that server.
+Each use reads the connection row, so a replica that has not verified its copy since then
+asks the vault before it serves the next value. When the vault does not answer, a credential
+of an item that got a new value is refused with `credential_source_stale` on a replica that
+holds an older revision of that item (`last_verified_at` of every credential of the item has
+the written revision); other credentials keep working from that copy.
+
+Trash is an operation of `change_credential` and `manage_credentials`; see
+[spec 06](06-tool-system.md#stored-credentials-and-secrets).
+
 ## Security Model
 
 ### Who sees what
@@ -446,7 +510,7 @@ Without `link`, the user types the value.
 | The user | their connections, status, error codes, link counts and operators; the account credential's metadata | the account secrets after they are saved (the API never returns payload values) |
 | Any agent in the user's session | item metadata of the user's enabled connections through `list_credentials(store=...)`: names, types, field names, website origins, collection names, link state, its own `operator_mode` | values, collection keys, other users' connections, the account credential, whether a store exists for another user |
 | An agent with a granted link | the same, plus `$credential:<id>.<field>` refs that the controller resolves into the tool call it authorizes | the value in model context (tool output must not echo it) |
-| An operator agent | what any agent sees, and links items without approval | anything beyond `read`; it cannot change a connection, its operators or the vault |
+| An operator agent | what any agent sees, and links items without approval | anything beyond `read`; it cannot change a connection or its operators |
 | Another user, or an administrator | nothing: unknown, foreign and disabled stores answer the same | |
 | The executor | a resolved value inside the one tool call it executes, like any credential | the vault; it never contacts it |
 
@@ -490,9 +554,24 @@ credential, because an operator link's label (by default the item name) and its
 credentials only keeps its previous, unframed form. The approval card shows the
 item name as text.
 
+### Changing a vault
+
+A vault can change only while its owner keeps the connection open for changes, a setting
+no agent tool reaches. An agent cannot write a value: the user types it into a form that
+names the vault, item, collection and website. A new item gets one site at most, normalized to
+its origin and read by the same rules as every credential
+([Where a credential may be entered](#where-a-credential-may-be-entered)); an unreadable one, or one for a
+note, which could not keep it, is refused before anybody is asked. A new value for an existing
+item changes none of its websites: it may go to all of them and nowhere else. In both cases
+`vault.browser_use` tells the person where, by the rules that will check the use, and the same
+line ends the message, whatever description the agent wrote. An item without websites reads as
+usable on any page, also when one of its credentials still remembers a site. The trash is the one change an agent makes without a form; it needs
+a grant of the credential, the regular Intaris evaluation of a deleting tool call and a
+confirmation bound to the item and its uses, and it can be undone in the vault.
+
 ### Audit and logging
 
-Operator links write `audit_log` entries; every resolution is logged and counted
+Operator links and `trash_vault_item` write `audit_log` entries; every resolution is logged and counted
 by ID and outcome only. The vault records each resolve as a "Cipher Client
 Viewed" event of the controller's device. Client errors name the operation, the
 HTTP status or the exception class, never a value, a URL or a server response;
@@ -509,8 +588,23 @@ connection status and API errors carry typed codes only.
   connection IDs that existed and were authorized get one, so the table stays
   bounded by the user's connections.
 - The Bitwarden cloud servers are unverified: no test has run against a live
-  cloud account. Only `custom` is covered, by a contract test against Vaultwarden
+  cloud account. Only `custom` is covered, by contract tests against Vaultwarden
   1.38.0.
+- Vaultwarden accepts a copy of an item that is up to one second old. Two clients that
+  change one item within the same second can therefore still overwrite each other, as with
+  the official clients; the item's password history keeps the replaced password.
+- The server moves an item to the trash without a condition. A change another client saves
+  between the last check and that request goes to the trash with the item; restoring it
+  brings the change back.
+- When the outcome of a creation was lost and the new item was then renamed with an
+  official client, sending the form again creates another item. So does sending it again
+  after that item was moved to the trash, where Cognis leaves it.
+- To another Cognis user who linked the same organization item through their own connection, a
+  write is a change by somebody else in the vault: it is served after the next regular check
+  of that connection, at most 30 s later.
+- An account replaced after an approval was recorded, even within the same moment, leaves the
+  new link pointing at an item of the previous account. It stops resolving, like every link
+  whose item the new account cannot see.
 - Reporting "Cipher Client Viewed" (event 1107) is best-effort: events can be
   dropped when the queue is full or the vault is unreachable, and are never
   retried.
@@ -601,6 +695,8 @@ Rules:
 - only allowlisted metadata keys should be indexed or used for filtering
 - metadata is never treated as secret material, so the UI must discourage users
   from pasting passwords or tokens into metadata fields
+- `domain` and `origin` bind the credential to a site and change only together with
+  its value; see [Where a credential may be entered](#where-a-credential-may-be-entered)
 
 ## Permissions
 
@@ -663,6 +759,107 @@ Rules:
   temporary files needed for immediate execution
 - audit events may record credential ids and accessed fields, but never values
 
+## Where a credential may be entered
+
+A page can ask an agent for any password, so the page is checked, not the agent's
+intention. `cognis.login_binding` holds the only rules, for the controller and the
+executor:
+
+- `domain` admits that host and its subdomains, over HTTPS only. One leading `www.`
+  is dropped.
+- `origin` admits exactly one scheme, host and port. It is the way to name an `http`
+  address, a port or a local name such as `localhost`.
+- A credential with both is admitted by either.
+- A linked credential is admitted by every website its vault item lists when the value
+  is used, not only the first. An app entry (`androidapp://`) is no website. When the
+  item lists nothing any more, the site stored with the link still counts. The vault's
+  own match modes are ignored.
+- A credential that names no site is not checked. The tool result says so
+  (`credential_note`).
+- A site that cannot be read (`domain: localhost`, `origin` without `http(s)://`, a linked item
+  that lists only apps by now) refuses the value (`credential_site_unreadable`). It never counts
+  as no site.
+
+### Paths into a page
+
+| Path | Rule |
+|---|---|
+| `browser_fill`, `browser_type`, `browser_press` with `value_ref` | The document that holds the field is checked while the value is entered |
+| `browser_eval` with `value_ref` anywhere in `args` | The main document is checked, then the script runs in its isolated world on every runtime. Every credential of the call must belong there |
+| `web_fetch` with `credential_ref`, `totp_ref` | The URL before the value is read, then every page the login types into; the password and the code also not on a sandboxed page. A credential that names no site is refused |
+| `browser_open` with `auth_state_ref` | Exact origin of the URL. The browser itself keeps the cookies on their site |
+| `browser_submit_form`, `browser_select`, `browser_click`, `browser_pointer` | Take no stored value. `browser_submit_form` submits what is already in the form |
+| A `value_ref` in any other tool | Refused for a credential that names a site (`credential_site_unchecked`) |
+
+`env` of a shell command, MCP server settings and program tools hand a value to a process,
+not to a page. They are outside this rule and follow the grant of the credential.
+
+### How the executor checks
+
+The controller resolves the sites before the value and sends them with the call
+(`credential_sites` in the call's runtime metadata; a caller cannot supply it). A vault item
+can change between the two reads. So a linked value comes with the websites its item listed in
+the same snapshot, and the call is refused when those are not the checked ones, or when the
+credential was changed or replaced meanwhile (`credential_changed`). The controller never sees the page. The executor decides, at the moment
+of writing:
+
+1. It works in an isolated world of the document that holds the field (of the main document,
+   for a script), over the browser's DevTools protocol. Such a script sees the document but
+   none of the page's JavaScript, and the page cannot see it. The handles of the browser driver
+   are not used for this: they run scripts through functions the page can replace, so a hostile
+   page could answer the check itself and take the value.
+2. The document states its own address, and that is compared with every site of the call. So a
+   redirect is judged by where it ended, and a foreign frame inside the right page, or the right
+   frame inside a foreign page, by the frame. `srcdoc`, `data:` and sandboxed frames have no
+   site of their own and are refused.
+3. The value goes to that same document. A navigation destroys its isolated world, so a later
+   write fails and cannot reach the page that replaced it.
+4. The text is inserted by script. Real key strokes are not used, because they go to whichever
+   page has the focus when they arrive. The page still gets trusted `input` events, and key
+   events when characters are typed one at a time.
+
+A refusal enters nothing. The error names the credential, its sites and the origin where it
+was tried, never the value: `credential_origin_mismatch`, or `browser_page_changed` when the
+page was replaced while the value was entered. Characters entered before that stay on the old,
+admitted page. An executor that logs browser protocol traffic (`DEBUG` includes `pw:protocol`,
+or `DEBUGP` is set) enters no stored value (`credential_protocol_logging`), because the log
+would contain it. A `browser_eval` script that throws is reported with the kind of the error
+only, because the text can quote the value.
+
+### One-time codes and answers from a person
+
+- `otp` of a login and a `totp_seed` credential follow the sites of their credential. In
+  `web_fetch`, a code goes only where both the login and the code's own credential are
+  admitted; a seed that names no site may serve any login there.
+- The answer to an auth challenge (`$auth_challenge:<id>.<field>`, or
+  `$credential:challenge_<id>.<field>` afterwards) belongs to the `domain` or `origin` in
+  the `metadata` of its request. The agent writes the request, so Cognis adds a line to the
+  message that tells the person on which site the answer can be entered. A request that
+  names a site Cognis cannot read is refused before anybody is asked.
+- An answer whose request names no site is not checked, like a credential without one.
+
+### Executors that do not know the rule
+
+An executor advertises `credential_site_binding_protocol` (`credential-site-binding-v1`)
+when it connects. Without it, a value that names a site is neither read nor sent, also not a
+login for `web_fetch`. The call fails with `credential_site_check_unavailable` and asks for an update of the executor. The
+connection that owns the executor checks this again before it sends the call. Credentials
+without a site, literal text and everything else keep working there.
+
+A new executor behind an older controller gets no rule and behaves as before. So update the
+executors first: then no login stops working while the controller is replaced, and the rule
+applies as soon as the executor connects to the new controller.
+
+### Accepted limits
+
+- The rule protects against the wrong page, not against the right one. Scripts of an admitted
+  page see the value, and its form can send it anywhere.
+- A `browser_eval` script runs on an admitted page but can itself send the value away. The
+  agent writes the script; the guardrails evaluate it and see a placeholder for the value.
+- A `domain` trusts all its subdomains. Use `origin` where others can publish on one.
+- `web_fetch` types the user name of a login with real keys. A page that moves to another site
+  during a key stroke can receive that one character. The password and the code are never typed.
+
 ## Auth Request Flow
 
 Missing credentials must be acquired through an orchestration primitive, not a
@@ -687,6 +884,21 @@ Supported request types in MVP:
 - token
 - username/password
 - browser auth state renewal
+
+The person has to see where the value will belong, because the agent chose the
+site. `NotificationResponse.credential_site` and
+`AttentionActionDisplay.credential_site` carry `sites`, what the value will be
+bound to, and `previous`, the sites of the stored credential when the value
+changes them (empty: it had none). The value replaces the metadata, so a request without a
+site takes a stored one away: `sites` is then empty. The text is made from the
+binding (`cognis.login_binding`) and is ASCII, with other alphabets as punycode.
+It is not mapped to similar letters first, because the binding is compared as it
+is: a wide "e" does not look like a usual one on the card. The two spellings of
+one name, with its own letters and as punycode, look the same. They are the same
+site, although only the punycode one matches the address in a browser.
+Both fields are computed for the person who reads them. The stored site is never
+put into the notification payload or into a channel message, which agents can
+read; a channel message names only the site that was asked for.
 
 This flow is for missing or stale durable authentication material. It is not
 the same as a live MFA challenge that appears during an active browser session.
@@ -714,7 +926,9 @@ cancelled/expired, never replayed or submitted to an executor. Cancellation of
 the value-ref wait orphans its notification without continuing the tool.
 
 Live authentication challenges that occur during browser automation must use a
-separate orchestration primitive from `request_credential`.
+separate orchestration primitive from `request_credential`. In the browser an answer is
+entered only on the site its request names; see
+[One-time codes and answers from a person](#one-time-codes-and-answers-from-a-person).
 
 Recommended primitive: `request_auth_challenge`
 
@@ -1044,13 +1258,15 @@ Likely follow-ups:
 ### `browser_fill`
 
 - fills an input field or contenteditable target
-- supports `value_ref` / credential refs
+- supports `value_ref` / credential refs, entered only on the
+  [site of the credential](#where-a-credential-may-be-entered)
 - must never return the resolved plaintext
 
 ### `browser_type`
 
 - types into an input field or contenteditable target using key events
-- supports literal `text` and secure `value_ref` / credential refs
+- supports literal `text` and secure `value_ref` / credential refs, entered only on the
+  [site of the credential](#where-a-credential-may-be-entered)
 - must never return the resolved plaintext
 - supports per-key delay and executor-configured humanized key cadence
 
@@ -1060,6 +1276,8 @@ Likely follow-ups:
   into the currently focused element
 - useful after `browser_click` focuses a hosted payment iframe field where the
   exact editable element is not directly visible to the top-level page
+- enters a `value_ref` only on the [site of the credential](#where-a-credential-may-be-entered);
+  the frame that has the focus counts
 - must never return typed text or resolved plaintext
 
 ### Frame-aware targeting
@@ -1446,6 +1664,7 @@ Hard requirements:
 - executors never own durable credential truth
 - revoked or expired credentials fail closed
 - credential usage is auditable by id and field, not by value
+- a credential that names a site is entered into no other page
 
 ## Versioning and Revocation
 

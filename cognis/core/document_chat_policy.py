@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from cognis.core.a2a_policy import A2A_READ_ONLY, is_a2a_conversation
 from cognis.core.step_profiles import ResolvedStepProfile, step_profile_allows_tool
 from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, tool_matches_identifier
 from cognis.models.workflow import StepProfileMode
@@ -58,6 +59,16 @@ def is_document_chat(conversation: Any) -> bool:
 
 
 DOCUMENT_CHAT_READ_ONLY = "Document chats take messages only in the document's chat panel."
+
+
+def outside_chat_read_only(conversation: Any) -> str | None:
+    """Why the owner cannot write into a chat that an outside person has with an agent.
+
+    None for every other conversation row. Such a chat is the owner's to read.
+    """
+    if is_document_chat(conversation):
+        return DOCUMENT_CHAT_READ_ONLY
+    return A2A_READ_ONLY if is_a2a_conversation(conversation) else None
 
 
 def document_chat_binding(context: Any) -> dict[str, Any] | None:

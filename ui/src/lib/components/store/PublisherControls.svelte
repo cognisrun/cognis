@@ -7,6 +7,7 @@
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import { canSetUpInProject } from '$lib/packages';
   import { lifecycleFailure, visibilityLabels } from '$lib/store-lifecycle';
+  import { usernameHandle } from '$lib/user-identity';
   import type { Project, StoreProduct, StoreVisibility } from '$lib/types/api';
 
   /** For the person who published the app: who can see it. */
@@ -22,7 +23,7 @@
   let choice = $state<StoreVisibility>(untrack(() => product.publisher_visibility?.visibility ?? 'private'));
   let chosenProjects = $state<string[]>(untrack(() => (product.publisher_visibility?.visibility === 'projects' ? [...product.publisher_visibility.targets] : [])));
   let people = $state<string[]>(untrack(() => (product.publisher_visibility?.visibility === 'people' ? [...product.publisher_visibility.targets] : [])));
-  let email = $state('');
+  let typed = $state('');
   let projects = $state<Project[] | null>(null);
   let busy = $state(false);
   let error = $state('');
@@ -38,7 +39,7 @@
       choice = current?.visibility ?? 'private';
       chosenProjects = current?.visibility === 'projects' ? [...current.targets] : [];
       people = current?.visibility === 'people' ? [...current.targets] : [];
-      email = '';
+      typed = '';
     });
   });
 
@@ -53,13 +54,13 @@
   // A saved project the person can no longer choose (left it, or it is archived) stays until they untick it.
   const unlisted = $derived(projects ? chosenProjects.filter((id) => !projects!.some((project) => project.project_id === id)) : []);
   const ready = $derived(choice === 'projects' ? chosenProjects.length > 0 : choice === 'people' ? people.length > 0 : true);
-  const addable = $derived(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()));
+  const addable = $derived(/^(@?[^\s@]+|[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(typed.trim()));
 
   function addPerson(): void {
-    const next = email.trim().toLowerCase();
-    if (!addable || people.includes(next)) { email = ''; return; }
+    const next = typed.trim();
+    if (!addable || people.includes(next)) { typed = ''; return; }
     people = [...people, next];
-    email = '';
+    typed = '';
   }
 
   function toggleProject(projectId: string, on: boolean): void {
@@ -118,9 +119,9 @@
       {/if}
     {:else}
       <div class="space-y-2">
-        <label class="block space-y-1 text-secondary">Cognis user email
+        <label class="block space-y-1 text-secondary">Email or username
           <span class="flex gap-2">
-            <input type="email" autocomplete="off" bind:value={email} disabled={busy} placeholder="name@example.org"
+            <input type="text" autocomplete="off" autocapitalize="none" spellcheck="false" bind:value={typed} disabled={busy} placeholder="name@example.org"
               onkeydown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addPerson(); } }}
               class="min-h-11 min-w-0 flex-1 rounded-lg border border-control-border bg-surface px-3 text-foreground" />
             <Button type="button" variant="secondary" onclick={addPerson} disabled={busy || !addable}>Add</Button>
@@ -129,8 +130,9 @@
         {#if people.length}
           <ul class="m-0 flex list-none flex-wrap gap-2 p-0" aria-label="People that can see it">
             {#each people as person (person)}
+              {@const username = current?.target_usernames?.[person]}
               <li class="inline-flex min-w-0 items-center gap-1">
-                <Badge class="[overflow-wrap:anywhere]">{person}</Badge>
+                <Badge class="[overflow-wrap:anywhere]">{person}{username ? ` (${usernameHandle(username)})` : ''}</Badge>
                 <Button type="button" variant="ghost" size="sm" aria-label={`Remove ${person}`} disabled={busy}
                   onclick={() => { people = people.filter((item) => item !== person); }}>Remove</Button>
               </li>

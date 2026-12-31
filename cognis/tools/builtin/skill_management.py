@@ -162,11 +162,17 @@ SKILL_LOAD_TOOL = ToolDefinition(
     category="skill",
     read_only=True,
     timeout_seconds=120,
+    # Instructions are followed as a whole; a cut skill is worse than a large one.
+    max_result_size=50_000,
 )
 
 SKILL_GET_TOOL = ToolDefinition(
     name="skill_get",
-    description="Get detailed information about a skill including version history, provenance, and asset manifest.",
+    description=(
+        "Get detailed information about a skill including version history, provenance, and "
+        "asset manifest. Prompt templates are listed by name and size; read one with "
+        "skill_load(skill_id, template=<name>)."
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -216,7 +222,7 @@ SKILL_SHARE_TOOL = ToolDefinition(
             },
             "audience_id": {
                 "type": "string",
-                "description": "For add: the user's email or the project ID; omit for instance",
+                "description": "For add: the user's email or exact username, or the project ID; omit for instance",
             },
             "share_id": {"type": "string", "description": "For remove: the share to revoke"},
         },
@@ -1484,7 +1490,16 @@ async def _handle_skill_get(
                 "tools": current_version.tools,
                 "linked_tool_ids": getattr(current_version, "linked_tool_ids", None) or [],
                 "steps": getattr(current_version, "steps", None),
-                "prompt_templates": current_version.prompt_templates,
+                # Template text can be larger than everything else together; it is
+                # opened one template at a time with skill_load(template=...).
+                "prompt_templates": (
+                    {
+                        name: {"chars": len(text if isinstance(text, str) else json.dumps(text))}
+                        for name, text in current_version.prompt_templates.items()
+                    }
+                    if current_version.prompt_templates
+                    else current_version.prompt_templates
+                ),
                 "secret_placeholders": current_version.secret_placeholders,
                 "decomposition_source_hash": getattr(
                     current_version, "decomposition_source_hash", None

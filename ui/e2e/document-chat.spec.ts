@@ -57,7 +57,7 @@ async function install(page: Page, declared: boolean, history: ReturnType<typeof
     if (path === '/api/auth/me') return json({ email: 'owner@cognis.test', name: 'Filip', role: 'user', is_active: true });
     if (path === `/api/v1/library/items/deliverable/${id}`) return json({ ...libraryItem('deliverable', id), format: 'rich' });
     if (path.endsWith('/sharing')) return json({ agents: [], project_id: null, owner_agent_id: null });
-    if (path.endsWith('/people')) return json({ kind: 'deliverable', lineage_id: id, items: [] });
+    if (path.endsWith('/people')) return json({ kind: 'deliverable', lineage_id: id, items: [], remote: [] });
     if (path === '/api/v1/library/agents') return json([]);
     if (/\/api\/v1\/(?:library\/)?deliverables\/[^/]+\/content$/.test(path) || path === `/api/v1/deliverables/${id}`) return json(document);
     if (path.endsWith('/revisions')) return json({ revisions: [] });

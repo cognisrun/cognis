@@ -1,7 +1,7 @@
 /** Recipient-visible transport messages, never the sender's execution session. */
 import { prepareTimelineRows, type ToolGroupRow } from '$lib/chat-v2/tool-groups';
 import type { QueueMessage, ToolCallTimelineItem } from '$lib/chat-v2/types';
-import type { AttachmentRef, Conversation, UserPreferences } from '$lib/types/api';
+import type { AttachmentRef, Conversation, RemotePerson, UserPreferences } from '$lib/types/api';
 
 export function appContactBindingId(conversation: Pick<Conversation, 'context'> | null): string | null {
   const value = conversation?.context?.platform_data?.app_contact_binding_id;
@@ -33,6 +33,16 @@ export interface AppContactDeliverable {
   format: string;
 }
 
+/** What came with a message from another instance. Its address, if any, is on this one. */
+export interface ForeignContactFile {
+  /** The incoming item through which the document opens. */
+  item_id: string | null;
+  title: string;
+  size_bytes: number | null;
+  picture: boolean;
+  href: string | null;
+}
+
 export interface AppContactMessage {
   id: string;
   direction: 'incoming' | 'outgoing';
@@ -40,6 +50,8 @@ export interface AppContactMessage {
   occurred_at: string;
   attachments: AppContactAttachment[];
   deliverables: AppContactDeliverable[];
+  /** Only in a chat with an agent of another instance, instead of the two above. */
+  files?: ForeignContactFile[];
 }
 
 export interface AppContactView {
@@ -47,7 +59,9 @@ export interface AppContactView {
   conversation_id?: string | null;
   agent_name: string;
   agent_avatar_url: string | null;
-  sender_email: string;
+  /** Whom the agent acts for: an account here, or a person on another instance. */
+  sender_email: string | null;
+  sender?: RemotePerson | null;
   sender_disabled?: boolean;
   title: string;
   state: string;
@@ -56,6 +70,8 @@ export interface AppContactView {
   blocked: boolean;
   main_conversation_id: string | null;
   messages: AppContactMessage[];
+  /** Older messages of a long chat were left out. */
+  shortened?: boolean;
   /** The agent is answering: a turn runs or its reply is being delivered. */
   working?: boolean;
   /** Replies held until the running turn finishes; the recipient may delete them. */

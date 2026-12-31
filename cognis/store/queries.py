@@ -25,6 +25,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import flag_modified
 
 from cognis.artifacts.store import sanitize_artifact_filename
+from cognis.core.a2a_remote import REMOTE_CONTEXT_TYPE
 from cognis.core.agent_direct import agent_direct_context_ref
 from cognis.models.agent import strip_retired_execution_settings
 from cognis.models.credential import USER_ONLY_CREDENTIAL_KINDS, CredentialGrantError
@@ -134,6 +135,7 @@ from cognis.store.models import (
     executor_observed_tool_names,
     executor_observed_tools_deferred,
 )
+from cognis.store.usernames import assign_username, change_username, lock_username
 
 logger = logging.getLogger(__name__)
 
@@ -296,12 +298,17 @@ def _exclude_task_control_clause() -> sa.ColumnElement[bool]:
 DOCUMENT_CHAT_CHANNEL = "document_chat"
 TASKS_CHANNEL = "task"
 _KIND_CHANNELS = {DOCUMENT_CHAT_CHANNEL: "document_chat", TASKS_CHANNEL: "task_control"}
+# What a person writes here themselves. An agent of another instance is one more to chat with,
+# so its chats have no channel of their own.
+_WEB_CONTEXT_TYPES = ("web", REMOTE_CONTEXT_TYPE)
 
 
 def _channel_clause(values: list[str]) -> sa.ColumnElement[bool]:
     """Conversations in any of the selected chat list channels."""
     kind = Conversation.context_data["kind"].as_string()
     context_types = [value for value in values if value != DOCUMENT_CHAT_CHANNEL]
+    if "web" in context_types:
+        context_types.append(REMOTE_CONTEXT_TYPE)
     parts: list[sa.ColumnElement[bool]] = [
         kind == _KIND_CHANNELS[value] for value in values if value in _KIND_CHANNELS
     ]
@@ -332,7 +339,7 @@ def topic_conversation_clause() -> sa.ColumnElement[bool]:
         )
     )
     return sa.and_(
-        sa.func.lower(sa.func.trim(Conversation.context_type)) == "web",
+        sa.func.lower(sa.func.trim(Conversation.context_type)).in_(_WEB_CONTEXT_TYPES),
         kind.not_in(
             (
                 "agent_direct",
@@ -371,11 +378,14 @@ def conversation_waiting_candidate_clause(user_email: str) -> sa.ColumnElement[b
         )
     )
     kind = Conversation.context_data["kind"].as_string()
-    # Readers drive document chats; they are never the owner's open work.
+    # Outside people drive document chats and A2A conversations. What they write is never the
+    # owner's open work; a guardrail decision about it is.
     not_document_chat = sa.or_(
         Conversation.context_data.is_(None), kind.is_(None), kind != "document_chat"
     )
-    return sa.and_(sa.or_(unread, pending), not_document_chat)
+    return sa.and_(
+        sa.or_(sa.and_(unread, Conversation.context_type != "a2a"), pending), not_document_chat
+    )
 
 
 def conversation_list_filters(
@@ -504,20 +514,29 @@ async def create_user(
     session: AsyncSession,
     email: str,
     name: str | None,
-    password_hash: str,
+    password_hash: str | None,
     role: str = "user",
     avatar_image_id: str | None = None,
 ) -> User:
-    """Create a new user."""
-    user = User(
-        email=email,
-        name=name,
-        password_hash=password_hash,
-        role=role,
-        avatar_image_id=avatar_image_id,
+    """Create a new user with a username generated from the email.
+
+    Without a password hash the account signs in through single sign-on only. A username
+    that is taken, also by another transaction, moves on to the next candidate; an
+    existing email raises ``IntegrityError``.
+    """
+    await session.execute(
+        sa.insert(User).values(
+            email=email,
+            name=name,
+            password_hash=password_hash,
+            role=role,
+            avatar_image_id=avatar_image_id,
+        )
     )
-    session.add(user)
-    await session.flush()
+    if role != "system":
+        await assign_username(session, email)
+    user = await get_user(session, email)
+    assert user is not None
     return user
 
 
@@ -586,14 +605,27 @@ async def update_user(
     role: str | None = None,
     password_hash: str | None = None,
     avatar_image_id: str | None | object = _UNSET,
+    username: str | None = None,
+    bio: str | None | object = _UNSET,
+    federation_discoverable: bool | None = None,
+    federation_listed: bool | None = None,
+    short_handle: str | None | object = _UNSET,
 ) -> User | None:
     """Update mutable user fields. Returns updated user or None if not found.
 
-    ``avatar_image_id=None`` clears the avatar; omit it to keep the current one.
+    ``avatar_image_id=None``, ``bio=None`` and ``short_handle=None`` clear the value; omit
+    them to keep the current one. Raises ``UsernameError`` for a refused username. The row
+    lock serializes ``profile_version`` and the username lock with other writers.
+
+    ``short_handle`` comes from ``ShortHandles.claim``. It fixes the username, because the
+    handle's domain names the person by it: whoever got the username next could otherwise
+    claim the short handle as well.
     """
-    user = await get_user(session, email)
+    user = await lock_user(session, email, no_key=True)
     if user is None:
         return None
+    profile_before = (user.name, user.bio, user.avatar_image_id, user.short_handle)
+    username_changed = username is not None and await change_username(session, user, username)
     if name is not None:
         user.name = name
     if role is not None:
@@ -602,8 +634,27 @@ async def update_user(
         user.password_hash = password_hash
     if avatar_image_id is not _UNSET:
         user.avatar_image_id = cast(str | None, avatar_image_id)
+    if bio is not _UNSET:
+        user.bio = cast(str | None, bio)
+    if federation_discoverable is not None:
+        user.federation_discoverable = federation_discoverable
+    if federation_listed is not None:
+        user.federation_listed = federation_listed
+    if short_handle is not _UNSET:
+        user.short_handle = cast(str | None, short_handle)
+    profile_changed = username_changed or (
+        (user.name, user.bio, user.avatar_image_id, user.short_handle) != profile_before
+    )
+    if profile_changed:
+        user.profile_version += 1
     user.updated_at = _utcnow()
     await session.flush()
+    if user.short_handle is not None and user.username_locked_at is None:
+        await lock_username(session, email)
+    if profile_changed:
+        from cognis.core.federation.profiles import announce_profile
+
+        await announce_profile(session, user)
     return user
 
 
@@ -1718,7 +1769,23 @@ async def update_agent(
             setattr(row, field_name, value)
     row.updated_at = datetime.now(UTC)
     await session.flush()
+    await _end_archived_agent_grants(session, agent_id, updates.get("status"))
     return True
+
+
+async def _end_archived_agent_grants(
+    session: AsyncSession, agent_id: str, status: str | None
+) -> None:
+    """End what people and programs elsewhere may do with an agent that is being archived.
+
+    Call it after the agent's row was written, so its lock orders this with new shares.
+    """
+    if status == "archived":
+        from cognis.core.a2a.access_keys import revoke_keys_of_agents
+        from cognis.core.federation.grants import revoke_grants_for_resource
+
+        await revoke_grants_for_resource(session, "agent", [agent_id])
+        await revoke_keys_of_agents(session, [agent_id])
 
 
 async def update_agent_if_updated_at(
@@ -1750,7 +1817,10 @@ async def update_agent_if_updated_at(
         .values(**values)
     )
     await session.flush()
-    return int(getattr(result, "rowcount", 0) or 0) == 1
+    updated = int(getattr(result, "rowcount", 0) or 0) == 1
+    if updated:
+        await _end_archived_agent_grants(session, agent_id, updates.get("status"))
+    return updated
 
 
 async def set_agent_status(session: AsyncSession, agent_id: str, status: str) -> bool:
@@ -1761,6 +1831,7 @@ async def set_agent_status(session: AsyncSession, agent_id: str, status: str) ->
     row.status = status
     row.updated_at = datetime.now(UTC)
     await session.flush()
+    await _end_archived_agent_grants(session, agent_id, status)
     return True
 
 
@@ -2124,6 +2195,7 @@ async def update_project(
             )
             .values(revoked_at=_utcnow())
         )
+    renamed = "name" in fields and fields["name"] != row.name
     for key, value in fields.items():
         if key == "metadata":
             row.metadata_json = value
@@ -2131,6 +2203,17 @@ async def update_project(
             setattr(row, key, value)
     row.updated_at = _utcnow()
     await session.flush()
+    if fields.get("status") in ("archived", "deleted"):
+        # After the row was written, so its lock orders this with new shares.
+        from cognis.core.federation.grants import revoke_grants_for_resource
+
+        await revoke_grants_for_resource(session, "project", [project_id])
+    elif renamed:
+        # Members on other instances have the name in their list of projects.
+        from cognis.core.federation.grants import renew_grants
+        from cognis.core.federation.projects import project_resource
+
+        await renew_grants(session, project_resource(project_id))
     return row
 
 
@@ -2877,11 +2960,8 @@ async def list_conversation_context_types(
         .distinct()
         .order_by(Conversation.context_type.asc())
     )
-    return [
-        str(context_type).lower()
-        for context_type in result.scalars().all()
-        if context_type is not None
-    ]
+    found = {str(value).lower() for value in result.scalars().all() if value is not None}
+    return sorted({"web" if value == REMOTE_CONTEXT_TYPE else value for value in found})
 
 
 async def list_sessions_by_ids(
@@ -4244,16 +4324,22 @@ async def complete_managed_channel_conversation(
 
     if status not in {"completed", "cancelled", "failed"}:
         raise ValueError("Unsupported managed completion status.")
+    from cognis.channels.constants import FEDERATED_CHANNEL
+    from cognis.core.federation.channels import record_channel_change
+
     now = datetime.now(UTC)
     binding = await get_managed_channel_binding_for_link(session, link_id, for_update=True)
     if binding is None:
         return None
-    if binding.state == "delivery_pending":
-        return None
-    if (
-        binding.delivery_lease_token
-        and binding.delivery_lease_expires_at
-        and _as_utc(binding.delivery_lease_expires_at) > now
+    # A message to somebody on another instance is published in one transaction under this
+    # lock. So it is never half sent, and one that still waits finds the chat closed.
+    if binding.channel_type != FEDERATED_CHANNEL and (
+        binding.state == "delivery_pending"
+        or (
+            binding.delivery_lease_token
+            and binding.delivery_lease_expires_at
+            and _as_utc(binding.delivery_lease_expires_at) > now
+        )
     ):
         return None
     link = await get_managed_conversation_link(session, link_id, for_update=True)
@@ -4278,6 +4364,7 @@ async def complete_managed_channel_conversation(
     link.last_error = summary if status == "failed" else None
     link.completed_at = now
     link.updated_at = now
+    await record_channel_change(session, binding)
     await persist_managed_terminal_notification(session, link=link, status=status)
     await session.flush()
     return link
@@ -6344,6 +6431,60 @@ async def clear_executor_unavailable(
     return False
 
 
+async def release_executor_pin(
+    session: AsyncSession,
+    *,
+    conversation_id: str | None,
+    task_id: str | None,
+    expected_executor_id: str,
+    expected_generation: int,
+) -> bool:
+    """Forget an executor choice, so that the next initial pick chooses again.
+
+    A CAS on the authoritative pin (the task's, or the conversation's without a task):
+    a choice that somebody else made in the meantime stays.
+    """
+    released = {
+        "active_executor_id": None,
+        "active_executor_assigned_at": None,
+        "active_executor_expires_at": None,
+        "active_executor_source": None,
+        "active_executor_unavailable_since": None,
+    }
+    if task_id:
+        if conversation_id:
+            # Every change of a task's pin locks its conversation first.
+            await session.scalar(
+                select(Conversation.conversation_id)
+                .where(Conversation.conversation_id == conversation_id)
+                .with_for_update()
+            )
+        result = await session.execute(
+            update(Task)
+            .where(
+                Task.task_id == task_id,
+                Task.active_executor_id == expected_executor_id,
+                Task.active_executor_generation == expected_generation,
+            )
+            .values(**released, active_executor_generation=Task.active_executor_generation + 1)
+        )
+    else:
+        result = await session.execute(
+            update(Conversation)
+            .where(
+                Conversation.conversation_id == conversation_id,
+                Conversation.active_executor_id == expected_executor_id,
+                Conversation.active_executor_generation == expected_generation,
+            )
+            .values(
+                **released,
+                active_executor_generation=Conversation.active_executor_generation + 1,
+            )
+        )
+    await session.flush()
+    return bool(_rowcount(result))
+
+
 async def reset_conversation_active_executor(
     session: AsyncSession,
     conversation_id: str,
@@ -6392,10 +6533,14 @@ async def set_conversation_status(session: AsyncSession, conversation_id: str, s
     conversation.status = status
     conversation.updated_at = datetime.now(UTC)
     if status == "deleted":
-        from cognis.store.models import DocumentDraftRow
+        from cognis.store.models import DocumentDraftRow, HarnessSessionRow
 
         await session.execute(
             delete(DocumentDraftRow).where(DocumentDraftRow.conversation_id == conversation_id)
+        )
+        # The reconciler removes the transcript objects of the dropped rows.
+        await session.execute(
+            delete(HarnessSessionRow).where(HarnessSessionRow.conversation_id == conversation_id)
         )
     await session.flush()
     return True
@@ -7340,6 +7485,30 @@ async def set_session_idle(
         idle_since=idle_since or datetime.now(UTC),
         allowed_from={"active", "idle"},
     )
+
+
+async def claim_active_session_idle(
+    session: AsyncSession, session_id: str, idle_since: datetime
+) -> bool:
+    """Mark a session idle only if it is still active; False when another writer moved it.
+
+    A conditional update, so of two transactions only one claims the
+    transition: on PostgreSQL the second waits for the row and re-checks the
+    status, on SQLite the database write lock serializes them.
+    """
+
+    result = await session.execute(
+        update(Session)
+        .where(Session.session_id == session_id, Session.status == "active")
+        .values(
+            status="idle",
+            idle_since=idle_since,
+            completed_at=None,
+            updated_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(result, "rowcount", 0) or 0) == 1
 
 
 async def set_session_active(session: AsyncSession, session_id: str) -> bool:
@@ -13759,12 +13928,17 @@ async def list_knowledgebase_share_candidates(
         User.is_active.is_(True),
         User.role != "system",
     )
-    statement = statement.where(
-        sa.or_(
-            User.email.icontains(query, autoescape=True),
-            User.name.icontains(query, autoescape=True),
-        )
-    )
+    matches = [
+        User.email.icontains(query, autoescape=True),
+        User.name.icontains(query, autoescape=True),
+    ]
+    # "@al" searches usernames; the two-character minimum applies without the "@".
+    username = query.removeprefix("@")
+    if len(username) >= 2:
+        matches.append(User.username.icontains(username, autoescape=True))
+    else:
+        matches.append(User.username == username.lower())
+    statement = statement.where(sa.or_(*matches))
     result = await session.execute(statement.order_by(User.email.asc()).limit(limit))
     return list(result.scalars().all())
 

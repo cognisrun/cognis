@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   test: vi.fn(),
   setOperator: vi.fn(),
   removeOperator: vi.fn(),
+  items: vi.fn(),
   upsert: vi.fn(),
   confirm: vi.fn()
 }));
@@ -35,7 +36,7 @@ vi.mock('$lib/api/client', () => {
       credentialStores: {
         list: mocks.list, get: mocks.get, servers: mocks.servers, create: mocks.create, update: mocks.update,
         setEnabled: mocks.setEnabled, remove: mocks.remove, testDraft: mocks.testDraft, test: mocks.test,
-        setOperator: mocks.setOperator, removeOperator: mocks.removeOperator
+        setOperator: mocks.setOperator, removeOperator: mocks.removeOperator, items: mocks.items
       }
     }
   };
@@ -96,7 +97,7 @@ describe('connection list', () => {
 });
 
 describe('connect a vault', () => {
-  it('saves a new account first, then the connection that references it, read-only operators included', async () => {
+  it('saves a new account first, then the read-only connection that references it, operators included', async () => {
     mount();
     await fireEvent.click(await screen.findByRole('button', { name: 'Connect a vault' }));
     const created = connection({ credential_id: 'ignored' });
@@ -125,6 +126,7 @@ describe('connect a vault', () => {
       server: 'bitwarden_eu',
       base_url: null,
       enabled: true,
+      read_only: true,
       operators: [{ agent_id: 'alice', mode: 'read' }]
     });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Connect a vault' })).toBeNull());
@@ -216,13 +218,66 @@ describe('a connection', () => {
     return screen.getByRole('dialog', { name: 'Personal vault vault connection' });
   }
 
-  it('shows the account label, the links and the operators as read only', async () => {
+  it('shows the account label, the access, the links and the operators', async () => {
     const detail = await openDetail();
     expect(within(detail).getByText('Bitwarden (EU)')).toBeInTheDocument();
     expect(within(detail).getByText('Personal account')).toBeInTheDocument();
     expect(within(detail).getByText('Alice')).toBeInTheDocument();
-    expect(within(detail).getByText('Read only')).toBeInTheDocument();
-    expect(within(detail).queryByText(/read.write/i)).toBeNull();
+    expect(within(detail).getByText('Read-only')).toBeInTheDocument();
+    expect(within(detail).queryByText('Read and write')).toBeNull();
+  });
+
+  async function openEditor(overrides: Partial<CredentialStoreConnection> = {}) {
+    await openDetail(overrides);
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    return screen.findByRole('dialog', { name: 'Edit vault connection' });
+  }
+
+  const listing = {
+    state: 'ok',
+    items: [],
+    truncated: false,
+    collections: [
+      { collection_id: 'col-agents', name: 'Agents', writable: true },
+      { collection_id: 'col-finance', name: 'Finance', writable: false }
+    ]
+  };
+
+  it('opens a vault for changes and offers only collections the account may add to', async () => {
+    mocks.items.mockResolvedValue(listing);
+    mocks.update.mockResolvedValue(connection({ read_only: false, new_items_collection_id: 'col-agents' }));
+    const editor = await openEditor();
+    expect(within(editor).getByRole('switch', { name: 'Read-only' })).toBeChecked();
+    expect(within(editor).queryByLabelText('New items go to')).toBeNull();
+    expect(mocks.items).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(editor).getByRole('switch', { name: 'Read-only' }));
+    const target = await within(editor).findByLabelText('New items go to');
+    await within(editor).findByRole('option', { name: 'Agents' });
+    expect(within(editor).queryByRole('option', { name: 'Finance' })).toBeNull();
+    expect(within(editor).getByText('Only the vault account sees them.')).toBeInTheDocument();
+    await fireEvent.change(target, { target: { value: 'col-agents' } });
+    mocks.list.mockResolvedValue([connection({ read_only: false, new_items_collection_id: 'col-agents' })]);
+    await fireEvent.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledOnce());
+    expect(mocks.update.mock.calls[0][1]).toMatchObject({ read_only: false, new_items_collection_id: 'col-agents' });
+    expect(await screen.findByText(/changes allowed/)).toBeInTheDocument();
+  });
+
+  it('keeps the chosen collection when the vault cannot be read, and forgets it with the vault', async () => {
+    mocks.items.mockResolvedValue({ ...listing, state: 'source_unavailable', collections: [] });
+    mocks.update.mockResolvedValue(connection({ read_only: false }));
+    const editor = await openEditor({ read_only: false, new_items_collection_id: 'col-agents' });
+    expect(await within(editor).findByText(/The vault is not answering/)).toBeInTheDocument();
+    expect(within(editor).getByLabelText('New items go to')).toHaveValue('col-agents');
+
+    // Another server is another vault: the server clears the collection with it.
+    await fireEvent.change(within(editor).getByLabelText('Server'), { target: { value: 'bitwarden_us' } });
+    expect(within(editor).queryByLabelText('New items go to')).toBeNull();
+    await fireEvent.click(within(editor).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledOnce());
+    expect(mocks.update.mock.calls[0][1]).not.toHaveProperty('new_items_collection_id');
   });
 
   it('tests the saved connection and reports the counts', async () => {
@@ -311,7 +366,25 @@ describe('a connection', () => {
     await within(detail).findByTestId('vault-test-result');
   });
 
-  it('edits operators one at a time, always read only', async () => {
+  it('offers no collection of the previous account while its details are replaced', async () => {
+    mocks.items.mockResolvedValue(listing);
+    mocks.update.mockResolvedValue(connection({ read_only: false, new_items_collection_id: 'col-agents' }));
+    const editor = await openEditor({ read_only: false, new_items_collection_id: 'col-agents' });
+    expect(await within(editor).findByLabelText('New items go to')).toHaveValue('col-agents');
+
+    await fireEvent.click(within(editor).getByLabelText('Replace the account details'));
+    expect(within(editor).queryByLabelText('New items go to')).toBeNull();
+    expect(within(editor).getByText(/keep going to the current collection/)).toBeInTheDocument();
+    for (const [label, value] of [['Email', secrets.email], ['Client ID', secrets.client_id], ['Client secret', secrets.client_secret], ['Master password', secrets.master_password]]) {
+      await fireEvent.input(within(editor).getByLabelText(label), { target: { value } });
+    }
+    await fireEvent.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledOnce());
+    expect(mocks.update.mock.calls[0][1]).not.toHaveProperty('new_items_collection_id');
+  });
+
+  it('edits operators one at a time', async () => {
     await openDetail();
     await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     const editor = await screen.findByRole('dialog', { name: 'Edit vault connection' });

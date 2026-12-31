@@ -6,7 +6,7 @@ import hashlib
 import json
 import socket
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +18,8 @@ from sqlalchemy import select
 
 from cognis.core import tool_router as tool_router_module
 from cognis.core.chat_modes import is_plan_hidden_tool, is_plan_mutating_tool_call
+from cognis.core.runtime import ExecutorNotAssignedError
+from cognis.core.tool_output_presentation import bound_tool_result_output
 from cognis.core.tool_router import (
     ToolRoute,
     ToolRouter,
@@ -25,16 +27,14 @@ from cognis.core.tool_router import (
     _ProgramExecutionDeadline,
     caller_assignable_tools,
 )
-from cognis.core.untrusted_content import unwrap_untrusted_tool_output
+from cognis.core.untrusted_content import unwrap_untrusted, unwrap_untrusted_tool_output
 from cognis.executor.tool_definitions_runtime import BASH_TOOL
 from cognis.mcp_runtime import MCPClientError
 from cognis.models.agent import AgentCapabilities, AgentDefinition, AgentPermissions
 from cognis.models.credential import CredentialAccessError, CredentialRecord
 from cognis.models.session import SessionModel
 from cognis.models.tool import (
-    NativeToolDefinition as ToolDefinition,
-)
-from cognis.models.tool import (
+    ExecutorHandle,
     Permission,
     ToolCall,
     ToolCapability,
@@ -42,7 +42,12 @@ from cognis.models.tool import (
     ToolSource,
     sanitize_mcp_tool_name,
 )
+from cognis.models.tool import (
+    NativeToolDefinition as ToolDefinition,
+)
+from cognis.providers.circuit_breaker import CircuitBreaker
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+from cognis.providers.executor.in_process import InProcessExecutorConnection
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import ArtifactRecordRow, AuditLog, Base
 from cognis.store.queries import create_user
@@ -424,6 +429,95 @@ async def test_remote_mcp_401_refreshes_reconfigures_and_retries_once() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_a_refused_mcp_replay_keeps_the_outcome_of_the_first_attempt(raises: bool) -> None:
+    router = object.__new__(ToolRouter)
+    router._mcp_oauth_service = SimpleNamespace(
+        refresh_token_for_server_id=AsyncMock(return_value=True),
+        credential_revision_for_server_id=AsyncMock(return_value={"token_version": 2}),
+    )
+    router._session_factory = None
+    router._wait_for_mcp_credential_revision = AsyncMock(return_value=True)
+    sent: list[str] = []
+
+    class Transport:
+        executor_id = "remote-exec"
+
+        async def tool_execute(self, tool_call: ToolCall, *, before_send: Any, **_: Any) -> Any:
+            try:
+                await before_send(self.executor_id, None)
+            except Exception as exc:
+                if raises:  # A call that another replica forwards.
+                    raise
+                return ToolResult(output=f"Tool execution failed: {exc}", is_error=True)
+            sent.append(tool_call.call_id)
+            return ToolResult(output="recovered")
+
+    result = await router._recover_remote_mcp_oauth_once(
+        result=ToolResult(
+            output="Unauthorized",
+            is_error=True,
+            metadata={"mcp_auth_error": True, "status_code": 401},
+        ),
+        tool_call=ToolCall(call_id="call-1", name="mcp_tool", arguments={}),
+        registered_tool=SimpleNamespace(
+            definition=SimpleNamespace(source=SimpleNamespace(server_id="mcp-1"), read_only=True)
+        ),
+        session=SimpleNamespace(user_email="alice@example.com"),
+        executor=Transport(),
+        timeout_seconds=30,
+        outer_timeout=31,
+        output_chunk_callback=None,
+        admit_send=AsyncMock(side_effect=ExecutorNotAssignedError()),
+    )
+    assert sent == []
+    assert result.output == "Unauthorized"
+    assert result.metadata["reason"] == "executor_not_assigned"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_an_in_process_executor_runs_only_what_is_admitted(
+    local: bool, admitted: bool
+) -> None:
+    ran: list[str] = []
+
+    async def handler(*_: Any, **__: Any) -> ToolResult:
+        ran.append("handler")
+        return ToolResult(output="done")
+
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=BASH_TOOL, handler=handler if local else None))
+    executor = InProcessExecutorConnection(
+        ExecutorHandle(executor_id="exec-1:run:1", executor_type="in_process"),
+        registry,
+        CircuitBreaker("in-process-test"),
+        internal_handlers={"bash": handler},
+    )
+    router = ToolRouter(guardrails=_Guardrails(), non_bypassable_patterns=[])
+    refusal = None if admitted else ExecutorNotAssignedError()
+    with nullcontext() if admitted else pytest.raises(ExecutorNotAssignedError):
+        await router.execute(
+            ToolCall(call_id="call-1", name="bash", arguments={"command": "hostname"}),
+            _session(),
+            _agent(),
+            registry,
+            executor,
+            # The fence hook is for executors that send receipts.
+            before_executor_send=AsyncMock(side_effect=AssertionError),
+            admit_executor_send=AsyncMock(side_effect=refusal),
+        )
+    assert ran == (["handler"] if admitted else [])
+    with pytest.raises(ExecutorNotAssignedError):
+        await executor.rpc_call(
+            "skill.assets.prepare",
+            {},
+            before_send=AsyncMock(side_effect=ExecutorNotAssignedError()),
+        )
+
+
+@pytest.mark.asyncio
 async def test_remote_mcp_401_does_not_auto_replay_mutating_tool() -> None:
     router = object.__new__(ToolRouter)
     oauth_service = SimpleNamespace(
@@ -625,10 +719,19 @@ class _CredentialFailingProvider:
 
 
 class _CredentialProvider:
+    async def get_credential(self, credential_id: str, user_email: str) -> CredentialRecord:
+        return CredentialRecord(
+            credential_id=credential_id, user_email=user_email, kind="totp_seed", label="MFA"
+        )
+
+    async def site_bindings(self, record: CredentialRecord) -> list[dict[str, str]]:
+        del record
+        return []
+
     async def resolve_ref(self, ref: str, *, agent: AgentDefinition, user_email: str) -> object:
         del agent, user_email
         if ref == "$credential:reddit_mfa.otp":
-            return SimpleNamespace(value="123456")
+            return SimpleNamespace(value="123456", version=1, instance_id=None, linked_websites=())
         raise AssertionError(f"unexpected ref: {ref}")
 
 
@@ -815,13 +918,18 @@ def _readonly_registry(name: str = "memory_search") -> ToolRegistry:
     return registry
 
 
-def _agent(tool_permissions: dict[str, Permission] | None = None) -> AgentDefinition:
+def _agent(
+    tool_permissions: dict[str, Permission] | None = None, *credentials: str
+) -> AgentDefinition:
     return AgentDefinition(
         agent_id="agent-a",
         owner_email="user@example.com",
         name="Agent A",
         tools={},
-        permissions=AgentPermissions(tool_permissions=tool_permissions or {"*": Permission.ALLOW}),
+        permissions=AgentPermissions(
+            tool_permissions=tool_permissions or {"*": Permission.ALLOW},
+            allowed_credentials=list(credentials),
+        ),
     )
 
 
@@ -1831,11 +1939,16 @@ async def test_plan_mode_file_mutation_stays_denied_before_guard(name) -> None:
     assert executor.calls == 0
 
 
-# A read and a write action of the management tools that do not call them list and update.
+# A read and a write operation of the tools that do not call them "list" and "update".
 _MANAGEMENT_ACTIONS = {
     "manage_routes": ("named_list", "named_update"),
+    "manage_federation": ("list_instances", "set_mode"),
     "manage_credentials": ("credentials_list", "credentials_update"),
 }
+
+
+def _management_actions(tool: ToolDefinition) -> tuple[str, str]:
+    return _MANAGEMENT_ACTIONS.get(tool.name, ("list", "update"))
 
 
 @pytest.mark.parametrize(
@@ -1844,10 +1957,7 @@ _MANAGEMENT_ACTIONS = {
         (MANAGE_AGENTS_TOOL, "get", "update"),
         (MANAGE_MCP_TOOL, "servers_get", "servers_update"),
         (MANAGE_SCHEDULES_TOOL, "get", "update"),
-        *[
-            (tool, *_MANAGEMENT_ACTIONS.get(tool.name, ("list", "update")))
-            for tool in system_management_tools()
-        ],
+        *[(tool, *_management_actions(tool)) for tool in system_management_tools()],
     ],
 )
 def test_plan_mode_uses_native_operation_mutation_kind_for_mixed_tools(
@@ -1867,10 +1977,7 @@ def test_plan_mode_uses_native_operation_mutation_kind_for_mixed_tools(
         (MANAGE_AGENTS_TOOL, "get", "update"),
         (MANAGE_MCP_TOOL, "servers_get", "servers_update"),
         (MANAGE_SCHEDULES_TOOL, "get", "update"),
-        *[
-            (tool, *_MANAGEMENT_ACTIONS.get(tool.name, ("list", "update")))
-            for tool in system_management_tools()
-        ],
+        *[(tool, *_management_actions(tool)) for tool in system_management_tools()],
     ],
 )
 def test_plan_mode_execution_gate_allows_reads_and_denies_writes_for_mixed_tools(
@@ -2042,6 +2149,7 @@ async def test_schedule_dispatch_validates_domain_without_agent_management(
         validate_domain,
     )
     monkeypatch.setattr(tool_router_module, "handle_schedule_tool", handle_schedule)
+    monkeypatch.setattr(tool_router_module, "work_audience", AsyncMock(return_value=frozenset()))
 
     result = await ToolRouter(
         guardrails=_Guardrails(),
@@ -2932,7 +3040,7 @@ async def test_system_management_routes_require_opt_in_and_evaluation(
     registry = ToolRegistry()
     registry.register(RegisteredTool(definition=definition))
     agent = _agent({"*": Permission.ALLOW})
-    action, _ = _MANAGEMENT_ACTIONS.get(definition.name, ("list", "update"))
+    action, _ = _management_actions(definition)
     call = ToolCall(call_id="management-read", name=definition.name, arguments={"action": action})
     executor = _Executor()
     denied = await router.execute(call, _session(), agent, registry, executor)
@@ -2977,6 +3085,105 @@ async def test_tool_router_truncates_and_wraps_local_results() -> None:
     assert result.metadata["wrapped"] is True
     assert result.metadata["truncated"] is True
     assert result.metadata["evaluation"]["decision"] == "approve"
+    assert "middle truncated" in result.output
+
+
+def _registry_with_default_limit(name: str, source: ToolSource) -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name=name,
+                description="no explicit result limit",
+                parameters={"type": "object", "properties": {}},
+                source=source,
+                timeout_seconds=1,
+            )
+        )
+    )
+    return registry
+
+
+@pytest.mark.asyncio
+async def test_tool_router_cuts_a_long_file_view_at_its_head_with_a_continuation() -> None:
+    router = ToolRouter(guardrails=_Guardrails(), non_bypassable_patterns=[])
+    file_view = "\n".join(f"{index}: line {index} of the file" for index in range(1, 2_001))
+    executor = _Executor(result=ToolResult(output=file_view))
+
+    result = await router.execute(
+        ToolCall(call_id="call-read", name="read", arguments={"file_path": "/tmp/a.txt"}),
+        _session(),
+        _agent(),
+        _registry_with_default_limit("read", ToolSource(type="executor")),
+        executor,
+    )
+
+    assert result.metadata is not None
+    assert result.metadata["_raw_output"] == file_view
+    assert len(result.output) < 30_000 + 1_000  # the untrusted-content frame
+    assert "1: line 1 of the file\n2: line 2 of the file" in result.output
+    assert "2000: line 2000 of the file" not in result.output
+    assert "middle truncated" not in result.output
+    assert f"of {len(file_view):,} characters are shown" in result.output
+    assert "read the file again with offset" in result.output
+    assert "read_tool_output(call_id='call-read')" in result.output
+
+
+@pytest.mark.asyncio
+async def test_a_framed_file_view_cut_again_at_ingestion_keeps_a_whole_trust_frame() -> None:
+    router = ToolRouter(guardrails=_Guardrails(), non_bypassable_patterns=[])
+    file_view = "\n".join(f"{index}: line {index} of the file" for index in range(1, 701))
+    result = await router.execute(
+        ToolCall(call_id="call-read", name="read", arguments={"file_path": "/tmp/a.txt"}),
+        _session(),
+        _agent(),
+        _registry_with_default_limit("read", ToolSource(type="executor")),
+        _Executor(result=ToolResult(output=file_view)),
+    )
+    assert 8_000 < len(file_view) < 30_000
+
+    # Within the tool's own limit the result is not cut again for its frame.
+    assert bound_tool_result_output(
+        result.output, 30_000, tool_name="read", call_id="call-read", recovery_call_id="call-read"
+    ) == (result.output, False)
+
+    # A small window cuts it inside the frame and keeps the closing boundary.
+    cut, truncated = bound_tool_result_output(
+        result.output, 8_000, tool_name="read", call_id="call-read", recovery_call_id="call-read"
+    )
+    body = unwrap_untrusted(cut, "tool_result")
+    assert truncated is True
+    assert body is not None
+    assert len(body) <= 8_000
+    assert body.startswith("1: line 1 of the file\n")
+    assert "700: line 700 of the file" not in body
+    assert "read the file again with offset" in body
+
+
+@pytest.mark.asyncio
+async def test_tool_router_applies_the_default_budget_to_tools_without_a_limit() -> None:
+    router = ToolRouter(guardrails=_Guardrails(), non_bypassable_patterns=[])
+    output = "head-marker " + "x" * 40_000 + " tail-marker"
+    executor = _Executor(result=ToolResult(output=output))
+
+    result = await router.execute(
+        ToolCall(
+            call_id="call-mcp", name=sanitize_mcp_tool_name("filesystem", "read_file"), arguments={}
+        ),
+        _session(),
+        _agent(),
+        _registry_with_default_limit(
+            sanitize_mcp_tool_name("filesystem", "read_file"),
+            ToolSource(type="local_mcp", server_name="filesystem", raw_tool_name="read_file"),
+        ),
+        executor,
+    )
+
+    assert result.metadata is not None
+    assert result.metadata["_raw_output"] == output
+    assert len(result.output) < 30_000 + 1_000  # the untrusted-content frame
+    assert "head-marker" in result.output
+    assert "tail-marker" in result.output
     assert "middle truncated" in result.output
 
 
@@ -3412,10 +3619,24 @@ async def test_tool_router_shared_agent_without_credential_owner_fails_closed(
 
 
 class _LeakyCredentialProvider:
-    """A provider whose failures quote a stored payload."""
+    """A provider that quotes a stored payload when ``failing`` fails."""
 
-    def __init__(self, failure: Exception) -> None:
+    def __init__(self, failure: Exception, failing: str) -> None:
         self.failure = failure
+        self.failing = failing
+
+    async def get_credential(self, credential_id: str, user_email: str) -> CredentialRecord:
+        if self.failing == "get_credential":
+            raise self.failure
+        return CredentialRecord(
+            credential_id=credential_id, user_email=user_email, kind="token", label="Token"
+        )
+
+    async def site_bindings(self, record: CredentialRecord) -> list[dict[str, str]]:
+        del record
+        if self.failing == "site_bindings":
+            raise self.failure
+        return []
 
     async def resolve_ref(self, ref: str, *, agent: AgentDefinition, user_email: str) -> object:
         del ref, agent, user_email
@@ -3423,6 +3644,7 @@ class _LeakyCredentialProvider:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["get_credential", "site_bindings", "resolve_ref"])
 @pytest.mark.parametrize(
     ("failure", "code"),
     [
@@ -3443,7 +3665,7 @@ class _LeakyCredentialProvider:
     ],
 )
 async def test_tool_router_never_echoes_credential_provider_error_text(
-    failure: Exception, code: str
+    failure: Exception, code: str, failing: str
 ) -> None:
     executor = _CapturingExecutor()
 
@@ -3451,7 +3673,7 @@ async def test_tool_router_never_echoes_credential_provider_error_text(
         ToolRouter(
             guardrails=_Guardrails(),
             non_bypassable_patterns=[],
-            credentials_provider=_LeakyCredentialProvider(failure),
+            credentials_provider=_LeakyCredentialProvider(failure, failing),
         ),
         "$credential:team-token.token",
         executor,
@@ -3500,7 +3722,10 @@ async def test_tool_router_resolves_only_this_users_resolved_challenge_answer(
             return_value=None
             if notification is None
             else SimpleNamespace(
-                status="resolved", resolution={"response_ref": ref}, **notification
+                status="resolved",
+                payload={"kind": "otp_code"},
+                resolution={"response_ref": ref},
+                **notification,
             )
         )
     )
@@ -3777,7 +4002,7 @@ async def test_tool_router_projects_browser_eval_args_before_guardrails(
             runtime_metadata=runtime_metadata,
         ),
         _session(),
-        _agent(),
+        _agent(None, "reddit_mfa"),
         registry,
         executor,
     )
@@ -3873,7 +4098,7 @@ async def test_tool_router_resolves_browser_typing_value_ref_after_guardrails(
             arguments={"session_id": "browser-1", "value_ref": "$credential:reddit_mfa.otp"},
         ),
         _session(),
-        _agent(),
+        _agent(None, "reddit_mfa"),
         registry,
         executor,
     )

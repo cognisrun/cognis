@@ -16,6 +16,7 @@ from sqlalchemy import inspect, schema, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from cognis.core.a2a_remote import REMOTE_AGENT_ID
 from cognis.core.conversation_icons import (
     ALLOWED_ICON_NAMES,
     ConversationIconBackfill,
@@ -75,7 +76,7 @@ async def seed(factory, cid="conversation", **values):
             Conversation(
                 conversation_id=cid,
                 user_email=values.pop("user_email", OWNER),
-                agent_id="shared-agent",
+                agent_id=values.pop("agent_id", "shared-agent"),
                 context_type="web",
                 **values,
             )
@@ -191,6 +192,22 @@ async def test_agent_main_chat_gets_neither_title_nor_icon(database):
     assert not await service.generate_icon(conversation_id="titled-direct", user_email=OWNER)
     llm.generate.assert_not_awaited()
     assert await stored(factory, "titled-direct") == ("Main", None, "unset")
+
+
+@pytest.mark.asyncio
+async def test_no_model_here_works_for_a_chat_with_an_agent_of_another_instance(database):
+    _, factory = database
+    async with factory() as db:
+        db.add(Agent(agent_id=REMOTE_AGENT_ID, owner_email=OTHER, name="Remote"))
+        await db.commit()
+    await seed(factory, title="Trip to Rome", agent_id=REMOTE_AGENT_ID)
+    service, llm, _ = titles(factory, "plane")
+    backfill = ConversationIconBackfill(service)
+    async with factory() as db:
+        backfill.request_displayed(OWNER, [await db.get(Conversation, "conversation")])
+    assert await backfill.drain() == 0
+    assert not await service.generate_icon(conversation_id="conversation", user_email=OWNER)
+    llm.generate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

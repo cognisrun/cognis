@@ -5001,7 +5001,13 @@ class _ModelErrorThenRecoveredDirectLLM:
 
 
 class _AlwaysRateLimitedDirectLLM:
-    def __init__(self, *, retry_after_seconds: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        retry_after_seconds: float | None = None,
+        category: str = MidStreamErrorCategory.RATE_LIMIT.value,
+    ) -> None:
+        self.category = category
         self.retry_after_seconds = retry_after_seconds
         self.calls: list[list[dict[str, object]]] = []
 
@@ -5018,7 +5024,7 @@ class _AlwaysRateLimitedDirectLLM:
         raise LLMStreamProviderError(
             "429 rate_limit_error",
             payload={
-                "category": MidStreamErrorCategory.RATE_LIMIT.value,
+                "category": self.category,
                 "message": "This request would exceed your account's rate limit. Please try again later.",
                 "provider_id": "anthropic-sample",
                 "model": "claude-fable-5",
@@ -8765,7 +8771,7 @@ class _ManagedReferenceScheduler(_ProfileScheduler):
         super().__init__()
         self.cancelled: list[str] = []
 
-    async def cancel_turn(self, conversation_id: str) -> bool:
+    async def cancel_turn(self, conversation_id: str, *, notify_controller: bool = True) -> bool:
         self.cancelled.append(conversation_id)
         return False
 
@@ -10725,6 +10731,7 @@ async def test_agent_conversation_retry_replays_recorded_target_user_message(
     assert submission == {
         "conversation_id": "conv-target",
         "message": "latest continuation from send",
+        "attachments": None,
         "user_email": "user@example.com",
         "one_shot_chat_mode": "build",
         "is_retry": True,
@@ -12637,6 +12644,7 @@ async def test_managed_target_resolution_rejects_inactive_or_revoked_access(
     message: str,
 ) -> None:
     agent_loop = object.__new__(AgentLoop)
+    agent_loop.providers = SimpleNamespace()
     agent_loop.session_manager = SimpleNamespace(session_factory=object())
 
     async def _require(*_args: object, **_kwargs: object) -> AgentDefinition:
@@ -13092,9 +13100,9 @@ async def test_auto_compaction_requires_the_measured_prompt_above_the_exhaustion
         ) -> list[SimpleNamespace]:
             del _types
             return [
-                SimpleNamespace(type="user_message"),
-                SimpleNamespace(type="assistant_message"),
-                SimpleNamespace(type="user_message"),
+                SimpleNamespace(type="user_message", data={}),
+                SimpleNamespace(type="assistant_message", data={}),
+                SimpleNamespace(type="user_message", data={}),
             ]
 
     fake_llm = _RecordingSingleTextLLM()
@@ -15289,7 +15297,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 59
+    assert len(deferred_builtin_names) == 64
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(
@@ -18104,8 +18112,12 @@ async def test_exhausted_model_stream_requests_bounded_successor(
 
 
 @pytest.mark.asyncio
-async def test_long_rate_limit_retry_after_reports_actual_attempts() -> None:
-    fake_llm = _AlwaysRateLimitedDirectLLM(retry_after_seconds=300)
+@pytest.mark.parametrize(
+    ("category", "seconds"),
+    [("rate_limit", 300), ("quota_exhausted", 18_000), ("quota_exhausted", 5)],
+)
+async def test_limit_with_a_known_reset_is_retried_later(category: str, seconds: int) -> None:
+    fake_llm = _AlwaysRateLimitedDirectLLM(retry_after_seconds=seconds, category=category)
     guardrails = _RecordingGuardrails()
     agent_loop = AgentLoop(
         providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
@@ -18156,7 +18168,7 @@ async def test_long_rate_limit_retry_after_reports_actual_attempts() -> None:
     assert output.outcome.status == "failed"
     assert output.outcome.reason == "mid_stream_failure_exhausted"
     assert output.metadata["model_error"]["transient"] is True
-    assert output.metadata["model_error"]["retry_after_seconds"] == 300
+    assert output.metadata["model_error"]["retry_after_seconds"] == seconds
     assert output.metadata["model_error"]["recovery_strategy"] == "durable_delayed_retry"
     assert "continuation_reason" not in output.metadata
     assert len(fake_llm.calls) == 1
@@ -18166,12 +18178,14 @@ async def test_long_rate_limit_retry_after_reports_actual_attempts() -> None:
         for notice in notices
         if notice.get("kind") == "model_error" and notice.get("scope") == "failed_turn"
     )
-    assert final_notice["provider_retry_after_seconds"] == 300
-    assert "retry_after_seconds" not in final_notice
+    assert final_notice["provider_retry_after_seconds"] == seconds
     assert final_notice["attempts"] == 1
-    assert final_notice["attempts_per_cycle"] == 4
+    assert final_notice["recoverable"] is True
     assert final_notice["continuation_attempts"] == 0
-    assert "Provider suggested retrying after 300s." in final_notice["message"]
+    if category == "rate_limit":
+        assert "retry_after_seconds" not in final_notice
+        assert final_notice["attempts_per_cycle"] == 4
+        assert "Provider suggested retrying after 300s." in final_notice["message"]
 
 
 @pytest.mark.asyncio

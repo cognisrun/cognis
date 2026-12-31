@@ -16,6 +16,7 @@ from cognis.api.common import error_response, require_current_user
 from cognis.api.models import ChannelPairingRequestResponse
 from cognis.core.agent_profiles import normalize_agent_profile_id, resolve_agent_profile
 from cognis.logging import get_logger
+from cognis.store.usernames import RemotePersonError, names_remote_person
 
 logger = get_logger(__name__)
 
@@ -951,6 +952,9 @@ async def create_contact(request: Request) -> Any:
     from cognis.store.queries import create_channel_contact, get_active_user
 
     target_email = str(body.get("user_email") or current.email)
+    if names_remote_person(target_email):
+        remote = RemotePersonError()
+        return error_response(remote.status, remote.code, str(remote))
     # A verified contact makes inbound messages from this sender act as the target user.
     if target_email != current.email and current.role != "admin":
         return error_response(403, "forbidden", "You can map contacts only to your own account")

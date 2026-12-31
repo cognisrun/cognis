@@ -22,6 +22,7 @@ from cognis.core.skill_access import list_readable_skills
 from cognis.models.skill import ProjectSkill, SkillShare
 from cognis.store.models import ProjectRow, SkillRow, SkillShareRow, User
 from cognis.store.queries import lock_project, lock_skill, lock_user
+from cognis.store.usernames import RemotePersonError, person_email, usernames_by_email
 
 SKILL_SHARE_AUDIENCES = ("user", "project", "instance")
 _EVERYONE_LABEL = "Everyone"
@@ -96,6 +97,7 @@ async def _to_models(session: AsyncSession, rows: list[SkillShareRow]) -> list[S
         if users
         else {}
     )
+    usernames = await usernames_by_email(session, users)
     project_names = (
         dict(
             (
@@ -127,6 +129,9 @@ async def _to_models(session: AsyncSession, rows: list[SkillShareRow]) -> list[S
                 "audience_type": row.audience_type,
                 "audience_id": row.audience_id,
                 "audience_label": label(row),
+                "audience_username": (
+                    usernames.get(row.audience_id or "") if row.audience_type == "user" else None
+                ),
                 "granted_by": row.granted_by,
                 "granted_at": row.granted_at,
             }
@@ -188,6 +193,10 @@ async def add_skill_share(
     # Audience rows are read under lock: user purge and project deletion take the
     # same lock before sweeping shares, so a share cannot slip in behind them.
     if audience_type == "user":
+        try:
+            audience_id = await person_email(session, audience_id) if audience_id else None
+        except RemotePersonError as exc:
+            raise SkillSharingError(exc.status, exc.code, str(exc)) from exc
         # No-key lock: two people sharing with each other at once each insert
         # a row whose granted_by checks the other's locked user row.
         target = await lock_user(session, audience_id, no_key=True) if audience_id else None

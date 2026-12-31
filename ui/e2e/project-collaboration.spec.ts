@@ -149,7 +149,7 @@ test('Home project: owner assigns agent, shares, and partner reads and continues
   // Owner invites the partner as a member through the Sharing tab.
   await page.getByTestId('project-tab-sharing').click();
   const invite = page.getByTestId('project-invite');
-  await invite.getByPlaceholder('user@example.com').fill(PARTNER_EMAIL);
+  await invite.getByPlaceholder('Email or username').fill(PARTNER_EMAIL);
   await invite.getByLabel('Role').selectOption('member');
   await invite.getByRole('button', { name: 'Invite' }).click();
   await expect(page.getByTestId('project-members')).toContainText(PARTNER_EMAIL);

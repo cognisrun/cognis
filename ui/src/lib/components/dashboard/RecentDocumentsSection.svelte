@@ -20,6 +20,7 @@
   import { recentItems } from '$lib/dashboard/recent-items';
   import { HOME_ROW } from '$lib/dashboard/row-style';
   import { readSnapshot, trackInitialLoad, writeSnapshot } from '$lib/dashboard/snapshot';
+  import { federationAvailable, isSharedDocumentHref, sharedDocumentPreview } from '$lib/federation';
   import { formatLabel, libraryHref, type LibraryItem } from '$lib/library';
   import { auth } from '$lib/stores/auth';
   import { now } from '$lib/stores/now';
@@ -109,7 +110,16 @@
   $effect(() => {
     const current = links;
     let live = true;
+    // Of a document of another instance only the person's own list knows something.
+    if ($federationAvailable && current.some(({ href }) => isSharedDocumentHref(href))) {
+      void api.federation.items({ status: ['accepted'], kind: 'document', limit: 100 }).then((page) => {
+        if (!live) return;
+        const found = page.items.map(sharedDocumentPreview);
+        previews = new Map([...previews, ...found.map((item) => [item.link, item] as const)]);
+      }, () => undefined);
+    }
     for (const { href } of current) {
+      if (isSharedDocumentHref(href)) continue;
       linkPreviews.resolve(href).then((item) => {
         if (live) previews = new Map(previews).set(href, item);
       }, () => undefined);

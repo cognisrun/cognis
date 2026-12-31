@@ -10,6 +10,7 @@ from typing import Any
 
 from cognis import json_codec as json
 from cognis.core.attachment_utils import merge_content_and_attachment_note
+from cognis.core.compaction.input_format import frame_foreign_answer
 from cognis.core.compaction.recovery import (
     RECOVERY_USAGE_HINT,
     recoverable_tool_output_lines,
@@ -75,7 +76,8 @@ def build_sliding_window_summary(
             # Only keep "final" assistant messages (no trailing tool calls).
             tool_calls = data.get("tool_calls")
             if isinstance(content, str) and content.strip() and not tool_calls:
-                assistant_finals.append(content.strip()[:_PER_MESSAGE_MAX_CHARS])
+                kept = content.strip()[:_PER_MESSAGE_MAX_CHARS]
+                assistant_finals.append(frame_foreign_answer(data, kept))
 
         elif etype == "tool_call":
             # Capture write_deliverable content from the call arguments.  The
