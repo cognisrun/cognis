@@ -322,11 +322,13 @@ Available today:
 - Executor-routed inference and executor-native browser automation
 - Mnemory and Intaris integrations
 - MCP tools, encrypted secrets, credential references, setup diagnostics, admin CLI, Docker images, and systemd templates
+- [Federation](docs/guide/deployment.md#federation) between Cognis instances: shared documents and apps, messages to agents, and sign-in with your home instance
+- [Single sign-on](docs/guide/deployment.md#single-sign-on) with Google, Microsoft Entra ID, GitHub, GitLab and other OpenID Connect providers
 
 Still ahead:
 
 - Docker and Kubernetes executor backends managed directly by the controller
-- Federation and cryptographic agent identity
+- Cryptographic identity for each agent (instances sign their federation requests; agents have no keys of their own yet)
 - Broader multi-replica and multi-user production hardening
 
 ## Documentation

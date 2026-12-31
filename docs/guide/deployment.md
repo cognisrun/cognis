@@ -274,6 +274,25 @@ can let them send messages to an
 [agent](creating-agents.md#people-on-other-cognis-instances). Projects cannot be shared
 with them yet.
 
+### Set it up
+
+Federation needs no switch. An installation whose `COGNIS_PUBLIC_BASE_URL` is a
+public HTTPS address creates a signing key at its first start and is then open:
+`federation.mode` is `open` by default, so every instance that you have not
+blocked may connect. Decide what you want before you start the new version:
+
+1. To keep federation closed, set `federation.mode` to `off` in **Settings →
+   Federation**. To allow only instances you know, choose *Trusted only*
+   (`allowlist`) and add their addresses to `federation.trusted_instances`.
+2. With more than one replica, give all of them the same key set (see
+   [Signing keys](#signing-keys)); with `COGNIS_REQUIRE_EXTERNAL_CRYPTO=true` you
+   have to provide it.
+3. Check **Settings → Federation** or `GET /api/health`: it says whether
+   federation is active and, if not, why.
+
+The other instance has to allow yours too. People then share with each other by
+handle, such as `@alice@cognis.example.org`.
+
 ### When federation is active
 
 Federation is active when all of these are true:
