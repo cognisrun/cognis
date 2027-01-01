@@ -8,7 +8,7 @@ export default defineConfig({
   testMatch: ['brand.spec.ts', 'chat-motion.spec.ts', 'streaming.spec.ts',
     'scoped-chat-v2.spec.ts', 'chat-appearance.spec.ts', 'chat-message-width.spec.ts',
     'scoped-history-anchor.spec.ts', 'timeline-scroll-stability.spec.ts',
-    'session-logs-drawer.spec.ts'],
+    'session-logs-drawer.spec.ts', 'chat-math.spec.ts'],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,

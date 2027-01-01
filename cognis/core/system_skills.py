@@ -920,7 +920,8 @@ Describe write_deliverable operation rich:explainer. Use its six blocks in order
    Make the prediction possible without sight. Never describe a schematic as a simulation.
    The model must show the key relationship. For a changing quantity, use
    motion or add a chart block immediately after the model, not just stepper text.
-   For main equations use math: true and put $$ on separate lines around each equation.
+   Write main equations as $$…$$ and inline math as $…$ (high_school and above);
+   add math: true to have them checked when you write the lesson.
    Only if no model fits, use generic rich with a sandboxed custom block, an
    equivalent text walkthrough and native quiz. Do not pass custom code as model options.
 3. steps.items: 2–6 title/content pairs explaining why, not just how to tap.
@@ -1079,6 +1080,11 @@ send a short summary and link.
   Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`,
   `mark`, `abbr` (title only), `ins`, `del`, `s`, `u`, and `br` render; any other HTML
   shows as text.
+  Markdown blocks typeset formulas: `$x^2$` inline, `$$\\frac{a}{b}$$` as a display
+  formula (also `\\(…\\)` and `\\[…\\]`). Amounts such as "$5 and $10" stay text;
+  write `\\$` for a literal dollar, or set `math: false` on a block full of prices
+  or shell variables. A formula that cannot be typeset shows as its source; set
+  `math: true` to have every formula checked when you write the document.
 - **Video**: `video` embeds a YouTube (privacy-enhanced) or Vimeo player:
   `{"type": "video", "title": "…", "video": "<YouTube ID or YouTube/Vimeo URL>"}`
   with optional `caption` (Markdown), `start` (seconds), `aspect_ratio`

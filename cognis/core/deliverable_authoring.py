@@ -279,7 +279,8 @@ async def resolve_deliverable_authoring(
     from cognis.core.rich_custom import authorize_custom_sources
     from cognis.rendering.rich_math import formulas, typeset
 
-    expressions = formulas(normalized)
+    # Only `math: true` content is verified here; automatic math falls back to its source.
+    expressions = formulas(normalized, strict_only=True)
     if expressions:
         try:
             rendered_math = await typeset(expressions)

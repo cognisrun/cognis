@@ -8,7 +8,7 @@
  * Chat v2 store (`chatV2Store.visibleItems`). This is only a render-boundary
  * adapter; state is never routed through a second mutable timeline store.
  */
-import { renderMarkdown } from '$lib/markdown';
+import { MATH_MARKDOWN, renderMarkdown } from '$lib/markdown';
 import { normalizeFileDiffs } from '$lib/diff';
 import { parseTodoSnapshot } from '$lib/todos';
 import type {
@@ -202,7 +202,7 @@ export function toRenderItems(items: ChatV2TimelineItem[]): RenderTimelineItem[]
 }
 
 function statelessMarkdown(content: string): string {
-  return renderMarkdown(content);
+  return renderMarkdown(content, MATH_MARKDOWN);
 }
 
 function toRenderAssistantDeliverable(

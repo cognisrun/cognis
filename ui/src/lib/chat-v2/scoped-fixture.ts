@@ -109,6 +109,13 @@ function layoutCaseItems(scope: TimelineScope): TimelineItem[] {
       [header, '| --- | --- | --- | --- | --- | --- |', ...Array.from({ length: 4 }, (_, index) => row(index + 1))].join('\n'),
     ].join('\n')),
     { ...item(`${scope.key}:layout-notice`, '0002:layout', `Executor failure ${LONG_TOKEN}`, 'system') },
+    item(`${scope.key}:layout-math-user`, '0003:layout', String.raw`Why is $x \neq \pm 2$ and what do $5 and $10 cost?`, 'user'),
+    item(`${scope.key}:layout-math`, '0004:layout', [
+      String.raw`$$\frac{6}{x+2}+\frac{x+2}{2-x}+\frac{x^2}{x^2-4}=0$$`,
+      String.raw`Conditions: $x \neq \pm 2$, result: $K=\{8\}$, not $\frac{1$.`,
+      '',
+      `$$${Array.from({ length: 24 }, (_, index) => `\\frac{${index + 1}}{x+${index + 1}}`).join('+')}=0$$`,
+    ].join('\n')),
   ];
 }
 

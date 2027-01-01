@@ -62,7 +62,8 @@ for (const width of [1440, 390]) {
     const overflow = await shell.evaluate((root) => {
       const wide = [...root.querySelectorAll<HTMLElement>('*')]
         .filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX !== 'visible'
-          && !node.closest('.markdown-table-wrap, pre'))
+          // Tables, code and formulas are deliberate sideways scroll areas.
+          && !node.closest('.markdown-table-wrap, pre, .math-display, .math-inline'))
         .map((node) => `${node.tagName}.${node.className}`.slice(0, 120));
       return { wide, page: document.documentElement.scrollWidth - document.documentElement.clientWidth };
     });

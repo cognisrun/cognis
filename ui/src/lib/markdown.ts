@@ -4,6 +4,7 @@ import { externalLinkLabel, externalLinkMarkHtml, isExternalUrl } from '$lib/ext
 import { COGNIS_REF_TAG, defineCognisRefElement } from '$lib/cognis-ref';
 import { HIGHLIGHT_ATTR } from '$lib/syntax/lazy-highlight';
 import { marked, Renderer, type Token } from 'marked';
+import { markerNodes, mathNode, mathStatus, mayContainMath, loadMath, prepareMath, prose } from '$lib/components/rich/math';
 
 marked.setOptions({
   breaks: true,
@@ -65,6 +66,17 @@ export interface MarkdownRenderContext {
   resolveImage?: (src: string) => string | MarkdownResolvedImage | null;
   /** `false`: a YouTube iframe stays text instead of loading a player. For text written by someone else. */
   embeds?: boolean;
+  /** Typeset `$…$`, `$$…$$`, `\(…\)` and `\[…\]` once the math engine has loaded or failed. */
+  math?: boolean;
+}
+
+/** Chat text: every message renders its formulas. */
+export const MATH_MARKDOWN: MarkdownRenderContext = Object.freeze({ math: true });
+
+/** Whether formulas are typeset now; before the engine settles, text renders as written. */
+function mathActive(context: MarkdownRenderContext | undefined): boolean {
+  const status = context?.math ? mathStatus() : 'idle';
+  return status === 'ready' || status === 'failed';
 }
 
 interface MarkdownRenderState {
@@ -770,7 +782,8 @@ export function sanitizeHtml(html: string): string {
 function renderCacheKey(normalized: string, context: MarkdownRenderContext | undefined, mode: string): string | null {
   if ((context?.resolveLink || context?.resolveImage) && !context.cacheKey) return null;
   // The page language names the external-link indicator inside the cached HTML.
-  return `${markdownRenderPolicyVersion}\0${mode}\0${typeof document === 'undefined' ? 'ssr' : 'dom'}\0${externalLinkLabel()}\0${context?.cacheKey ?? ''}\0${normalized}`;
+  const math = mathActive(context) ? mathStatus() : '';
+  return `${markdownRenderPolicyVersion}\0${mode}\0${math}\0${typeof document === 'undefined' ? 'ssr' : 'dom'}\0${externalLinkLabel()}\0${context?.cacheKey ?? ''}\0${normalized}`;
 }
 
 export function renderMarkdown(markdown: string, context?: MarkdownRenderContext): string {
@@ -778,26 +791,58 @@ export function renderMarkdown(markdown: string, context?: MarkdownRenderContext
   const cacheKey = renderCacheKey(normalized, context, 'block');
   const cached = cacheKey === null ? undefined : cacheGet(cacheKey);
   if (cached !== undefined) return cached;
-  const state: MarkdownRenderState = { context, youtubeVideoIds: [] };
-  const parsed = marked.parse(normalized, { async: false, renderer: createLinkRenderer(state) });
-  const sanitized = sanitizeHtml(typeof parsed === 'string' ? parsed : '');
-  const html = postProcessMarkdownHtml(renderYoutubeEmbeds(sanitized, state.youtubeVideoIds));
+  const render = (text: string) => {
+    const state: MarkdownRenderState = { context, youtubeVideoIds: [] };
+    const parsed = marked.parse(text, { async: false, renderer: createLinkRenderer(state) });
+    const sanitized = sanitizeHtml(typeof parsed === 'string' ? parsed : '');
+    return postProcessMarkdownHtml(renderYoutubeEmbeds(sanitized, state.youtubeVideoIds));
+  };
+  const html = mathActive(context) ? prose(normalized, render) : render(normalized);
   if (cacheKey !== null) cacheSet(cacheKey, html);
   return html;
 }
 
-/** On-intent provenance uses the same parser, renderer, sanitizer and preprocessor as normal chat. */
+/**
+ * On-intent provenance uses the same parser, renderer, sanitizer, preprocessor and math as normal chat.
+ * A formula is one unit: every rendered character of it maps to its whole source, delimiters included.
+ */
 export async function mapRenderedMarkdown(markdown: string): Promise<import('./markdown-provenance').MarkdownSourceMap> {
-  const { MarkdownProvenance } = await import('./markdown-provenance');
+  const { MarkdownProvenance, preprocessingUnits } = await import('./markdown-provenance');
   const source = markdown.replace(/\r\n?/g, '\n');
   const normalized = normalizeMarkdownForRender(source);
-  const tokens = marked.lexer(normalized);
-  const provenance = new MarkdownProvenance(source, normalized, tokens);
-  const state: MarkdownRenderState = { youtubeVideoIds: [] };
+  if (mayContainMath(normalized)) await loadMath().catch(() => undefined);
+  const prepared = mathActive(MATH_MARKDOWN) && typeof document !== 'undefined' ? prepareMath(normalized) : null;
+  const text = prepared?.text ?? normalized;
+  const units = preprocessingUnits(source, normalized);
+  let offsets = units;
+  if (prepared) {
+    // Marker characters are generated text; everything else keeps its source offset.
+    offsets = [];
+    let cursor = 0;
+    for (const part of text.split(prepared.pattern)) {
+      const entry = prepared.tokens.get(part);
+      if (entry) { offsets.push(...Array(part.length).fill(null)); cursor = entry.token.end; continue; }
+      offsets.push(...units.slice(cursor, cursor + part.length));
+      cursor += part.length;
+    }
+  }
+  const tokens = marked.lexer(text);
+  const provenance = new MarkdownProvenance(source, text, tokens, offsets);
+  const state: MarkdownRenderState = { context: MATH_MARKDOWN, youtubeVideoIds: [] };
   const renderer = createLinkRenderer(state);
   provenance.wrap(renderer);
   const parsed = marked.parser(tokens, { renderer });
-  return provenance.finish(postProcessMarkdownHtml(renderYoutubeEmbeds(sanitizeHtml(parsed), state.youtubeVideoIds)));
+  const html = postProcessMarkdownHtml(renderYoutubeEmbeds(sanitizeHtml(parsed), state.youtubeVideoIds));
+  return provenance.finish(html, prepared ? {
+    nodes: root => markerNodes(root, prepared),
+    split: value => value.split(prepared.pattern).map(part => {
+      const entry = prepared.tokens.get(part);
+      if (!entry) return { text: part };
+      const from = units[entry.token.start], to = units[entry.token.end - 1];
+      return { text: part, node: mathNode(entry.token, entry.source),
+        range: from != null && to != null ? { start: from, end: to + 1 } : null };
+    }),
+  } : undefined);
 }
 
 const inlineMarkdownCacheLimit = 1000;
@@ -1084,10 +1129,12 @@ export function createMarkdownStreamer(context?: MarkdownRenderContext): Markdow
     // Cache hit: re-use memoized HTML for each stable block.
     const pieces: string[] = [];
     for (const block of stable) {
-      let html = cacheEnabled ? cache.get(block) : undefined;
+      // A block memoized before the math engine settled renders again with its formulas.
+      const key = `${mathActive(context) ? mathStatus() : ''}\0${block}`;
+      let html = cacheEnabled ? cache.get(key) : undefined;
       if (html === undefined) {
         html = parseSanitize(block);
-        if (cacheEnabled) cache.set(block, html);
+        if (cacheEnabled) cache.set(key, html);
       }
       pieces.push(html);
     }

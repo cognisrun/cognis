@@ -239,18 +239,27 @@ the caption.
 
 ## Formulas
 
-Set `math: true` on a literal Markdown block or a practice quiz. Use `\(x^2\)`
-inline. For display math put `\[` and `\]` on their own lines around the
-expression, or put `$$` on its own line before and after the expression.
-In JSON, double each backslash. Single dollar signs stay literal.
-Quiz prompts and explanations support both styles; option labels are inline
-only. Write short-answer keys as plain text.
+Markdown blocks and chat messages typeset formulas. Write `$x^2$` (or
+`\(x^2\)`) inline and `$$\frac{a}{b}$$` (or `\[…\]`) for a display formula, on
+one line or several. In JSON, double each backslash.
 
-Use simple TeX such as `\frac{a}{b}`, `\sqrt{x}`, sums and matrices.
-Macros, HTML, external links and images are not available. Limit a document
-to 32 expressions of 512 characters each with at most 16 nested groups.
-The reader loads KaTeX locally. Single HTML and Live app include the engine
-and fonts only for documents containing formulas.
+A single `$` counts as math only when the text right after it is not a space,
+the closing `$` follows a non-space and no digit follows it. So "$5 and $10"
+stays text. Write `\$` for a literal dollar. Code spans and code blocks are
+never typeset. Set `math: false` on a block full of prices or shell variables.
+A formula that cannot be typeset shows as its source; the rest of the block
+still renders. Set `math: true` to have every formula checked when the document
+is written. A quiz typesets only with `math: true`; option labels are inline
+only and short-answer keys must be plain text.
+
+Use simple TeX such as `\frac{a}{b}`, `\sqrt{x}`, `\{8\}`, `\neq`, `\pm`, sums
+and matrices. Macros, HTML, external links and images are not available. A
+document holds up to 128 expressions of 512 characters each with at most 16
+nested groups; further ones stay text. Long formulas scroll sideways on narrow
+screens. In chat, selecting or copying a formula uses its TeX source.
+The reader loads KaTeX locally and nothing comes from a CDN. HTML, PDF, Single
+HTML and Live app exports include the engine and fonts (about 0.75 MB) only
+for documents containing formulas.
 
 ## Native models
 
