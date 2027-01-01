@@ -1053,4 +1053,6 @@ sources. Diagrams must clarify boundaries and ownership rather than decorate.
 - Add new task-owned files by explicit path. Never use `git add -A`.
 - Use Conventional Commits unless the user requests another repository
   convention.
+- Sign off every commit (`git commit -s`). Pull requests on GitHub fail without a
+  Developer Certificate of Origin sign-off; see `CONTRIBUTING.md`.
 - Commit only task-owned changes.

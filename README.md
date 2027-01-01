@@ -298,6 +298,9 @@ cognis-executor
 
 ## Development
 
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you send a pull request. Every
+commit needs a `Signed-off-by` line (`git commit -s`).
+
 ```bash
 uv pip install -e ".[dev]"
 uv run cognis-controller serve
