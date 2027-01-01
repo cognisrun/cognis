@@ -167,6 +167,47 @@ def test_notification_list_includes_managed_origin_escalations_for_the_owner(
         assert other_response.json() == []
 
 
+def test_notification_list_serializes_timestamps_as_utc(
+    monkeypatch: object,
+    tmp_path: Path,
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        client.app.state.providers.guardrails.get_escalation = AsyncMock(return_value=None)
+
+        async def _seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="owner@example.com",
+                    name="Owner",
+                    password_hash=client.app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await session.commit()
+            await client.app.state.notification_service.create(
+                notification_type="escalation",
+                user_email="owner@example.com",
+                conversation_id="conversation-utc",
+                notification_id="utc-escalation",
+                payload={"tool_name": "bash"},
+            )
+
+        before = datetime.now(UTC)
+        client.portal.call(_seed)
+        after = datetime.now(UTC)
+
+        response = client.get(
+            "/api/v1/notifications?conversation_id=conversation-utc",
+            headers=_auth_headers(client.app, email="owner@example.com"),
+        )
+
+        assert response.status_code == 200
+        created_at = datetime.fromisoformat(response.json()[0]["created_at"])
+        # Clients parse offset-less ISO strings as local time, so the offset is required.
+        assert created_at.utcoffset() == timedelta(0)
+        assert before - timedelta(seconds=1) <= created_at <= after + timedelta(seconds=1)
+
+
 def test_auth_challenge_cancel_does_not_require_declared_response_fields(
     monkeypatch: object, tmp_path: Path
 ) -> None:

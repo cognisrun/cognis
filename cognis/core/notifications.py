@@ -25,7 +25,7 @@ from time import monotonic
 from typing import Any, cast
 
 from prometheus_client import Counter, Histogram
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import and_, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -195,6 +195,14 @@ class Notification(BaseModel):
     expires_at: datetime | None = None
     created_at: datetime | None = None
     resolved_at: datetime | None = None
+
+    @field_validator("expires_at", "created_at", "resolved_at")
+    @classmethod
+    def _assume_utc(cls, value: datetime | None) -> datetime | None:
+        # SQLite returns TIMESTAMP(timezone=True) values without tzinfo; they are stored as UTC.
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value
 
 
 def _managed_origin_conversation_id(
