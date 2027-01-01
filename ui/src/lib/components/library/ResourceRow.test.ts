@@ -13,7 +13,7 @@ vi.mock('$lib/document-comment-counts', () => ({ watchDocumentCommentCount: () =
 
 const base: LibraryItem = {
   id: 'dlv_0123456789abcdef0123456789abcdef', kind: 'deliverable', title: 'Quarterly report', format: 'rich',
-  owner_email: 'owner@cognis.test', agent_id: 'a1', agent_name: 'Lumi', project_id: 'p1', project_name: 'Lumilens',
+  owner_email: 'owner@cognis.test', agent_id: 'a1', agent_name: 'Iris', project_id: 'p1', project_name: 'Launch',
   conversation_id: null, conversation_title: null, task_id: null, task_title: null, source_title: 'Task: Evening summary',
   lineage_id: null, revision: 3, created_at: '2026-11-19T10:00:00Z', updated_at: '2026-11-19T10:00:00Z',
   size_bytes: 10, status: 'delivered', origin: 'agent', is_readonly: false, is_favorite: false, sharing: [],
@@ -84,8 +84,8 @@ describe('ResourceRow', () => {
 
   it('renders the agent and project marks with their fallbacks', () => {
     render(ResourceRow, { item: base });
-    expect(within('resource-agent')).toHaveTextContent('Lumi');
-    expect(within('resource-agent').textContent).toContain('L');
+    expect(within('resource-agent')).toHaveTextContent('Iris');
+    expect(within('resource-agent').textContent).toContain('I');
     expect(screen.getByTestId('project-library-icon')).toBeInTheDocument();
   });
 

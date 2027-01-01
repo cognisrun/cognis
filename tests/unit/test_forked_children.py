@@ -364,10 +364,10 @@ def test_tool_calls_recorded_before_served_targets_existed_keep_the_last_known_t
     events = [
         answer(2, "opus"),
         call(3, None),  # Recorded by an earlier release.
-        call(5, {"model": "sonnet", "provider_id": "anthropic-lumilens"}),
+        call(5, {"model": "sonnet", "provider_id": "anthropic-team"}),
         answer(7, "haiku"),
     ]
 
     assert boundary_served_target(events[:2], 3) == ServedTarget("opus", "anthropic", "high")
-    assert boundary_served_target(events, 6) == ServedTarget("sonnet", "anthropic-lumilens", None)
+    assert boundary_served_target(events, 6) == ServedTarget("sonnet", "anthropic-team", None)
     assert boundary_served_target(events, 7) == ServedTarget("haiku", "anthropic", "high")

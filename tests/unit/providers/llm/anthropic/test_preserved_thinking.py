@@ -389,7 +389,7 @@ def test_model_and_account_switches_keep_every_block_on_the_wire() -> None:
     conversation = _two_turns(OPUS)
     for target in (FABLE, SONNET):
         assert conversation.sent_thinking(model=target) == ["A1", "A2", "B1", "B2"]
-    assert conversation.sent_thinking(provider_id="anthropic-lumilens") == [
+    assert conversation.sent_thinking(provider_id="anthropic-team") == [
         "A1",
         "A2",
         "B1",
@@ -398,7 +398,7 @@ def test_model_and_account_switches_keep_every_block_on_the_wire() -> None:
 
     conversation.respond("F1", model=FABLE)
     conversation.user("Back on Opus")
-    conversation.respond("O1", provider_id="anthropic-lumilens")
+    conversation.respond("O1", provider_id="anthropic-team")
     conversation.user("Continue")
 
     # Fable 5.2 thinking is account-bound, so O1 was produced without F1 on the
@@ -406,7 +406,7 @@ def test_model_and_account_switches_keep_every_block_on_the_wire() -> None:
     sent = conversation.sent_thinking()
     assert sent == ["A1", "A2", "B1", "B2", "F1"]
     conversation.assert_unbroken(sent)
-    sent = conversation.sent_thinking(provider_id="anthropic-lumilens")
+    sent = conversation.sent_thinking(provider_id="anthropic-team")
     assert sent == ["A1", "A2", "B1", "B2", "O1"]
     conversation.assert_unbroken(sent)
 
@@ -466,7 +466,7 @@ def test_a_broken_run_also_loses_its_later_unsealed_thinking(changed: str) -> No
 
 def test_a_block_that_never_reaches_a_destination_does_not_break_its_run() -> None:
     conversation = Conversation(OPUS_5_6)
-    conversation.respond("L1", calls=("call_1",), provider_id="anthropic-lumilens")
+    conversation.respond("L1", calls=("call_1",), provider_id="anthropic-team")
     conversation.tool_result("call_1", "result one")
     conversation.respond("B1", calls=("call_2",), model=OPUS_5)
     conversation.tool_result("call_2", "result two")
@@ -486,7 +486,7 @@ def test_thinking_never_crosses_to_another_endpoint(model: str, target: str) -> 
     """
     conversation = _two_turns(model)
 
-    for provider_id in ("anthropic", "anthropic-lumilens"):
+    for provider_id in ("anthropic", "anthropic-team"):
         assert (
             conversation.sent_thinking(model=target, provider_id=provider_id, api_base=GATEWAY)
             == []
@@ -518,7 +518,7 @@ def test_gateway_thinking_stays_with_its_provider_and_endpoint(model: str, targe
 def test_older_model_thinking_stays_with_its_account_on_anthropics_api(target: str) -> None:
     conversation = _two_turns(OPUS_5)
 
-    assert conversation.sent_thinking(model=target, provider_id="anthropic-lumilens") == []
+    assert conversation.sent_thinking(model=target, provider_id="anthropic-team") == []
 
 
 @pytest.mark.parametrize("model", [SONNET, HAIKU, FABLE])
@@ -531,20 +531,20 @@ def test_account_bound_thinking_goes_only_back_to_its_own_account(model: str) ->
     conversation = Conversation(model)
     conversation.respond("A1", calls=("call_1",))
     conversation.tool_result("call_1", "result one")
-    conversation.respond("L1", calls=("call_2",), provider_id="anthropic-lumilens")
+    conversation.respond("L1", calls=("call_2",), provider_id="anthropic-team")
     conversation.tool_result("call_2", "result two")
     conversation.respond("A2", calls=("call_3",))
     conversation.tool_result("call_3", "result three")
-    conversation.respond("L2", calls=("call_4",), provider_id="anthropic-lumilens")
+    conversation.respond("L2", calls=("call_4",), provider_id="anthropic-team")
     conversation.tool_result("call_4", "result four")
 
     on_anthropic = conversation.sent_thinking()
-    on_lumilens = conversation.sent_thinking(provider_id="anthropic-lumilens")
+    on_team = conversation.sent_thinking(provider_id="anthropic-team")
 
     assert on_anthropic == ["A1", "A2"]
-    assert on_lumilens == ["L1", "L2"]
+    assert on_team == ["L1", "L2"]
     conversation.assert_unbroken(on_anthropic)
-    conversation.assert_unbroken(on_lumilens)
+    conversation.assert_unbroken(on_team)
     # Tool groups stay complete; only the unreadable reasoning is left out.
     _, wire, _ = conversation.wire()
     assert _block_ids(wire, "tool_use", "id") == ["call_1", "call_2", "call_3", "call_4"]
@@ -606,18 +606,18 @@ def test_history_sealed_before_account_binding_loses_its_run_once_without_gaps(
     conversation = Conversation(SONNET)
     conversation.respond("A1", calls=("call_1",))
     conversation.tool_result("call_1", "result one")
-    conversation.respond("B1", calls=("call_2",), provider_id="anthropic-lumilens")
+    conversation.respond("B1", calls=("call_2",), provider_id="anthropic-team")
     conversation.tool_result("call_2", "result two")
-    conversation.respond("O1", calls=("call_3",), model=OPUS, provider_id="anthropic-lumilens")
+    conversation.respond("O1", calls=("call_3",), model=OPUS, provider_id="anthropic-team")
     conversation.tool_result("call_3", "result three")
     # The old writer sent A1 to the other account.
     assert conversation.produced_after["B1"] == "A1"
     monkeypatch.setattr(thinking_replay, "anthropic_model_policy", current)
 
-    assert conversation.sent_thinking(provider_id="anthropic-lumilens") == []
-    conversation.respond("B2", calls=("call_4",), provider_id="anthropic-lumilens")
+    assert conversation.sent_thinking(provider_id="anthropic-team") == []
+    conversation.respond("B2", calls=("call_4",), provider_id="anthropic-team")
     conversation.tool_result("call_4", "result four")
-    _, wire, _ = conversation.wire(provider_id="anthropic-lumilens")
+    _, wire, _ = conversation.wire(provider_id="anthropic-team")
     sent = _thinking(wire)
     assert sent == ["B2"]
     conversation.assert_unbroken(sent)
@@ -643,7 +643,7 @@ def test_account_fallback_leaves_out_the_active_groups_account_bound_thinking() 
         for key in (NATIVE_REQUEST_CONTEXT_KWARG, NATIVE_TOOL_BUNDLE_KWARG)
     }
     context, bundle = build_native_chain(
-        provider=_provider("anthropic-lumilens"),
+        provider=_provider("anthropic-team"),
         model=SONNET,
         model_info=ModelInfo(model_id=SONNET),
         exposed_tools=[deepcopy(TOOL)],
@@ -662,7 +662,7 @@ def test_account_fallback_leaves_out_the_active_groups_account_bound_thinking() 
         conversation.history, source, target, continuation_required=True
     )
     context, request, bundle = build_native_request(
-        provider=_provider("anthropic-lumilens"),
+        provider=_provider("anthropic-team"),
         model=SONNET,
         model_info=ModelInfo(model_id=SONNET),
         messages=replay,
