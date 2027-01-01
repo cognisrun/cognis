@@ -23,6 +23,7 @@ DESCRIPTOR: dict[str, Any] = {
 def validate_explainer(payload: dict[str, Any]) -> None:
     """Validate visible lesson slots, independently of authoring entry point."""
     from cognis.models.deliverable import RICH_LANGUAGES, RichPayloadValidationError
+    from cognis.rendering.rich_math import has_math
 
     def require(ok: object, path: str, expected: str, reason: str = "invalid_explainer") -> None:
         if not ok:
@@ -98,8 +99,9 @@ def validate_explainer(payload: dict[str, Any]) -> None:
             for i, child in enumerate(value):
                 inspect(child, f"{path}[{i}]")
         elif isinstance(value, str):
+            # The shared scanner also counts invalid candidates; amounts such as "$5" stay text.
             require(
-                not any(mark in value for mark in (r"\(", r"\[", "$$")),
+                not has_math(value),
                 path,
                 "Use words or counts",
                 "math_not_allowed",

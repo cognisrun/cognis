@@ -1,4 +1,11 @@
-"""Opt-in Rich math. Only verified renderer output bypasses prose escaping."""
+"""Rich math. Only verified renderer output bypasses prose escaping.
+
+Markdown blocks typeset formulas by default (``math`` omitted), leniently: a
+formula that cannot be typeset stays visible as its source. ``math: true``
+opts into strict authoring validation and ``math: false`` turns math off.
+The scanner mirrors ``ui/src/lib/components/rich/math.ts``; both share
+``tests/fixtures/rich_math.json``.
+"""
 
 from __future__ import annotations
 
@@ -12,76 +19,161 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 type Formula = tuple[str, bool]
+MAX_FORMULAS = 128
+MAX_LENGTH = 512
+BATCH_SIZE = 32
+UNCLOSED = "Missing closing delimiter"
 COMMAND_NAMES = (
     r"frac sqrt int sum prod lim infty pi alpha beta gamma delta theta lambda mu sigma "
     r"omega phi rho Delta Sigma Omega pm mp times div cdot le ge leq geq neq approx "
     r"sin cos tan log ln exp to rightarrow partial nabla mathrm mathbb text "
-    r"begin end , ; ! : \ "
+    r"left right dots ldots cdots in notin cup cap emptyset subset subseteq "
+    r"Rightarrow Leftrightarrow implies iff overline quad qquad circ angle perp "
+    r"parallel lt gt begin end , ; ! : { } | \ "
 )
 COMMANDS = frozenset(COMMAND_NAMES.split())
 SKIP = re.compile(
     r"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\Z)"
     r"|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(`+)[^\n]*?\2|<[^>\n]*>"
-    r"|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\[([]|^\$\$$",
+    r"|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$",
     re.M,
 )
+ALLOWED = re.compile(r"[a-zA-Z0-9+*/.,:;=!?(){}\[\]^_ |\\&'<>\n-]+")
 
 
-def tokens(text: str) -> list[tuple[int, int, Formula]]:
-    """Scan literal text before Markdown consumes delimiter escapes."""
-    found = []
+@dataclass(frozen=True)
+class Token:
+    """One delimited candidate: a formula (valid or not) or an escaped dollar."""
+
+    start: int
+    end: int
+    tex: str
+    display: bool
+    error: str | None = None
+    kind: Literal["math", "escape"] = "math"
+
+    @property
+    def key(self) -> Formula:
+        """Typesetting identity of a formula."""
+        return (self.tex, self.display)
+
+
+def check(tex: str) -> str | None:
+    """Why an expression is not admitted, or None."""
+    if not tex.strip() or len(tex) > MAX_LENGTH or not ALLOWED.fullmatch(tex):
+        return "Invalid math characters or length"
+    depth = 0
+    escaped = False
+    for char in tex:
+        if escaped:
+            escaped = False
+            continue
+        escaped = char == "\\"
+        depth += (char == "{") - (char == "}")
+        if not 0 <= depth <= 16:
+            return "Invalid math nesting"
+    if depth:
+        return "Unbalanced math braces"
+    for command in re.finditer(r"\\([A-Za-z]+|[\s\S]|\Z)", tex):
+        if command[1] not in COMMANDS or (
+            command[1] in {"begin", "end"}
+            and not tex.startswith(("{pmatrix}", "{bmatrix}", "{matrix}"), command.end())
+        ):
+            return "Unsupported math command"
+    return None
+
+
+def _closing_dollar(text: str, pos: int) -> int:
+    """Pandoc rule: the closing ``$`` follows a non-space and precedes no digit.
+
+    Only the next unescaped ``$`` can close, because math never contains one; inline
+    math ends at the line end and never reaches into a code span.
+    """
+    end = min(
+        (at for at in (text.find("\n", pos), text.find("`", pos)) if at >= 0), default=len(text)
+    )
+    at = pos
+    while (at := text.find("$", at, end)) >= 0:
+        before = text[at - 1]
+        if before == "\\" and at > pos:
+            at += 1
+            continue
+        after = text[at + 1 : at + 2]
+        closes = at > pos and not before.isspace() and not re.match(r"[0-9]", after)
+        return at if closes else -1
+    return -1
+
+
+def scan(text: str) -> list[Token]:
+    """Scan literal text before Markdown consumes delimiter escapes.
+
+    Code, HTML tags and link targets are skipped. ``$…$`` follows Pandoc's
+    rules, so amounts such as "$5 and $10" stay text. An unclosed delimiter
+    yields an ``UNCLOSED`` token that renderers leave as written.
+    """
+    found: list[Token] = []
+    count = 0
     pos = 0
     while m := SKIP.search(text, pos):
         pos = m.end()
-        if m[0] not in (r"\(", r"\[", "$$"):
+        mark = m[0]
+        if mark == r"\$":
+            found.append(Token(m.start(), pos, "$", False, kind="escape"))
             continue
-        display = m[0] != r"\("
-        end = text.find({r"\(": r"\)", r"\[": r"\]", "$$": "$$"}[m[0]], pos)
-        if end < 0 or end - pos > 514:
-            raise ValueError("Missing or oversized math expression")
+        if mark not in (r"\(", r"\[", "$$", "$"):
+            continue
+        if mark == "$":
+            if pos >= len(text) or text[pos].isspace():
+                continue
+            end = _closing_dollar(text, pos)
+            if end < 0:
+                continue
+            closer = 1
+        else:
+            end = text.find({r"\(": r"\)", r"\[": r"\]", "$$": "$$"}[mark], pos)
+            closer = 2
+            if end < 0:
+                found.append(Token(m.start(), pos, "", mark != r"\(", UNCLOSED))
+                continue
+        display = mark in (r"\[", "$$")
         raw = text[pos:end]
-        pos = end + 2
-        if display:
-            if not (
-                (not m.start() or text[m.start() - 1] == "\n")
-                and raw.startswith("\n")
-                and raw.endswith("\n")
-                and (pos == len(text) or text[pos] == "\n")
-            ):
-                raise ValueError("Put display delimiters on separate lines")
-            raw = raw[1:-1]
-        elif "\n" in raw:
-            raise ValueError("Inline math cannot span lines")
-        if (
-            not raw.strip()
-            or len(raw) > 512
-            or not re.fullmatch(r"[a-zA-Z0-9+*/.,:;=!?(){}\[\]^_ |\\&'\n-]+", raw)
-        ):
-            raise ValueError("Invalid math characters or length")
-        depth = 0
-        for char in raw:
-            depth += (char == "{") - (char == "}")
-            if not 0 <= depth <= 16:
-                raise ValueError("Invalid math nesting")
-        if depth:
-            raise ValueError("Unbalanced math braces")
-        for command in re.finditer(r"\\([A-Za-z]+|[\s\S]|\Z)", raw):
-            if command[1] not in COMMANDS or (
-                command[1] in {"begin", "end"}
-                and not raw.startswith(("{pmatrix}", "{bmatrix}", "{matrix}"), command.end())
-            ):
-                raise ValueError("Unsupported math command")
-        found.append((m.start(), pos, (raw, display)))
-        if len(found) > 32:
-            raise ValueError("At most 32 expressions")
+        pos = end + closer
+        tex = raw.strip() if display else raw
+        error = "Inline math cannot span lines" if not display and "\n" in raw else check(tex)
+        count += 1
+        if error is None and count > MAX_FORMULAS:
+            error = f"At most {MAX_FORMULAS} expressions"
+        found.append(Token(m.start(), pos, tex, display, error))
     return found
 
 
-def formulas(payload: dict[str, Any]) -> dict[Formula, str]:
-    """Collect expressions in document order with paths, including solution prose."""
+def tokens(text: str) -> list[tuple[int, int, Formula]]:
+    """Strict formulas of one text; any invalid or unclosed candidate raises."""
+    result = []
+    for token in scan(text):
+        if token.kind != "math":
+            continue
+        if token.error:
+            raise ValueError(token.error)
+        result.append((token.start, token.end, token.key))
+    return result
+
+
+def has_math(text: str) -> bool:
+    """Whether text contains any formula candidate, valid or not."""
+    return any(token.kind == "math" for token in scan(text))
+
+
+def formulas(payload: dict[str, Any], *, strict_only: bool = False) -> dict[Formula, str]:
+    """Collect expressions in document order with paths, including solution prose.
+
+    ``math: true`` blocks and quizzes are strict and raise on invalid math.
+    Markdown blocks without ``math`` contribute their valid formulas only,
+    unless ``strict_only`` asks for the strictly validated ones.
+    """
     from cognis.models.deliverable import RichPayloadValidationError
 
     result: dict[Formula, str] = {}
@@ -103,9 +195,16 @@ def formulas(payload: dict[str, Any]) -> dict[Formula, str]:
             if inline and key[1]:
                 reject(path, "Use only inline math in options")
             count += 1
-            if count > 32:
-                reject(path, "At most 32 expressions per document")
+            if count > MAX_FORMULAS:
+                reject(path, f"At most {MAX_FORMULAS} expressions per document")
             result.setdefault(key, path)
+
+    def lenient(text: str, path: str) -> None:
+        nonlocal count
+        for token in scan(text):
+            if token.kind == "math" and token.error is None and count < MAX_FORMULAS:
+                count += 1
+                result.setdefault(token.key, path)
 
     def walk(block: dict[str, Any], path: str) -> None:
         if "math" in block and not isinstance(block["math"], bool):
@@ -122,10 +221,17 @@ def formulas(payload: dict[str, Any]) -> dict[Formula, str]:
                     solution = question.get("solution", {})
                     collect(solution.get("explanation", ""), base + ".solution.explanation")
                     for answer in solution.get("answer", []) if question["kind"] == "short" else []:
-                        if r"\(" in answer or r"\[" in answer or "$$" in answer:
+                        if has_math(answer):
                             reject(base + ".solution.answer", "Use plain answers")
             else:
                 reject(path, "Math requires literal Markdown content or a quiz")
+        elif (
+            not strict_only
+            and "math" not in block
+            and block.get("type") == "markdown"
+            and isinstance(block.get("content"), str)
+        ):
+            lenient(block["content"], path + ".content")
         for name in ("blocks", "children", "pages", "items"):
             children = block.get(name)
             if isinstance(children, list):
@@ -137,6 +243,17 @@ def formulas(payload: dict[str, Any]) -> dict[Formula, str]:
     return result
 
 
+def row_formulas(row: Any) -> dict[Formula, str]:
+    """Formulas a rendered deliverable shows: its Rich blocks or its Markdown text."""
+    payload = getattr(row, "rich_payload", None)
+    if isinstance(payload, dict):
+        return formulas(payload)
+    if str(getattr(row, "format", "") or "markdown").lower() == "markdown":
+        content = str(getattr(row, "content", "") or "")
+        return formulas({"blocks": [{"type": "markdown", "content": content}]})
+    return {}
+
+
 class MathWorkerError(RuntimeError):
     """Content-free worker failure."""
 
@@ -145,10 +262,7 @@ class MathWorkerError(RuntimeError):
         self.exit_code = exit_code
 
 
-async def typeset(keys: dict[Formula, str]) -> dict[Formula, str]:
-    """Run a single isolated batch. Always reap the worker on cancellation."""
-    if not keys:
-        return {}
+async def _typeset_batch(keys: list[Formula]) -> dict[Formula, str]:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-I",
@@ -160,7 +274,7 @@ async def typeset(keys: dict[Formula, str]) -> dict[Formula, str]:
     )
     try:
         async with asyncio.timeout(4):
-            output, _ = await proc.communicate(json.dumps(list(keys)).encode())
+            output, _ = await proc.communicate(json.dumps(keys).encode())
     except TimeoutError as exc:
         if proc.returncode is None:
             proc.kill()
@@ -178,6 +292,15 @@ async def typeset(keys: dict[Formula, str]) -> dict[Formula, str]:
         raise MathWorkerError(proc.returncode) from exc
 
 
+async def typeset(keys: dict[Formula, str]) -> dict[Formula, str]:
+    """Typeset in isolated worker batches of at most ``BATCH_SIZE`` expressions."""
+    ordered = list(keys)
+    result: dict[Formula, str] = {}
+    for start in range(0, len(ordered), BATCH_SIZE):
+        result.update(await _typeset_batch(ordered[start : start + BATCH_SIZE]))
+    return result
+
+
 @dataclass(frozen=True)
 class MathPage:
     """Verified output scoped to one publication, never deserialized from a block."""
@@ -188,23 +311,37 @@ class MathPage:
     def prose(
         self, text: str, language: str | None, render: Callable[[str], str] = html.escape
     ) -> str:
-        """Insert generated math only into text, after normal prose sanitization."""
-        message = "Vzorec není dostupný" if language == "cs" else "Formula unavailable"
-        try:
-            entries = tokens(text)
-        except ValueError:
-            return f"{message}: {html.escape(text)}"
+        """Insert generated math only into text, after normal prose sanitization.
+
+        A formula without verified markup is shown as its escaped source.
+        """
+        entries = [token for token in scan(text) if token.error != UNCLOSED]
         if not entries:
             return render(text)
+        title = "Vzorec se nepodařilo vysázet" if language == "cs" else "Formula not typeset"
         prefix = "COGNISMATH" + secrets.token_hex(16)
         parts: list[str] = []
         replacements = {}
         cursor = 0
-        for i, (start, end, key) in enumerate(entries):
+        for i, token in enumerate(entries):
             marker = f"{prefix}X{i}Z"
-            parts.extend((text[cursor:start], marker))
-            replacements[marker] = self.markup.get(key) or f"{message}: {html.escape(key[0])}"
-            cursor = end
+            parts.extend((text[cursor : token.start], marker))
+            source = html.escape(text[token.start : token.end])
+            markup = self.markup.get(token.key) if token.error is None else None
+            if token.kind == "escape":
+                replacements[marker] = "$"
+            elif markup:
+                kind = "math-display" if token.display else "math-inline"
+                focus = ' tabindex="0"' if token.display else ""
+                replacements[marker] = (
+                    f'<span class="{kind}" data-math-source="{source}"{focus}>{markup}</span>'
+                )
+            else:
+                replacements[marker] = (
+                    f'<code class="math-source" data-math-source="{source}" '
+                    f'title="{title}">{source}</code>'
+                )
+            cursor = token.end
         parts.append(text[cursor:])
         output = render("".join(parts))
         return re.sub(
@@ -215,23 +352,30 @@ class MathPage:
 
 
 EMPTY = MathPage({}, "")
+STYLES = (
+    ".math-inline,.math-display{max-width:100%;overflow-x:auto;overflow-y:hidden;"
+    "vertical-align:middle}"
+    ".math-inline{display:inline-block}.math-display{display:block}"
+    ".math-inline>.katex{white-space:nowrap}"
+    ".math-source{white-space:pre-wrap}"
+    # The PDF engine has no inline-flex: KaTeX's zero-width overlay (\neq, \not) uses inline-block.
+    "@media print{.katex .katex-vbox,.katex .katex-thinbox{display:inline-block}"
+    ".katex-mathml{display:none!important}"
+    ".math-inline,.math-display{overflow:visible}}"
+)
 
 
 async def prepare(row: Any) -> MathPage:
-    """Typeset before synchronous assembly. Missing assets leave visible text."""
+    """Typeset before synchronous assembly. Missing assets leave visible source."""
     from cognis.rendering.math_worker import assets
 
     try:
-        keys = formulas(getattr(row, "rich_payload", None) or {})
+        keys = row_formulas(row)
         if not keys:
             return EMPTY
         rendered = await typeset(keys)
         _, css = await asyncio.to_thread(assets)
-        return MathPage(
-            rendered,
-            css + ".katex{display:inline-block;white-space:nowrap}"
-            "@media print{.katex-mathml{display:none!important}}",
-        )
+        return MathPage(rendered, css + STYLES)
     except (RuntimeError, ValueError, TimeoutError, OSError) as exc:
         logging.getLogger(__name__).warning(
             "Rich math fallback operation=prepare exit_code=%s error=%s",

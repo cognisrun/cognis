@@ -1,0 +1,17 @@
+/* Keep in sync with STYLES in cognis/rendering/rich_math.py. */
+.math-inline,
+.math-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: middle;
+}
+.math-inline { display: inline-block; }
+.math-display { display: block; }
+.math-inline > .katex { white-space: nowrap; }
+.math-source { white-space: pre-wrap; }
+@media print {
+  .katex-mathml { display: none !important; }
+  .math-inline,
+  .math-display { overflow: visible; }
+}

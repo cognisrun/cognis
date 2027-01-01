@@ -31,6 +31,12 @@ export function preprocessingUnits(source: string, rendered: string): (number | 
 }
 
 type Located = { start: number; end: number };
+
+/** Formulas inserted into rendered text: each replaces its marker and maps, as one unit, to `range`. */
+export interface MathInsertion {
+  nodes(root: DocumentFragment): Text[];
+  split(value: string): { text: string; node?: Node; range?: Located | null }[];
+}
 type NestedToken = Token & { text?: string; tokens?: Token[]; items?: Token[] };
 /**
  * Text the parser tokenized, with the source offset of each unit. The root frame is the
@@ -226,20 +232,35 @@ export class MarkdownProvenance {
     const index = this.spans.push({ text, units }) - 1;
     return `<span data-${this.nonce}="${index}">${html}</span>`;
   }
-  finish(html: string): MarkdownSourceMap {
+  finish(html: string, math?: MathInsertion): MarkdownSourceMap {
     const template = document.createElement('template');
     template.innerHTML = html;
     const units: MarkdownSourceMap['units'] = [];
+    const withMath = new Set(math?.nodes(template.content) ?? []);
+    const replacements: [Text, Node[]][] = [];
     const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
     const used = new Map<Element, number>();
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const marker = node.parentElement?.closest(`[data-${this.nonce}]`);
       const span = marker ? this.spans[Number(marker.getAttribute(`data-${this.nonce}`))] : undefined;
-      const offset = marker ? used.get(marker) ?? 0 : 0;
-      const text = node.textContent ?? '';
-      units.push(...(span ? span.units.slice(offset, offset + text.length) : Array(text.length).fill(null)));
-      if (marker) used.set(marker, offset + text.length);
+      let offset = marker ? used.get(marker) ?? 0 : 0;
+      const parts = math && withMath.has(node as Text) ? math.split((node as Text).data) : [{ text: node.textContent ?? '' }];
+      const nodes: Node[] = [];
+      for (const part of parts) {
+        if (part.node) {
+          // A formula is atomic: all of its rendered text maps to its whole source.
+          units.push(...Array((part.node.textContent ?? '').length).fill(part.range ?? null));
+          nodes.push(part.node);
+        } else {
+          units.push(...(span ? span.units.slice(offset, offset + part.text.length) : Array(part.text.length).fill(null)));
+          nodes.push(document.createTextNode(part.text));
+        }
+        offset += part.text.length;
+      }
+      if (parts.length > 1 || parts[0]?.node) replacements.push([node as Text, nodes]);
+      if (marker) used.set(marker, offset);
     }
+    for (const [node, nodes] of replacements) node.replaceWith(...nodes);
     const text = template.content.textContent ?? '';
     // Remove matching closes structurally, avoiding any authored attribute trust.
     for (const marker of template.content.querySelectorAll(`[data-${this.nonce}]`)) marker.replaceWith(...marker.childNodes);

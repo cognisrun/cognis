@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { escapeText, loadMath, prose } from './math';
+  import { escapeText, loadMath, mathState, prose } from './math';
   let { text, enabled, cs }: {text:string; enabled?:boolean; cs:boolean} = $props();
-  let status = $state('pending');
   $effect(() => {
-    if (enabled) loadMath().then(() => status = 'ready', () => status = 'failed');
+    if (enabled) loadMath().catch(() => undefined);
   });
+  // Once the engine settles, formulas are typeset or shown as their source.
+  const settled = $derived($mathState === 'ready' || $mathState === 'failed');
 </script>
-{#if enabled}{@html prose(text, escapeText, cs, status === 'failed')}{:else}{text}{/if}
+{#if enabled && settled}{@html prose(text, escapeText, cs)}{:else}{text}{/if}

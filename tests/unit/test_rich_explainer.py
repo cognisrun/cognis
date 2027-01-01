@@ -74,3 +74,25 @@ def test_alternative_and_math(lesson: dict[str, Any]) -> None:
         normalize_required_rich_payload(lesson)
     lesson["audience"] = "high_school"
     normalize_required_rich_payload(lesson)
+
+
+@pytest.mark.parametrize(
+    ("text", "allowed"),
+    [
+        ("Baterie stojí $5 a žárovka $10.", True),
+        (r"Proměnná \$x\$ zůstane textem.", True),
+        ("Plocha je $x^2$.", False),
+        ("Vzorec $$a+b$$ na řádku.", False),
+        (r"Chybný vzorec $\href{x}{y}$ je taky vzorec.", False),
+    ],
+)
+def test_young_audience_rejects_dollar_math(
+    lesson: dict[str, Any], text: str, allowed: bool
+) -> None:
+    lesson["blocks"][3]["content"] = text
+    if allowed:
+        normalize_required_rich_payload(lesson)
+        return
+    with pytest.raises(RichPayloadValidationError) as error:
+        normalize_required_rich_payload(lesson)
+    assert error.value.reason == "math_not_allowed"

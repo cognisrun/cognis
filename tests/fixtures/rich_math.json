@@ -1,6 +1,6 @@
 [
   ["$$\nS=k_B\\ln\\Omega\n$$", ["S=k_B\\ln\\Omega"]],
-  ["Price $5, $x$ and \\\\(literal\\\\)", []],
+  ["Price $5, $10 and \\\\(literal\\\\)", []],
   ["`\\(x\\)` [text](\\(url\\)) <abbr title=\"\\(x\\)\">", []],
   ["```tex\n\\(bad\\)\n```\n\\(x^2\\)", ["x^2"]],
   ["\\[\n\\frac{1}{2}\n\\]", ["\\frac{1}{2}"]],
@@ -11,5 +11,24 @@
   ["\\(\\includegraphics{x}\\)", null],
   ["\\(\\begin{array}x\\end{array}\\)", null],
   ["\\(x", null],
-  ["\\[x\\]", null]
+  ["\\[x\\]", ["x"]],
+  ["$$\\frac{6}{x+2}+\\frac{x+2}{2-x}+\\frac{x^2}{x^2-4}=0$$\nPodmínky: $x \\neq \\pm 2$, výsledek: $K=\\{8\\}$", ["\\frac{6}{x+2}+\\frac{x+2}{2-x}+\\frac{x^2}{x^2-4}=0", "x \\neq \\pm 2", "K=\\{8\\}"]],
+  ["$5 a $10", []],
+  ["Stojí $5, $10 nebo $20.", []],
+  ["$HOME a $PATH", []],
+  ["\\$5 a \\$x\\$", []],
+  ["`$x$` a $y$", ["y"]],
+  ["```\n$$x$$\n```", []],
+  ["a $x$ b, $$a$$ in a line", ["x", "a"]],
+  ["$ x$ and $x $ and $x$5", []],
+  ["$\\left\\{x\\right.$", ["\\left\\{x\\right."]],
+  ["$a<b>c$", ["a<b>c"]],
+  ["$\\frac{1$", null],
+  ["$\\href{javascript:alert(1)}{x}$", null],
+  ["$$x", null],
+  ["$a\nb$", []],
+  ["costs $5 a $10, `$code$`", []],
+  ["Price $5, $x$", ["x"]],
+  ["Ceny $5 a $10, chybný $\\frac{1$ taky.", null],
+  ["$a\\$b$ c", null]
 ]

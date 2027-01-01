@@ -1436,7 +1436,8 @@ def _render_document(
         return _render_intro({}, fallback_title=title), sanitize_html(content), False
     if format_name == "plain":
         return _render_intro({}, fallback_title=title), f"<pre>{html.escape(content)}</pre>", False
-    return _render_intro({}, fallback_title=title), _markdown_to_html(content), False
+    body = math_page.prose(content, None, _markdown_to_html)
+    return _render_intro({}, fallback_title=title), body, False
 
 
 def _render_intro(
@@ -1522,7 +1523,7 @@ def _render_block_content(
         heading = _with_section_link(heading, block.get("link"))
     if block_type == "markdown":
         if context:
-            if block.get("math") is True:
+            if block.get("math") is not False:
                 markdown_html = context.math_page.prose(
                     content,
                     context.language,
