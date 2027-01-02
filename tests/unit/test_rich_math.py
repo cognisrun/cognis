@@ -29,6 +29,8 @@ from cognis.rendering.rich_math import (
 from cognis.ui_assets import StandaloneAssetManifest
 
 CASES = json.loads((Path(__file__).parents[1] / "fixtures/rich_math.json").read_text())
+# Units that, repeated on one line, once made the scanner quadratic; shared with the TS tests.
+LINEAR = json.loads((Path(__file__).parents[1] / "fixtures/rich_math_linear.json").read_text())
 
 
 async def test_worker_failure_is_visible_and_content_free(
@@ -63,6 +65,27 @@ def test_tokens(case: list[Any]) -> None:
         assert [key[0] for _, _, key in tokens(source)] == expected
     if spans:
         assert [[t.start, t.end, _kind(t)] for t in scan(source)] == spans[0]
+
+
+def _scan_seconds(text: str) -> float:
+    """Least process CPU time of a few scans: immune to waiting for other processes."""
+    best = float("inf")
+    for _ in range(3):
+        started = time.process_time()
+        scan(text)
+        best = min(best, time.process_time() - started)
+    return best
+
+
+@pytest.mark.parametrize("unit", LINEAR, ids=repr)
+def test_scan_time_grows_linearly_with_one_long_line(unit: str) -> None:
+    """Eight times the text takes about eight times the time; a quadratic scan takes 64."""
+
+    def line(size: int) -> str:
+        return (unit * (size // len(unit) + 1))[:size]
+
+    small, large = _scan_seconds(line(5_000)), _scan_seconds(line(40_000))
+    assert large < 24 * max(small, 0.0005)
 
 
 def test_integrity(tmp_path: Path) -> None:
