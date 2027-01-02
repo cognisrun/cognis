@@ -85,6 +85,10 @@ const BLOCK_TAGS = new Set([
 const PRESERVED_START = '\uE000';
 const PRESERVED_END = '\uE001';
 
+/** A typeset formula (or its fallback) carries its TeX source; it copies as that source, whole. */
+const MATH_SELECTOR = '[data-math-source]';
+const MATH_COPY_ATTR = 'data-copy-math';
+
 export interface SelectionCopyPayload {
   html: string;
   plainText: string;
@@ -110,7 +114,26 @@ function cleanUrl(value: string | null): string | null {
   }
 }
 
+/** A selection that starts or ends inside a formula takes all of it. */
+function withWholeFormulas(range: Range): Range {
+  const outer = (node: Node) => closestElement(node)?.closest(MATH_SELECTOR);
+  const first = outer(range.startContainer);
+  const last = outer(range.endContainer);
+  if (!first && !last) return range;
+  const expanded = range.cloneRange();
+  if (first) expanded.setStartBefore(first);
+  if (last) expanded.setEndAfter(last);
+  return expanded;
+}
+
 function prepareFragment(fragment: DocumentFragment): void {
+  for (const formula of Array.from(fragment.querySelectorAll<HTMLElement>(MATH_SELECTOR))) {
+    const source = document.createElement('span');
+    source.setAttribute(MATH_COPY_ATTR, '');
+    source.textContent = formula.dataset.mathSource ?? '';
+    formula.replaceWith(source);
+  }
+
   for (const element of Array.from(fragment.querySelectorAll('[class*="whitespace-pre"]'))) {
     if (element.tagName === 'PRE') continue;
     const pre = document.createElement('pre');
@@ -215,6 +238,7 @@ function nodeToMarkdown(node: Node, depth: number): string {
     return preservesWhitespace(node) ? value : escapeMarkdown(normalizeInline(value));
   }
   if (!(node instanceof Element)) return '';
+  if (node.hasAttribute(MATH_COPY_ATTR)) return `${PRESERVED_START}${node.textContent ?? ''}${PRESERVED_END}`;
 
   const tag = node.tagName;
   if (tag === 'BR') return '\n';
@@ -292,6 +316,7 @@ function childrenToPlainText(node: Node, depth = 0): string {
 function nodeToPlainText(node: Node, depth: number): string {
   if (node.nodeType === Node.TEXT_NODE) return normalizeInline(node.textContent ?? '');
   if (!(node instanceof Element)) return '';
+  if (node.hasAttribute(MATH_COPY_ATTR)) return `${PRESERVED_START}${node.textContent ?? ''}${PRESERVED_END}`;
   const tag = node.tagName;
   if (tag === 'BR' || tag === 'HR') return '\n';
   if (tag === 'PRE' || tag === 'CODE') {
@@ -327,8 +352,9 @@ function nodeToPlainText(node: Node, depth: number): string {
 }
 
 export function serializeSelectionRange(range: Range): SelectionCopyPayload {
-  let fragment = range.cloneContents();
-  const sourceContext = closestElement(range.commonAncestorContainer);
+  const whole = withWholeFormulas(range);
+  let fragment = whole.cloneContents();
+  const sourceContext = closestElement(whole.commonAncestorContainer);
   const preformattedContext = sourceContext?.closest('pre, code, [class*="whitespace-pre"]');
   if (preformattedContext && !fragment.querySelector('pre, code, [class*="whitespace-pre"]')) {
     const wrapper = document.createElement(preformattedContext.tagName === 'CODE' ? 'code' : 'pre');

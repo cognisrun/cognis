@@ -4,7 +4,7 @@ import { externalLinkLabel, externalLinkMarkHtml, isExternalUrl } from '$lib/ext
 import { COGNIS_REF_TAG, defineCognisRefElement } from '$lib/cognis-ref';
 import { HIGHLIGHT_ATTR } from '$lib/syntax/lazy-highlight';
 import { marked, Renderer, type Token } from 'marked';
-import { markerNodes, mathNode, mathStatus, mayContainMath, loadMath, prepareMath, prose } from '$lib/components/rich/math';
+import { claimMarkers, mathStatus, mayContainMath, loadMath, prepareMath, prose, splitMarkers } from '$lib/components/rich/math';
 
 marked.setOptions({
   breaks: true,
@@ -834,13 +834,11 @@ export async function mapRenderedMarkdown(markdown: string): Promise<import('./m
   const parsed = marked.parser(tokens, { renderer });
   const html = postProcessMarkdownHtml(renderYoutubeEmbeds(sanitizeHtml(parsed), state.youtubeVideoIds));
   return provenance.finish(html, prepared ? {
-    nodes: root => markerNodes(root, prepared),
-    split: value => value.split(prepared.pattern).map(part => {
-      const entry = prepared.tokens.get(part);
-      if (!entry) return { text: part };
+    nodes: root => claimMarkers(root, prepared),
+    split: node => splitMarkers(node, prepared).map(({ text, entry, node: rendered }) => {
+      if (!entry) return { text };
       const from = units[entry.token.start], to = units[entry.token.end - 1];
-      return { text: part, node: mathNode(entry.token, entry.source),
-        range: from != null && to != null ? { start: from, end: to + 1 } : null };
+      return { text, node: rendered, range: from != null && to != null ? { start: from, end: to + 1 } : null };
     }),
   } : undefined);
 }

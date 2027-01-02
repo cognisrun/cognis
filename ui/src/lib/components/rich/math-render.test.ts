@@ -2,7 +2,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { MATH_MARKDOWN, mapRenderedMarkdown, renderMarkdown } from '$lib/markdown';
 import { toRenderItem } from '$lib/chat-v2/render-adapter';
 import type { TimelineItem } from '$lib/chat-v2/types';
-import { loadMath, mathCopyText, mathStatus } from './math';
+import { serializeSelectionRange } from '$lib/selection-copy';
+import { loadMath, mathStatus, prose } from './math';
 
 const SAMPLE = String.raw`$$\frac{6}{x+2}+\frac{x+2}{2-x}+\frac{x^2}{x^2-4}=0$$
 Podmínky: $x \neq \pm 2$, výsledek: $K=\{8\}$`;
@@ -84,15 +85,46 @@ describe('math in chat provenance and copy', () => {
     expect(map.barriers).toEqual([]);
   });
 
-  it('copies formulas as their TeX source, also from a selection that starts inside one', () => {
-    const root = dom(renderMarkdown('Plocha $x^2$ a $y$ konec', MATH_MARKDOWN));
+  it('copies formulas as their TeX source through the shared serializer, with blocks and lists kept', () => {
+    const root = dom(renderMarkdown('Plocha $x_1^2$ a $y$ konec\n\n- první $z$\n- druhá', MATH_MARKDOWN));
     const range = document.createRange();
     range.selectNodeContents(root);
-    expect(mathCopyText(range)?.trim()).toBe('Plocha $x^2$ a $y$ konec');
+    const copied = serializeSelectionRange(range);
+    expect(copied.plainText).toBe('Plocha $x_1^2$ a $y$ konec\n\n- první $z$\n- druhá');
+    expect(copied.markdown).toContain('Plocha $x_1^2$ a $y$ konec');
+    expect(copied.html).not.toContain('katex');
     const inside = root.querySelector('.math-inline .katex-html')!;
     range.setStart(inside, 0);
-    expect(mathCopyText(range)?.trim()).toBe('$x^2$ a $y$ konec');
-    range.selectNodeContents(root.querySelector('p')!.lastChild!);
-    expect(mathCopyText(range)).toBeNull();
+    range.setEnd(root.querySelector('p')!.lastChild!, 3);
+    expect(serializeSelectionRange(range).plainText).toBe('$x_1^2$ a $y$ ko');
+  });
+
+  it('copies formulas from a selection across chat messages', () => {
+    const root = dom(['První $a$.', 'Druhá $$b$$ konec.'].map(text =>
+      `<div data-timeline-item-id="m">${renderMarkdown(text, MATH_MARKDOWN)}</div>`).join(''));
+    const range = document.createRange();
+    range.setStart(root.querySelector('.math-inline .katex-html')!, 0);
+    range.setEnd(root.querySelector('.math-display .katex-html')!, 0);
+    expect(serializeSelectionRange(range).plainText).toBe('$a$.\n\nDruhá $$b$$');
+  });
+});
+
+describe('math markers stay out of the output', () => {
+  it('restores the text of a formula or an escaped dollar in attributes', () => {
+    const image = dom(renderMarkdown(String.raw`![Cost \$5 and $x$](https://example.org/chart.png)`, MATH_MARKDOWN));
+    expect(image.innerHTML).not.toContain('COGNISMATH');
+    expect(image.querySelector('img')!.getAttribute('alt')).toBe('Cost $5 and $x$');
+  });
+
+  it('keeps math in a code span across lines as text', () => {
+    const root = dom(renderMarkdown('Kód `a\n$x$ b` konec', MATH_MARKDOWN));
+    expect(root.innerHTML).not.toContain('COGNISMATH');
+    expect(root.querySelector('.katex')).toBeNull();
+    expect(root.querySelector('code')!.textContent).toContain('$x$');
+  });
+
+  it('shows the source of a marker that ends up in code or an attribute', () => {
+    const html = prose(String.raw`$x$ \$`, text => `<pre title="${text}"><code>${text}</code></pre>`);
+    expect(html).toBe('<pre title="$x$ $"><code>$x$ $</code></pre>');
   });
 });

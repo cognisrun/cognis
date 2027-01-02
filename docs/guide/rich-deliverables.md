@@ -249,14 +249,17 @@ stays text. Write `\$` for a literal dollar. Code spans and code blocks are
 never typeset. Set `math: false` on a block full of prices or shell variables.
 A formula that cannot be typeset shows as its source; the rest of the block
 still renders. Set `math: true` to have every formula checked when the document
-is written. A quiz typesets only with `math: true`; option labels are inline
-only and short-answer keys must be plain text.
+is written; a stored document keeps opening and exporting even if it would not
+pass that check today. A quiz typesets only with `math: true`; option labels
+are inline only and short-answer keys must be plain text.
 
 Use simple TeX such as `\frac{a}{b}`, `\sqrt{x}`, `\{8\}`, `\neq`, `\pm`, sums
 and matrices. Macros, HTML, external links and images are not available. A
-document holds up to 128 expressions of 512 characters each with at most 16
-nested groups; further ones stay text. Long formulas scroll sideways on narrow
-screens. In chat, selecting or copying a formula uses its TeX source.
+document holds up to 128 `math: true` expressions of 512 characters each with
+at most 16 nested groups; other formulas fill the rest of the 128 and further
+ones stay text. Long formulas scroll sideways on narrow screens. Copying a
+selection with formulas, also across chat messages, puts each formula on the
+clipboard as its TeX source.
 The reader loads KaTeX locally and nothing comes from a CDN. HTML, PDF, Single
 HTML and Live app exports include the engine and fonts (about 0.75 MB) only
 for documents containing formulas.

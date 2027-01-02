@@ -32,10 +32,13 @@ export function preprocessingUnits(source: string, rendered: string): (number | 
 
 type Located = { start: number; end: number };
 
-/** Formulas inserted into rendered text: each replaces its marker and maps, as one unit, to `range`. */
+/**
+ * Formulas inserted into rendered text: each replaces its marker and maps, as one unit, to `range`.
+ * `nodes` also restores markers in attributes, before any text is mapped.
+ */
 export interface MathInsertion {
   nodes(root: DocumentFragment): Text[];
-  split(value: string): { text: string; node?: Node; range?: Located | null }[];
+  split(node: Text): { text: string; node?: Node; range?: Located | null }[];
 }
 type NestedToken = Token & { text?: string; tokens?: Token[]; items?: Token[] };
 /**
@@ -244,7 +247,7 @@ export class MarkdownProvenance {
       const marker = node.parentElement?.closest(`[data-${this.nonce}]`);
       const span = marker ? this.spans[Number(marker.getAttribute(`data-${this.nonce}`))] : undefined;
       let offset = marker ? used.get(marker) ?? 0 : 0;
-      const parts = math && withMath.has(node as Text) ? math.split((node as Text).data) : [{ text: node.textContent ?? '' }];
+      const parts = math && withMath.has(node as Text) ? math.split(node as Text) : [{ text: node.textContent ?? '' }];
       const nodes: Node[] = [];
       for (const part of parts) {
         if (part.node) {

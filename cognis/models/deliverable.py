@@ -4966,9 +4966,9 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
                 "blocks": [block for root, _path in rich_block_roots(normalized) for block in root],
             }
         _RICH_PRESENTATIONS[presentation].validator(presentation_payload)
-    from cognis.rendering.rich_math import formulas
+    from cognis.rendering.rich_math import validate
 
-    formulas(normalized)
+    validate(normalized)
     return normalized, warnings
 
 

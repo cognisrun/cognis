@@ -6,13 +6,27 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
-from cognis.rendering.deliverables import render_standalone_html
+from cognis.rendering import offline_deliverables
+from cognis.rendering.deliverables import _markdown_to_html, render_standalone_html
 from cognis.rendering.math_worker import ROOT, assets
-from cognis.rendering.rich_math import EMPTY, MAX_FORMULAS, formulas, prepare, tokens
+from cognis.rendering.rich_math import (
+    EMPTY,
+    MAX_FORMULAS,
+    UNCLOSED,
+    MathPage,
+    Token,
+    formulas,
+    prepare,
+    scan,
+    tokens,
+    validate,
+)
+from cognis.ui_assets import StandaloneAssetManifest
 
 CASES = json.loads((Path(__file__).parents[1] / "fixtures/rich_math.json").read_text())
 
@@ -30,13 +44,25 @@ async def test_worker_failure_is_visible_and_content_free(
     assert "privateVariable" not in caplog.text
 
 
-@pytest.mark.parametrize(("source", "expected"), CASES)
-def test_tokens(source: str, expected: list[str] | None) -> None:
+def _kind(token: Token) -> str:
+    if token.kind == "escape":
+        return "escape"
+    if token.error == UNCLOSED:
+        return "unclosed"
+    return "invalid" if token.error else "math"
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case[0] for case in CASES])
+def test_tokens(case: list[Any]) -> None:
+    """The shared fixture: accepted TeX and, where given, every token's boundaries and kind."""
+    source, expected, *spans = case
     if expected is None:
         with pytest.raises(ValueError):
             tokens(source)
     else:
         assert [key[0] for _, _, key in tokens(source)] == expected
+    if spans:
+        assert [[t.start, t.end, _kind(t)] for t in scan(source)] == spans[0]
 
 
 def test_integrity(tmp_path: Path) -> None:
@@ -133,11 +159,78 @@ def test_dollar_answer_keys() -> None:
         }
         return {"type": "quiz", "math": True, "questions": [question]}
 
-    assert formulas({"blocks": [quiz("$5")]}) == {
-        ("x", False): "$.blocks[0].questions[0].solution.explanation"
-    }
+    explanation = {("x", False): "$.blocks[0].questions[0].solution.explanation"}
+    assert validate({"blocks": [quiz("$5")]}) == explanation
     with pytest.raises(RichPayloadValidationError):
-        formulas({"blocks": [quiz("$x$")]})
+        validate({"blocks": [quiz("$x$")]})
+    # A document stored before `$` became a delimiter still reads.
+    assert formulas({"blocks": [quiz("$x$")]}) == explanation
+
+
+def _stored_quiz() -> dict[str, object]:
+    """A `math: true` quiz that validated before `$…$` was math: its answer is now a formula."""
+    question = {
+        "id": "q",
+        "kind": "short",
+        "prompt": r"Solve \(x+1=2\)",
+        "solution": {"answer": ["$x$"], "explanation": r"Subtract \(1\)."},
+    }
+    return {"blocks": [{"type": "quiz", "math": True, "questions": [question]}]}
+
+
+async def test_stored_document_that_fails_new_validation_still_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _stored_quiz()
+    with pytest.raises(RichPayloadValidationError):
+        normalize_required_rich_payload(payload)
+    (tmp_path / "renderer.js").write_text("window.offlineRenderer = true;", encoding="utf-8")
+    (tmp_path / "renderer.css").write_text("body { margin: 0; }", encoding="utf-8")
+    manifest = StandaloneAssetManifest(tmp_path, "renderer.js", ("renderer.css",))
+    monkeypatch.setattr(
+        offline_deliverables, "resolve_standalone_manifest", lambda **_kwargs: manifest
+    )
+    row = SimpleNamespace(format="rich", title="Quiz", content="", rich_payload=payload)
+
+    document = offline_deliverables.render_offline_html(
+        row, payload=payload, media_resolver=lambda *_args: None
+    )
+    page = await prepare(row)
+
+    assert "window.offlineRenderer" in document and "katex" in document.lower()
+    assert set(page.markup) == {("x+1=2", False), ("1", False)}
+
+
+def test_markers_never_leak_into_attributes_or_code() -> None:
+    page = MathPage({("x", False): '<span class="katex">x</span>'}, "")
+    image = page.prose(
+        r"![Cost \$5 and $x$](https://example.org/chart.png)", "en", _markdown_to_html
+    )
+    assert "COGNISMATH" not in image
+    assert 'alt="Cost $5 and $x$"' in image
+    # Python-Markdown keeps code spans on one line; a span across lines must stay text too.
+    for text in ("`a\n$x$ b`", "`` a `$x$` b ``", "```\n$x$\n```"):
+        rendered = page.prose(text, "en", _markdown_to_html)
+        assert "COGNISMATH" not in rendered and "katex" not in rendered
+        assert "$x$" in rendered
+    # Whatever a renderer turns into code shows the formula's source there.
+    as_code = page.prose(r"$x$ \$", "en", lambda text: f"<pre><code>{text}</code></pre>")
+    assert as_code == "<pre><code>$x$ $</code></pre>"
+
+
+def test_automatic_math_never_exhausts_the_strict_limit() -> None:
+    automatic = {"type": "markdown", "content": " ".join(f"$a_{{{i}}}$" for i in range(200))}
+    strict = {"type": "markdown", "content": r"Strict \(y\)", "math": True}
+    payload, _ = normalize_required_rich_payload({"blocks": [automatic, strict]})
+    assert validate(payload) == {("y", False): "$.blocks[1].content"}
+    shown = formulas(payload)
+    assert len(shown) == MAX_FORMULAS
+    assert ("y", False) in shown
+    assert (f"a_{{{MAX_FORMULAS - 2}}}", False) in shown
+    assert (f"a_{{{MAX_FORMULAS - 1}}}", False) not in shown
+    too_many = {**strict, "content": " ".join(f"\\(b_{{{i}}}\\)" for i in range(129))}
+    with pytest.raises(RichPayloadValidationError):
+        normalize_required_rich_payload({"blocks": [automatic, too_many]})
 
 
 async def test_full_document_typesets_in_batches() -> None:
