@@ -38,38 +38,48 @@ export function check(tex: string): string | null {
   return null;
 }
 
-/** First position of each needle at or after a non-decreasing position; each needle is searched once. */
-function following(text: string) {
-  const found = new Map<string, number>();
-  return (needle: string, pos: number): number => {
+type Following = (needle: string | RegExp, pos: number) => number;
+
+/**
+ * First position of each needle at or after a non-decreasing position. A scan only moves forward, so a
+ * cached hit at or after `pos` is still the first one and every needle is searched across the text once.
+ * A RegExp needle must have the `g` flag.
+ */
+function following(text: string): Following {
+  const found = new Map<string | RegExp, number>();
+  return (needle, pos) => {
     let at = found.get(needle);
-    if (at === undefined || (at >= 0 && at < pos)) found.set(needle, at = text.indexOf(needle, pos));
+    if (at === undefined || (at >= 0 && at < pos)) {
+      if (typeof needle === 'string') at = text.indexOf(needle, pos);
+      else { needle.lastIndex = pos; at = needle.exec(text)?.index ?? -1; }
+      found.set(needle, at);
+    }
     return at;
   };
 }
 
 const closers: Record<string, string> = { '\\(': '\\)', '\\[': '\\]', $$: '$$' };
+/** A `$` right after a backslash never closes inline math, even after `\\`. */
+const unescapedDollar = /(?<!\\)\$/g;
 
 /**
- * Pandoc rule: the closing `$` follows a non-space and precedes no digit. Only the next unescaped `$`
- * can close, because math never contains one; the caller checks it is on the line and before code.
+ * Pandoc rule: the closing `$` follows a non-space and precedes no digit. Only the next `$` not preceded
+ * by a backslash can close, because math never contains one; a `$` right at `pos` (`$$`) never does.
+ * The caller checks it is on the line and before code.
  */
-function closingDollar(text: string, pos: number): number {
-  for (let at = text.indexOf('$', pos); at >= 0; at = text.indexOf('$', at + 1)) {
-    const before = text[at - 1];
-    if (before === '\\' && at > pos) continue;
-    return at > pos && !/\s/.test(before) && !/[0-9]/.test(text[at + 1] ?? '') ? at : -1;
-  }
-  return -1;
+function closingDollar(text: string, pos: number, next: Following): number {
+  const at = next(unescapedDollar, pos);
+  return at > pos && !/\s/.test(text[at - 1]) && !/[0-9]/.test(text[at + 1] ?? '') ? at : -1;
 }
 
 /**
  * Scan literal text before Markdown consumes delimiter escapes; code, tags and link targets are skipped.
  * A code span may continue on the next line of its paragraph. Every alternative stops at the next `<`,
- * `(` or line end and closers are searched once per needle, so a scan stays linear.
+ * `(` or line end, `(?=(…))\1` takes a fence opener whole without backtracking, and closers are searched
+ * once per needle, so a scan stays linear.
  */
 export function scan(text: string): MathToken[] {
-  const skip = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*$))*?(?<!`)\2(?!`)|<[^<>\n]*>|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$/gm;
+  const skip = /^ {0,3}(?=(`{3,}|~{3,}))\1[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*$))*?(?<!`)\2(?!`)|<[^<>\n]*>|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$/gm;
   const found: MathToken[] = [];
   const next = following(text);
   let count = 0;
@@ -87,7 +97,7 @@ export function scan(text: string): MathToken[] {
     let closer = 2;
     if (mark === '$') {
       if (pos >= text.length || /\s/.test(text[pos])) continue;
-      end = closingDollar(text, pos);
+      end = closingDollar(text, pos, next);
       if (end < 0 || ['\n', '`'].some(stop => { const at = next(stop, pos); return at >= 0 && at < end; })) continue;
       closer = 1;
     } else {

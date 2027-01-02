@@ -38,15 +38,18 @@ COMMAND_NAMES = (
 )
 COMMANDS = frozenset(COMMAND_NAMES.split())
 # A code span may continue on the next line of its paragraph, never past a blank line.
-# Every alternative stops at the next ``<``, ``(`` or line end, so one scan stays linear.
+# Every alternative stops at the next ``<``, ``(`` or line end, so one scan stays linear;
+# ``(?=(…))\1`` takes a fence opener whole, as in the TS scanner, which has no possessive form.
 SKIP = re.compile(
-    r"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\Z)"
+    r"^ {0,3}(?=(`{3,}|~{3,}))\1[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\Z)"
     r"|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*"
     r"|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*$))*?(?<!`)\2(?!`)|<[^<>\n]*>"
     r"|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$",
     re.M,
 )
 CLOSERS = {r"\(": r"\)", r"\[": r"\]", "$$": "$$"}
+# A ``$`` right after a backslash never closes inline math, even after ``\\``.
+UNESCAPED_DOLLAR = re.compile(r"(?<!\\)\$")
 ALLOWED = re.compile(r"[a-zA-Z0-9+*/.,:;=!?(){}\[\]^_ |\\&'<>\n-]+")
 
 
@@ -95,35 +98,37 @@ def check(tex: str) -> str | None:
 class _Next:
     """First position of each needle at or after a non-decreasing position.
 
-    A scan only moves forward, so every needle is searched across the text once.
+    A scan only moves forward, so a cached hit at or after ``pos`` is still the
+    first one and every needle is searched across the text once.
     """
 
     def __init__(self, text: str) -> None:
         self.text = text
-        self.found: dict[str, int] = {}
+        self.found: dict[str | re.Pattern[str], int] = {}
 
-    def __call__(self, needle: str, pos: int) -> int:
+    def __call__(self, needle: str | re.Pattern[str], pos: int) -> int:
         at = self.found.get(needle)
         if at is None or 0 <= at < pos:
-            at = self.found[needle] = self.text.find(needle, pos)
+            if isinstance(needle, str):
+                at = self.text.find(needle, pos)
+            else:
+                match = needle.search(self.text, pos)
+                at = match.start() if match else -1
+            self.found[needle] = at
         return at
 
 
-def _closing_dollar(text: str, pos: int) -> int:
+def _closing_dollar(text: str, pos: int, following: _Next) -> int:
     """Pandoc rule: the closing ``$`` follows a non-space and precedes no digit.
 
-    Only the next unescaped ``$`` can close, because math never contains one. The
-    caller still checks that it lies on the same line and before any code span.
+    Only the next ``$`` not preceded by a backslash can close, because math never
+    contains one; a ``$`` right at ``pos`` (``$$``) never does. The caller still
+    checks that it lies on the same line and before any code span.
     """
-    at = pos
-    while (at := text.find("$", at)) >= 0:
-        before = text[at - 1]
-        if before == "\\" and at > pos:
-            at += 1
-            continue
-        closes = at > pos and not before.isspace() and not "0" <= text[at + 1 : at + 2] <= "9"
-        return at if closes else -1
-    return -1
+    at = following(UNESCAPED_DOLLAR, pos)
+    if at <= pos or text[at - 1].isspace() or "0" <= text[at + 1 : at + 2] <= "9":
+        return -1
+    return at
 
 
 def scan(text: str) -> list[Token]:
@@ -148,7 +153,7 @@ def scan(text: str) -> list[Token]:
         if mark == "$":
             if pos >= len(text) or text[pos].isspace():
                 continue
-            end = _closing_dollar(text, pos)
+            end = _closing_dollar(text, pos, following)
             if end < 0 or any(0 <= following(stop, pos) < end for stop in ("\n", "`")):
                 continue
             closer = 1
