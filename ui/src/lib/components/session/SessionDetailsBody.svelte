@@ -57,6 +57,9 @@
         return 'Claude subscription limits';
       case 'anthropic_rate_limit_headers':
         return 'Anthropic API rate limits';
+      case 'claude_code_subscription_usage':
+      case 'claude_code_rate_limit_events':
+        return 'Claude Code subscription limits';
       case 'chatgpt_codex_usage':
         return 'Codex subscription limits';
       default:

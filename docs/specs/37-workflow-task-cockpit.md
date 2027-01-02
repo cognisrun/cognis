@@ -357,12 +357,12 @@ It is a human control surface over one durable task.
 
 ```text
 Collect evidence                                      Completed
-  ✓ Fetch Slack messages            Tool call · 1.2 s
-  ✓ Query Alertmanager              Tool call · 0.4 s
+  ✓ Fetch recent messages           Tool call · 1.2 s
+  ✓ Query monitoring alerts         Tool call · 0.4 s
   ✓ Check whether actionable        Condition
 
 Investigate                                           Running
-  → Investigate station connectivity Agent · 4m 21s
+  → Investigate service connectivity Agent · 4m 21s
     [Open chat] [Logs] [Output]
 
 Conclude                                              Pending
@@ -393,7 +393,7 @@ The primary authoring surface is a vertical phase/step builder:
 ```text
 Collect evidence
   Tool call   Fetch Slack
-  Tool call   Query Alertmanager
+  Tool call   Query monitoring alerts
   Condition   Anything actionable?
 
 Investigate

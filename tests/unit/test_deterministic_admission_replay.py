@@ -74,6 +74,11 @@ class _IntarisLedger:
         self.conflicts: list[str] = []
         self.stale_admissions = False
         self.denials = 0
+        # Admissions whose review is closed because outside content entered the
+        # session meanwhile; Intaris answers a closed identity with
+        # stale_admission from then on (intaris/hybrid_runtime.py).
+        self.taint_closes = 0
+        self._closed: set[tuple[str, str]] = set()
         self._admitted: set[tuple[str, str]] = set()
         self._declarations: dict[tuple[str, str], str] = {}
         self._events: dict[str, list[dict]] = {}
@@ -102,6 +107,13 @@ class _IntarisLedger:
             if workflow_binding is not None
             else uuid4().hex
         )
+        if self.taint_closes or (session_id, logical) in self._closed:
+            self.taint_closes = max(0, self.taint_closes - 1)
+            self._closed.add((session_id, logical))
+            self.conflicts.append(logical)
+            raise EvaluationConflict(
+                "stale_admission", "The session changed during review; evaluate as a new admission"
+            )
         if self.stale_admissions or (session_id, logical) in self._admitted:
             self.conflicts.append(logical)
             raise EvaluationConflict(
@@ -365,6 +377,55 @@ async def test_retry_task_reruns_a_failed_read_only_step(tmp_path, monkeypatch):
         assert len(rt.calls) == 2
         assert len(set(rt.ledger.admissions)) == 2
         assert rt.ledger.conflicts == []
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closes", [1, 2], ids=["closed-once", "closed-again"])
+async def test_a_stale_admission_is_asked_again_as_the_next_attempt(tmp_path, monkeypatch, closes):
+    """An admission Intaris closed as stale (the session changed while it was
+    decided) is never asked again under its identity: the step asks once more,
+    as its next reserved admission attempt, and runs only when that one passes."""
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+
+    async def prepare(method, params, timeout=None, before_send=None):
+        if before_send is not None:
+            await before_send("exec-active", "instance-before")
+        rt.calls.append((method, params))
+        return {
+            "skill_id": params["skill_id"],
+            "version_id": params["version_id"],
+            "asset_manifest": [
+                {
+                    **{k: v for k, v in asset.items() if k != "content_b64"},
+                    "version_id": params["version_id"],
+                    "local_path": "/isolated/helper.py",
+                }
+                for asset in params["assets"]
+            ],
+            "python_environment": {"ready": True, "python_path": "/isolated/bin/python"},
+        }
+
+    rt.connection.rpc_call = prepare
+    rt.ledger.taint_closes = closes
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        result = await controller.run(rt, claim, rt.workflow)
+        original = rt.ledger.conflicts[0]
+        if closes == 1:
+            assert result.status == TaskStatus.COMPLETED, _outcome(result)
+            assert rt.ledger.conflicts == [original]
+            assert rt.ledger.admissions == [f"{original}.a1"]
+            assert len(rt.calls) == 1
+        else:
+            # One new attempt per dispatch: a session that keeps changing fails closed.
+            assert result.status == TaskStatus.FAILED
+            assert "stale_admission" in (result.result_summary or "")
+            assert rt.ledger.conflicts == [original, f"{original}.a1"]
+            assert rt.ledger.admissions == []
+            assert rt.calls == []
     finally:
         await rt.db.dispose()
 

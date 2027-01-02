@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cognis.core.agent_direct import AGENT_DIRECT_KIND, agent_direct_context_ref
 from cognis.core.agent_registry import SYSTEM_AGENTS
 from cognis.core.canonical_history import read_complete_history
+from cognis.core.content_provenance import untrusted_content_event
 from cognis.core.delegate_configuration import (
     DELEGATE_CONFIGURATION_KEY,
     DelegateConfiguration,
@@ -46,6 +47,7 @@ from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.core.session_fork import fork_session_events
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
+from cognis.models.intaris_policy import EffectiveEvaluation, acknowledged_evaluation
 from cognis.models.session import (
     INTERNAL_CHILD_DELEGATION_MODES,
     TERMINAL_STATES,
@@ -307,7 +309,7 @@ def _intaris_session_policy(
     session_policy: dict[str, Any] | None = None,
     agent: AgentDefinition | None = None,
     conversation_data: dict[str, Any] | None = None,
-    inherited_evaluation: str | None = None,
+    inherited_evaluation: EffectiveEvaluation | None = None,
     delegation_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``policy`` payload for ``guardrails.create_session``.
@@ -373,10 +375,13 @@ def _intaris_session_policy(
         # Managed roots are an independent configuration boundary, even when
         # the target and controller have the same agent identity.
         policy.pop("intaris_evaluation", None)
-    from cognis.models.intaris_policy import DEFAULT_INTARIS_EVALUATION
+    from cognis.models.intaris_policy import (
+        DEFAULT_GUARDRAILS_PRESET,
+        DEFAULT_INTARIS_EVALUATION,
+    )
 
     evaluation = (
-        inherited_evaluation
+        (inherited_evaluation.evaluation if inherited_evaluation is not None else None)
         or policy.pop("intaris_evaluation", None)
         or (
             agent.capabilities.intaris_evaluation
@@ -388,6 +393,26 @@ def _intaris_session_policy(
     policy["evaluation_policy_version"] = "legacy" if evaluation == "legacy" else "hybrid_v1"
     if evaluation != "legacy":
         policy["profile"] = evaluation
+    if evaluation == "rules":
+        # Only rules sessions choose their own preset and Judge use; Intaris caps
+        # the Judge with its JUDGE_MODE. Other profiles keep the instance mode.
+        policy["preset"] = (
+            agent.capabilities.guardrails_preset if agent is not None else DEFAULT_GUARDRAILS_PRESET
+        )
+        if inherited_evaluation is not None and inherited_evaluation.judge_mode is not None:
+            # A delegated child keeps the chain's acknowledged settings, not
+            # those of the agent it runs as.
+            policy["preset"] = inherited_evaluation.preset
+            policy["judge"] = {**policy.get("judge", {}), "mode": inherited_evaluation.judge_mode}
+        elif interaction_mode == "none":
+            policy["judge"] = {"mode": "auto", **policy.get("judge", {})}
+        else:
+            policy["judge"] = {"mode": "off"}
+        # Outside content never blocks a reply to the owner: Cognis resolves
+        # channel sends to the owner into this recipient (owner_recipients).
+        from cognis.core.owner_recipients import OWNER_RECIPIENT
+
+        policy["allow_recipients"] = [OWNER_RECIPIENT]
     maximum = agent.capabilities.maximum_outcome if agent is not None else None
     if (
         isinstance(conversation_data, dict)
@@ -472,7 +497,7 @@ class SessionManager:
         if self.session_lock is not None:
             self.session_lock.evict(session_id)
 
-    async def _delegated_evaluation(self, parent: SessionModel) -> str:
+    async def _delegated_evaluation(self, parent: SessionModel) -> EffectiveEvaluation:
         """Read the effective parent mode without copying grants or bounds."""
         async with self.session_factory() as db_session:
             parent_agent = await self._require_agent(db_session, parent.agent_id)
@@ -482,17 +507,10 @@ class SessionManager:
             agent_id=parent.agent_id,
             agent_owner_email=parent_agent.owner_email,
         )
-        policy = remote.policy or {}
-        version = policy.get("evaluation_policy_version", "legacy")
-        if version == "legacy":
-            return "legacy"
-        if version == "hybrid_v1" and policy.get("profile") in {
-            "strict",
-            "balanced",
-            "bounded_autonomy",
-        }:
-            return str(policy["profile"])
-        raise ValueError("Parent has an unsupported Intaris evaluation policy")
+        effective = acknowledged_evaluation(remote.policy or {})
+        if effective is None:
+            raise ValueError("Parent has an unsupported Intaris evaluation policy")
+        return effective
 
     async def effective_session_agent(
         self, session: SessionModel, agent: AgentDefinition
@@ -2338,21 +2356,23 @@ class SessionManager:
                 #    event is appended; activating the Cognis session before
                 #    this succeeds makes /fork and history reads fail with
                 #    "event stream not found".
-                seed_events = with_session_events_turn_id(
-                    [
-                        SessionEvent(
-                            type="lifecycle",
-                            data={
-                                "event": "session_rotated",
-                                "marker_role": "context_seed",
-                                "timeline_visible": False,
-                                "previous_session_id": current_session.session_id,
-                                "completion_reason": completion_reason,
-                            },
-                        )
-                    ],
-                    None,
-                )
+                rotated_events = [
+                    SessionEvent(
+                        type="lifecycle",
+                        data={
+                            "event": "session_rotated",
+                            "marker_role": "context_seed",
+                            "timeline_visible": False,
+                            "previous_session_id": current_session.session_id,
+                            "completion_reason": completion_reason,
+                        },
+                    )
+                ]
+                # Outside-written content in the summarized history still shapes
+                # the new session; carry the mark over (content-free).
+                if await self.session_cache.load_untrusted_content(current_session):
+                    rotated_events.append(untrusted_content_event("rotation"))
+                seed_events = with_session_events_turn_id(rotated_events, None)
                 with scoped_runtime_context(
                     user_email=current_session.user_email,
                     agent_id=current_session.agent_id,

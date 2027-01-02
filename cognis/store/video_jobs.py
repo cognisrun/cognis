@@ -28,6 +28,19 @@ from cognis.store.models import (
     VideoMutationRow,
 )
 
+# The person whose video provider, spending policy and budget serve a job: the acting
+# owner of the turn that started it, kept in the job's binding. The job itself (its
+# conversation, sources and outputs) is ``owner_email``'s; a job recorded before the
+# payer was kept is its owner's.
+PAYER_KEY = "usage_subject"
+_payer = func.coalesce(VideoJobRow.binding[PAYER_KEY].as_string(), VideoJobRow.owner_email)
+
+
+def video_payer(row: VideoJobRow) -> str:
+    """Whose provider and budget a job uses (see ``PAYER_KEY``)."""
+    payer = (row.binding or {}).get(PAYER_KEY)
+    return payer if isinstance(payer, str) and payer else row.owner_email
+
 
 def microusd(value: Decimal) -> int:
     """Round exposure upward to avoid undershooting a spending boundary."""
@@ -129,7 +142,7 @@ class VideoJobStore:
                     await session.execute(
                         update(VideoBudgetRow)
                         .where(
-                            VideoBudgetRow.owner_email == row.owner_email,
+                            VideoBudgetRow.owner_email == video_payer(current),
                             VideoBudgetRow.day == row.budget_day,
                         )
                         .values(
@@ -162,20 +175,25 @@ class VideoJobStore:
     async def create(
         self, values: dict[str, Any], *, daily_limit: int | None, active_limit: int
     ) -> VideoJobRow:
-        """Reserve exposure and insert job atomically, serializing all owner admissions."""
+        """Reserve exposure and insert job atomically, serializing all payer admissions.
+
+        Budgets and the concurrency limit belong to the job's payer
+        (``binding[PAYER_KEY]``, else its owner); idempotency to its owner.
+        """
+        payer = (values.get("binding") or {}).get(PAYER_KEY) or values["owner_email"]
         async with self.session_factory() as session:
             insert = pg_insert if session.bind.dialect.name == "postgresql" else sqlite_insert
-            # A stable owner lock also serializes active counts across UTC day rollover.
+            # A stable payer lock also serializes active counts across UTC day rollover.
             for day in ("admission", values["budget_day"]):
                 await session.execute(
                     insert(VideoBudgetRow)
-                    .values(owner_email=values["owner_email"], day=day, exposure_microusd=0)
+                    .values(owner_email=payer, day=day, exposure_microusd=0)
                     .on_conflict_do_nothing()
                 )
             await session.execute(
                 update(VideoBudgetRow)
                 .where(
-                    VideoBudgetRow.owner_email == values["owner_email"],
+                    VideoBudgetRow.owner_email == payer,
                     VideoBudgetRow.day == "admission",
                 )
                 .values(exposure_microusd=VideoBudgetRow.exposure_microusd)
@@ -208,7 +226,7 @@ class VideoJobStore:
                 select(func.count())
                 .select_from(VideoJobRow)
                 .where(
-                    VideoJobRow.owner_email == values["owner_email"],
+                    _payer == payer,
                     VideoJobRow.status.not_in(TERMINAL_VIDEO_STATES),
                 )
             )
@@ -218,7 +236,7 @@ class VideoJobStore:
                 unknown = await session.scalar(
                     select(VideoJobRow.job_id)
                     .where(
-                        VideoJobRow.owner_email == values["owner_email"],
+                        _payer == payer,
                         VideoJobRow.estimated_microusd == 0,
                         VideoJobRow.actual_microusd.is_(None),
                     )
@@ -231,7 +249,7 @@ class VideoJobStore:
             reserved = await session.execute(
                 update(VideoBudgetRow)
                 .where(
-                    VideoBudgetRow.owner_email == values["owner_email"],
+                    VideoBudgetRow.owner_email == payer,
                     VideoBudgetRow.day == values["budget_day"],
                     (
                         VideoBudgetRow.exposure_microusd + values["estimated_microusd"]
@@ -384,7 +402,7 @@ class VideoJobStore:
                 await session.execute(
                     update(VideoBudgetRow)
                     .where(
-                        VideoBudgetRow.owner_email == row.owner_email,
+                        VideoBudgetRow.owner_email == video_payer(row),
                         VideoBudgetRow.day == row.budget_day,
                     )
                     .values(exposure_microusd=VideoBudgetRow.exposure_microusd + amount - previous)

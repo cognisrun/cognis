@@ -16,6 +16,7 @@ from cognis.providers.guardrails.evaluation_context import (
     serialized_size,
 )
 from cognis.providers.guardrails.intaris import IntarisProvider
+from tests.unit.test_tool_router import _session
 
 
 def test_unicode_metadata_reproduces_final_serialization_overflow():
@@ -36,7 +37,7 @@ def test_unicode_metadata_reproduces_final_serialization_overflow():
         arguments={"query": "unchanged"},
         runtime_metadata={"chat_mode": "plan", "read_only_required": True},
     )
-    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool))
+    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool, _session()))
     # Individual values fit their limits; the complete escaped object does not.
     assert len(context["tool"]["description"]) == 900
     assert len(json.dumps(context, separators=(",", ":"))) > 8192

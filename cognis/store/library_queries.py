@@ -10,6 +10,11 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import InstrumentedAttribute, aliased
 from sqlalchemy.sql.functions import FunctionElement
 
+from cognis.models.artifact import (
+    MEMORY_AGENT_STORE_PURPOSE,
+    MEMORY_PROFILE_STORE_PURPOSE,
+    MEMORY_STORE_PURPOSES,
+)
 from cognis.store.content_liveness import (
     artifact_live_clause,
     deliverable_has_newer_live_revision,
@@ -313,7 +318,20 @@ def library_items(
         (
             DeliverableRow.title
             if kind == "deliverable"
-            else sa.func.coalesce(RecordingRow.title, ArtifactRecordRow.filename)
+            else sa.case(
+                # Notes memory stores keep a fixed file name; people know them by
+                # whose memory they hold.
+                (
+                    ArtifactRecordRow.purpose == MEMORY_AGENT_STORE_PURPOSE,
+                    sa.literal("Memory · ")
+                    + sa.func.coalesce(Agent.display_name, Agent.name, model.owner_agent_id),
+                ),
+                (
+                    ArtifactRecordRow.purpose == MEMORY_PROFILE_STORE_PURPOSE,
+                    sa.literal("About you"),
+                ),
+                else_=sa.func.coalesce(RecordingRow.title, ArtifactRecordRow.filename),
+            )
         ).label("title"),
         (DeliverableRow.format if kind == "deliverable" else ArtifactRecordRow.mime_type).label(
             "format"
@@ -363,7 +381,15 @@ def library_items(
             DeliverableRow.content_size if kind == "deliverable" else ArtifactRecordRow.size_bytes
         ).label("size_bytes"),
         model.status,
-        content_origin_clause(model).label("origin"),
+        (
+            content_origin_clause(model)
+            if kind == "deliverable"
+            # A memory store is written by the memory tools, not uploaded or produced.
+            else sa.case(
+                (ArtifactRecordRow.purpose.in_(MEMORY_STORE_PURPOSES), "memory"),
+                else_=content_origin_clause(model),
+            )
+        ).label("origin"),
     ]
     if kind == "deliverable":
         fields.append(DeliverableRow.render_metadata["viewer_identity"].label("viewer_identity"))

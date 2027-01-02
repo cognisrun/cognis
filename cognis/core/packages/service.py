@@ -14,7 +14,7 @@ import asyncio
 import logging
 import secrets
 import uuid
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -31,18 +31,22 @@ from cognis.api.package_models import (
     PackageConfigurationSummary,
     PackageDetail,
     PackageEntryRef,
+    PackageIntegrationChoice,
     PackageLedgerResource,
     PackageOperationResult,
     PackagePlan,
     PackagePlanRequest,
     PackagePlanResult,
     PackageResourceOverview,
+    PackageSignIn,
     PackageStatusLine,
     PackageStatusTone,
     PackageSummary,
     ProjectApp,
 )
 from cognis.core.data_sql import authorized_source
+from cognis.core.mcp_oauth import oauth_callback_setup
+from cognis.core.packages import integrations, requirements
 from cognis.core.packages.access import readable_configurations
 from cognis.core.packages.adoption import (
     KIND_NAMES,
@@ -52,14 +56,20 @@ from cognis.core.packages.adoption import (
     adopts_in_place,
     in_place,
 )
+from cognis.core.packages.agent_resources import plan_changes_agents
 from cognis.core.packages.applier import (
     Applier,
     ApplyFenced,
     IncompleteApply,
     OutOfScope,
     failure_text,
+    refuse_unknown_operations,
+    unknown_operation_kinds,
 )
 from cognis.core.packages.audiences import covering_audiences, plan_audience
+from cognis.core.packages.checks import CheckResult, resolve_check_notices
+from cognis.core.packages.checks import run_checks as run_integration_checks
+from cognis.core.packages.checks import stored_results as stored_check_results
 from cognis.core.packages.config_schema import (
     ConfigErrors,
     WidgetValue,
@@ -69,9 +79,12 @@ from cognis.core.packages.config_schema import (
     widget_values,
 )
 from cognis.core.packages.health import (
+    REQUIREMENT_MISSING,
+    REQUIREMENT_UNHEALTHY,
     DataAge,
     Finding,
     agent_has_profile,
+    check_findings,
     check_health,
     data_ages,
     health_status,
@@ -91,10 +104,18 @@ from cognis.core.packages.locales import (
 from cognis.core.packages.manifest import (
     DuckDBArtifactSpec,
     LoadedPackage,
+    PackageManifest,
     RichDocumentSpec,
     bundled_packages,
 )
-from cognis.core.packages.naming import agent_label, document_title, grant_title, schedule_title
+from cognis.core.packages.naming import (
+    agent_label,
+    document_title,
+    grant_title,
+    hook_title,
+    schedule_title,
+)
+from cognis.core.packages.ownership import LEDGER_KINDS
 from cognis.core.packages.planner import (
     PackageError,
     PlanContext,
@@ -127,8 +148,10 @@ from cognis.models.deliverable import ArtifactRevisionError
 from cognis.store.coordination import database_now_expression
 from cognis.store.models import (
     Agent,
+    ChannelAccountRow,
     CoordinationLeaseRow,
     DeliverableRow,
+    MCPServerRow,
     PackageAudienceRow,
     PackageClaimRow,
     PackageConfigurationRow,
@@ -175,6 +198,80 @@ def caller_origin(agent_id: str | None, creation_origin: str | None) -> str:
     if agent_id is None:
         return OWNER_CONFIGURED
     return OWNER_DELEGATED if creation_origin == OWNER_DELEGATED else AGENT_COMPOSED
+
+
+async def planned_hook_changes(
+    db: Any, owner: str, plan: Any
+) -> tuple[list[tuple[str, str]], dict[str, tuple[str | None, str | None]]]:
+    """What ``plan_changes_agents`` needs to judge the hooks of ``plan``'s package.
+
+    The owner's hook assignments of those hooks that are turned on, as ``(agent ID,
+    hook ID)``, whoever made them, and each hook's definition digest once the plan is
+    applied and now. A hook that is off runs nothing; a plan that turns one on is a
+    create or update operation of its own.
+    Both resolve like the agents' hooks do (``hooks.installed_app_hooks``): from the
+    newest release among the owner's setups of the package, with the plan's setup
+    at the plan's release, or without it for a removal.
+    """
+    from cognis.core.hooks import APP_HOOK_PREFIX, installed_app_hooks
+    from cognis.core.packages.agent_resources import hook_definition_digest
+    from cognis.store.models import Agent, AgentHookAssignmentRow
+
+    now = await installed_app_hooks(db, owner, plan.package_id)
+    applied = await installed_app_hooks(
+        db,
+        owner,
+        plan.package_id,
+        planned=(
+            plan.configuration_id,
+            None if plan.action == "remove" else plan.package_version,
+        ),
+    )
+    definitions = {
+        hook_id: (
+            hook_definition_digest(applied[hook_id][0] if hook_id in applied else None),
+            hook_definition_digest(now[hook_id][0] if hook_id in now else None),
+        )
+        for hook_id in now.keys() | applied.keys()
+    }
+    prefix = f"{APP_HOOK_PREFIX}{plan.package_id}:"
+    assigned = await db.execute(
+        sa.select(AgentHookAssignmentRow.agent_id, AgentHookAssignmentRow.hook_id)
+        .join(Agent, Agent.agent_id == AgentHookAssignmentRow.agent_id)
+        .where(
+            Agent.owner_email == owner,
+            AgentHookAssignmentRow.enabled.is_(True),
+            sa.func.substr(AgentHookAssignmentRow.hook_id, 1, len(prefix)) == prefix,
+        )
+    )
+    return [(agent_id, hook_id) for agent_id, hook_id in assigned.all()], definitions
+
+
+def _person_required(plan: PackagePlanRow) -> PackageError:
+    """The refusal of a plan an agent may apply only with a person's approval."""
+    return PackageError(
+        403,
+        "person_required",
+        "These changes create or change an agent, so a person has to approve "
+        "them. Ask the person to approve the request, or to apply the changes "
+        "themselves in Cognis.",
+        details={"review": f"/apps/review/{plan.plan_id}"},
+    )
+
+
+async def plan_needs_person(factory: Any, owner: str, plan_id: str, agent_id: str) -> bool:
+    """Whether ``agent_id`` applying the owner's plan ``plan_id`` needs a person's
+    approval (``plan_changes_agents``); the guardrails ask for it before the call
+    runs, and :meth:`PackageService.apply_plan` refuses without it. A plan that is
+    not the owner's is refused there as not found."""
+    async with factory() as db:
+        row: PackagePlanRow | None = await db.get(PackagePlanRow, plan_id)
+        if row is None or row.owner_email != owner:
+            return False
+        assignments, definitions = await planned_hook_changes(db, owner, row)
+    return plan_changes_agents(
+        list(row.operations or []), agent_id, assignments=assignments, definitions=definitions
+    )
 
 
 def _aware(value: datetime) -> datetime:
@@ -228,6 +325,20 @@ class PackageRuntime:
     content_lifecycle: Any = None
     # For the apps of trusted instances, both ways. Without it there are none.
     federation: FederationService | None = None
+    # The memory provider an agent the app creates or renames tells its identity to.
+    memory: Any = None
+    # Integrations: asks an executor to load its changed MCP servers, and the channel
+    # manager that starts and stops channel accounts (built after this runtime).
+    reconfigure_executor: Callable[[str], None] | None = None
+    channel_manager: Callable[[], Any] | None = None
+    # Publishes PACKAGE_CHECK_CHANGED when an integration check changes its result.
+    event_bus: Any = None
+    # Lists and calls controller-hosted MCP servers with their owner's sign-in (checks).
+    mcp_oauth_service: Any = None
+    # Removing a setup deletes the credentials it created (integrations.CREATED_KEY).
+    credentials: Any = None
+    # Delivers the system notices of failed integration checks (checks.py).
+    inbox: Any = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -369,9 +480,11 @@ class PackageService:
             name=manifest.name,
             summary=manifest.summary,
             version=manifest.version,
+            kind=manifest.kind,
             app=self._app(package),
             skills=list(manifest.skills),
             configuration_count=count,
+            template=manifest.template,
         )
 
     async def _counts(self, owner: str) -> dict[str, int]:
@@ -455,7 +568,18 @@ class PackageService:
             ],
             permissions=_permissions(manifest),
             configurations=configurations,
+            integration_choices=await self._integration_choices(owner, manifest),
+            sign_in=(
+                PackageSignIn.model_validate(self.sign_in())
+                if integrations.signs_in_with_oauth(manifest)
+                else None
+            ),
         )
+
+    def sign_in(self) -> dict[str, str]:
+        """How an integration's OAuth client returns to this instance (``oauth_callback_setup``)."""
+        service = self.runtime.mcp_oauth_service
+        return service.callback_setup() if service is not None else oauth_callback_setup(None)
 
     # -- configurations -----------------------------------------------------------------
 
@@ -500,6 +624,14 @@ class PackageService:
         """The health findings of the configurations, checked together."""
         async with self.factory() as db:
             findings = await check_health(db, rows, ledgers)
+            checked = await stored_check_results(
+                db, [row.configuration_id for row, package in rows if package is not None]
+            )
+        for row, package in rows:
+            if row.status != "removed" and row.configuration_id in checked:
+                findings[row.configuration_id] += check_findings(
+                    package, checked[row.configuration_id]
+                )
         stale = await asyncio.gather(
             *(
                 self._stale_data(row, package, ledgers[row.configuration_id])
@@ -508,7 +640,66 @@ class PackageService:
         )
         for (row, _), found in zip(rows, stale, strict=True):
             findings[row.configuration_id] += found
+        for configuration_id, found in (await self._requirement_findings(rows)).items():
+            findings[configuration_id] += found
         return findings
+
+    async def _requirement_findings(
+        self, rows: list[tuple[PackageConfigurationRow, LoadedPackage | None]]
+    ) -> dict[str, list[Finding]]:
+        """Apps whose chosen integration is gone, or whose checks fail."""
+        bound = [
+            (row, package, name, chosen)
+            for row, package in rows
+            if package is not None and row.status != "removed"
+            for name, chosen in ((row.config or {}).get(requirements.FIELD) or {}).items()
+            if name in package.manifest.requires
+            and requirements.enabled(package.manifest.requires[name], row.config)
+        ]
+        if not bound:
+            return {}
+        offers: dict[str, dict[str, requirements.Offer]] = {}
+        for owner in {row.owner_email for row, *_ in bound}:
+            offers[owner] = {
+                offer.configuration_id: offer for offer in await self.integration_offers(owner)
+            }
+        chosen_ids = sorted({chosen for *_, chosen in bound})
+        async with self.factory() as db:
+            integration_rows = list(
+                await db.scalars(
+                    sa.select(PackageConfigurationRow).where(
+                        PackageConfigurationRow.configuration_id.in_(chosen_ids)
+                    )
+                )
+            )
+            checked = await stored_check_results(db, chosen_ids)
+        failing = {
+            row.configuration_id
+            for row, package in await self._pinned_packages(integration_rows)
+            if any(
+                finding.severity == "error"
+                for finding in check_findings(package, checked.get(row.configuration_id, []))
+            )
+        }
+        found: dict[str, list[Finding]] = {}
+        for row, package, name, chosen in bound:
+            assert package is not None
+            requirement = package.manifest.requires[name]
+            offer = offers[row.owner_email].get(chosen)
+            if offer is None or not requirements.fitting([offer], name, requirement):
+                finding = Finding(
+                    "warning", "requirement_missing", REQUIREMENT_MISSING.format(capability=name)
+                )
+            elif chosen in failing:
+                finding = Finding(
+                    "warning",
+                    "requirement_unhealthy",
+                    REQUIREMENT_UNHEALTHY.format(title=offer.title, capability=name),
+                )
+            else:
+                continue
+            found.setdefault(row.configuration_id, []).append(finding)
+        return found
 
     async def _stale_data(
         self,
@@ -898,6 +1089,7 @@ class PackageService:
                     title=titles[item.resource_key],
                 )
                 for item in ledger.values()
+                if item.kind in LEDGER_KINDS
             ],
         )
 
@@ -1000,7 +1192,7 @@ class PackageService:
         """
         ids = {
             kind: [row.resource_id for row in ledger.values() if row.kind == kind]
-            for kind in ("workflow", "schedule", "rich_document")
+            for kind in ("workflow", "schedule", "rich_document", "mcp_server", "channel_account")
         }
         names: dict[tuple[str, str], str] = {}
         schedule_agents: dict[str, str | None] = {}
@@ -1021,18 +1213,45 @@ class PackageService:
                 ):
                     names[("schedule", schedule_id)] = name
                     schedule_agents[schedule_id] = agent_id
+            if ids["mcp_server"]:
+                for server_id, name in await db.execute(
+                    sa.select(MCPServerRow.server_id, MCPServerRow.name).where(
+                        MCPServerRow.server_id.in_(ids["mcp_server"]),
+                        MCPServerRow.owner_email == owner,
+                    )
+                ):
+                    names[("mcp_server", server_id)] = f"MCP server {name}"
+            if ids["channel_account"]:
+                for account_id, name in await db.execute(
+                    sa.select(ChannelAccountRow.account_id, ChannelAccountRow.display_name).where(
+                        ChannelAccountRow.account_id.in_(ids["channel_account"]),
+                        ChannelAccountRow.user_email == owner,
+                    )
+                ):
+                    names[("channel_account", account_id)] = name
             grant_agents = {
                 row.resource_id: row.resource_id.rsplit(":", 1)[-1]
                 for row in ledger.values()
                 if row.kind == "artifact_grant"
             }
+            hook_agents = {
+                row.resource_id: row.resource_id.rpartition("@")[2]
+                for row in ledger.values()
+                if row.kind == "hook_assignment"
+            }
+            own_agents = [row.resource_id for row in ledger.values() if row.kind == "agent"]
             agents = {
                 agent.agent_id: agent
                 for agent in await db.scalars(
                     sa.select(Agent).where(
                         Agent.owner_email == owner,
                         Agent.agent_id.in_(
-                            {*grant_agents.values(), *filter(None, schedule_agents.values())}
+                            {
+                                *grant_agents.values(),
+                                *hook_agents.values(),
+                                *own_agents,
+                                *filter(None, schedule_agents.values()),
+                            }
                         ),
                     )
                 )
@@ -1057,6 +1276,16 @@ class PackageService:
         for key, row in ledger.items():
             if row.kind == "artifact_grant":
                 titles[key] = grant_title(label(grant_agents[row.resource_id]))
+            elif row.kind == "hook_assignment":
+                agent_id = hook_agents[row.resource_id]
+                titles[key] = hook_title(
+                    package.manifest if package else None,
+                    row.resource_id.rpartition("@")[0],
+                    label(agent_id) or agent_id,
+                )
+            elif row.kind == "agent" and (agent := agents.get(row.resource_id)):
+                names[("agent", row.resource_id)] = agent.display_name or agent.name
+                titles[key] = names[("agent", row.resource_id)]
             elif row.kind == "schedule" and (name := names.get(("schedule", row.resource_id))):
                 agent_id = schedule_agents[row.resource_id]
                 titles[key] = schedule_title(name, agent_id, label(agent_id))
@@ -1124,15 +1353,47 @@ class PackageService:
         package has it. An existing setup keeps its language; one that saved none keeps
         the one its documents are in (``setup_language``, see ``_setup_language``).
         """
+        schema = requirements.with_field(package.manifest.config_schema, package.manifest)
         catalogs = await asyncio.to_thread(package_catalogs, package.manifest, package.files)
         if catalogs is None or not catalogs.offered:
-            return package.manifest.config_schema
+            return schema
         if configuration is None:
             wanted = await person_language(self.factory, owner)
         else:
             stored = (configuration.config or {}).get(LANGUAGE_FIELD)
             wanted = stored if isinstance(stored, str) else setup_language
-        return with_language_field(package.manifest.config_schema, catalogs, wanted)
+        return with_language_field(schema, catalogs, wanted)
+
+    async def _integration_choices(
+        self, owner: str, manifest: PackageManifest
+    ) -> dict[str, list[PackageIntegrationChoice]]:
+        """For each requirement, the owner's integrations the form can offer."""
+        if not manifest.requires:
+            return {}
+        offers = await self.integration_offers(owner)
+        return {
+            name: [
+                PackageIntegrationChoice(configuration_id=offer.configuration_id, title=offer.title)
+                for offer in requirements.fitting(offers, name, requirement)
+            ]
+            for name, requirement in manifest.requires.items()
+        }
+
+    async def integration_offers(self, owner: str) -> list[requirements.Offer]:
+        """The owner's integration setups that apps can use (``requirements.offers``)."""
+        async with self.factory() as db:
+            rows = list(
+                await db.scalars(
+                    sa.select(PackageConfigurationRow).where(
+                        PackageConfigurationRow.owner_email == owner,
+                        PackageConfigurationRow.project_id.is_(None),
+                        PackageConfigurationRow.status != "removed",
+                    )
+                )
+            )
+        pinned = await self._pinned_packages(rows)
+        async with self.factory() as db:
+            return await requirements.offers(db, pinned)
 
     async def _widget_problem(
         self,
@@ -1189,6 +1450,10 @@ class PackageService:
         elif widget == "artifact":
             if await reader.artifact(value) is None:
                 return "Choose one of your own documents."
+        elif widget == requirements.WIDGET:
+            # ``requirements.bind`` checks the choice against the owner's integrations.
+            if project_id is not None:
+                return "A project's app cannot use a personal connection yet."
         elif widget == "timezone":
             try:
                 ZoneInfo(value)
@@ -1319,8 +1584,15 @@ class PackageService:
                 adopt_in_place=adopt_in_place,
                 trash_data=request.trash_data,
                 pending_resources=frozenset(pending),
+                sign_in=self.sign_in(),
+                integration_offers=(
+                    tuple(await self.integration_offers(owner))
+                    if package.manifest.requires and project_id is None
+                    else ()
+                ),
             ),
             lifecycle=self.runtime.content_lifecycle,
+            memory=self.runtime.memory,
         )
         try:
             config, operations = await self._planned(
@@ -1619,6 +1891,20 @@ class PackageService:
         assert saved is not None
         return saved
 
+    async def run_checks(self, owner: str, configuration_id: str) -> list[CheckResult]:
+        """Run the system checks of one of the owner's integration setups now."""
+        row = await self._configuration(owner, configuration_id)
+        package = (await self._pinned_packages([row]))[0][1]
+        if row.status == "removed" or package is None:
+            raise PackageError(404, "configuration_not_found", "This setup could not be found.")
+        if package.manifest.integration is None:
+            raise PackageError(
+                422, "not_an_integration", "Only a connection's setup has checks to run."
+            )
+        return await run_integration_checks(
+            self.runtime, row, package, await self._ledger(configuration_id)
+        )
+
     # -- apply --------------------------------------------------------------------------
 
     async def apply_plan(
@@ -1629,16 +1915,22 @@ class PackageService:
         *,
         agent_id: str | None = None,
         creation_origin: str | None = None,
+        person_approved: bool = False,
     ) -> PackagePlanResult:
         """Apply one of the owner's pending plans, as the person or as an agent.
 
         ``plan_hash`` names the exact plan the caller saw. A plan computed for a
         caller of the other kind (one that may grant approvals, or one that may
-        not) is stale for this caller: nothing is written.
+        not) is stale for this caller: nothing is written. An agent applies a plan
+        that creates or changes agents (``plan_changes_agents``) only with
+        ``person_approved``: a person approved this very call.
         """
         origin = caller_origin(agent_id, creation_origin)
         # Refusals come before recovery, which can write (another plan's lease).
         plan = await self._owned_plan(owner, plan_id)
+        # A plan a newer replica made can name kinds this one cannot apply: refused
+        # before the claim, so nothing is committed.
+        refuse_unknown_operations(plan.operations)
         planned = plan.creation_origin or OWNER_CONFIGURED
         if (planned in GRANTING_ORIGINS) != (origin in GRANTING_ORIGINS):
             raise PackageError(
@@ -1650,6 +1942,16 @@ class PackageService:
             raise PackageError(
                 409, "plan_stale", "These are not the changes you reviewed. Review them again."
             )
+        if agent_id is not None and not person_approved:
+            async with self.factory() as db:
+                assignments, definitions = await planned_hook_changes(db, owner, plan)
+            changes_agents = plan_changes_agents(
+                plan.operations, agent_id, assignments=assignments, definitions=definitions
+            )
+        else:
+            changes_agents = False
+        if changes_agents:
+            raise _person_required(plan)
         blocked = [op for op in plan.operations if op.get("blocked")]
         runnable = [
             op
@@ -1688,7 +1990,12 @@ class PackageService:
         package, package_version = await self._plan_package(plan)
         token = secrets.token_hex(32)
         configuration_id, ledger_version, running = await self._claim(
-            plan, plan_hash, token, package, applied_by_agent_id=agent_id
+            plan,
+            plan_hash,
+            token,
+            package,
+            applied_by_agent_id=agent_id,
+            judge_for=agent_id if agent_id is not None and not person_approved else None,
         )
         if running:
             try:
@@ -1787,11 +2094,14 @@ class PackageService:
         package: LoadedPackage,
         *,
         applied_by_agent_id: str | None,
+        judge_for: str | None = None,
     ) -> tuple[str, int, int]:
         """Claim the plan and its configuration; also count the setup's running work.
 
         The claim fences new fires of the setup's schedules (``admit_package_fire``),
-        so the count can only go down while the caller waits for it.
+        so the count can only go down while the caller waits for it. ``judge_for`` is
+        the agent applying without a person: the claim judges the plan for it again
+        (``plan_changes_agents``), as the setups and hooks are now.
         """
         now = _now()
         async with self.factory() as db:
@@ -1829,6 +2139,19 @@ class PackageService:
                     )
             await self._check_release_binding(db, current)
             await self._check_adoption(db, current, applied_by_agent_id)
+            if judge_for is not None:
+                # Under the fence, other setups of the package hold their releases; a
+                # hook turned on since the first judgement counts too.
+                assignments, definitions = await planned_hook_changes(
+                    db, current.owner_email, current
+                )
+                if plan_changes_agents(
+                    list(current.operations or []),
+                    judge_for,
+                    assignments=assignments,
+                    definitions=definitions,
+                ):
+                    raise _person_required(current)
             running = await self._running_tasks(db, current)
             claimed = await db.execute(
                 sa.update(PackagePlanRow)
@@ -2193,6 +2516,7 @@ class PackageService:
             configuration.claim_plan_id = None
             configuration.updated_at = _now()
             configuration.status_detail = None
+            resolved = False
             if plan.action == "remove":
                 configuration.status = "removed"
                 await db.execute(
@@ -2200,13 +2524,19 @@ class PackageService:
                         PackageClaimRow.configuration_id == configuration_id
                     )
                 )
+                resolved = await resolve_check_notices(
+                    db, configuration.owner_email, configuration_id
+                )
             else:
                 configuration.status = "active"
                 configuration.config = plan.config
                 if plan.config_picks is not None:
                     configuration.picks = plan.config_picks
                 configuration.package_version = version
+            owner = configuration.owner_email
             await db.commit()
+        if resolved and self.runtime.inbox is not None:
+            await self.runtime.inbox.notify_changed(owner)
 
     @staticmethod
     async def _settle(db: Any, plan_id: str, token: str, *, status: str) -> bool:
@@ -2262,6 +2592,14 @@ class PackageService:
             expired = row.claimed_at is None or _aware(row.claimed_at) < cutoff
             dead = dead_owners is not None and row.claim_owner in dead_owners
             if not (expired or dead):
+                continue
+            if unknown_operation_kinds(row.operations):
+                # This replica could not record what those operations did: a replica
+                # that knows them takes the plan over.
+                logger.warning(
+                    "package plan recovery left to a newer replica",
+                    extra={"extra_data": {"plan_id": row.plan_id}},
+                )
                 continue
             token = secrets.token_hex(32)
             if not await self._take_over(row, token, None if dead else cutoff):
@@ -2376,6 +2714,8 @@ _PERMISSION_LINES = {
     "schedule": "Runs those workflows on schedules, with your approval for their prechecks.",
     "rich_document": "Publishes a document run by one of your agents.",
     "duckdb_rows": "Stores its settings in its data.",
+    "mcp_server": "Connects an MCP server your agents can use, with credentials you choose.",
+    "channel_account": "Connects a messaging account your agent answers on.",
 }
 
 

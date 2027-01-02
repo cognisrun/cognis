@@ -16,6 +16,8 @@ from cognis.core.json_utils import extract_json_object, extract_visible_text_fro
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.logging import get_logger
 from cognis.models.session import ConversationModel, SessionEvent, SessionModel
+from cognis.ownership import acting_owner
+from cognis.providers.llm.usage_scope import started_by
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.coordination import DatabaseLeaseStore, Lease
 from cognis.store.queries import (
@@ -560,15 +562,28 @@ class RecapService:
         # The slash-command REST path and idle callback do not run inside an
         # agent turn. Intaris read_events derives its authorization identity
         # from these context variables, not from record_events' user_email.
+        # The recap is written for whoever the conversation's agent works for and
+        # is started by the conversation's person.
+        owner = acting_owner(conversation.user_email, agent_owner_email)
         try:
-            with scoped_runtime_context(
-                user_email=conversation.user_email,
-                agent_id=conversation.agent_id,
-                agent_owner_email=agent_owner_email,
+            with (
+                scoped_runtime_context(
+                    user_email=conversation.user_email,
+                    agent_id=conversation.agent_id,
+                    agent_owner_email=agent_owner_email,
+                ),
+                started_by(
+                    conversation.user_email,
+                    actor=owner,
+                    session_id=session.session_id,
+                    conversation_id=conversation.conversation_id,
+                    agent_id=conversation.agent_id,
+                ),
             ):
                 return await self._generate_in_context(
                     conversation,
                     session,
+                    acting_owner=owner,
                     auto=auto,
                     lease_holder=lease_holder,
                     lost_lease=lost_lease,
@@ -638,6 +653,7 @@ class RecapService:
         conversation: ConversationModel,
         session: SessionModel,
         *,
+        acting_owner: str,
         auto: bool,
         lease_holder: list[Lease],
         lost_lease: asyncio.Event,
@@ -806,7 +822,7 @@ class RecapService:
                 temperature=0,
                 max_tokens=250,
                 max_retries=1,
-                acting_user_email=conversation.user_email,
+                acting_user_email=acting_owner,
                 cognis_conversation_id=conversation.conversation_id,
                 cognis_session_id=session.session_id,
                 cognis_agent_id=conversation.agent_id,
@@ -850,7 +866,7 @@ class RecapService:
                         temperature=0,
                         max_tokens=250,
                         max_retries=1,
-                        acting_user_email=conversation.user_email,
+                        acting_user_email=acting_owner,
                         cognis_conversation_id=conversation.conversation_id,
                         cognis_session_id=session.session_id,
                         cognis_agent_id=conversation.agent_id,

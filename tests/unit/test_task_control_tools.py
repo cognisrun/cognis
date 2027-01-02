@@ -172,6 +172,7 @@ async def control(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         record_events=AsyncMock(
             return_value=EventAppendResult(ok=True, count=1, first_seq=1, last_seq=1)
         ),
+        read_events=AsyncMock(return_value=SimpleNamespace(events=[], last_seq=0, has_more=False)),
     )
     loop.session_manager = SessionManager(
         factory, SimpleNamespace(guardrails=guardrails), SessionCache(guardrails)

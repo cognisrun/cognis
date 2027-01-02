@@ -4,7 +4,7 @@ import { displayToolName } from '$lib/tools-display';
 
 describe('displayToolName', () => {
   it('shows only the tool segment for MCP tool names', () => {
-    expect(displayToolName('mcp_mfg-portal__alertmanager_alerts')).toBe('alertmanager_alerts');
+    expect(displayToolName('mcp_demo-portal__notifier_alerts')).toBe('notifier_alerts');
   });
 
   it('preserves non-MCP tool names', () => {

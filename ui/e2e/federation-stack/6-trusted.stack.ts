@@ -110,7 +110,7 @@ test('a person signs in with the home instance', async ({ browser }) => {
   const page = await context.newPage();
   const login = await context.request.post(`${origin('a')}/api/auth/login`, { data: { email: `${name}@example.com`, password } });
   expect(login.ok()).toBe(true);
-  await context.request.put(`${origin('a')}/api/v1/onboarding`, { data: { status: 'dismissed' } });
+  await context.request.put(`${origin('a')}/api/v1/setup`, { data: { action: 'dismiss' } });
   await page.goto(`${origin('a')}/settings/account`);
   const section = page.getByRole('region', { name: 'Home Cognis' });
   await section.getByRole('button', { name: 'Link your home Cognis' }).click();

@@ -15,6 +15,7 @@ from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.core.session_cache import SessionCache
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationModel, SessionEvent, SessionModel
+from cognis.providers.llm.usage_scope import started_by
 from cognis.runtime_context import scoped_runtime_context
 
 HANDOFF_PROMPT = """Write a self-contained handoff for another conversation or agent that
@@ -174,16 +175,24 @@ class HandoffService:
                     snapshot=snapshot,
                     instruction=instruction,
                 )
-                response = await self._providers.llm.generate(
-                    prepared.messages,
-                    tools=prepared.tools,
-                    model=prepared.model,
-                    provider_id=prepared.provider_id,
-                    task_type="default",
-                    cognis_session_id=session.session_id,
-                    acting_user_email=conversation.user_email,
-                    **prepared.request_kwargs,
-                )
+                with started_by(
+                    conversation.user_email,
+                    actor=prepared.acting_owner,
+                    session_id=session.session_id,
+                    conversation_id=conversation.conversation_id,
+                    agent_id=session.agent_id,
+                ):
+                    response = await self._providers.llm.generate(
+                        prepared.messages,
+                        tools=prepared.tools,
+                        model=prepared.model,
+                        provider_id=prepared.provider_id,
+                        task_type="default",
+                        cognis_session_id=session.session_id,
+                        acting_user_email=prepared.acting_owner,
+                        cognis_content_owner_email=conversation.user_email,
+                        **prepared.request_kwargs,
+                    )
                 # This operation has no executor/dispatch loop. Even a provider
                 # violating tool_choice cannot cause a tool to run.
                 choices = response.get("choices") or []

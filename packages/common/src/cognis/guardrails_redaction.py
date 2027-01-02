@@ -52,6 +52,16 @@ _CREDENTIAL_VALUE = re.compile(
 _AUTHORIZATION = re.compile(r"(?i)\b((?:Bearer|Basic)\s+)(?=\S*\d)[^\s'\",;}\\]{8,}")
 _URL_PASSWORD = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 _AWS_SECRET = re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])")
+# The whole names of the per-token model prices (LiteLLM's and Cognis's). They are
+# matched in full, so that no other field with "token" in it is shown.
+_TOKEN_PRICE_KEY = re.compile(
+    r"(?:(?:explicit_)?(?:cache_creation|cache_read)_input(?:_audio|_image)?_token_cost"
+    r"(?:_per_audio_token)?"
+    r"|(?:input|output)(?:_dbu)?_cost_per(?:_audio|_image|_video|_reasoning)?_token"
+    r"|citation_cost_per_token)"
+    r"(?:_above_(?:\d+k_tokens|\d+hr)|_cache_write_\d+[mh]|_cache_hit|_1hr"
+    r"|_batches|_batch_requests|_flex|_priority|_ultrafast|_balanced|_decisions)*"
+)
 
 
 def _credential_key(key: str) -> bool:
@@ -74,6 +84,15 @@ def _credential_key(key: str) -> bool:
         }
         or "key" in parts
         and parts & {"api", "access", "private"}
+    )
+
+
+def _token_price(key: str, value: Any) -> bool:
+    """Whether the field is a numeric price per token, which only sounds like a credential."""
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and _TOKEN_PRICE_KEY.fullmatch(key) is not None
     )
 
 
@@ -293,7 +312,7 @@ def redact_runtime_evidence(value: Any) -> Any:
     if isinstance(value, dict):
         return {
             key: "[REDACTED:credential]"
-            if _credential_key(str(key))
+            if _credential_key(str(key)) and not _token_price(str(key), item)
             else redact_runtime_evidence(item)
             for key, item in value.items()
         }

@@ -542,6 +542,42 @@ describe('WorkspaceDock', () => {
       expect(tile.querySelector('[data-testid="dock-tile-project"] [aria-label="Apollo"]')).not.toBeNull();
     });
 
+    describe('main assistant', () => {
+      const capsOf = (testId: string) => [...screen.getByTestId(testId).querySelectorAll('[data-dock-kind="agent"]')]
+        .map((element) => element.getAttribute('data-testid'));
+
+      it('leads the desktop dock once it is known, ahead of a more active and a pinned agent', async () => {
+        const manager = new WorkspaceManager('desktop', safe);
+        const props = (overrides: Partial<DockLauncher>) => ({ windows: get(manager), manager, launcher: launcher(overrides) });
+        const { rerender } = render(WorkspaceDock, props({ pins: ['agent:ada'] }));
+        await waitFor(() => expect(capsOf('workspace-dock')).toEqual(['workspace-dock-agent-ada', 'workspace-dock-agent-bob']));
+
+        await rerender(props({ pins: ['agent:ada'], lead: 'agent:bob' }));
+
+        await waitFor(() => expect(capsOf('workspace-dock')).toEqual(['workspace-dock-agent-bob', 'workspace-dock-agent-ada']));
+      });
+
+      it('leads the phone bar, closed or open, and shows only once', async () => {
+        const manager = new WorkspaceManager('desktop', safe);
+        manager.open({ kind: 'agent', entityId: 'ada', title: 'Ada', canonicalHref: '/chat/main-ada' });
+        const lead = launcher({ lead: 'agent:bob' });
+        const props = () => ({
+          variant: 'bar' as const, windows: get(manager), manager, launcher: lead, loading: false,
+          agents: [agent('ada', 'Ada'), agent('bob', 'Bob')],
+        });
+        const names = () => [...screen.getByTestId('phone-dock-slots').querySelectorAll('.dock-cap')].map((cap) => cap.textContent);
+        const { rerender } = render(WorkspaceDock, props());
+        await waitFor(() => expect(names()).toEqual(['Bob', 'Ada']));
+
+        manager.open({ kind: 'agent', entityId: 'bob', title: 'Bob', canonicalHref: '/chat/main-bob' });
+        await rerender(props());
+
+        await waitFor(() => expect(names()).toEqual(['Bob', 'Ada']));
+        await fireEvent.click(screen.getByTestId('workspace-dock-agent-bob'));
+        expect(lead.openAgent).not.toHaveBeenCalled();
+      });
+    });
+
     describe('pinned chats', () => {
       const chatOf = (id: string, title: string) => ({
         key: `conversation:${id}`,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -17,6 +18,7 @@ from cognis.api.app import create_app
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm import anthropic_subscription
 from cognis.providers.llm.credential_policy import ProviderCredentialError
+from cognis.providers.llm.harness_contracts import HarnessRateLimitEvent
 from cognis.store.models import Secret
 from cognis.store.queries import create_llm_provider, create_user, get_llm_provider
 
@@ -80,19 +82,37 @@ def _auth(app: Any, name: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.fixture
-def token_endpoint(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Anthropic's token endpoint, answering like it does for `claude setup-token`."""
+@dataclass
+class Anthropic:
+    """Anthropic's token and usage endpoints, and what they were asked."""
 
-    requests: list[dict[str, Any]] = []
+    token_requests: list[dict[str, Any]] = field(default_factory=list)
+    usage_requests: list[str | None] = field(default_factory=list)
+    granted: dict[str, Any] = field(
+        default_factory=lambda: {"expires_in": ONE_YEAR, "scope": "user:inference user:profile"}
+    )
+    usage: httpx.Response = field(
+        default_factory=lambda: httpx.Response(
+            200,
+            json={
+                "five_hour": {"utilization": 41.0, "resets_at": "2099-01-01T05:00:00+00:00"},
+                "seven_day": {"utilization": 78.0, "resets_at": "2099-01-07T00:00:00+00:00"},
+            },
+        )
+    )
+
+
+@pytest.fixture
+def anthropic(monkeypatch: pytest.MonkeyPatch) -> Anthropic:
+    endpoints = Anthropic()
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://api.anthropic.com/api/oauth/usage":
+            endpoints.usage_requests.append(request.headers.get("authorization"))
+            return endpoints.usage
         assert str(request.url) == "https://platform.claude.com/v1/oauth/token"
-        requests.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={"access_token": TOKEN, "expires_in": ONE_YEAR, "scope": "user:inference"},
-        )
+        endpoints.token_requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"access_token": TOKEN, **endpoints.granted})
 
     original = httpx.AsyncClient
 
@@ -100,7 +120,14 @@ def token_endpoint(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         return original(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(anthropic_subscription.httpx, "AsyncClient", client_factory)
-    return requests
+    return endpoints
+
+
+@pytest.fixture
+def token_endpoint(anthropic: Anthropic) -> list[dict[str, Any]]:
+    """Anthropic's token endpoint, answering with a one-year token."""
+
+    return anthropic.token_requests
 
 
 def _credential(client: TestClient, provider_id: str) -> str | None:
@@ -149,7 +176,7 @@ def test_sign_in_stores_a_one_year_inference_token_the_harness_uses(
     url = urlparse(started.json()["authorization_url"])
     query = parse_qs(url.query)
     assert f"{url.scheme}://{url.netloc}{url.path}" == "https://claude.ai/oauth/authorize"
-    assert query["scope"] == ["user:inference"]
+    assert query["scope"] == ["user:inference user:profile"]
     assert query["code_challenge_method"] == ["S256"]
 
     before = time.time()
@@ -421,3 +448,177 @@ def test_anthropic_provider_keeps_its_full_sign_in(client: TestClient) -> None:
         "org:create_api_key user:profile user:inference user:sessions:claude_code "
         "user:mcp_servers user:file_upload"
     ]
+
+
+def _sign_in(client: TestClient, provider_id: str, headers: dict[str, str]) -> Any:
+    route = f"{ROUTES}/{provider_id}/oauth/anthropic"
+    state = _start(client, route, headers)
+    return client.post(
+        f"{route}/complete", json={"callback_input": f"code#{state}"}, headers=headers
+    )
+
+
+def _report_windows(client: TestClient, provider_id: str, token: str = TOKEN) -> None:
+    """Claude Code reports a weekly window of the account of ``token``."""
+
+    app: Any = client.app
+    llm = app.state.providers.llm
+
+    async def report() -> None:
+        account = llm._harness_fingerprint(provider_id, "subscription_token", token)
+        event = HarnessRateLimitEvent(
+            status="allowed_warning",
+            window="seven_day",
+            utilization=0.64,
+            resets_at=int(time.time()) + 3 * 24 * 60 * 60,
+        )
+        await llm._harness_rate_limits.record(provider_id, account, event)
+
+    client.portal.call(report)
+
+
+def _windows(usage: dict[str, Any]) -> dict[str, float | None]:
+    return {
+        name: usage[name]["used_percent"] if usage[name] else None
+        for name in ("primary", "secondary")
+    }
+
+
+def test_signed_in_token_reads_the_account_usage(client: TestClient, anthropic: Anthropic) -> None:
+    app: Any = client.app
+    bob = _auth(app, "bob")
+    assert client.post(ROUTES, json=_provider("bob-claude"), headers=bob).status_code == 200
+    assert _sign_in(client, "bob-claude", bob).status_code == 200
+
+    usage = client.get(f"{ROUTES}/bob-claude/usage", headers=bob)
+    assert usage.status_code == 200, usage.text
+    body = usage.json()
+    assert body["ok"] is True
+    assert body["source"] == "claude_code_subscription_usage"
+    assert _windows(body) == {"primary": 41.0, "secondary": 78.0}
+    assert anthropic.usage_requests == [f"Bearer {TOKEN}"]
+
+    # The dashboard reads the same observation, and no render asks Anthropic again.
+    [monitor] = [
+        item
+        for item in client.get("/api/v1/provider-monitor", headers=bob).json()
+        if item["provider_id"] == "bob-claude"
+    ]
+    assert monitor["usage"]["source"] == "claude_code_subscription_usage"
+    assert _windows(monitor["usage"]) == {"primary": 41.0, "secondary": 78.0}
+    assert monitor["error"] is None
+    assert client.get(f"{ROUTES}/bob-claude/usage", headers=bob).json() == body
+    assert len(anthropic.usage_requests) == 1
+
+
+OTHER_TOKEN = "sk-ant-oat01-synthetic-replaced"
+
+
+@pytest.mark.parametrize(
+    ("case", "asks_anthropic"),
+    [
+        ("scope_not_granted", False),
+        ("token_replaced", False),
+        ("unauthorized", True),
+        ("forbidden", True),
+        ("rate_limited", True),
+        ("no_windows", True),
+    ],
+)
+def test_without_account_usage_claude_code_reports_stay_the_source(
+    client: TestClient, anthropic: Anthropic, case: str, asks_anthropic: bool
+) -> None:
+    if case == "scope_not_granted":
+        anthropic.granted["scope"] = "user:inference"
+    elif case == "no_windows":
+        anthropic.usage = httpx.Response(200, json={"five_hour": None, "seven_day": None})
+    elif case != "token_replaced":
+        status = {"unauthorized": 401, "forbidden": 403, "rate_limited": 429}[case]
+        anthropic.usage = httpx.Response(
+            status,
+            json={"error": {"type": "permission_error", "message": "oauth_scope_insufficient"}},
+        )
+    app: Any = client.app
+    bob = _auth(app, "bob")
+    assert client.post(ROUTES, json=_provider("bob-claude"), headers=bob).status_code == 200
+    assert _sign_in(client, "bob-claude", bob).status_code == 200
+    token = TOKEN
+    if case == "token_replaced":
+        # Pasted over the signed-in token: the sign-in's grant is not this token's.
+        token = OTHER_TOKEN
+
+        async def paste() -> None:
+            await app.state.providers.secrets.set_secret(
+                "claude_code_token_bob-claude", token, "bob@example.com"
+            )
+
+        client.portal.call(paste)
+    _report_windows(client, "bob-claude", token)
+
+    usage = client.get(f"{ROUTES}/bob-claude/usage", headers=bob)
+    assert usage.status_code == 200, usage.text
+    body = usage.json()
+    assert body["ok"] is True
+    assert body["source"] == "claude_code_rate_limit_events"
+    assert _windows(body) == {"primary": None, "secondary": 64.0}
+    assert anthropic.usage_requests == ([f"Bearer {TOKEN}"] if asks_anthropic else [])
+    [monitor] = [
+        item
+        for item in client.get("/api/v1/provider-monitor", headers=bob).json()
+        if item["provider_id"] == "bob-claude"
+    ]
+    assert monitor["error"] is None
+    assert "usage endpoint" not in monitor["health_detail"].lower()
+
+
+def test_a_pasted_token_never_reads_the_account_usage(
+    client: TestClient, anthropic: Anthropic
+) -> None:
+    app: Any = client.app
+    bob = _auth(app, "bob")
+
+    async def paste() -> None:
+        await app.state.providers.secrets.set_secret("bob-pasted", TOKEN, "bob@example.com")
+
+    client.portal.call(paste)
+    pasted = _provider("bob-claude", secret_name="bob-pasted")
+    assert client.post(ROUTES, json=pasted, headers=bob).status_code == 200
+    _report_windows(client, "bob-claude")
+
+    body = client.get(f"{ROUTES}/bob-claude/usage", headers=bob).json()
+    assert body["source"] == "claude_code_rate_limit_events"
+    assert anthropic.usage_requests == []
+
+
+def test_sign_in_refuses_a_short_lived_token(client: TestClient, anthropic: Anthropic) -> None:
+    anthropic.granted["expires_in"] = 8 * 60 * 60
+    app: Any = client.app
+    bob = _auth(app, "bob")
+    assert client.post(ROUTES, json=_provider("bob-claude"), headers=bob).status_code == 200
+
+    refused = _sign_in(client, "bob-claude", bob)
+    assert refused.status_code >= 400
+    assert "expires in 8 hours" in refused.text
+    assert _secret_rows(client, "claude_code_token_bob-claude") == []
+    status = client.get(f"{ROUTES}/bob-claude/oauth/anthropic/status", headers=bob).json()
+    assert status["status"] != "authorized"
+
+
+def test_a_refused_new_sign_in_keeps_the_working_token(
+    client: TestClient, anthropic: Anthropic
+) -> None:
+    app: Any = client.app
+    bob = _auth(app, "bob")
+    assert client.post(ROUTES, json=_provider("bob-claude"), headers=bob).status_code == 200
+    assert _sign_in(client, "bob-claude", bob).status_code == 200
+
+    # A token that cannot run models is useless to Claude Code, however long it lasts.
+    anthropic.granted = {
+        "access_token": OTHER_TOKEN,
+        "expires_in": ONE_YEAR,
+        "scope": "user:profile",
+    }
+    refused = _sign_in(client, "bob-claude", bob)
+    assert refused.status_code >= 400
+    assert "run models" in refused.text
+    assert _credential(client, "bob-claude") == TOKEN

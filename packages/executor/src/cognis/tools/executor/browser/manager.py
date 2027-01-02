@@ -25,6 +25,9 @@ from cognis.tools.executor.browser.install import (
     RUNTIME_PATCHRIGHT,
     RUNTIME_PLAYWRIGHT,
     SUPPORTED_RUNTIMES,
+    BrowserCheck,
+    browsers_path_for_launch,
+    check_browser_installed,
     ensure_browser_runtime,
     ensure_playwright_browser,
 )
@@ -2128,21 +2131,42 @@ class BrowserManager:
         async with self._lock:
             await self._ensure_playwright_ready_locked(headless=headless)
 
-    async def _ensure_playwright_ready_locked(self, *, headless: bool) -> str | None:
+    async def browser_installation_check(self) -> BrowserCheck:
+        """Whether the browser of each allowed launch mode is installed; never installs.
+
+        For the executor self-test. It asks the driver outside the manager lock,
+        so it never delays a launch.
+        """
+        return await check_browser_installed(
+            runtime=self.runtime,
+            engine=self.engine,
+            channel=self.channel,
+            headless_modes=(True, False) if self.headed_allowed else (True,),
+        )
+
+    async def browser_runtime_ready(
+        self, *, auto_install: bool, headless: bool
+    ) -> tuple[bool, str]:
+        """Prepare the configured browser runtime for a launch in the given mode."""
         # Use the back-compat shim when the manager is running vanilla
         # Playwright with no channel pin, so existing tests that monkeypatch
         # ``ensure_playwright_browser`` keep working unchanged.
         if self.runtime == RUNTIME_PLAYWRIGHT and not self.channel:
-            ok, reason = await ensure_playwright_browser(
-                auto_install=self.auto_install, engine=self.engine
+            return await ensure_playwright_browser(
+                auto_install=auto_install, engine=self.engine, headless=headless
             )
-        else:
-            ok, reason = await ensure_browser_runtime(
-                runtime=self.runtime,
-                engine=self.engine,
-                channel=self.channel,
-                auto_install=self.auto_install,
-            )
+        return await ensure_browser_runtime(
+            runtime=self.runtime,
+            engine=self.engine,
+            channel=self.channel,
+            auto_install=auto_install,
+            headless=headless,
+        )
+
+    async def _ensure_playwright_ready_locked(self, *, headless: bool) -> str | None:
+        ok, reason = await self.browser_runtime_ready(
+            auto_install=self.auto_install, headless=headless
+        )
         if not ok:
             raise RuntimeError(f"Browser runtime unavailable: {reason}")
         if self._needs_virtual_display(headless=headless):
@@ -2157,9 +2181,12 @@ class BrowserManager:
             playwright = None
         if playwright is None:
             async_playwright = self._resolve_async_playwright()
-            started: Any = await self._await_creation(
-                async_playwright().start(), lambda runtime: runtime.stop()
-            )
+            async with browsers_path_for_launch(
+                runtime=self.runtime, engine=self.engine, channel=self.channel, headless=headless
+            ):
+                started: Any = await self._await_creation(
+                    async_playwright().start(), lambda runtime: runtime.stop()
+                )
             playwright = started
             self._playwrights[headless] = playwright
             self._playwright_displays[headless] = display

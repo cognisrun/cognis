@@ -5,10 +5,12 @@ import json
 import re
 import time
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -81,6 +83,7 @@ from cognis.models.session import (
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolSource
 from cognis.models.workflow import StepDefinition, StepProfileMode
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.providers.memory.policy import resolve_memory_policy
 
 
@@ -93,6 +96,7 @@ class _CacheEntry:
         self.last_event_seq = 0
         self.memory_policy_fingerprint: str | None = None
         self.memory_policy_mode: str | None = None
+        self.context_snapshot_source: str | None = None
 
 
 @pytest.mark.asyncio
@@ -135,7 +139,7 @@ async def test_assembly_never_silently_loses_invalidated_history(
     if invalidation_phase == "after_snapshot":
         monkeypatch.setattr(context_module, "run_cpu_bound", run)
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -191,7 +195,7 @@ async def test_retry_assembly_requires_durable_original_admission(
     if not source_present:
         cache.history_events.pop(0)
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -284,7 +288,7 @@ async def test_real_cache_assembly_recovers_invalidation_during_provider_await(
     else:
         monkeypatch.setattr(memory, "recall", recall)
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=guardrails,
         llm=llm,
         session_cache=cache,
@@ -496,10 +500,11 @@ class _SessionCache:
         memory_policy_fingerprint: str | None = None,
         memory_policy_mode: str | None = None,
     ) -> None:
-        del session_id, snapshot_seq, snapshot_source
+        del session_id, snapshot_seq
         self.prefix_entries = list(entries)
         self.prefix_repair_needed = False
         if self.entry is not None:
+            self.entry.context_snapshot_source = snapshot_source
             self.entry.memory_policy_fingerprint = memory_policy_fingerprint
             self.entry.memory_policy_mode = memory_policy_mode
 
@@ -678,7 +683,7 @@ def test_turn_start_projection_fires_only_at_the_trigger_and_aims_for_the_cross_
     from cognis.core.message_markers import RECOVERY_CALL_ID
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -822,7 +827,7 @@ async def _assemble_after_idle(
     )
     cache.get_prompt_cache_observation = lambda session_id: observation
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=llm or _ExplicitCacheLLM(),
         session_cache=cache,
@@ -963,7 +968,7 @@ async def _assemble_on_replica(
     skip_memory: bool = True,
 ) -> ContextAssemblyResult:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=intaris,
         llm=llm or _ExplicitCacheLLM(),
         session_cache=cache,
@@ -1102,7 +1107,7 @@ async def test_a_skill_the_agent_may_no_longer_read_leaves_the_system_prompt(
 
     # Handoff and compaction render a recorded snapshot without preparing a turn.
     detached = await ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=intaris,
         llm=_ExplicitCacheLLM(),
         session_cache=serving,
@@ -1285,7 +1290,7 @@ async def test_assembly_passes_compatible_calibration_to_worker(skip_memory: boo
     cache = _SessionCache()
     cache.apply_prompt_token_calibration = Mock(return_value=(3, {"applied_ratio": 2.361}))
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -1328,7 +1333,7 @@ def test_projection_calibration_is_scoped_to_runtime_identity(mismatch: str | No
     entry.context_metadata["prompt_token_calibration"] = calibration
     cache._entries["session"] = entry
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -1436,6 +1441,7 @@ def _default_memory_policy_fingerprint() -> str:
     return resolve_memory_policy(
         agent,
         resolve_conversation_agent_profile(agent, _session(), _conversation()),
+        frozenset({"mnemory", "none"}),
     ).policy_fingerprint
 
 
@@ -1582,7 +1588,7 @@ def _child_session() -> SessionModel:
 @pytest.mark.asyncio
 async def test_context_assembler_does_not_sync_child_session_title() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_TitleGuardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -1768,7 +1774,7 @@ def test_build_agent_work_context_info_lists_only_valid_managed_options() -> Non
 @pytest.mark.asyncio
 async def test_context_assembler_injects_channel_context_only_for_channel_conversations() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -1850,7 +1856,7 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
 async def test_context_assembler_passes_actor_scope_to_model_resolution() -> None:
     llm = _ScopedLLM()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=_SessionCache(),
@@ -1902,7 +1908,7 @@ async def test_context_window_limit_sets_assembled_budget(
     profile_id: str | None, window: int, available: int, compaction_at: int
 ) -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LongContextLLM(),
         session_cache=_SessionCache(),
@@ -1936,7 +1942,7 @@ async def test_context_window_limit_sets_assembled_budget(
 async def test_context_assembler_model_override_does_not_inherit_agent_provider() -> None:
     llm = _ScopedLLM()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=llm,
         session_cache=_SessionCache(model_override="stale-cache-model"),
@@ -1965,7 +1971,7 @@ async def test_context_assembler_runs_fetches_in_parallel_and_attaches_memory_se
     memory = _Memory()
     session_manager = _SessionManager()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -2003,7 +2009,7 @@ async def test_context_assembler_runs_fetches_in_parallel_and_attaches_memory_se
 @pytest.mark.asyncio
 async def test_context_assembler_skips_disabled_artifact_urls() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_FileLLM(),
         session_cache=_SessionCache(),
@@ -2057,7 +2063,7 @@ async def test_context_assembler_skips_disabled_artifact_urls_from_history() -> 
         }
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_FileLLM(),
         session_cache=cache,
@@ -2309,7 +2315,7 @@ async def test_context_assembler_prioritizes_current_attachments_over_bounded_hi
         )
     current_url = "https://cognis.example/artifacts/img_current"
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=cache,
@@ -2365,7 +2371,7 @@ async def test_context_assembler_skips_disabled_artifact_ids_from_history() -> N
         }
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_FileLLM(),
         session_cache=cache,
@@ -2390,7 +2396,7 @@ async def test_context_assembler_skips_disabled_artifact_ids_from_history() -> N
 @pytest.mark.asyncio
 async def test_context_assembler_skips_disabled_artifact_ids_from_current_turn() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_FileLLM(),
         session_cache=_SessionCache(),
@@ -2442,7 +2448,7 @@ async def test_context_assembler_loads_root_project_instructions(tmp_path: Path)
     )
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2545,7 +2551,7 @@ async def test_context_assembler_uses_search_mode_for_follow_up_turns() -> None:
     ]
     cache.entry.memory_policy_fingerprint = _default_memory_policy_fingerprint()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2585,7 +2591,7 @@ async def test_context_assembler_rebuilds_prefix_from_refresh_before_retry_boots
     ]
     cache.policy_fingerprint_after_refresh = _default_memory_policy_fingerprint()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2640,7 +2646,7 @@ async def test_context_assembler_repairs_existing_mnemory_session_with_fresh_ses
     cache = _SessionCache(cold=True)
     session_manager = _SessionManager()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2692,7 +2698,7 @@ async def test_context_assembler_adopts_forged_per_turn_mnemory_session_and_mark
     cache.entry.memory_policy_fingerprint = _default_memory_policy_fingerprint()
     session_manager = _SessionManager()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2734,7 +2740,7 @@ async def test_context_assembler_rebuilds_mnemory_session_after_rotation_with_ca
     ]
     session_manager = _SessionManager()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -2761,6 +2767,145 @@ async def test_context_assembler_rebuilds_mnemory_session_after_rotation_with_ca
     assert "stale core memories" not in str(result.messages[0]["content"])
 
 
+class _NotesMemory:
+    """Notes memory as the assembler sees it: sections, no backend sessions."""
+
+    def __init__(self, sections: str | None) -> None:
+        self.sections = sections
+        self.identity_calls = 0
+
+    async def load_session_identity(self, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        self.identity_calls += 1
+        return {"core_memories": self.sections}
+
+
+@pytest.mark.asyncio
+async def test_notes_prefix_is_recorded_once_and_reloaded_after_rotation() -> None:
+    memory = _NotesMemory(None)
+    cache = _SessionCache()
+    session_manager = _SessionManager()
+    assembler = ContextAssembler(
+        memory=MemoryBackends({"notes": memory}),
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        session_manager=session_manager,
+        max_context_tokens=4096,
+    )
+    agent = _agent().model_copy(update={"capabilities": AgentCapabilities(memory_backend="notes")})
+    session = _session(mnemory_session_id=None)
+
+    async def prompt(message: str) -> str:
+        policy = resolve_memory_policy(
+            agent,
+            resolve_conversation_agent_profile(agent, session, _conversation()),
+            frozenset({"notes", "none"}),
+        )
+        result = await assembler.assemble(
+            session=session,
+            conversation=_conversation(),
+            agent=agent,
+            user_message=message,
+            tool_definitions=[],
+            memory_policy=policy,
+        )
+        return "\n".join(str(m.get("content") or "") for m in result.messages)
+
+    # An empty store is a valid start: instructions, no sections, no error.
+    first = await prompt("first")
+    assert "You keep your own memory as short notes." in first
+    assert "## Memory index" not in first
+
+    # A recorded prefix stays as it was, even after the agent saved notes.
+    memory.sections = "## Memory index\n- n1 (fact) The cluster has three nodes."
+    second = await prompt("second")
+    assert "## Memory index" not in second
+    assert memory.identity_calls == 1
+
+    # A rotated session gets its predecessor's copy, stored as rotation stores
+    # it (session.py, without a policy fingerprint); notes reload it once.
+    await cache.store_prefix_snapshot(
+        session.session_id,
+        cache.get_prefix_entries(session.session_id),
+        snapshot_seq=1,
+        snapshot_source="compaction",
+    )
+    third = await prompt("third")
+    assert "- n1 (fact) The cluster has three nodes." in third
+    fourth = await prompt("fourth")
+    assert "- n1 (fact) The cluster has three nodes." in fourth
+    assert memory.identity_calls == 2
+    assert session_manager.attached == []
+    assert session.mnemory_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_cold_controller_reuses_the_recorded_notes_prefix() -> None:
+    """Both stores changed and local and Redis caches are lost: the session keeps
+    the snapshot it recorded in Intaris instead of recording the live notes."""
+    memory = _NotesMemory("## About the person\n- (stated) Wife Eva.")
+    cache = _SessionCache()
+    assembler = ContextAssembler(
+        memory=MemoryBackends({"notes": memory}),
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        session_manager=_SessionManager(),
+        max_context_tokens=4096,
+    )
+    agent = _agent().model_copy(update={"capabilities": AgentCapabilities(memory_backend="notes")})
+    session = _session(mnemory_session_id=None)
+    policy = resolve_memory_policy(
+        agent,
+        resolve_conversation_agent_profile(agent, session, _conversation()),
+        frozenset({"notes", "none"}),
+    )
+
+    async def prompt(message: str, memory_policy: Any = policy) -> str:
+        result = await assembler.assemble(
+            session=session,
+            conversation=_conversation(),
+            agent=agent,
+            user_message=message,
+            tool_definitions=[],
+            memory_policy=memory_policy,
+        )
+        return "\n".join(str(m.get("content") or "") for m in result.messages)
+
+    assert "Wife Eva." in await prompt("first")
+    recorded = cache.get_prefix_entries(session.session_id)
+    recorded_fingerprint = cache.entry.memory_policy_fingerprint
+
+    # Another controller serves the next turn: nothing cached, the events in
+    # Intaris hold the recorded prefix, and the person's notes changed meanwhile.
+    memory.sections = (
+        "## About the person\n- (stated) Wife Jana.\n\n## Memory index\n- n1 (fact) X."
+    )
+    cache.entry = None
+    cache.prefix_entries = []
+    cache.prefix_entries_after_refresh = recorded
+    cache.policy_fingerprint_after_refresh = recorded_fingerprint
+    second = await prompt("second")
+    assert "Wife Eva." in second
+    assert "Wife Jana." not in second
+    assert memory.identity_calls == 1
+    # From here on the cache is warm again and follows what the assembler records.
+    cache.prefix_entries_after_refresh = []
+    cache.policy_fingerprint_after_refresh = None
+
+    # A policy change that still loads core memories keeps the recorded ones.
+    changed = replace(policy, policy_fingerprint="changed-policy")
+    third = await prompt("third", changed)
+    assert "Wife Eva." in third
+    assert "Wife Jana." not in third
+    assert memory.identity_calls == 1
+
+    # A mode without core memories drops them.
+    on_demand = replace(policy, bootstrap_core=False, policy_fingerprint="on-demand")
+    assert "Wife Eva." not in await prompt("fourth", on_demand)
+
+
 @pytest.mark.asyncio
 async def test_context_assembler_degrades_on_mnemory_failure() -> None:
     """Mnemory recall failure must degrade gracefully, not abort the turn.
@@ -2769,7 +2914,7 @@ async def test_context_assembler_degrades_on_mnemory_failure() -> None:
     include a visible system notice, and contain no recalled-memory block.
     """
     assembler = ContextAssembler(
-        memory=_Memory(fail=True),
+        memory=MemoryBackends({"mnemory": _Memory(fail=True)}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -2825,7 +2970,7 @@ async def test_intaris_status_overlaps_identity_but_recall_uses_adopted_memory_s
 
     memory = Memory()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(cold=True),
@@ -2870,7 +3015,7 @@ async def test_cancelled_context_preparation_joins_prefix_and_status_reads() -> 
                 status_stopped.set()
 
     assembler = ContextAssembler(
-        memory=Memory(),
+        memory=MemoryBackends({"mnemory": Memory()}),
         guardrails=Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(cold=True),
@@ -2914,7 +3059,7 @@ async def test_optional_recall_timeout_does_not_limit_core_identity_bootstrap() 
 
     memory = _SlowOptionalRecallMemory()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(cold=True),
@@ -2956,7 +3101,7 @@ async def test_context_assembler_audits_recalled_memories_as_replayable_develope
             return result
 
     assembler = ContextAssembler(
-        memory=_MemoryWithRecord(),
+        memory=MemoryBackends({"mnemory": _MemoryWithRecord()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -3131,7 +3276,7 @@ async def test_projection_delta_is_durable_and_replayed_without_a_second_write()
     cache = _HistorySessionCache(events)
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -3226,7 +3371,7 @@ async def test_projection_decision_event_stays_within_encoded_request_bounds() -
     cache = _HistorySessionCache([])
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -3269,7 +3414,7 @@ async def test_large_projection_delta_uses_bounded_independently_replayable_batc
     cache = _HistorySessionCache([])
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -3336,7 +3481,7 @@ async def test_pressured_detached_handoff_snapshot_never_persists_projection() -
         )
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -3363,7 +3508,7 @@ async def test_projection_event_retry_reuses_idempotency_key_after_append_failur
     cache = _HistorySessionCache([])
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -3476,7 +3621,7 @@ async def test_managed_policy_is_visible_first_reload_and_rotated_prefix() -> No
 
     async def assemble(cache: _SessionCache) -> list[dict[str, object]]:
         assembler = ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=_Guardrails(),
             llm=_LLM(),
             session_cache=cache,
@@ -3558,7 +3703,7 @@ def test_events_to_messages_uses_agent_context_for_visible_system_notice() -> No
 @pytest.mark.asyncio
 async def test_reasoning_only_profile_switch_preserves_immutable_prefix() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -3678,7 +3823,7 @@ async def test_profile_switch_reentry_shows_a_recorded_transcript_and_notice_onc
     in history; reassembly under the new profile must not add either again."""
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -3770,7 +3915,7 @@ async def test_assembly_keeps_presentation_references_with_oversized_history(
         {"seq": 101, "type": "user_message", "data": {"content": "Continue"}},
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -3830,7 +3975,7 @@ async def test_terminal_presentation_batch_cannot_be_partially_pruned() -> None:
     for event in cache.history_events:
         event["data"]["turn_id"] = "profile-turn"
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -3865,7 +4010,7 @@ async def test_context_assembler_does_not_prune_recalled_memories_first() -> Non
             return sum(len(str(message.get("content", ""))) for message in messages)
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_TinyLLM(),
         session_cache=_SessionCache(),
@@ -3903,7 +4048,7 @@ async def test_context_assembler_fails_before_search_when_bootstrap_identity_lac
 
     memory = _MissingCoreMemory()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -3934,7 +4079,7 @@ async def test_failed_prefix_repair_without_core_retries_after_the_repair_cooldo
     cache = _SessionCache()
     cache.prefix_repair_needed = True
     assembler = ContextAssembler(
-        memory=_MissingCoreMemory(),
+        memory=MemoryBackends({"mnemory": _MissingCoreMemory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -3967,7 +4112,7 @@ async def test_failed_prefix_repair_without_core_retries_after_the_repair_cooldo
 @pytest.mark.asyncio
 async def test_context_assembler_raises_on_cold_cache_event_failure() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(fail_refresh=True, cold=True),
@@ -3991,7 +4136,7 @@ async def test_known_stale_cache_cannot_mask_refresh_failure(skip_memory: bool) 
     cache = _SessionCache(fail_refresh=True, cold=False)
     cache.entry.canonical_stale = True
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -4018,7 +4163,7 @@ async def test_known_stale_cache_cannot_mask_refresh_failure(skip_memory: bool) 
 @pytest.mark.asyncio
 async def test_context_assembler_skip_memory_degrades_on_warm_cache_event_failure() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(fail_refresh=True, cold=False),
@@ -4047,7 +4192,7 @@ async def test_context_assembler_accounts_for_tool_schema_budget() -> None:
             return ModelInfo(model_id="test-model", context_window=400, max_output_tokens=128)
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_SmallWindowLLM(),
         session_cache=_SessionCache(),
@@ -4159,7 +4304,7 @@ async def test_context_assembler_appends_executor_pool_tail_reminder() -> None:
     )
 
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4195,7 +4340,7 @@ async def test_context_assembler_appends_executor_pool_tail_reminder() -> None:
 async def test_context_assembler_includes_environment_info() -> None:
     """Assembled context must contain an environment info system message."""
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4237,7 +4382,7 @@ async def test_context_assembler_includes_environment_info() -> None:
 @pytest.mark.asyncio
 async def test_context_assembler_refreshes_environment_between_turns() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4291,7 +4436,7 @@ async def test_context_assembler_refreshes_environment_between_turns() -> None:
 @pytest.mark.asyncio
 async def test_context_assembler_includes_artifact_ids_with_native_image_blocks() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=_SessionCache(),
@@ -4328,7 +4473,7 @@ async def test_context_assembler_includes_artifact_ids_with_native_image_blocks(
 @pytest.mark.asyncio
 async def test_context_assembler_does_not_project_svg_as_native_image() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=_SessionCache(),
@@ -4365,7 +4510,7 @@ async def test_context_assembler_does_not_project_svg_as_native_image() -> None:
 @pytest.mark.asyncio
 async def test_context_assembler_keeps_native_attachments_on_user_role_for_system_turns() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=_SessionCache(),
@@ -4415,7 +4560,7 @@ async def test_context_assembler_keeps_native_attachments_on_user_role_for_syste
 @pytest.mark.asyncio
 async def test_context_assembler_includes_composed_identity_prompt() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4452,7 +4597,7 @@ async def test_immutable_prefix_idempotency_key_includes_counter_and_content_has
     cache.entry.last_event_seq = 42
     guardrails = _Guardrails()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -4503,7 +4648,7 @@ async def test_context_assembler_consolidates_immutable_prefix_into_first_messag
             }
 
     assembler = ContextAssembler(
-        memory=_MemoryWithInstructions(),
+        memory=MemoryBackends({"mnemory": _MemoryWithInstructions()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4558,7 +4703,7 @@ async def test_context_assembler_consolidates_immutable_prefix_into_first_messag
 @pytest.mark.asyncio
 async def test_context_assembler_mentions_skill_write_only_when_visible() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4585,7 +4730,7 @@ async def test_context_assembler_mentions_skill_write_only_when_visible() -> Non
 @pytest.mark.asyncio
 async def test_context_assembler_includes_auto_loaded_skill_context() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4613,7 +4758,7 @@ async def test_context_assembler_includes_auto_loaded_skill_context() -> None:
 @pytest.mark.asyncio
 async def test_context_assembler_skip_memory_path_uses_consolidated_immutable_prefix() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4671,7 +4816,7 @@ async def test_context_assembler_skip_memory_ignores_forked_owner_prefix() -> No
     ]
     memory = _Memory()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -4738,7 +4883,7 @@ async def test_context_assembler_ignores_per_turn_identity_fields_after_bootstra
     memory = _PartialMemory()
     cache = _SessionCache()
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -4774,7 +4919,7 @@ async def test_context_assembler_ignores_per_turn_identity_fields_after_bootstra
 @pytest.mark.asyncio
 async def test_context_assembler_renders_follow_up_boundary_and_active_block() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4818,7 +4963,7 @@ async def test_context_assembler_renders_follow_up_boundary_and_active_block() -
 @pytest.mark.asyncio
 async def test_context_assembler_keeps_follow_up_data_out_of_immutable_prefix() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4886,7 +5031,7 @@ def test_follow_up_prompt_guidance_is_suffix_only() -> None:
 async def test_routing_reminder_precedes_the_user_message_and_its_attachment_notice() -> None:
     """The notice is recorded after the user message, so it follows it live too."""
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -4930,7 +5075,7 @@ async def test_context_assembler_preserves_current_turn_native_attachments_when_
         "url": "https://example.com/muchi.png",
     }
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=_HistorySessionCache(
@@ -4980,7 +5125,7 @@ async def test_context_assembler_preserves_current_turn_native_attachments_when_
 @pytest.mark.asyncio
 async def test_a_recording_reaches_the_model_only_as_its_transcript_context() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_FileLLM(),
         session_cache=_HistorySessionCache([]),
@@ -5033,7 +5178,7 @@ async def test_recorded_attachment_context_replaces_replayed_text_without_duplic
         }
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_VisionLLM(),
         session_cache=_HistorySessionCache(
@@ -5127,7 +5272,7 @@ async def test_context_assembler_keeps_small_tool_groups_below_the_trigger() -> 
             ]
         )
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_HistorySessionCache(events),
@@ -5214,7 +5359,7 @@ async def test_context_assembler_projects_older_tool_groups_into_stable_placehol
         },
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_HistorySessionCache(events),
@@ -5244,7 +5389,7 @@ async def test_context_assembler_projects_older_tool_groups_into_stable_placehol
 @pytest.mark.asyncio
 async def test_context_assembler_keeps_routing_reminder_out_of_immutable_prefix() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -5273,7 +5418,7 @@ async def test_context_assembler_keeps_routing_reminder_out_of_immutable_prefix(
 @pytest.mark.asyncio
 async def test_provider_boundary_clears_follow_up_markers_in_skip_memory_path() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -5458,7 +5603,7 @@ async def test_immutable_prefix_stays_identical_across_turns_when_recall_changes
             }
 
     assembler = ContextAssembler(
-        memory=_VaryingMemory(),
+        memory=MemoryBackends({"mnemory": _VaryingMemory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -5521,9 +5666,10 @@ async def test_context_assembler_applies_frozen_memory_mode_policy(
     policy = resolve_memory_policy(
         agent,
         resolve_conversation_agent_profile(agent, session, conversation),
+        frozenset({"mnemory", "none"}),
     )
     assembler = ContextAssembler(
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -5610,9 +5756,10 @@ async def test_policy_fingerprint_transition_replaces_stale_memory_prefix(
     policy = resolve_memory_policy(
         agent,
         resolve_conversation_agent_profile(agent, session, conversation),
+        frozenset({"mnemory", "none"}),
     )
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,
@@ -5649,7 +5796,7 @@ async def test_policy_fingerprint_transition_replaces_stale_memory_prefix(
 async def test_persisted_message_metadata_prevents_timestamp_boundary_duplicate() -> None:
     metadata = {"ts": "2026-08-01T10:15:00Z"}
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_HistorySessionCache(
@@ -5685,7 +5832,7 @@ async def test_persisted_message_metadata_prevents_timestamp_boundary_duplicate(
 @pytest.mark.asyncio
 async def test_current_untrusted_attachment_text_is_inside_envelope() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -5750,7 +5897,7 @@ async def test_assemble_keeps_event_loop_responsive_during_slow_token_counts() -
         for index in range(20)
     ]
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=slow_llm,
         session_cache=cache,
@@ -5758,7 +5905,7 @@ async def test_assemble_keeps_event_loop_responsive_during_slow_token_counts() -
         max_context_tokens=200_000,
     )
     baseline = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=cache,

@@ -460,7 +460,18 @@ skill holds the mechanics.
    - `task_failed`, `task_waiting`: inspect the `task_id` with `get_task` and the
      other task tools before saying what went wrong. Without a `task_id` the runs
      fail in the schedule's check: read the `schedule_id` with `manage_schedules`.
+   - `hook_off`: the person turned off a hook the app turns on; leave it off
+     unless they ask.
+   - `grade_unavailable`: a model grade the agent uses (`cognis/<grade>`) has no
+     route yet; an admin adds one in Settings, or the person picks a model.
 6. Report only what the tools confirm.
+
+An agent template (`template: true` in `package_list`) is an app whose setup makes
+one agent: ask for what its form needs (name, executor), plan `configure` and
+apply. The plan shows the agent, its hooks and any access it grants (managing
+Cognis is reviewed as access). Later plans never write a part of the agent the
+person changed (the operation says `changed_locally` and `payload.kept` lists
+the parts). Removing the setup keeps the agent and the hooks the template keeps.
 
 # Authoring, publishing and installing
 
@@ -788,14 +799,31 @@ current agent, through `manage_agents`, and to share skills through
 - Access keys: `access_key_issue` lets a program outside Cognis that speaks A2A use
   the agent; `access_keys_list` and `access_key_revoke` manage them. You never see the
   key. Tell the user to open the agent's Collaboration tab and choose **Show key**. Ask
-  for the program's name and an expiry first.
+  for the program's name and an expiry first. Keys do not depend on federation; only the
+  administrator setting `a2a.access_keys_enabled` turns them off. A person on another
+  Cognis needs no key: share the agent with their handle instead.
 - Skill sharing: `skill_share` with `action="list"`, `"add"` or `"remove"`.
   `audience_type="project"` makes the skill available to every agent working in
   that project, including members' own agents, and only there; `"user"` to one
   person; `"instance"` to everyone (admins only). Only the skill owner shares;
   a project share needs the manager or owner role. A share never grants edit.
   Confirm the audience with the user before `add` or `remove`.
+- Who may direct a primary agent in a managed conversation:
+  `delegation.primary.directed_by` is `main` (only the owner's main assistant),
+  `own` (any agent of the owner), `nobody`, or `null` (use
+  `allowed_controller_agent_ids`). When set it decides and the list is ignored.
 - Run `sync_personality` after intentional identity changes when needed.
+
+# Agent templates
+
+A new agent for a common job (an everyday assistant, a coding agent) is best made
+from an agent template: an app whose setup makes one agent with its model
+grades, skills and hooks. List them with `package_list` (`template: true`) and
+set one up with the `cognis-packages` procedure (plan, review, apply). `get` shows `template` for an agent
+made that way: the setup, its app and `kept_groups`, the parts the person changed.
+The app's updates never write over a kept part; removing the setup keeps the agent.
+Change template-owned parts through the app's configuration, not `update`, or they
+count as changed by the person from then on.
 
 # Shipped system agents
 
@@ -1590,6 +1618,12 @@ shell commands or a manually installed OfficeCLI.
         "skill_id": "cognis-work-board",
         "content": files("cognis.system_skills")
         .joinpath("cognis_work_board.md")
+        .read_text(encoding="utf-8"),
+    },
+    "instance-setup": {
+        "skill_id": "instance-setup",
+        "content": files("cognis.system_skills")
+        .joinpath("instance_setup.md")
         .read_text(encoding="utf-8"),
     },
 }

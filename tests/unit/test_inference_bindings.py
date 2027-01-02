@@ -17,6 +17,7 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from cognis.providers.llm.bindings import InferenceBindings
 from cognis.providers.llm.recovery_policy import NamedRouteConfig, RouteTarget
 from cognis.providers.llm.route_store import InferenceRouteStore
+from cognis.store.model_grades_schema import ensure_model_grades_schema
 from cognis.store.models import InferenceBinding, InferenceRoute, LLMProvider, ModelRouting
 
 
@@ -163,6 +164,8 @@ async def test_migration_matches_orm_schema(sessions):
             table.drop(connection)
         with Operations.context(MigrationContext.configure(connection)):
             migration.upgrade()
+        # Revision 257 later adds the grade selection column to inference_routes.
+        ensure_model_grades_schema(connection)
         assert snapshot() == expected
         # Existing bootstrap paths may use checkfirst after migrations.
         for table in tables:

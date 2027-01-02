@@ -6252,13 +6252,26 @@ import X from 'lucide-svelte/icons/x';
     return Boolean(conversation?.is_readonly_for_caller && conversation.can_continue);
   }
 
-  async function continueSharedConversation(): Promise<void> {
+  function continueAgentIds(conversation: Conversation | null): string[] {
+    if (!conversation) return [];
+    const ids = conversation.continue_agent_ids ?? [];
+    return ids.length > 0 ? ids : conversation.can_continue ? [conversation.agent_id] : [];
+  }
+
+  function continueAgentLabel(agentId: string): string {
+    const agent = agents.find((candidate) => candidate.agent_id === agentId);
+    return agent?.display_name || agent?.name || agentId;
+  }
+
+  async function continueSharedConversation(agentId?: string): Promise<void> {
     const source = currentConversation;
     if (!source || !canContinueSharedConversation(source)) return;
+    const targetAgentId = agentId ?? continueAgentIds(source)[0];
+    if (!targetAgentId) return;
     newChatCreating = true;
     try {
       const conversation = await api.conversations.create({
-        agent_id: source.agent_id,
+        agent_id: targetAgentId,
         project_id: source.project_id,
         title: `Continue: ${conversationTitle(source)}`,
         context: {
@@ -8009,7 +8022,19 @@ import X from 'lucide-svelte/icons/x';
                 <span class="text-quiet"> · {sharedConversationAuthor(currentConversation)}</span>
               </span>
               {#if canContinueSharedConversation(currentConversation)}
-                <button type="button" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-surface-hover hover:text-strong disabled:opacity-50" aria-label="Continue in my chat" title="Continue in my chat" disabled={newChatCreating} onclick={() => void continueSharedConversation()}><GitFork class="h-4 w-4" /></button>
+                {@const continueIds = continueAgentIds(currentConversation)}
+                {#if continueIds.length > 1}
+                  <details class="relative shrink-0" data-testid="continue-agent-menu">
+                    <summary class="flex h-7 w-7 cursor-pointer list-none items-center justify-center rounded-lg text-secondary hover:bg-surface-hover hover:text-strong" aria-label="Continue in my chat" title="Continue in my chat"><GitFork class="h-4 w-4" /></summary>
+                    <div class="absolute bottom-full right-0 z-20 mb-1 min-w-44 rounded-xl border border-control-border bg-surface p-1 shadow-sm" role="menu">
+                      {#each continueIds as agentId (agentId)}
+                        <button type="button" role="menuitem" class="block w-full truncate rounded-lg px-3 py-1.5 text-left text-sm text-secondary hover:bg-surface-hover hover:text-strong disabled:opacity-50" disabled={newChatCreating} onclick={(event) => { (event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open'); void continueSharedConversation(agentId); }}>Continue with {continueAgentLabel(agentId)}</button>
+                      {/each}
+                    </div>
+                  </details>
+                {:else}
+                  <button type="button" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-surface-hover hover:text-strong disabled:opacity-50" aria-label="Continue in my chat" title="Continue in my chat" disabled={newChatCreating} onclick={() => void continueSharedConversation()}><GitFork class="h-4 w-4" /></button>
+                {/if}
               {/if}
             </div>
           {:else if currentConversation && !isWebConversation(currentConversation)}

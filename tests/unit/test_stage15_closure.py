@@ -115,10 +115,10 @@ def test_agent_create_surfaces_personality_sync_failure(
         app = client.app
         client.portal.call(_seed_user, app, "user@example.com")
 
-        async def _fail_bootstrap(_: object) -> None:
+        async def _fail_bootstrap(*_: object, **__: object) -> None:
             raise RuntimeError("mnemory unavailable")
 
-        app.state.providers.memory.bootstrap_agent = _fail_bootstrap
+        app.state.providers.memory.provider("notes").replace_bootstrap_identity = _fail_bootstrap
 
         response = client.post(
             "/api/v1/agents",
@@ -161,7 +161,7 @@ def test_agent_sync_endpoint_persists_sync_error(monkeypatch: object, tmp_path: 
         ) -> None:
             raise RuntimeError("api_key=secret-value")
 
-        app.state.providers.memory.replace_bootstrap_identity = _fail_bootstrap
+        app.state.providers.memory.provider("mnemory").replace_bootstrap_identity = _fail_bootstrap
         response = client.post(
             "/api/v1/agents/agent-sync/sync-personality",
             headers=_auth_headers(app, email="user@example.com"),
@@ -208,7 +208,9 @@ def test_agent_update_resyncs_personality_when_identity_changes(
         ) -> None:
             bootstrapped.append((definition, previous_content))
 
-        app.state.providers.memory.replace_bootstrap_identity = _capture_bootstrap
+        app.state.providers.memory.provider(
+            "mnemory"
+        ).replace_bootstrap_identity = _capture_bootstrap
 
         response = client.put(
             "/api/v1/agents/agent-sync",
@@ -261,7 +263,9 @@ def test_agent_update_allows_clearing_nullable_identity_fields(
         ) -> None:
             bootstrapped.append((definition, previous_content))
 
-        app.state.providers.memory.replace_bootstrap_identity = _capture_bootstrap
+        app.state.providers.memory.provider(
+            "mnemory"
+        ).replace_bootstrap_identity = _capture_bootstrap
 
         response = client.put(
             "/api/v1/agents/agent-clear",

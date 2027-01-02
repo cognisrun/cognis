@@ -519,6 +519,48 @@ ALL_MEMORY_TOOLS: list[ToolDefinition] = [
 
 MEMORY_TOOL_NAMES: set[str] = {t.name for t in ALL_MEMORY_TOOLS}
 
+# Tools that need an optional backend capability (BackendDescriptor.capabilities);
+# every other memory tool belongs to the core MemoryProvider protocol.
+MEMORY_TOOL_CAPABILITIES: dict[str, str] = {
+    MEMORY_ASK_TOOL.name: "ask",
+    MEMORY_CATEGORIES_TOOL.name: "categories",
+    MEMORY_SAVE_ARTIFACT_TOOL.name: "artifacts",
+    MEMORY_GET_ARTIFACT_TOOL.name: "artifacts",
+    MEMORY_GET_ARTIFACT_URL_TOOL.name: "artifacts",
+    MEMORY_LIST_ARTIFACTS_TOOL.name: "artifacts",
+    MEMORY_DELETE_ARTIFACT_TOOL.name: "artifacts",
+}
+
+
+def memory_tool_supported(name: str, capabilities: frozenset[str]) -> bool:
+    """Whether a backend with ``capabilities`` serves the memory tool ``name``."""
+    required = MEMORY_TOOL_CAPABILITIES.get(name)
+    return required is None or required in capabilities
+
+
+def memory_backend_owns_tools(backend_id: str) -> bool:
+    """Whether ``backend_id`` defines and handles its own memory tools (notes)."""
+    from cognis.providers.backends import get_backend
+
+    return bool(get_backend("memory", backend_id).tools)
+
+
+def memory_tool_for_backend(name: str, backend_id: str) -> ToolDefinition | None:
+    """The definition of memory tool ``name`` that agents of ``backend_id`` get, or None.
+
+    A backend with its own tool definitions (notes) replaces the shared ones by
+    name; any other backend gets the shared tools its capabilities serve. The
+    tool selector and the router both decide through this function.
+    """
+    from cognis.providers.backends import get_backend
+
+    descriptor = get_backend("memory", backend_id)
+    if descriptor.tools:
+        return next((own for own in descriptor.tools if own.name == name), None)
+    if not memory_tool_supported(name, descriptor.capabilities):
+        return None
+    return next((tool for tool in ALL_MEMORY_TOOLS if tool.name == name), None)
+
 
 def memory_tools() -> list[ToolDefinition]:
     """Return built-in memory tool definitions."""
@@ -801,12 +843,40 @@ async def handle_memory_tool(
     agent_id: str | None = None,
     user_email: str | None = None,
     aliases: MemoryAliasState | None = None,
+    verbatim: bool = False,
 ) -> ToolResult:
     """Dispatch a memory tool call to the Mnemory provider.
 
     This is the single entry point for all memory tool execution.
     The tool router calls this instead of dispatching to the executor.
+    ``verbatim`` stores new memories as written (the turn's Mnemory write mode).
     """
+    if verbatim and tool_name in ("memory_add", "memory_add_batch"):
+        items = (
+            [arguments]
+            if tool_name == "memory_add"
+            else [item for item in arguments.get("memories") or [] if isinstance(item, dict)]
+        )
+        if any(item.get("role") == "assistant" for item in items):
+            return ToolResult(
+                output=json.dumps(
+                    {
+                        "error": {
+                            "code": "memory_verbatim_assistant",
+                            "detail": (
+                                "This memory stores memories as written, without a memory "
+                                "model, and Mnemory accepts that only for memories about the "
+                                "user. Save facts about the user with role 'user'; keep your "
+                                "own notes out of memory."
+                            ),
+                            "retry": {"automatic": False, "action": "correct_arguments_then_retry"},
+                        }
+                    }
+                ),
+                is_error=True,
+            )
+        stored = [{**item, "infer": False} for item in items]
+        arguments = stored[0] if tool_name == "memory_add" else {**arguments, "memories": stored}
     try:
         return await _dispatch(tool_name, arguments, memory_provider, agent_id, user_email, aliases)
     except MemoryAliasError as exc:

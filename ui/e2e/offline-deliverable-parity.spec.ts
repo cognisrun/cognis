@@ -69,18 +69,18 @@ const payload = {
   blocks: [
     { type: 'hero', title: 'Export parity', subtitle: 'Diagrams, tables and Markdown remain identical offline.' },
     { type: 'metric', title: 'Stock', value: 42 },
-    { type: 'mermaid', title: 'Investigation', source: 'flowchart LR\nAlertmanager --> Intake --> Investigation --> RCA' },
-    { type: 'table', title: 'Projects', columns: ['Project', 'Intake', 'Harness', 'Remediation', 'Surfaces', 'License'], rows: [
-      ['HolmesGPT', 'Alertmanager CLI', 'LiteLLM tool-calling loop', 'GitHub toolset', 'CLI / Slack', 'Apache-2.0'],
-      ['Robusta', 'Native webhook', 'Deterministic playbooks', 'Approved playbooks', 'Slack / UI', 'MIT'],
+    { type: 'mermaid', title: 'Bakery day', source: 'flowchart LR\nOrders --> Intake --> Baking --> Delivery' },
+    { type: 'table', title: 'Bakeries', columns: ['Bakery', 'Intake', 'Oven', 'Fallback', 'Counters', 'Flour'], rows: [
+      ['North Street', 'Phone orders', 'Two-deck stone oven', 'Neighbour oven', 'Shop / Stall', 'Rye'],
+      ['Mill Lane', 'Web form', 'Wood-fired brick oven', 'Second batch', 'Shop / Cart', 'Spelt'],
     ] },
-    { type: 'markdown', content: '## Markdown\n\n**Evidence** and [references](https://cognis.fpy.cz).\n\n| Service | Status |\n| --- | --- |\n| Alertmanager | Healthy |\n\n```mermaid\nflowchart TD\nMetrics --> Evidence\n```' },
-    { type: 'code', language: 'python', content: 'def investigate():\n    return "evidence"' },
+    { type: 'markdown', content: '## Markdown\n\n**Evidence** and [references](https://cognis.fpy.cz).\n\n| Oven | Status |\n| --- | --- |\n| Stone | Warm |\n\n```mermaid\nflowchart TD\nDough --> Bread\n```' },
+    { type: 'code', language: 'python', content: 'def bake():\n    return "bread"' },
     { type: 'link_preview', url: 'https://cognis.fpy.cz/research' },
     { type: 'card', title: 'Read more', content: 'Reference material', href: 'https://cognis.fpy.cz/docs' },
     { type: 'source_list', sources: [{ title: 'Research source', url: 'https://cognis.fpy.cz/evidence' }] },
-    { type: 'chart', title: 'Alert volume', spec_version: 'cognis.chart.v1', chart_type: 'line',
-      series: [{ id: 'alerts', label: 'Alerts', points: [{ x: 'Monday', y: 5 }, { x: 'Tuesday', y: 3 }, { x: 'Wednesday', y: 1 }] }] },
+    { type: 'chart', title: 'Loaf volume', spec_version: 'cognis.chart.v1', chart_type: 'line',
+      series: [{ id: 'loaves', label: 'Loaves', points: [{ x: 'Monday', y: 5 }, { x: 'Tuesday', y: 3 }, { x: 'Wednesday', y: 1 }] }] },
     { type: 'section', title: 'Conclusion', content: 'Keep the real content, not the application controls.' },
   ],
 };

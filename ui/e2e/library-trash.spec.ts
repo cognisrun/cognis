@@ -17,7 +17,7 @@ async function installTrash(page: Page): Promise<void> {
     items: [{ kind: item.kind, id: item.id, lineage_id: item.id, revision: 1, original_bytes: item.size_bytes ?? 0 }],
     original_bytes: item.size_bytes ?? 0, stored_bytes: null,
     in_use: item.id === 'att_floor_plan' ? [
-      { target_id: item.id, user_kind: 'document', ref_kind: 'media', blocking: true, user_id: 'dlv_station_health', title: 'Exhibit health · Weekly demonstration report', owner_email: OWNER },
+      { target_id: item.id, user_kind: 'document', ref_kind: 'media', blocking: true, user_id: 'dlv_exhibit_health', title: 'Exhibit health · Weekly demonstration report', owner_email: OWNER },
       { target_id: item.id, user_kind: 'document', ref_kind: 'media', blocking: true, owner_email: 'colleague@cognis.test' },
     ] : [],
     links: [], exclusive_dependencies: [], dependency_links: [], impact_digest: `digest-${item.id}`,
@@ -64,7 +64,7 @@ test('delete is refused while in use, then a delete goes to Trash and comes back
   await plan.getByRole('button', { name: 'Delete Ground floor — architectural plan.pdf' }).click({ timeout: 30_000 });
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Ground floor — architectural plan.pdf is in use' })).toBeVisible();
-  await expect(dialog.getByRole('link', { name: 'Exhibit health · Weekly demonstration report' })).toHaveAttribute('href', '/library/deliverable/dlv_station_health');
+  await expect(dialog.getByRole('link', { name: 'Exhibit health · Weekly demonstration report' })).toHaveAttribute('href', '/library/deliverable/dlv_exhibit_health');
   await expect(dialog.getByTestId('delete-in-use')).toContainText('of colleague@cognis.test');
   await expect(dialog.getByRole('button', { name: 'Move to Trash' })).toHaveCount(0);
   expect(await overflow(page)).toBeLessThanOrEqual(0);

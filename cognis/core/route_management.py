@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 
 from cognis.api.common import api_exception
@@ -14,6 +13,7 @@ from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm.hosted import is_chat_model
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.route_store import InferenceRouteStore, NamedRoute
+from cognis.providers.llm.route_store import delete_route as delete_route_row
 from cognis.store.models import InferenceRoute, LLMProvider
 
 RouteScope = Literal["global", "user"]
@@ -41,6 +41,7 @@ def result(route: NamedRoute) -> dict[str, Any]:
         "reference": f"cognis/{route.config.name}",
         "owner_scope": "global" if route.owner == SYSTEM_USER_EMAIL else "user",
         "config": route.config.model_dump(),
+        "selection": route.selection,
     }
 
 
@@ -164,6 +165,10 @@ async def update_route(
             }
             if existing.revision != payload.expected_revision:
                 raise ValueError("Inference route changed; read it again")
+            # A person's edit pins a route Cognis maintained (docs/specs/model-grades.md).
+            selection = (
+                {**existing.selection, "mode": "pinned"} if existing.selection is not None else None
+            )
         owner = {
             None: current_owner,
             "global": SYSTEM_USER_EMAIL,
@@ -184,6 +189,7 @@ async def update_route(
             current_owner=current_owner,
             route_id=route_id,
             expected_revision=payload.expected_revision,
+            selection=selection,
         )
         return result(route)
     except ValueError as exc:
@@ -215,14 +221,9 @@ async def delete_route(
             raise api_exception(409, "route_conflict", "Route changed; read it again")
         if preview:
             return {"preview": True, "route_id": route_id, "deleted": False}
-        deleted = await session.execute(
-            delete(InferenceRoute).where(
-                InferenceRoute.route_id == route_id,
-                InferenceRoute.owner_email == route.owner_email,
-                InferenceRoute.revision == expected_revision,
-            )
-        )
-        if not deleted.rowcount:
+        if not await delete_route_row(
+            session, route_id=route_id, owner=route.owner_email, revision=expected_revision
+        ):
             raise api_exception(409, "route_conflict", "Route changed or no longer exists")
         await session.commit()
     return {"deleted": True}

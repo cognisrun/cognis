@@ -106,7 +106,7 @@ storage operations, short-circuits `evaluate`â†’approve and `report_reasoning`â†
 ### A5. Config defaults
 
 New env vars in `CognisConfig`:
-- `COGNIS_DEFAULT_MEMORY_BACKEND` (default: `"mnemory"`)
+- `COGNIS_DEFAULT_MEMORY_BACKEND` (default: empty, meaning `notes` when installed, else `none`; the memory backend written to new agents)
 - `COGNIS_DEFAULT_GUARDRAILS_BACKEND` (default: `"intaris"`)
 
 Used as the fallback when an agent omits `capabilities`. E2E compose stack sets both to
@@ -455,6 +455,21 @@ chats on the session slots; run it with `--slots 4`. The scenarios with an old r
 `--old-tree`, a synced checkout of it.
 
 The stack needs about 4 GB of memory and is not a part of CI.
+
+`tests/qualification/harness/claude_idle_clearing.py` needs no stack: it runs Claude Code
+against the scripted endpoint and pauses longer than the 5-minute prompt cache lifetime
+between two turns, then checks that no request cleared an old tool result or changed the
+history it had sent before (`history_rewrites` in `tests/support/scripted_anthropic.py`).
+It takes about six minutes; `COGNIS_QUALIFY_IDLE_SECONDS` changes the pause. Run it after
+a Claude Code version bump, with the unit test
+`test_pressure_never_clears_results_before_compaction` that checks the same under
+context pressure:
+
+```bash
+COGNIS_TEST_CLAUDE_CODE_PATH=<site-packages with claude_agent_sdk> \
+    uv run --no-sync pytest -p no:cacheprovider -q -n 0 \
+    tests/qualification/harness/claude_idle_clearing.py
+```
 
 ---
 

@@ -443,7 +443,7 @@ def my_day_0_4_6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     manifest = root / "my-day/cognis-package.json"
     manifest.write_text(
         manifest.read_text()
-        .replace('"version": "0.4.9"', '"version": "0.4.6"')
+        .replace('"version": "0.5.0"', '"version": "0.4.6"')
         .replace(
             '"maxLength":300,"default":""},\n        "feeds"',
             '"maxLength":160,"default":""},\n        "feeds"',

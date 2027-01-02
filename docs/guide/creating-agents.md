@@ -5,6 +5,29 @@ instructions or run independent background work for an owned agent.
 
 Open `Agents` to create or edit agents. An agent defines how Cognis should behave, what tools it can use, which model it prefers, and which workflows it may run.
 
+## Start from a template
+
+**New agent** offers agent templates first: apps whose setup makes one agent for
+a common job. Cognis ships two:
+
+- **Assistant**: an everyday assistant with chat, default, smart, critical and
+  worker profiles, memory consolidation and skill learning. Any of your agents can
+  give it work. Managing Cognis itself is a choice in its form, off by default.
+  It becomes your main assistant unless you already chose one.
+- **Coding agent**: a software engineer with profiles from worker to architect,
+  the coding and frontend skills, memory consolidation and skill learning. Only
+  your main assistant can give it work.
+
+The form asks for a name and an executor; the review shows the agent, its hooks
+and any access before anything is made. Models are grades (`cognis/<grade>`), so
+the routes your instance has decide the real model; the app's page warns when a
+grade has no route yet. Change the agent freely afterwards: template updates never
+write over a part you changed (its identity, instructions, a profile, skills and so
+on), and the agent's settings say which parts those are and link to the setup.
+Removing the setup keeps the agent and its hooks. **Start from a blank agent
+instead** opens the full editor below. Agents can do the same with `package_list`
+and the package tools.
+
 ## Editor tabs and saving
 
 Agent settings use one tab bar: **Identity**, **Providers & models**, **Tools**,
@@ -50,8 +73,8 @@ audit records. [What you miss without it](security-and-privacy.md#without-sessio
 With guardrails **None**, ordinary evaluation and proactive intention/alignment
 work are disabled, in chats as well as in the agent's tasks, schedules and
 workflow steps. Tools you deny stay denied, and an agent still needs your approval
-to change its own settings. All four guardrails/analytics combinations are
-supported.
+to change its own settings or another agent. All four guardrails/analytics
+combinations are supported.
 
 | Guardrails | Session analytics | Effect |
 |---|---|---|
@@ -72,10 +95,16 @@ automatically.
 
 Owner root primary agents can also manage guardrails with `manage_agents`:
 `settings_update` accepts `guardrails_backend`, `intaris_evaluation`,
-`approval_mode`, `minimum_outcome`, and `maximum_outcome`. The same fields are
+`guardrails_preset`, `approval_mode`, `minimum_outcome`, and `maximum_outcome`. The same fields are
 available on `create`, and `settings_get` returns their effective defaults.
 Supplied settings patch existing capabilities; nullable outcome bounds clear
 with `null`.
+
+When an agent changes an agent through `manage_agents`, itself or another one,
+or creates one, you approve the change first. Only changes that cannot widen
+what any agent may do or reach run without asking: the name, description,
+avatar, personality and instructions, guardrail settings made stricter, and
+tools removed or denied. Changes you make yourself in the app are never held.
 
 `tools_get`, `tools_set`, `tools_add`, and `tools_remove` cover builtin and
 caller-assignable MCP tool IDs, `disabled_tools`, `disabled_mcp_servers`,
@@ -288,10 +317,18 @@ loads the updated agent definition; revocation does not cancel in-flight tool wo
 
 ### Intaris evaluation outcomes
 
-**Intaris evaluation** is one owner-controlled setting: `legacy`, `strict`,
-`balanced`, or `bounded_autonomy`. Hybrid modes send `hybrid_v1` and the
+**Intaris evaluation** is one owner-controlled setting: `rules`, `legacy`,
+`strict`, `balanced`, or `bounded_autonomy`. Hybrid modes send `hybrid_v1` and the
 selected profile to Intaris; legacy sends `legacy` without a profile.
 The default is Balanced. Explicitly configured legacy selections remain legacy.
+
+`rules` decides calls with fixed rules and a **Preset**
+(`capabilities.guardrails_preset`: `cautious`, `balanced` (default) or
+`autonomous`). Only rules sessions send the preset and their own Judge use to
+Intaris: off when a person can approve, automatic when **Approvals** is
+**Unattended**. A task or schedule that overrides the evaluation to `rules` uses
+the agent's preset. Written allow and deny policies only guide the Judge under
+`rules`. See [The Rules evaluation](security-and-privacy.md#the-rules-evaluation).
 
 Delegated child sessions inherit their parent's effective Intaris policy instead
 of selecting the child agent's default. Runtime policy refreshes preserve that
@@ -454,8 +491,14 @@ Delegation is split into two domains:
 
 - **Primary agents** receive managed conversations or cross-agent task
   ownership. Managed depth `1` allows one worker level; depth `2` allows a
-  coordinator and worker. Managed descendants cannot assign tasks to another
-  agent to bypass this limit.
+   coordinator and worker. Managed descendants cannot assign tasks to another
+   agent to bypass this limit. **Who can give this agent work** decides which
+   agents may start a managed conversation with it: **Main assistant**,
+   **My agents**, **Nobody**, or **Chosen** (the list of allowed
+   controllers, or every agent that can see it). **Nobody** means no other
+   agent: the agent can still start managed work with itself, and you still chat
+   with it. Agents set it as
+   `delegation.primary.directed_by` (`main`, `own`, `nobody`, or null for the list).
 - **System specialists** receive bounded synchronous `delegate()` calls. They
   cannot delegate further or create managed conversations, tasks, schedules, or
   workflows.
@@ -509,9 +552,13 @@ owner.
 They are not trusted. Whatever the agent may do for them, they can ask for:
 
 - The agent's **federation profile** decides which tools it has for them. The default,
-  `system:federation`, allows `web_search`, `web_fetch` and the clock and nothing else, and
-  in a project also the knowledge bases and skills of the project. You can choose another
-  [step profile](settings.md) if it is hard. Then only that profile decides.
+  `system:federation`, allows `web_search`, `web_fetch`, the clock, the knowledge bases
+  assigned to this agent and the skills attached to this agent, and nothing else. It never
+  reaches your other knowledge bases or skills, and skills that you attached to all agents do
+  not count: attach a skill to the agent itself when it should use it for them. In a project
+  it reaches the knowledge bases and skills of the project instead. You
+  can choose another [step profile](settings.md) if it is hard and was made by a person; the
+  other system profiles are refused. Then only that profile decides.
 - The agent's **executor** decides what those tools reach. In a private network,
   `web_fetch` reads internal pages, and so does a shell or a browser if the profile
   allows one. Choose an isolated executor for **People and programs elsewhere** under
@@ -613,16 +660,22 @@ one on the Agents page. Only you can agree to a changed card.
 
 #### Access keys for programs outside Cognis
 
-A program that speaks A2A 1.0 can use one of your agents with an access key. Federation must be
-active. Open the agent, then **Collaboration → Access keys → New key**:
+A program that speaks A2A 1.0 can use one of your agents with an access key. A person on another
+Cognis needs no key: share the agent with their handle, such as `@name@their-cognis.example`,
+under **Share this agent**. They accept the share there and use the agent in their own Cognis.
+
+Keys do not depend on federation. They work whatever your administrator chose for other
+instances, as long as access keys are turned on (`a2a.access_keys_enabled`, on by default) and
+this Cognis has a public HTTPS address. Open the agent, then
+**Collaboration → Programs outside Cognis (A2A) → New key**:
 
 - **Program that gets the key:** a name for yourself.
 - **Expires:** after that the key stops working. 90 days is the default.
 - **Tools it can ask for** and **Send documents and files with results** start with what
-  people on other instances get from the agent.
-- **Address of the program** (optional): the only place where Cognis tells the program that
-  its work is done. If your administrator allows only trusted instances, a key needs an address
-  that is one of them.
+  people on other instances get from the agent. Below the choice, Cognis says what the chosen
+  profile allows.
+- **Address of the program** (optional): where the program runs. Cognis sends it a short notice
+  there when its work is done. If your administrator blocks that address, the key does not work.
 
 Cognis shows the key **once**, with the address of the Agent Card. Copy both into the program.
 Cognis keeps only a hash of the key, so nobody can show it again.
@@ -634,7 +687,8 @@ key. A program is not a person. It cannot be found or invited, and it reaches no
 channel or project.
 
 **Revoke** ends the access and stops what runs for the program. The same happens when the key
-expires, you suspend the agent, or federation is turned off. You find these conversations under
+expires, you suspend the agent, or your administrator turns access keys off or blocks the
+address of the program. The list of keys says which of these applies. You find these conversations under
 **Remote person** as well, marked **External program**.
 
 Your agent can issue, list and revoke keys with `manage_agents` (`access_key_issue`,

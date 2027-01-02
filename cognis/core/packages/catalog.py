@@ -62,6 +62,7 @@ from cognis.core.packages.locales import (
     person_language,
 )
 from cognis.core.packages.manifest import (
+    AgentSpec,
     LoadedPackage,
     ManifestError,
     PackageManifest,
@@ -110,6 +111,7 @@ _CAPABILITY_LABELS: dict[StoreCapabilityCode, str] = {
     "uses_tools": "Can change things in your Cognis",
     "network": "Connects to the internet",
     "credentials": "Uses credentials you save in Cognis",
+    "creates_agents": "Adds an agent to your Cognis",
 }
 _GENERATED_SERVER_ID = re.compile(r"mcp_[0-9a-f]+")
 logger = logging.getLogger(__name__)
@@ -153,7 +155,7 @@ def _listing(
         tagline=store.tagline,
         category=store.category,
         keywords=store.keywords,
-        kind="app" if manifest.app else "skill",
+        kind=manifest.kind,
         publisher=publisher,
         icon_url=media_url(manifest, source, store.icon),
         banner_url=media_url(manifest, source, store.banner) if store.banner is not None else None,
@@ -535,6 +537,9 @@ def derive_capabilities(
         details["creates_documents"] = set()
     if "artifact_grant" in kinds:
         details["grants_access"] = set()
+    agents = [resource for resource in manifest.managed if isinstance(resource, AgentSpec)]
+    if agents:
+        details["creates_agents"] = set()
 
     tools: set[str] = set()
     for definition in workflow_definitions:

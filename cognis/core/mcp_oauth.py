@@ -15,18 +15,23 @@ import os
 import re
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
+import sqlalchemy as sa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis import json_codec as json
-from cognis.core.mcp_oauth_network import OAuthDestinationTransport, resolve_oauth_destination
+from cognis.core.mcp_oauth_network import (
+    OAuthDestinationTransport,
+    controller_hosted_oauth,
+    resolve_oauth_destination,
+)
 from cognis.core.mcp_values import (
     MCPServerValues,
     resolve_mcp_server_values,
@@ -530,9 +535,235 @@ def _validate_protected_resource_metadata(
     return validated
 
 
+def oauth_callback_setup(public_base_url: str | None) -> dict[str, str]:
+    """How a person's own OAuth client returns to this instance after consent.
+
+    ``controller_public`` with a web client when the instance's public address is
+    HTTPS or on this machine (providers accept no other web redirect); otherwise
+    ``loopback_manual`` with a desktop client, whose loopback redirect providers
+    accept on any port, so a sign-in on the person's executor (``executor_loopback``)
+    works with the same client.
+    """
+    if public_base_url:
+        parts = urlsplit(public_base_url)
+        if parts.scheme == "https" or (
+            parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+        ):
+            return {
+                "mode": "controller_public",
+                "client_type": "web",
+                "redirect_uri": f"{public_base_url.rstrip('/')}/api/v1/mcp/oauth/callback",
+            }
+    return {
+        "mode": "loopback_manual",
+        "client_type": "desktop",
+        "redirect_uri": _MANUAL_LOOPBACK_REDIRECT_URI,
+    }
+
+
+def _egress(server: MCPServerRow) -> contextlib.AbstractContextManager[None]:
+    """The OAuth address rule for ``server``'s requests: a controller-hosted server
+    (``controller_mcp.HOST_CONTROLLER``) follows the same public-address rule as its MCP
+    requests; an executor-hosted one the general OAuth rule."""
+    return controller_hosted_oauth(getattr(server, "host", None) == "controller")
+
+
+def _authorization_group(server: MCPServerRow) -> str | None:
+    config = effective_mcp_auth_config(server.auth_config, server.headers)
+    return config.authorization_group if config.type == "oauth2" else None
+
+
+_ORIGIN_LABEL = re.compile(r"[a-z0-9-]*")
+
+
+def origin_allowed(url: str, patterns: Sequence[str]) -> bool:
+    """Whether ``url`` is https on the default port at one of the ``patterns``' hosts.
+
+    A pattern is ``https://host``; ``*`` may stand for part of the first label only
+    (``https://*mcp.example.org`` matches ``https://gmailmcp.example.org`` but not
+    ``https://evil.org/.mcp.example.org`` or ``https://a.bmcp.example.org``).
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or port not in (None, 443) or not host or parts.username:
+        return False
+    for pattern in patterns:
+        expected = urlsplit(pattern)
+        if expected.scheme != "https" or expected.path not in ("", "/") or expected.port:
+            continue
+        wanted = (expected.hostname or "").lower()
+        first, _, rest = wanted.partition(".")
+        label, _, domain = host.partition(".")
+        if "*" not in first:
+            if host == wanted:
+                return True
+            continue
+        if domain != rest or "*" in rest or first.count("*") != 1:
+            continue
+        before, _, after = first.partition("*")
+        middle = label[len(before) : len(label) - len(after)]
+        if (
+            len(label) >= len(before) + len(after)
+            and label.startswith(before)
+            and label.endswith(after)
+            and _ORIGIN_LABEL.fullmatch(middle)
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class SignInGroup:
+    """Whose sign-in a server uses.
+
+    ``binding`` identifies the group as its setup made it (members, addresses, client,
+    issuer, scopes); a token signed in for another binding is not used. None: the server
+    signs in alone. ``refused``: a member lives outside the origins its setup's ledger
+    allows, so nobody in the group gets a token. ``scopes``: what the group's one
+    sign-in asks for, as its setup's plan reviewed them (the ledger's, never the row's).
+    """
+
+    holder: MCPServerRow
+    binding: str | None = None
+    refused: bool = False
+    scopes: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class _GroupMember:
+    row: MCPServerRow
+    # What the setup's apply recorded for this member (``integrations._ledger_detail``):
+    # the recipe's allowed origins and the reviewed scope union of its group.
+    origins: tuple[str, ...]
+    scopes: tuple[str, ...]
+
+
+async def group_members(session: Any, server: MCPServerRow) -> list[_GroupMember] | None:
+    """The members of the shared sign-in ``server`` belongs to, holder first.
+
+    A group is what one package setup made: its ledger names every member, with the
+    origins and scopes its plan reviewed (fixed when the setup is applied). A server
+    outside such a ledger entry signs in alone (None), whatever group its settings name.
+    """
+    from cognis.store.models import PackageConfigurationRow, PackageLedgerRow
+
+    group = _authorization_group(server)
+    if group is None:
+        return None
+    entries = (
+        await session.execute(
+            sa.select(PackageLedgerRow)
+            .join(
+                PackageConfigurationRow,
+                PackageConfigurationRow.configuration_id == PackageLedgerRow.configuration_id,
+            )
+            .where(
+                PackageLedgerRow.kind == "mcp_server",
+                PackageConfigurationRow.owner_email == server.owner_email,
+                PackageConfigurationRow.status != "removed",
+                PackageLedgerRow.configuration_id.in_(
+                    sa.select(PackageLedgerRow.configuration_id).where(
+                        PackageLedgerRow.kind == "mcp_server",
+                        PackageLedgerRow.resource_id == server.server_id,
+                    )
+                ),
+            )
+            .order_by(PackageLedgerRow.configuration_id, PackageLedgerRow.resource_key)
+        )
+    ).scalars()
+    by_configuration: dict[str, list[Any]] = {}
+    for entry in entries:
+        if (entry.detail or {}).get("authorization_group") == group:
+            by_configuration.setdefault(entry.configuration_id, []).append(entry)
+    found = next(
+        (
+            members
+            for members in by_configuration.values()
+            if any(entry.resource_id == server.server_id for entry in members)
+        ),
+        None,
+    )
+    if found is None:
+        return None
+    members = []
+    for entry in found:
+        row = await session.get(MCPServerRow, entry.resource_id)
+        if (
+            row is not None
+            and row.owner_email == server.owner_email
+            and row.status == "active"
+            and _authorization_group(row) == group
+        ):
+            detail = entry.detail or {}
+            members.append(
+                _GroupMember(
+                    row,
+                    tuple(_ledger_strings(detail.get("member_origins"))),
+                    tuple(_ledger_strings(detail.get("scopes"))),
+                )
+            )
+    return members if any(m.row.server_id == server.server_id for m in members) else None
+
+
+def _ledger_strings(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _grant_binding(members: Sequence[_GroupMember]) -> str:
+    """What a group's one consent was given for; any change needs a new sign-in."""
+    described = []
+    for member in members:
+        auth = effective_mcp_auth_config(member.row.auth_config, member.row.headers)
+        described.append(
+            {
+                "server_id": member.row.server_id,
+                "url": member.row.url,
+                "client_id": auth.client_id,
+                "issuer": auth.issuer,
+                "authorization_server": auth.authorization_server,
+                "resource": auth.resource,
+                "scopes": sorted(member.scopes),
+                "member_origins": sorted(member.origins),
+                "group": auth.authorization_group,
+            }
+        )
+    encoded = json.dumps(described, separators=(",", ":"), sort_keys=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+async def sign_in_group(session: Any, server: MCPServerRow) -> SignInGroup:
+    """The sign-in ``server`` uses: its own, or its setup's group's (see ``group_members``).
+
+    Addresses and scopes come from the setup's ledger, not from the server rows, which
+    anyone who may edit a server can change: a member whose address is outside the
+    origins its setup recorded (or whose ledger records none) refuses the whole group.
+    """
+    members = await group_members(session, server)
+    if members is None:
+        return SignInGroup(server)
+    refused = any(
+        not member.origins or not origin_allowed(member.row.url or "", member.origins)
+        for member in members
+    )
+    scopes = members[0].scopes
+    # One set of scopes, and one host: the holder's requests follow the address rule of
+    # where its members run (``_egress``).
+    if any(m.scopes != scopes or m.row.host != members[0].row.host for m in members):
+        refused = True
+    return SignInGroup(members[0].row, _grant_binding(members), refused, scopes)
+
+
 def _effective_oauth_scopes(auth_config: Any, metadata: dict[str, Any]) -> list[str]:
     configured = _deduplicate_scopes(list(auth_config.scopes))
     challenge = metadata.get(_AUTHORIZATION_CHALLENGE_KEY)
+    # A shared sign-in never comes here: it asks for its ledger's scopes
+    # (``SignInGroup.scopes``), so a member's challenge never widens them.
     if isinstance(challenge, dict) and "scope" in challenge:
         challenge_scopes = _scope_string_values(challenge.get("scope"))
         if challenge_scopes:
@@ -569,6 +800,11 @@ def _effective_oauth_resource(
         if isinstance(resource, str) and resource:
             return resource
     return server.url
+
+
+def _resource_on_wire(auth_config: Any, resource: str | None) -> str | None:
+    """The RFC 8707 ``resource`` to send, or None when the server is set not to send it."""
+    return resource if auth_config.send_resource_indicator else None
 
 
 class MCPOAuthService:
@@ -639,6 +875,31 @@ class MCPOAuthService:
         payload = json.loads(AESGCM(self._key).decrypt(nonce, ciphertext, None).decode())
         return payload if isinstance(payload, dict) else {}
 
+    async def authorization_holder(self, server: MCPServerRow) -> MCPServerRow:
+        """The server whose sign-in ``server`` uses: itself, or its group's first server.
+
+        Sign-in state (tokens, transactions, status) lives with the holder only, so every
+        entry point that takes a server maps it here first.
+        """
+        return (await self.sign_in_group(server)).holder
+
+    async def sign_in_group(self, server: MCPServerRow) -> SignInGroup:
+        """``sign_in_group`` in a session of its own."""
+        if _authorization_group(server) is None:
+            return SignInGroup(server)
+        async with self._session_factory() as session:
+            return await sign_in_group(session, server)
+
+    async def authorization_holder_id(self, *, user_email: str, server_id: str) -> str:
+        """``authorization_holder`` by ID for the routes; an unknown server maps to itself."""
+        async with self._session_factory() as session:
+            server = await get_mcp_server(
+                session, server_id, owner_email=user_email, include_shared=True
+            )
+        if server is None:
+            return server_id
+        return (await self.authorization_holder(server)).server_id
+
     async def _token_row_by_id(self, session: Any, token_id: str) -> Any | None:
         getter = getattr(session, "get", None)
         if callable(getter):
@@ -650,6 +911,10 @@ class MCPOAuthService:
         if not self._public_base_url:
             raise MCPOAuthError("COGNIS_PUBLIC_BASE_URL is required for MCP OAuth")
         return f"{self._public_base_url}/api/v1/mcp/oauth/callback"
+
+    def callback_setup(self) -> dict[str, str]:
+        """``oauth_callback_setup`` for this instance."""
+        return oauth_callback_setup(self._public_base_url)
 
     def _requested_callback_mode(self, auth_config: Any) -> str:
         """Resolve configuration-only callback choices; ``auto`` remains for DCR probing."""
@@ -735,11 +1000,89 @@ class MCPOAuthService:
                 exc_info=True,
             )
 
+    async def forget_server(self, session: Any, *, owner_email: str, server_id: str) -> list[Any]:
+        """Remove the sign-in state of the owner's server in ``session``'s transaction.
+
+        Deletes its tokens and sign-in attempts (they reference the server) so the server
+        row can go in the same commit. Returns the releases that need I/O: pass them to
+        ``release_forgotten`` after the commit.
+        """
+        owned = await session.scalar(
+            sa.select(MCPServerRow.server_id).where(
+                MCPServerRow.server_id == server_id, MCPServerRow.owner_email == owner_email
+            )
+        )
+        if owned is None:
+            return []
+        attempts = list(
+            await session.scalars(
+                sa.select(MCPOAuthTransactionRow).where(
+                    MCPOAuthTransactionRow.mcp_server_id == server_id
+                )
+            )
+        )
+        releases: list[Any] = []
+        for attempt in attempts:
+            # A pending attempt, or an ended one whose cleanup has not finished yet: its
+            # row, which the cleanup would have worked from, goes now.
+            unfinished = attempt.status == "pending" or (
+                attempt.terminal_cleanup_required
+                and attempt.terminal_notification_resolved_at is None
+            )
+            if not unfinished:
+                continue
+            payload = self._decrypt(attempt.encrypted_payload)
+            releases.append(
+                (
+                    attempt.transaction_id,
+                    attempt.notification_id,
+                    payload.get("oauth_executor_id")
+                    if attempt.status == "pending"
+                    and payload.get("callback_mode") == "executor_loopback"
+                    else None,
+                    payload.get("loopback_listener_id"),
+                )
+            )
+        await session.execute(
+            sa.delete(MCPOAuthTransactionRow).where(
+                MCPOAuthTransactionRow.mcp_server_id == server_id
+            )
+        )
+        await session.execute(
+            sa.delete(MCPOAuthTokenRow).where(MCPOAuthTokenRow.mcp_server_id == server_id)
+        )
+        return releases
+
+    async def release_forgotten(self, releases: Sequence[Any]) -> None:
+        """Stop the listeners and resolve the sign-in notices of forgotten attempts."""
+        for transaction_id, notification_id, executor_id, listener_id in releases:
+            await self._stop_executor_loopback_listener(
+                executor_id=executor_id, listener_id=listener_id
+            )
+            await self._resolve_callback_notification(
+                notification_id=notification_id,
+                decision="failed",
+                transaction_id=transaction_id,
+                connection_owner=None,
+            )
+
     async def discover_metadata(
         self,
         server: MCPServerRow,
         *,
         authorization_challenge: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """The server's authorization metadata (RFC 9728 and RFC 8414 discovery)."""
+        with _egress(server):
+            return await self._discover_metadata(
+                server, authorization_challenge=authorization_challenge
+            )
+
+    async def _discover_metadata(
+        self,
+        server: MCPServerRow,
+        *,
+        authorization_challenge: dict[str, str] | None,
     ) -> dict[str, Any]:
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         protected_resource: dict[str, Any] | None = None
@@ -1212,12 +1555,18 @@ class MCPOAuthService:
         session_id: str | None,
         delivery_mode: str | None,
         configured_secret: ConfiguredClientSecret | None,
+        grant_binding: str | None,
+        group_scopes: tuple[str, ...] | None,
     ) -> AuthorizationStart:
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         issuer = str(metadata["issuer"]).rstrip("/")
         device_endpoint = _safe_url(str(metadata.get("device_authorization_endpoint") or ""))
         token_endpoint = _safe_url(str(metadata.get("token_endpoint") or ""))
-        scopes = _effective_oauth_scopes(auth_config, metadata)
+        scopes = (
+            list(group_scopes)
+            if group_scopes is not None
+            else _effective_oauth_scopes(auth_config, metadata)
+        )
         resource = _effective_oauth_resource(server, auth_config, metadata)
         client = await self._resolve_client_registration(
             metadata=metadata,
@@ -1235,7 +1584,7 @@ class MCPOAuthService:
             or (configured_secret.text if configured_secret is not None else None),
             client_auth_method=client_auth_method,
             scopes=scopes,
-            resource=resource,
+            resource=_resource_on_wire(auth_config, resource),
         )
         self._record_client_secret_use(configured_secret)
         device_code = device_response.get("device_code")
@@ -1283,10 +1632,12 @@ class MCPOAuthService:
             encrypted_payload=self._encrypt(
                 {
                     "flow": "device_code",
+                    "send_resource": auth_config.send_resource_indicator,
                     "device_code": device_code,
                     "client_secret": client.client_secret,
                     "client_auth_method": client_auth_method,
                     "client_destination": _client_destination(server),
+                    "grant_binding": grant_binding,
                     "token_endpoint": token_endpoint,
                     "verification_uri": verification_uri,
                     "verification_uri_complete": verification_uri_complete,
@@ -1374,6 +1725,40 @@ class MCPOAuthService:
             )
         if server is None:
             raise MCPOAuthError("MCP server not found")
+        with _egress(server):
+            return await self._start_authorization(
+                server,
+                user_email=user_email,
+                conversation_id=conversation_id,
+                task_id=task_id,
+                step_name=step_name,
+                step_run_id=step_run_id,
+                session_id=session_id,
+                delivery_mode=delivery_mode,
+                authorization_challenge=authorization_challenge,
+            )
+
+    async def _start_authorization(
+        self,
+        server: MCPServerRow,
+        *,
+        user_email: str,
+        conversation_id: str | None,
+        task_id: str | None,
+        step_name: str | None,
+        step_run_id: str | None,
+        session_id: str | None,
+        delivery_mode: str | None,
+        authorization_challenge: dict[str, str] | None,
+    ) -> AuthorizationStart:
+        group = await self.sign_in_group(server)
+        if group.refused:
+            raise MCPOAuthError(
+                "A server of this sign-in is outside the addresses its setup allows. "
+                "Review the setup again.",
+                reason="member_origin_refused",
+            )
+        server = group.holder
         # Read before the user is sent to the provider: a missing secret would only fail after
         # they approved.
         configured_secret = await self._configured_client_secret(
@@ -1406,6 +1791,8 @@ class MCPOAuthService:
                     session_id=session_id,
                     delivery_mode=delivery_mode,
                     configured_secret=configured_secret,
+                    grant_binding=group.binding,
+                    group_scopes=group.scopes,
                 )
             authorization_endpoint = _safe_url(str(metadata.get("authorization_endpoint") or ""))
             client_auth_method = _client_auth_method(metadata) if configured_secret else None
@@ -1418,7 +1805,12 @@ class MCPOAuthService:
             state = _b64url(json.dumps(state_payload, separators=(",", ":")).encode())
             state_hash = hashlib.sha256(state.encode()).hexdigest()
             expires_at = _utcnow() + timedelta(seconds=_STATE_TTL_SECONDS)
-            scopes = _effective_oauth_scopes(auth_config, metadata)
+            # A shared sign-in asks for what its setup reviewed, whatever the row says.
+            scopes = (
+                list(group.scopes)
+                if group.scopes is not None
+                else _effective_oauth_scopes(auth_config, metadata)
+            )
             callback_mode = self._requested_callback_mode(auth_config)
             oauth_executor_id = None
             oauth_executor_name = None
@@ -1529,8 +1921,8 @@ class MCPOAuthService:
             if scopes:
                 params["scope"] = " ".join(scopes)
             resource = _effective_oauth_resource(server, auth_config, metadata)
-            if resource:
-                params["resource"] = resource
+            if (sent_resource := _resource_on_wire(auth_config, resource)) is not None:
+                params["resource"] = sent_resource
             forbidden_params = _RESERVED_AUTHORIZATION_PARAMS.intersection(
                 {key.lower() for key in auth_config.authorization_params}
             )
@@ -1568,6 +1960,7 @@ class MCPOAuthService:
                         "client_secret": client.client_secret,
                         "client_auth_method": client_auth_method,
                         "client_destination": _client_destination(server),
+                        "grant_binding": group.binding,
                         "token_endpoint": str(metadata.get("token_endpoint") or ""),
                         "callback_mode": callback_mode,
                         "oauth_executor_id": oauth_executor_id,
@@ -1783,6 +2176,8 @@ class MCPOAuthService:
             )
             if auth_config.type != "oauth2":
                 return False
+            # A member's rejected token is its holder's.
+            server_id = (await sign_in_group(session, server)).holder.server_id
             row = await get_mcp_oauth_token_for_server(
                 session,
                 user_email=user_email,
@@ -1844,16 +2239,26 @@ class MCPOAuthService:
 
         challenge = dict(authorization_challenge or {})
         async with self._session_factory() as session:
+            server = await get_mcp_server(
+                session, server_id, owner_email=user_email, include_shared=True
+            )
+            group = await sign_in_group(session, server) if server is not None else None
+            if group is not None:
+                server_id = group.holder.server_id
             row = await get_mcp_oauth_token_for_server(
                 session,
                 user_email=user_email,
                 mcp_server_id=server_id,
             )
             existing_scopes = list(getattr(row, "scopes", None) or [])
-        challenge_scopes = _scope_string_values(challenge.get("scope"))
-        merged_scopes = _deduplicate_scopes([*existing_scopes, *challenge_scopes])
-        if merged_scopes:
-            challenge["scope"] = " ".join(merged_scopes)
+        if group is not None and group.binding is not None:
+            # The shared sign-in's scopes are its setup's; a challenge never widens them.
+            challenge.pop("scope", None)
+        else:
+            challenge_scopes = _scope_string_values(challenge.get("scope"))
+            merged_scopes = _deduplicate_scopes([*existing_scopes, *challenge_scopes])
+            if merged_scopes:
+                challenge["scope"] = " ".join(merged_scopes)
         await self.mark_token_invalid_for_server(
             user_email=user_email,
             server_id=server_id,
@@ -2207,25 +2612,30 @@ class MCPOAuthService:
                 )
                 if server is None:
                     raise MCPOAuthError("MCP server not found")
-                token_endpoint = await self._transaction_token_endpoint(
-                    server=server,
-                    transaction_payload=payload,
-                )
-                token_response = await self._exchange_code(
-                    token_endpoint=token_endpoint,
-                    code=code,
-                    redirect_uri=row.redirect_uri,
-                    client_id=row.client_id,
-                    client_secret=_stored_client_secret(payload)
-                    or (configured_secret.text if configured_secret is not None else None),
-                    client_auth_method=payload.get("client_auth_method"),
-                    code_verifier=str(payload["code_verifier"]),
-                    resource=row.resource,
-                )
+                with _egress(server):
+                    token_endpoint = await self._transaction_token_endpoint(
+                        server=server,
+                        transaction_payload=payload,
+                    )
+                    token_response = await self._exchange_code(
+                        token_endpoint=token_endpoint,
+                        code=code,
+                        redirect_uri=row.redirect_uri,
+                        client_id=row.client_id,
+                        client_secret=_stored_client_secret(payload)
+                        or (configured_secret.text if configured_secret is not None else None),
+                        client_auth_method=payload.get("client_auth_method"),
+                        code_verifier=str(payload["code_verifier"]),
+                        resource=_resource_on_wire(
+                            effective_mcp_auth_config(server.auth_config, server.headers),
+                            row.resource,
+                        ),
+                    )
                 self._record_client_secret_use(configured_secret)
                 token_response["token_endpoint"] = token_endpoint
                 token_response["client_auth_method"] = payload.get("client_auth_method")
                 token_response["client_destination"] = payload.get("client_destination")
+                token_response["grant_binding"] = payload.get("grant_binding")
                 if payload.get("client_secret"):
                     token_response["client_secret"] = payload.get("client_secret")
                 expires_at = None
@@ -2860,15 +3270,21 @@ class MCPOAuthService:
                         return
                     if refused is not None:
                         raise refused
-                    token_response = await self._exchange_device_code(
-                        token_endpoint=_safe_url(token_endpoint),
-                        device_code=device_code,
-                        client_id=row.client_id,
-                        client_secret=_stored_client_secret(payload)
-                        or (configured_secret.text if configured_secret is not None else None),
-                        client_auth_method=payload.get("client_auth_method"),
-                        resource=row.resource,
+                    server = await get_mcp_server(
+                        session, row.mcp_server_id, owner_email=row.user_email, include_shared=True
                     )
+                    if server is None:
+                        raise MCPOAuthError("MCP server not found")
+                    with _egress(server):
+                        token_response = await self._exchange_device_code(
+                            token_endpoint=_safe_url(token_endpoint),
+                            device_code=device_code,
+                            client_id=row.client_id,
+                            client_secret=_stored_client_secret(payload)
+                            or (configured_secret.text if configured_secret is not None else None),
+                            client_auth_method=payload.get("client_auth_method"),
+                            resource=row.resource if payload.get("send_resource", True) else None,
+                        )
                 except MCPOAuthError as exc:
                     if exc.reason == "authorization_pending":
                         continue
@@ -2914,6 +3330,7 @@ class MCPOAuthService:
                 token_response["token_endpoint"] = token_endpoint
                 token_response["client_auth_method"] = payload.get("client_auth_method")
                 token_response["client_destination"] = payload.get("client_destination")
+                token_response["grant_binding"] = payload.get("grant_binding")
                 if payload.get("client_secret"):
                     token_response["client_secret"] = payload.get("client_secret")
                 access_expires_at = None
@@ -3155,7 +3572,22 @@ class MCPOAuthService:
         reason: str = "refresh",
     ) -> bool:
         """Single-flight refresh for proactive, configure, and runtime-401 paths."""
+        with _egress(server):
+            return await self._refresh_token_for_server(
+                user_email=user_email, server=server, token_id=token_id, force=force, reason=reason
+            )
 
+    async def _refresh_token_for_server(
+        self,
+        *,
+        user_email: str,
+        server: MCPServerRow,
+        token_id: str | None,
+        force: bool,
+        reason: str,
+    ) -> bool:
+        # A member refreshes its holder's token.
+        server = await self.authorization_holder(server)
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         issuer = (auth_config.issuer or auth_config.authorization_server or "").rstrip("/")
         resource = auth_config.resource or server.url
@@ -3496,7 +3928,7 @@ class MCPOAuthService:
             "token_endpoint": _safe_url(token_endpoint),
             "client_id": client_id,
             "refresh_token": refresh_token,
-            "resource": resource,
+            "resource": _resource_on_wire(auth_config, resource),
         }
         stored_secret = _stored_client_secret(payload)
         if stored_secret is not None:
@@ -3552,7 +3984,7 @@ class MCPOAuthService:
             refreshed["refresh_token"] = refresh_token
         if stored_secret is not None and not refreshed.get("client_secret"):
             refreshed["client_secret"] = stored_secret
-        for key in ("client_auth_method", "client_destination"):
+        for key in ("client_auth_method", "client_destination", "grant_binding"):
             if payload.get(key):
                 refreshed[key] = payload[key]
         if not _has_refresh_token_expiry_metadata(refreshed):
@@ -3700,6 +4132,15 @@ class MCPOAuthService:
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         if auth_config.type != "oauth2":
             return TokenInjectionResult(headers=headers)
+        # A group member uses its holder's token and sign-in.
+        group = await self.sign_in_group(server)
+        if group.refused:
+            # Never a token, and no sign-in either: the setup must be reviewed again.
+            return TokenInjectionResult(
+                headers=headers, authorization_required=True, reason="member_origin_refused"
+            )
+        server = group.holder
+        auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         challenge_context = AuthorizationChallengeContext(
             user_email=user_email,
             server=server,
@@ -3762,6 +4203,19 @@ class MCPOAuthService:
             )
         if row is None or row_status != "active":
             return await authorization_required(row_status or "authorization_required")
+        if (
+            group.binding is not None
+            and self._decrypt(row.encrypted_payload).get("grant_binding") != group.binding
+        ):
+            # The group's members, addresses, client or scopes changed since the consent:
+            # checked before a refresh too, so a changed grant is not even renewed.
+            async with self._session_factory() as session:
+                await mark_mcp_oauth_token_status(session, token_id=row.token_id, status="invalid")
+                await session.commit()
+            await self._notify_token_state_changed(
+                user_email=user_email, server_id=server.server_id, reason="grant_changed"
+            )
+            return await authorization_required("grant_changed")
         if should_refresh:
             try:
                 await self.refresh_token_for_server(
@@ -3820,6 +4274,7 @@ class MCPOAuthService:
     ) -> dict[str, str | int] | None:
         """Return the current non-secret token revision for one MCP server."""
 
+        server_id = await self.authorization_holder_id(user_email=user_email, server_id=server_id)
         async with self._session_factory() as session:
             row = await get_mcp_oauth_token_for_server(
                 session,

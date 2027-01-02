@@ -58,6 +58,7 @@ from cognis.models.session import (
     SessionTransition,
 )
 from cognis.models.task import TaskDelivery, WorkOrigin
+from cognis.ownership import acting_owner
 from cognis.providers.guardrails.event_keys import event_idempotency_key
 from cognis.providers.llm.reasoning import (
     normalize_reasoning_effort,
@@ -369,6 +370,17 @@ def _suggest_commands(
         if len(suggestions) >= limit:
             break
     return suggestions
+
+
+def _models_owner(
+    session: SessionModel | None, agent: AgentDefinition, user_email: str | None
+) -> str | None:
+    """Whose models a command lists and resolves: the turn's acting owner.
+
+    A guest of a shared agent sees the agent owner's models, the ones its turns run on.
+    """
+    person = (session.user_email if session is not None else None) or user_email
+    return acting_owner(person, agent.owner_email) if person else agent.owner_email
 
 
 def _matches_suggestion(partial: str, *values: str | None) -> bool:
@@ -910,7 +922,7 @@ class CommandDispatcher:
         try:
             if hasattr(self._providers.llm, "list_model_references"):
                 model_refs = await self._providers.llm.list_model_references(
-                    acting_user_email=user_email
+                    acting_user_email=_models_owner(session, agent, user_email)
                 )
             else:
                 model_refs = [
@@ -975,13 +987,13 @@ class CommandDispatcher:
                 current_model, provider_id = await self._providers.llm.resolve_model_target(
                     explicit_model=current_model,
                     explicit_provider_id=provider_id,
-                    acting_user_email=user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
             if current_model:
                 model_info = await self._providers.llm.get_model_info(
                     current_model,
                     provider_id=provider_id,
-                    acting_user_email=user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
                 available = list(model_info.reasoning_efforts or [])
             else:
@@ -1201,7 +1213,7 @@ class CommandDispatcher:
             model, provider_id = await self._providers.llm.resolve_model_target(
                 explicit_model=selection.model,
                 explicit_provider_id=selection.provider_id,
-                acting_user_email=session.user_email or user_email,
+                acting_user_email=_models_owner(session, agent, user_email),
             )
             return model, provider_id
         except Exception:
@@ -2749,7 +2761,7 @@ class CommandDispatcher:
             try:
                 if hasattr(self._providers.llm, "list_model_references"):
                     model_refs = await self._providers.llm.list_model_references(
-                        acting_user_email=session.user_email or user_email
+                        acting_user_email=_models_owner(session, agent, user_email)
                     )
                 else:
                     model_refs = [
@@ -2793,7 +2805,7 @@ class CommandDispatcher:
             try:
                 model_id, provider_id = await self._providers.llm.resolve_model_reference(
                     arg,
-                    acting_user_email=session.user_email or user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
             except ValueError as exc:
                 return CommandResult(type="system_message", text=str(exc))
@@ -2870,13 +2882,13 @@ class CommandDispatcher:
                 current_model, provider_id = await self._providers.llm.resolve_model_target(
                     explicit_model=current_model,
                     explicit_provider_id=provider_id,
-                    acting_user_email=user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
             if current_model:
                 model_info = await self._providers.llm.get_model_info(
                     current_model,
                     provider_id=provider_id,
-                    acting_user_email=user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
                 available = model_info.reasoning_efforts if model_info.reasoning_efforts else []
                 capability_lookup_succeeded = getattr(model_info, "model_id", None) != "unknown"
@@ -3016,12 +3028,12 @@ class CommandDispatcher:
                     current_model, provider_id = await self._providers.llm.resolve_model_target(
                         explicit_model=current_model,
                         explicit_provider_id=provider_id,
-                        acting_user_email=user_email,
+                        acting_user_email=_models_owner(session, agent, user_email),
                     )
                 model_info = await self._providers.llm.get_model_info(
                     current_model,
                     provider_id=provider_id,
-                    acting_user_email=user_email,
+                    acting_user_email=_models_owner(session, agent, user_email),
                 )
                 capability_known = getattr(model_info, "model_id", None) != "unknown"
                 supports_fast_mode = bool(getattr(model_info, "supports_fast_mode", False))

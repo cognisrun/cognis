@@ -8,6 +8,7 @@
   import Input from '$lib/components/ui/Input.svelte';
   import Select from '$lib/components/ui/Select.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
+  import { describeProfileTools, FEDERATION_PROFILE_ID, federationProfileChoices } from '$lib/federation';
   import type { AccessKey, AccessKeySecret, StepProfileDefinition } from '$lib/types/api';
 
   /**
@@ -32,6 +33,10 @@
   let busy = $state(false);
   let error = $state('');
   let copied = $state('');
+  // Why the key does not start with the agent's own profile, when it does not.
+  let profileNote = $state('');
+  // A key is issued only with a profile chosen here, never one the server would have to inherit.
+  let loaded = $state(false);
 
   onMount(async () => {
     // What people on other instances get from this agent is where the choice starts.
@@ -40,8 +45,23 @@
       form.documents = defaults.value.returns_documents;
       form.profile = defaults.value.step_profile_id;
     }
-    if (all.status === 'fulfilled') profiles = all.value.filter((profile) => profile.mode === 'hard');
+    if (all.status === 'fulfilled') {
+      profiles = all.value;
+      if (form.profile && !federationProfileChoices(profiles).some((choice) => choice.value === form.profile)) {
+        const name = profiles.find((one) => one.profile_id === form.profile)?.name ?? form.profile;
+        profileNote = `This agent uses “${name}” for people on other instances. A new key cannot get that profile, so choose one here.`;
+        form.profile = FEDERATION_PROFILE_ID;
+      }
+    } else if (form.profile !== FEDERATION_PROFILE_ID) {
+      profileNote = `Cognis could not read the tool profiles, so this key gets the profile ${FEDERATION_PROFILE_ID}.`;
+      form.profile = FEDERATION_PROFILE_ID;
+    }
+    form.profile ||= FEDERATION_PROFILE_ID;
+    loaded = true;
   });
+
+  // A new key gets only a profile that the server accepts.
+  const choices = $derived(federationProfileChoices(profiles));
 
   async function run(action: () => Promise<void>): Promise<void> {
     if (busy) return;
@@ -58,7 +78,8 @@
 
   /** An agent may have made the choices, so the person reads them before the key works. */
   function describe(key: AccessKey): string {
-    const profile = profiles.find((one) => one.profile_id === key.step_profile_id)?.name ?? key.step_profile_id;
+    const profile = federationProfileChoices(profiles, key.step_profile_id)
+      .find((one) => one.value === key.step_profile_id)?.label ?? key.step_profile_id;
     return `It can ask for the tools of “${profile}” and ${key.returns_documents ? 'gets' : 'never gets'} documents and files with results.`;
   }
 
@@ -76,7 +97,7 @@
       waiting = await api.agents.issueAccessKey(agentId, {
         name: form.name,
         expires_at: form.days ? new Date(Date.now() + Number(form.days) * DAY).toISOString() : null,
-        step_profile_id: form.profile || null,
+        step_profile_id: form.profile,
         returns_documents: form.documents,
         origin: form.origin.trim() || null
       });
@@ -133,13 +154,17 @@
         <Select label="Expires" class="w-full" value={form.days} onchange={(days) => { form.days = days; }}
           options={[{ value: '30', label: 'In 30 days' }, { value: '90', label: 'In 90 days' }, { value: '365', label: 'In a year' }, { value: '', label: 'Never' }]} />
       </div>
-      {#if profiles.length > 1}
+      {#if choices.length}
         <div class="space-y-1 text-sm text-foreground">
           <span>Tools it can ask for</span>
-          <Select label="Tools it can ask for" class="w-full" value={form.profile} onchange={(profile) => { form.profile = profile; }}
-            options={profiles.map((profile) => ({ value: profile.profile_id, label: profile.name }))} />
+          {#if choices.length > 1}
+            <Select label="Tools it can ask for" class="w-full" value={form.profile} onchange={(profile) => { form.profile = profile; }}
+              options={choices} />
+          {/if}
+          <span class="block text-xs text-muted" data-testid="access-key-tools">{describeProfileTools(profiles.find((one) => one.profile_id === form.profile))}</span>
         </div>
       {/if}
+      {#if profileNote}<p class="text-xs text-muted">{profileNote}</p>{/if}
       <label class="flex min-h-11 items-center gap-3 text-sm text-foreground">
         <input type="checkbox" bind:checked={form.documents} class="h-5 w-5 shrink-0 accent-accent" />
         <span>Send documents and files with results</span>
@@ -147,7 +172,7 @@
       <label class="block space-y-1 text-sm text-foreground" for={`${uid}-origin`}>
         <span>Address of the program <span class="text-quiet">optional</span></span>
         <Input id={`${uid}-origin`} bind:value={form.origin} type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://planner.example.com" />
-        <span class="block text-xs text-muted">Cognis can tell the program there when its work is done.</span>
+        <span class="block text-xs text-muted">Where the program runs. Cognis sends it a short notice there when its work is done, and refuses the key if your administrator blocks that address. Leave it empty if the program asks for results itself.</span>
       </label>
     </form>
   {/if}
@@ -162,7 +187,7 @@
         {#if waiting}
           <Button size="sm" disabled={busy} onclick={() => void show()}>Show key</Button>
         {:else}
-          <Button size="sm" type="submit" form={`${uid}-form`} disabled={busy || !form.name.trim()}>{busy ? 'Issuing…' : 'Issue key'}</Button>
+          <Button size="sm" type="submit" form={`${uid}-form`} disabled={busy || !loaded || !form.name.trim()}>{busy ? 'Issuing…' : 'Issue key'}</Button>
         {/if}
       {/if}
     </div>

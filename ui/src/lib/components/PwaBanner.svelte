@@ -34,7 +34,7 @@
   let iosDismissed = $state(false);
   let showIosHint = $state(false);
   let shouldShowInstallUi = $derived(
-    page.url.pathname === '/getting-started' || page.url.pathname === '/login' || page.url.pathname === '/setup'
+    page.url.pathname === '/login' || page.url.pathname === '/setup'
   );
 
   onMount(() => {

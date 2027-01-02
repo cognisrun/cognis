@@ -5594,13 +5594,13 @@ def test_server_media_uses_proxy_callback_and_preserves_missing_alt_credit() -> 
                     {
                         "type": "figure",
                         "asset_id": "hero-image",
-                        "alt": "A monitored station",
+                        "alt": "A monitored greenhouse",
                         "credit": "Operations",
                     },
                     {
                         "type": "figure",
                         "asset_id": "missing-image",
-                        "alt": "Unavailable station image",
+                        "alt": "Unavailable greenhouse image",
                         "credit": "Field team",
                         "caption": "Image intentionally unavailable.",
                     },
@@ -5612,7 +5612,7 @@ def test_server_media_uses_proxy_callback_and_preserves_missing_alt_credit() -> 
     soup = BeautifulSoup(rendered, "html.parser")
 
     image = soup.select_one('img[src^="/api/v1/deliverables/"]')
-    assert image["alt"] == "A monitored station"
+    assert image["alt"] == "A monitored greenhouse"
     assert "Source: Operations" in soup.get_text(" ", strip=True)
     assert "Image intentionally unavailable." in soup.get_text(" ", strip=True)
     assert "Source: Field team" in soup.get_text(" ", strip=True)

@@ -229,23 +229,35 @@ async def resolve_action_workflow(
 
 
 async def lock_act_authority(
-    db: AsyncSession, actor: Actor, lineage_id: str, project_ids: list[str | None]
+    db: AsyncSession,
+    actor: Actor,
+    lineage_id: str | Sequence[str],
+    project_ids: list[str | None],
 ) -> None:
     """Hold a reader's act permission and the lineage head until this transaction ends.
 
-    Revisions and email-grant changes lock the lineage root; project grant
-    changes lock their project row (lock_resource_share_transition); share,
-    guest and federation grant changes write their own rows. All are locked here,
-    root first.
-    ``project_ids`` names every project that can grant access: the feedback
-    subject's (which authorization reads) and the document's.
+    Revisions, email-grant and feedback-grant changes lock the lineage root;
+    project grant changes lock their project row (lock_resource_share_transition);
+    share, guest and federation grant changes write their own rows. All are
+    locked here, root first.
+    ``project_ids`` names every project that can grant access: the document's
+    (which authorization reads) and the one the feedback subject recorded.
+    Several lineages may be deliverables or artifacts; all are locked before any
+    project.
     """
     from cognis.store.document_locks import lock_document_lineages
     from cognis.store.federation_models import FederationGrantRow
     from cognis.store.feedback_models import FeedbackGuestSessionRow, FeedbackShareRow
     from cognis.store.models import ProjectRow
 
-    await lock_document_lineages(db, DeliverableRow, [lineage_id])
+    lineages = [lineage_id] if isinstance(lineage_id, str) else lineage_id
+    # Documents before files, the order of hold_content. A "dlv_" ID is a deliverable.
+    await lock_document_lineages(
+        db, DeliverableRow, [ref for ref in lineages if ref.startswith("dlv_")]
+    )
+    await lock_document_lineages(
+        db, ArtifactRecordRow, [ref for ref in lineages if not ref.startswith("dlv_")]
+    )
     if actor.user_email:
         for project_id in sorted({project for project in project_ids if project}):
             await db.get(ProjectRow, project_id, with_for_update=True, populate_existing=True)
@@ -500,8 +512,9 @@ class RichActions:
             elif actor.user_email == subject.owner_email:
                 surface = "owner"
             else:
+                # The current project, as authorization reads it, not the subject's snapshot.
                 _, membership = await resolve_project_role_by_id(
-                    db, subject.project_id, actor.user_email or ""
+                    db, head.project_id, actor.user_email or ""
                 )
                 surface = "project" if membership.role is not None else "grant"
         return subject, head, surface, caps

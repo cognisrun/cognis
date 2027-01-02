@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_loop import AgentLoop
-from cognis.core.agent_management import _agent_settings_payload
+from cognis.core.agent_management import AgentManagementDependencies, _agent_settings_payload
 from cognis.core.routing_management import route_model_is_eligible
 from cognis.models.agent import AgentDefinition
 from cognis.models.config import ModelInfo
@@ -236,7 +236,10 @@ async def test_skill_activation_only_accepts_confident_candidate_answers(malform
         set_skill_tool_classification=lambda _session, key, ids: cache.update({key: ids}),
     )
     ctx = SimpleNamespace(
-        session=SimpleNamespace(session_id="session-classification", user_email="owner@example.org")
+        session=SimpleNamespace(
+            session_id="session-classification", user_email="owner@example.org"
+        ),
+        acting_owner="owner@example.org",
     )
     result = await loop._classify_skill_activation_tool_ids(
         ctx,
@@ -296,8 +299,9 @@ async def test_retired_agent_settings_are_removed_without_losing_active_settings
         row.execution = legacy
         await session.commit()
         assert agent_to_response(row).execution == active
-        assert _agent_settings_payload(row)["execution"] == active
-        assert _agent_settings_payload(row)["workflow"] == {
+        deps = AgentManagementDependencies(session_factory=classifier.session_factory)
+        assert _agent_settings_payload(row, deps)["execution"] == active
+        assert _agent_settings_payload(row, deps)["workflow"] == {
             "step_agent_overrides": {"review": "reviewer"}
         }
         assert await update_agent(session, row.agent_id, updates={"execution": legacy})

@@ -32,7 +32,7 @@ for (const canContinue of [false, true]) {
       { ...conversation, conversation_id: 'conv-own', is_readonly_for_caller: false, starred_at: '2026-10-16T19:00:00Z', title: 'Cognis project CRUD & extended usage' },
       conversation,
       { ...conversation, conversation_id: 'conv-home', title: 'Find prior rope lighting discussion', project_id: 'proj_home', project_name: 'Home', project_color: '#fbbf24' },
-      { ...conversation, conversation_id: 'conv-mfg', title: 'Exhibit deployment plan', project_id: 'proj_museum', project_name: 'Museum demo', project_color: '#a78bfa' },
+      { ...conversation, conversation_id: 'conv-museum', title: 'Exhibit deployment plan', project_id: 'proj_museum', project_name: 'Museum demo', project_color: '#a78bfa' },
       { ...conversation, conversation_id: 'conv-free', is_readonly_for_caller: false, title: 'Provider fallback design and project routing' },
     ];
     let includeShared = true;

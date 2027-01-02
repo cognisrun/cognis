@@ -434,13 +434,13 @@ async def test_export_of_a_journal_larger_than_one_query_result(
     store.sql(
         [
             "INSERT INTO j.items SELECT 'rem:' || i, 'reminder', 'Žluťoučký kůň číslo ' || i, "
-            f"'lumi', '{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, "
+            f"'mara', '{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, "
             "NULL, NULL, NULL, NULL, now(), current_actor(), now(), current_actor(), NULL "
             "FROM range(600) r(i)",
             "INSERT INTO j.events SELECT now(), 'rem:' || i, current_actor(), 'add', NULL "
             "FROM range(600) r(i)",
         ],
-        actor="lumi",
+        actor="mara",
         commit="many",
     )
     platform = Platform(tmp_path, {JOURNAL: store}, actor="riker")
@@ -454,12 +454,12 @@ async def test_export_of_a_journal_larger_than_one_query_result(
             # A new first item shifts every later piece of the text.
             store.sql(
                 [
-                    "INSERT INTO j.items VALUES ('rem:-', 'reminder', 'Added meanwhile', 'lumi', "
+                    "INSERT INTO j.items VALUES ('rem:-', 'reminder', 'Added meanwhile', 'mara', "
                     f"'{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, 'open', 'digest', NULL, "
                     "NULL, NULL, NULL, NULL, now(), current_actor(), now(), current_actor(), NULL)",
                     "INSERT INTO j.events VALUES (now(), 'rem:-', current_actor(), 'add', NULL)",
                 ],
-                actor="lumi",
+                actor="mara",
                 commit="meanwhile",
             )
         return await read(**arguments)

@@ -381,7 +381,10 @@ def test_explicit_skill_override_keeps_fallback_prompt(items):
 def test_specialist_readers_respect_explicit_tool_disable(tools):
     agent = SYSTEM_AGENTS["system:implement"].model_copy(deep=True)
     agent.tools = tools
-    names = {tool.name for tool in runtime_support.select_static_tools(agent)}
+    names = {
+        tool.name
+        for tool in runtime_support.select_static_tools(agent, memory_installed=frozenset())
+    }
     assert not ({"skill_load", "skill_get"} & names)
 
 
@@ -393,5 +396,7 @@ def test_loader_does_not_override_permissions():
     )
     from cognis.core.agent_loop import _filter_model_inventory_tools
 
-    inventory = _filter_model_inventory_tools(agent, runtime_support.select_static_tools(agent))
+    inventory = _filter_model_inventory_tools(
+        agent, runtime_support.select_static_tools(agent, memory_installed=frozenset())
+    )
     assert "skill_load" not in {tool.name for tool in inventory}

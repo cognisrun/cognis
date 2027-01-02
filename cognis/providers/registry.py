@@ -22,7 +22,7 @@ from cognis.providers.guardrails.intaris import IntarisProvider
 from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.providers.llm.service import LLMService
 from cognis.providers.llm.usage_capture import UsageCapture
-from cognis.providers.memory.mnemory import MnemoryProvider
+from cognis.providers.memory.backends import MemoryBackendDeps, MemoryBackends
 from cognis.providers.secrets.encrypted_db import EncryptedDBSecretsProvider
 
 if TYPE_CHECKING:
@@ -40,7 +40,8 @@ def is_executor_package_available() -> bool:
 
 @dataclass
 class ProviderRegistry:
-    memory: MnemoryProvider
+    # Installed memory backends; resolve an agent's provider with ``for_agent``.
+    memory: MemoryBackends
     guardrails: IntarisProvider
     executor: CompositeExecutorProvider
     secrets: EncryptedDBSecretsProvider
@@ -56,6 +57,8 @@ class ProviderRegistry:
     recipient_resolution_service: Any | None = None
     user_preferences: Any | None = None
     dock_open_items: Any | None = None
+    # What Doctor reads, for the API and the agent tool.
+    doctor: Any | None = None
     federation_sharing: Any | None = None
     # Agents of other instances: which ones a person can use, and the messages to them.
     accepted_agents: Any | None = None
@@ -83,7 +86,9 @@ def build_provider_registry(
     *,
     usage_capture: UsageCapture | None,
     redis_service: RedisService | None = None,
+    artifact_store: Any | None = None,
 ) -> ProviderRegistry:
+    """Build the providers; without ``artifact_store`` notes memory is not installed."""
     # Executor implementations are optional for controller-only imports and
     # are loaded only when the application builds its runtime registry.
     from cognis.providers.executor.composite import CompositeExecutorProvider
@@ -147,7 +152,14 @@ def build_provider_registry(
     )
 
     registry = ProviderRegistry(
-        memory=MnemoryProvider(config.mnemory_url, auth_provider),
+        memory=MemoryBackends.build(
+            MemoryBackendDeps(
+                config=config,
+                auth_provider=auth_provider,
+                session_factory=session_factory,
+                artifact_store=artifact_store,
+            )
+        ),
         guardrails=guardrails_provider,
         executor=composite_executor,
         secrets=secrets_provider,

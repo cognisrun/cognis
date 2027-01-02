@@ -25,6 +25,7 @@ from cognis.core.artifact_revisions import (
     DocumentWriteFence,
     SaveParticipant,
     artifact_batch_receipt,
+    memory_store_row,
     resolve_artifact_reference,
     write_artifact_batch,
 )
@@ -44,7 +45,7 @@ from cognis.data_sql import SQL_ERRORS, SQL_USER_ERROR
 from cognis.models.deliverable import ArtifactRevisionError
 from cognis.models.session import SessionModel
 from cognis.models.tool import ToolCall, ToolResult
-from cognis.store.content_liveness import artifact_live_clause
+from cognis.store.content_liveness import artifact_live_clause, artifact_row_is_live
 from cognis.store.models import ArtifactRecordRow, BinaryTransferRow, BinaryTransferScopeRow
 from cognis.store.queries import get_artifact_lineage_head
 from cognis.transfers.models import DownloadDescriptor, TransferReceipt
@@ -148,9 +149,25 @@ async def authorized_source(
 
     A person acting without an agent (``actor.human``) reaches only their own
     documents, within their current role on the document's project, as the
-    Library's own editing does.
+    Library's own editing does. A memory store is reached only by the memory
+    backend's own authority (``memory_store_row``).
     """
     access: ContentAccess = "write" if write else "read"
+    candidate = await db.get(ArtifactRecordRow, artifact_id)
+    if candidate is not None and not memory_store_row(actor, candidate):
+        if candidate.owner_email == actor.user_email and not actor.memory_store:
+            raise ArtifactRevisionError(
+                "access_denied",
+                "Access denied: this is a memory store. Agents use it only through the "
+                "memory tools.",
+            )
+        raise ArtifactRevisionError("not_found", "Source does not exist.")
+    if actor.memory_store:
+        if candidate is None or not artifact_row_is_live(candidate):
+            raise ArtifactRevisionError("not_found", "Source does not exist.")
+        if artifact_row_unavailable(candidate):
+            raise ArtifactRevisionError("not_found", "Source does not exist.")
+        return candidate
     if actor.human:
         from cognis.core.content_projects import human_may_access_project_content
 

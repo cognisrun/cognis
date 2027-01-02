@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import AccessKeys from './AccessKeys.svelte';
 import { documentCoordination } from '$lib/document-coordination';
-import type { AccessKey } from '$lib/types/api';
+import type { AccessKey, AccessKeyRefusal } from '$lib/types/api';
 
 const mocks = vi.hoisted(() => ({ confirm: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto: vi.fn(), beforeNavigate: vi.fn(), afterNavigate: vi.fn() }));
@@ -18,10 +18,13 @@ const planner: AccessKey = {
 };
 
 let keys: AccessKey[];
+let refusal: AccessKeyRefusal | null;
+let agentProfile: string;
+let profilesFail: boolean;
 let sent: { method: string; path: string; body: Record<string, unknown> | null }[];
 
 function answer(method: string, path: string): Response {
-  if (path === BASE && method === 'GET') return Response.json({ keys, card_url: 'https://a.example.org/card' });
+  if (path === BASE && method === 'GET') return Response.json({ keys, card_url: 'https://a.example.org/card', unavailable_reason: refusal });
   if (path === BASE) {
     keys = [planner];
     return Response.json(planner, { status: 201 });
@@ -35,12 +38,16 @@ function answer(method: string, path: string): Response {
     keys = [];
     return Response.json({ ok: true });
   }
-  if (path === '/api/v1/agents/gardener/federation') return Response.json({ step_profile_id: 'wide', returns_documents: true });
+  if (path === '/api/v1/agents/gardener/federation') return Response.json({ step_profile_id: agentProfile, returns_documents: true });
   if (path === '/api/v1/workflows/step-profiles') {
+    if (profilesFail) return Response.json({ error: { code: 'internal', message: 'Unavailable' } }, { status: 503 });
     return Response.json([
-      { profile_id: 'system:federation', name: 'Web only', mode: 'hard', config: {} },
-      { profile_id: 'wide', name: 'Garden tools', mode: 'hard', config: {} },
-      { profile_id: 'system:default', name: 'Default', mode: 'soft', config: {} },
+      { profile_id: 'system:federation', name: 'Federation', mode: 'hard', is_system: true, config: { tool_overrides: { include: [
+        'builtin:get_current_datetime', 'builtin:web_search', 'builtin:web_fetch', 'builtin:knowledgebase_search', 'builtin:skill_load'
+      ] } } },
+      { profile_id: 'wide', name: 'Garden tools', mode: 'hard', is_system: false, config: { tool_overrides: { include: ['builtin:web_search', 'mcp:garden_planner'] } } },
+      { profile_id: 'system:document-chat', name: 'Document chat', mode: 'hard', is_system: true, config: {} },
+      { profile_id: 'system:default', name: 'Default', mode: 'soft', is_system: true, config: {} },
     ]);
   }
   return new Response('{}', { status: 404 });
@@ -51,6 +58,9 @@ describe('access keys of an agent', () => {
     await documentCoordination().beginLogin();
     await documentCoordination().verified('alice@example.org');
     keys = [];
+    refusal = null;
+    agentProfile = 'wide';
+    profilesFail = false;
     sent = [];
     mocks.confirm.mockReset().mockResolvedValue(true);
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
@@ -101,11 +111,75 @@ describe('access keys of an agent', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Key for Planner' });
     // It says what the agent chose, and opening the sheet does not use up the only look.
     await waitFor(() => expect(within(dialog).getByTestId('access-key-choices').textContent)
-      .toBe('It can ask for the tools of “Web only” and never gets documents and files with results.'));
+      .toBe('It can ask for the tools of “Web, clock, and the agent\'s own knowledge bases and skills” and never gets documents and files with results.'));
     expect(sent.some((request) => request.path.endsWith('/secret'))).toBe(false);
     keys = [{ ...planner, status: 'active' }];
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Show key' }));
     expect((await within(dialog).findByRole('alert')).textContent).toContain('shown before');
+  });
+
+  it('explains itself and offers only sensible tool choices', async () => {
+    render(AccessKeys, { agentId: 'gardener', agentName: 'Gardener' });
+    expect(await screen.findByRole('heading', { name: 'Programs outside Cognis (A2A)' })).toBeTruthy();
+    expect(screen.getByText(/People on another Cognis need no key: share the agent with them instead\./)).toBeTruthy();
+    await fireEvent.click(await screen.findByRole('button', { name: 'New key' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New access key' });
+    const select = await within(dialog).findByRole('combobox', { name: 'Tools it can ask for' });
+    await waitFor(() => expect((select as HTMLSelectElement).value).toBe('wide'));
+    const offered = [...(select as HTMLSelectElement).options].map((option) => option.textContent);
+    expect(offered).toEqual(['Web, clock, and the agent\'s own knowledge bases and skills', 'Garden tools']);
+    expect(within(dialog).getByTestId('access-key-tools').textContent).toBe('It can use web search and garden planner, and nothing else.');
+    await fireEvent.change(select, { target: { value: 'system:federation' } });
+    expect(within(dialog).getByTestId('access-key-tools').textContent)
+      .toBe('It can use the clock, web search, web pages, the agent\'s own knowledge bases and the agent\'s own skills, and nothing else.');
+    expect(within(dialog).getByText(/Where the program runs\..*Leave it empty if the program asks for results itself\./)).toBeTruthy();
+  });
+
+  it('does not offer a new key the system profile that the agent kept from before', async () => {
+    agentProfile = 'system:document-chat';
+    render(AccessKeys, { agentId: 'gardener', agentName: 'Gardener' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'New key' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New access key' });
+    expect(await within(dialog).findByText(/This agent uses “Document chat” for people on other instances\. A new key cannot get that profile/)).toBeTruthy();
+    const select = within(dialog).getByRole('combobox', { name: 'Tools it can ask for' }) as HTMLSelectElement;
+    expect(select.value).toBe('system:federation');
+    expect([...select.options].map((option) => option.value)).toEqual(['system:federation', 'wide']);
+    await fireEvent.input(within(dialog).getByLabelText('Program that gets the key'), { target: { value: 'Planner' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Issue key' }));
+    await waitFor(() => expect(sent.find((one) => one.method === 'POST')?.body).toMatchObject({ step_profile_id: 'system:federation' }));
+  });
+
+  it('gives a new key the federation profile when the profiles cannot be read', async () => {
+    agentProfile = 'system:document-chat';
+    profilesFail = true;
+    render(AccessKeys, { agentId: 'gardener', agentName: 'Gardener' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'New key' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New access key' });
+    expect(await within(dialog).findByText(/could not read the tool profiles, so this key gets the profile system:federation/)).toBeTruthy();
+    await fireEvent.input(within(dialog).getByLabelText('Program that gets the key'), { target: { value: 'Planner' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Issue key' }));
+    await waitFor(() => expect(sent.find((one) => one.method === 'POST')?.body).toMatchObject({ step_profile_id: 'system:federation' }));
+  });
+
+  it.each([
+    ['access_keys_disabled', 'Access keys are turned off on this Cognis. An administrator can turn them on in the settings.'],
+    ['no_public_address', 'This Cognis has no public HTTPS address, so no program can reach it.'],
+  ] as const)('says why no key works when %s', async (reason, text) => {
+    refusal = reason;
+    keys = [{ ...planner, status: 'unavailable', unavailable_reason: reason }];
+    render(AccessKeys, { agentId: 'gardener', agentName: 'Gardener' });
+    expect((await screen.findByTestId('access-keys-unavailable')).textContent).toBe(text);
+    expect(screen.queryByRole('button', { name: 'New key' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Show the key/ })).toBeNull();
+    expect(document.body.textContent).not.toContain('rules of your administrator');
+  });
+
+  it('says when the address of one program is blocked', async () => {
+    keys = [{ ...planner, status: 'unavailable', unavailable_reason: 'origin_blocked', origin: 'https://planner.example.com' }];
+    render(AccessKeys, { agentId: 'gardener', agentName: 'Gardener' });
+    expect(await screen.findByText('The address of this program is on the list of blocked instances.')).toBeTruthy();
+    expect(screen.queryByTestId('access-keys-unavailable')).toBeNull();
+    expect(screen.getByRole('button', { name: 'New key' })).toBeTruthy();
   });
 
   it('asks before it revokes', async () => {

@@ -20,9 +20,8 @@ describe('docs routes', () => {
     const doc = await getEmbeddedDoc('getting-started');
 
     expect(doc?.title).toBe('Getting Started');
-    expect(doc?.content).toContain('deploy → account → models → executor → XO → first chat');
-    expect(doc?.content).toContain('Image generation is optional but recommended');
-    expect(doc?.content).toContain('brew tap cognisrun/tap');
+    expect(doc?.content).toContain('deploy → account → Setup');
+    expect(doc?.content).toContain('https://cognis.run/install.sh');
     expect(await getRelatedDocs(doc!)).not.toHaveLength(0);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });

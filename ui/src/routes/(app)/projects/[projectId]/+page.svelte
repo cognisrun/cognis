@@ -230,7 +230,7 @@
     const targetProject = project.project_id;
     try {
       const conversation = await createWebConversation({
-        agentId: source.agent_id,
+        agentId: source.continue_agent_ids?.[0] ?? source.agent_id,
         projectId: targetProject,
         title: `Continue: ${source.title ?? 'Shared conversation'}`,
         platformData: { continued_from_conversation_id: source.conversation_id },
@@ -1208,7 +1208,7 @@
         dock={projectDock}
         bind:docked={projectDocked}
         onContinueConversation={role !== 'viewer' ? (conversation) => {
-          if (chatAgents.some((agent) => agent.agent_id === conversation.agent_id)) void continueChat(conversation);
+          if (conversation.continue_agent_ids?.length || chatAgents.some((agent) => agent.agent_id === conversation.agent_id)) void continueChat(conversation);
           else addToast('This agent is not available to you in this project.', 'error');
         } : undefined}
       />

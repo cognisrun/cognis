@@ -47,6 +47,15 @@ _FIELDS: dict[str, Any] = {
         ]
     },
     "timeout_seconds": {"type": "integer", "minimum": 1},
+    "host": {
+        "type": "string",
+        "enum": ["executor", "controller"],
+        "description": (
+            "executor (default): runs on the executors it is assigned to. controller: a "
+            "remote HTTP server the controller lists and calls for you on every executor, "
+            "without assignment (auth none, static_headers or oauth2)."
+        ),
+    },
     "expected_updated_at": {"type": "string"},
     "expected_config_version": {"type": "integer", "minimum": 0},
 }
@@ -106,6 +115,7 @@ _SERVER_FIELDS = (
     "headers",
     "auth_config",
     "timeout_seconds",
+    "host",
 )
 MANAGE_MCP_TOOL = ToolDefinition(
     name="manage_mcp",

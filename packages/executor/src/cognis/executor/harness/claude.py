@@ -62,6 +62,11 @@ _AFTER_COMPACTION_HOOKS = 40
 _TRANSCRIPT_SECONDS = 15.0
 _COMPACTION_SECONDS = 1.0
 _START_SECONDS = 60.0
+# The smallest auto-compact window Claude Code accepts; it raises a smaller one to this.
+_MIN_COMPACT_WINDOW = 100_000
+# Claude Code saves a tool result above this many characters to a file the model cannot
+# open (it has no tools of its own); Cognis limits every result far below it.
+MCP_RESULT_MAX_CHARS = 500_000
 
 _CONTINUE = "Continue."
 # With an output schema Claude Code adds this tool and expects the answer as its arguments.
@@ -400,12 +405,19 @@ class ClaudeSession:
         ] = spec.credential.api_key
         if spec.config.base_url:
             env["ANTHROPIC_BASE_URL"] = spec.config.base_url
-        if spec.config.context_window:
-            window = str(spec.config.context_window)
-            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = window
-            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
+        if window := spec.config.context_window:
+            # Claude Code compacts at the window minus its output reserve and a buffer.
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(max(window, _MIN_COMPACT_WINDOW))
+            if window < _MIN_COMPACT_WINDOW:
+                # A percentage of the smallest window moves the point down with the window.
+                share = 100 * window / _MIN_COMPACT_WINDOW
+                env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = f"{share:g}"
         if spec.config.max_output_tokens:
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(spec.config.max_output_tokens)
+        if spec.config.prompt_cache_ttl:
+            # Otherwise 1 hour on a subscription and 5 minutes with an API key.
+            env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = spec.config.prompt_cache_ttl
         if unfinished:
             env["CLAUDE_CODE_RESUME_INTERRUPTED_TURN"] = "1"
             env["CLAUDE_CODE_RESUME_PROMPT"] = _marked(_CONTINUE)[0]["text"]
@@ -447,7 +459,7 @@ class ClaudeSession:
                 inputSchema=tool.input_schema,
                 annotations=ToolAnnotations(readOnlyHint=tool.read_only),
                 # Cognis already limited the result; this is the harness maximum.
-                _meta={"anthropic/maxResultSizeChars": 500_000},
+                _meta={"anthropic/maxResultSizeChars": MCP_RESULT_MAX_CHARS},
             )
             for tool in self._spec.config.tools
         ]

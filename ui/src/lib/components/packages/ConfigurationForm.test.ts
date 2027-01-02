@@ -106,7 +106,7 @@ describe('configure form with the real Journal schema', () => {
 
     await fireEvent.click(screen.getAllByLabelText(/^Agent/, { selector: 'button' })[0]);
     await fireEvent.click(await screen.findByRole('option', { name: /Atlas/ }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Add agent' }));
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Add agent' })[0]);
     await fireEvent.click(screen.getAllByLabelText(/^Agent/, { selector: 'button' })[1]);
     await fireEvent.click(await screen.findByRole('option', { name: /Brook/ }));
     await fireEvent.click(screen.getByRole('button', { name: 'Review changes' }));
@@ -150,7 +150,7 @@ describe('configure form with the real Journal schema', () => {
     render(ConfigurationForm, { packageId: detail.id, schema: detail.config_schema, agentBrief: null, onPlan: vi.fn() });
     await fireEvent.click(screen.getAllByLabelText(/^Agent/, { selector: 'button' })[0]);
     await fireEvent.click(await screen.findByRole('option', { name: /Atlas/ }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Add agent' }));
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Add agent' })[0]);
     await fireEvent.click(screen.getAllByLabelText(/^Agent/, { selector: 'button' })[1]);
     await fireEvent.click(await screen.findByRole('option', { name: /Brook/ }));
     await fireEvent.click(screen.getByRole('button', { name: 'Review changes' }));
@@ -192,7 +192,7 @@ describe('configure form in a project', () => {
   };
   const fillAgents = async () => {
     await pick(0, /Atlas/);
-    await fireEvent.click(screen.getByRole('button', { name: 'Add agent' }));
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Add agent' })[0]);
     await pick(1, /Atlas/);
   };
 

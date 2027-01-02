@@ -1,4 +1,4 @@
-import type { Agent, AgentRuntimeProfile, LLMProvider, SecretMetadata, Skill, ToolDefinitionSummary, Workflow } from '$lib/types/api';
+import type { Agent, AgentRuntimeProfile, GuardrailsPreset, IntarisEvaluation, LLMProvider, MemoryBackendDescriptor, SecretMetadata, Skill, ToolDefinitionSummary, Workflow } from '$lib/types/api';
 import { rulesWithChoices, type ExecutorRuleChoices } from '$lib/executor-rules';
 import { DEFAULT_INTARIS_EVALUATION } from '$lib/session-policy';
 
@@ -47,6 +47,12 @@ export interface AdditionalExecutorEntry {
   description: string;
 }
 
+/** `delegation.primary.directed_by`: the owner's main assistant, any of the owner's agents, nobody. */
+export type DirectedBy = 'main' | 'own' | 'nobody';
+export const DIRECTED_BY: readonly DirectedBy[] = ['main', 'own', 'nobody'];
+/** In the form, `list` is an unset `directed_by`: the controller list decides. */
+export type DirectedByChoice = DirectedBy | 'list';
+
 export interface AgentFormState {
   agentId: string;
   customId: boolean;
@@ -71,6 +77,8 @@ export interface AgentFormState {
   allowedAgentIds: string[];
   restrictControllers: boolean;
   allowedControllerAgentIds: string[];
+  /** Who may direct this agent in a managed conversation; `list` uses the controller list. */
+  directedBy: DirectedByChoice;
   toolPermissions: Record<string, string>;
   providerId: string;
   model: string;
@@ -90,7 +98,8 @@ export interface AgentFormState {
   memoryBackendOptions: Record<string, unknown>;
   guardrailsBackend: 'intaris' | 'none';
   analyticsEnabled: boolean;
-  intarisEvaluation: 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy';
+  intarisEvaluation: IntarisEvaluation;
+  guardrailsPreset: GuardrailsPreset;
   minimumOutcome: '' | 'deny' | 'escalate' | 'approve';
   maximumOutcome: '' | 'deny' | 'escalate' | 'approve';
   approvalMode: 'ask' | 'unattended';
@@ -303,6 +312,18 @@ function serializeAgentProfiles(
   return serialized;
 }
 
+/** Select the memory backend the controller gives new agents, with its default mode. */
+export function applyNewAgentMemoryDefault(
+  form: AgentFormState,
+  backends: MemoryBackendDescriptor[],
+  backendId: string
+): void {
+  const descriptor = backends.find((backend) => backend.id === backendId);
+  form.memoryBackend = backendId;
+  form.memoryBackendOptions = {};
+  form.memoryMode = typeof descriptor?.defaults.mode === 'string' ? descriptor.defaults.mode : '';
+}
+
 export function createEmptyAgentForm(): AgentFormState {
   return {
     agentId: '',
@@ -328,6 +349,7 @@ export function createEmptyAgentForm(): AgentFormState {
     allowedAgentIds: [],
     restrictControllers: false,
     allowedControllerAgentIds: [],
+    directedBy: 'list',
     toolPermissions: {},
     providerId: '',
     model: '',
@@ -341,12 +363,14 @@ export function createEmptyAgentForm(): AgentFormState {
     ttsProviderId: '',
     ttsModel: '',
     ttsVoice: '',
-    memoryBackend: 'mnemory',
-    memoryMode: 'full_auto',
+    // Empty: the controller writes its default backend for new agents.
+    memoryBackend: '',
+    memoryMode: '',
     memoryBackendOptions: {},
     guardrailsBackend: 'intaris',
     analyticsEnabled: false,
     intarisEvaluation: DEFAULT_INTARIS_EVALUATION,
+    guardrailsPreset: 'balanced',
     minimumOutcome: '',
     maximumOutcome: '',
     approvalMode: 'ask',
@@ -441,6 +465,9 @@ export function agentToFormState(agent: Agent): AgentFormState {
           (value): value is string => typeof value === 'string'
         )
       : [],
+    directedBy: DIRECTED_BY.includes(primaryDelegation.directed_by as DirectedBy)
+      ? (primaryDelegation.directed_by as DirectedBy)
+      : 'list',
     toolPermissions:
       permissions.tool_permissions && typeof permissions.tool_permissions === 'object'
         ? (permissions.tool_permissions as Record<string, string>)
@@ -478,9 +505,10 @@ export function agentToFormState(agent: Agent): AgentFormState {
     memoryBackendOptions: { ...(agent.capabilities?.memory_backend_options ?? {}) },
     guardrailsBackend:
       agent.capabilities?.guardrails_backend === 'none' ? 'none' : 'intaris',
-    analyticsEnabled: agent.capabilities?.analytics_enabled ?? true,
+    analyticsEnabled: agent.capabilities?.analytics_enabled ?? false,
     minimumOutcome: agent.capabilities?.minimum_outcome ?? '',
     intarisEvaluation: agent.capabilities?.intaris_evaluation ?? DEFAULT_INTARIS_EVALUATION,
+    guardrailsPreset: agent.capabilities?.guardrails_preset ?? 'balanced',
     maximumOutcome: agent.capabilities?.maximum_outcome ?? '',
     approvalMode: agent.capabilities?.approval_mode ?? 'ask',
     escalationTimeoutSeconds: agent.capabilities?.escalation_timeout_seconds?.toString() ?? '',
@@ -701,7 +729,8 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
             max_managed_depth: form.maxManagedDepth,
             allowed_controller_agent_ids: form.restrictControllers
               ? [...new Set(form.allowedControllerAgentIds)]
-              : null
+              : null,
+            directed_by: form.directedBy === 'list' ? null : form.directedBy
           },
           system: {
             enabled: form.systemDelegationEnabled
@@ -765,16 +794,21 @@ export function formStateToPayload(form: AgentFormState): Record<string, unknown
       tts_voice: form.ttsVoice || null
     },
     capabilities: {
-      memory_backend: form.memoryBackend,
-      memory_backend_options: form.memoryBackend === 'none'
-        ? {}
-        : {
-            ...form.memoryBackendOptions,
-            ...(form.memoryMode ? { mode: form.memoryMode } : {})
-          },
+      ...(form.memoryBackend
+        ? {
+            memory_backend: form.memoryBackend,
+            memory_backend_options: form.memoryBackend === 'none'
+              ? {}
+              : {
+                  ...form.memoryBackendOptions,
+                  ...(form.memoryMode ? { mode: form.memoryMode } : {})
+                }
+          }
+        : {}),
       guardrails_backend: form.guardrailsBackend,
       analytics_enabled: form.analyticsEnabled,
       intaris_evaluation: form.intarisEvaluation,
+      guardrails_preset: form.guardrailsPreset,
       approval_mode: form.guardrailsBackend === 'intaris' ? form.approvalMode : 'ask',
       ...(form.guardrailsBackend === 'intaris' && form.minimumOutcome
         ? { minimum_outcome: form.minimumOutcome } : {}),

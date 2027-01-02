@@ -22,7 +22,7 @@ from cognis.models.agent import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from cognis.core.a2a.accepted_agents import AcceptedAgents
     from cognis.core.a2a.external_agents import ExternalAgent
@@ -155,10 +155,80 @@ def managed_depth_limit(agent: AgentDefinition) -> int:
 class OrchestrationTargetService:
     """Resolve effective targets from the registry without semantic routing heuristics."""
 
-    def __init__(self, agent_registry: Any, accepted_agents: AcceptedAgents | None = None) -> None:
-        """``accepted_agents`` are those of other instances, which can be managed as well."""
+    def __init__(
+        self,
+        agent_registry: Any,
+        accepted_agents: AcceptedAgents | None = None,
+        main_assistant: Callable[[str], Awaitable[str | None]] | None = None,
+    ) -> None:
+        """``accepted_agents`` are those of other instances, which can be managed as well.
+
+        ``main_assistant`` names a person's main assistant (agent ID) by their email;
+        without it no agent counts as one, so ``directed_by: main`` admits nobody.
+        """
         self._registry = agent_registry
         self._accepted_agents = accepted_agents
+        self._main_assistant = main_assistant
+
+    async def _may_direct(self, controller: AgentDefinition, target: AgentDefinition) -> bool:
+        """Whether ``controller`` may direct ``target`` in a managed conversation.
+
+        The target's ``directed_by`` decides when set; otherwise its controller list.
+        """
+        primary = effective_delegation_policy(target).primary
+        if primary.directed_by == "nobody":
+            return False
+        if primary.directed_by == "own":
+            return controller.owner_email == target.owner_email
+        if primary.directed_by == "main":
+            if controller.owner_email != target.owner_email or self._main_assistant is None:
+                return False
+            return controller.agent_id == await self._main_assistant(target.owner_email)
+        allowed = primary.allowed_controller_agent_ids
+        return allowed is None or controller.agent_id in allowed
+
+    async def _admits(
+        self,
+        mode: OrchestrationTargetMode,
+        agent: AgentDefinition,
+        controller_agent: AgentDefinition,
+        managed_creation_allowed: bool,
+    ) -> bool:
+        """Whether ``agent`` is a target of ``mode`` for the controller: the one rule of
+        discovery and of admission, which applies it again to the definition it returns."""
+        policy = effective_delegation_policy(controller_agent)
+        allowed_ids = None if policy.allowed_agent_ids is None else set(policy.allowed_agent_ids)
+        if agent.hidden or agent.disabled or agent.status != "active":
+            return False
+        if mode is OrchestrationTargetMode.DELEGATE:
+            return (
+                agent.agent_type == "secondary"
+                and policy.system.enabled
+                and agent.is_system
+                and (allowed_ids is None or agent.agent_id in allowed_ids)
+            )
+        is_self = agent.agent_id == controller_agent.agent_id
+        return (
+            managed_creation_allowed
+            and agent.agent_type == "primary"
+            and not agent.is_system
+            and (is_self or allowed_ids is None or agent.agent_id in allowed_ids)
+            and (is_self or await self._may_direct(controller_agent, agent))
+        )
+
+    def _managed_creation_allowed(
+        self,
+        controller_agent: AgentDefinition,
+        managed_depth: int,
+        inherited_managed_depth_limit: int | None,
+    ) -> bool:
+        policy = effective_delegation_policy(controller_agent)
+        depth_limit = (
+            policy.primary.max_managed_depth
+            if inherited_managed_depth_limit is None
+            else inherited_managed_depth_limit
+        )
+        return policy.primary.enabled and managed_depth < depth_limit
 
     async def snapshot(
         self,
@@ -178,39 +248,19 @@ class OrchestrationTargetService:
             include_disabled=False,
         )
         allowed_ids = None if policy.allowed_agent_ids is None else set(policy.allowed_agent_ids)
-        depth_limit = (
-            policy.primary.max_managed_depth
-            if inherited_managed_depth_limit is None
-            else inherited_managed_depth_limit
+        managed_creation_allowed = self._managed_creation_allowed(
+            controller_agent, managed_depth, inherited_managed_depth_limit
         )
-        managed_creation_allowed = policy.primary.enabled and managed_depth < depth_limit
 
         delegate: list[OrchestrationTarget] = []
         managed: list[OrchestrationTarget] = []
         for agent in visible:
-            if agent.hidden or agent.disabled or agent.status != "active":
-                continue
-            if agent.agent_type == "secondary":
-                if (
-                    policy.system.enabled
-                    and agent.is_system
-                    and (allowed_ids is None or agent.agent_id in allowed_ids)
-                ):
-                    delegate.append(OrchestrationTarget.from_agent(agent))
-                continue
-            target_policy = effective_delegation_policy(agent)
-            allowed_controllers = target_policy.primary.allowed_controller_agent_ids
-            is_self = agent.agent_id == controller_agent.agent_id
-            if (
-                managed_creation_allowed
-                and agent.agent_type == "primary"
-                and not agent.is_system
-                and (is_self or allowed_ids is None or agent.agent_id in allowed_ids)
-                and (
-                    is_self
-                    or allowed_controllers is None
-                    or controller_agent.agent_id in allowed_controllers
-                )
+            if await self._admits(
+                OrchestrationTargetMode.DELEGATE, agent, controller_agent, managed_creation_allowed
+            ):
+                delegate.append(OrchestrationTarget.from_agent(agent))
+            elif await self._admits(
+                OrchestrationTargetMode.MANAGED, agent, controller_agent, managed_creation_allowed
             ):
                 managed.append(OrchestrationTarget.from_agent(agent))
         # What somebody elsewhere shared with a person is for their own agents. An agent that
@@ -259,6 +309,13 @@ class OrchestrationTargetService:
                 message=f"agent_id is required for {mode.value} orchestration.",
             )
 
+        # Read before the listing: the listing then confirms the agent is still visible,
+        # and the rule is applied again to exactly the definition returned.
+        target = (
+            None
+            if names_remote_agent(normalized)
+            else await self._registry.get(normalized, owner_email=user_email)
+        )
         snapshot = await self.snapshot(
             controller_agent=controller_agent,
             user_email=user_email,
@@ -291,20 +348,13 @@ class OrchestrationTargetService:
         if names_remote_agent(normalized):
             # Who works there is up to the other instance. Here is only its stand-in.
             return SYSTEM_AGENTS[REMOTE_AGENT_ID]
-        target = await self._registry.get(normalized, owner_email=user_email)
-        if (
-            target is None
-            or target.hidden
-            or target.disabled
-            or target.status != "active"
-            or (
-                mode is OrchestrationTargetMode.DELEGATE
-                and (target.agent_type != "secondary" or not target.is_system)
-            )
-            or (
-                mode is OrchestrationTargetMode.MANAGED
-                and (target.agent_type != "primary" or target.is_system)
-            )
+        if target is None or not await self._admits(
+            mode,
+            target,
+            controller_agent,
+            self._managed_creation_allowed(
+                controller_agent, managed_depth, inherited_managed_depth_limit
+            ),
         ):
             code = (
                 "delegate_target_not_eligible"

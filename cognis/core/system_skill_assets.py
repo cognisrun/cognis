@@ -45,6 +45,12 @@ def _walk(directory: Traversable, prefix: str = "") -> Iterator[tuple[str, Trave
             yield f"{prefix}{entry.name}", entry
 
 
+def system_skill_asset_names(skill_id: str) -> list[str]:
+    """The file names of a bundled skill's packaged assets, without reading them."""
+    directory = SYSTEM_SKILL_ASSET_DIRECTORIES.get(skill_id)
+    return [] if directory is None else [filename for filename, _entry in _walk(directory)]
+
+
 def load_system_skill_assets(skill_id: str) -> list[tuple[dict[str, Any], bytes]]:
     """Read a bundled skill's packaged assets; call it off the event loop."""
     directory = SYSTEM_SKILL_ASSET_DIRECTORIES.get(skill_id)

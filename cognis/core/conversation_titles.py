@@ -21,9 +21,10 @@ from cognis.core.conversation_icons import (
 from cognis.core.events import EventBus
 from cognis.core.session import _to_conversation_model
 from cognis.core.title_policy import can_generate_title, publish_conversation_title_updated
+from cognis.ownership import acting_owner
 from cognis.providers.base import GuardrailsProvider, LLMProvider
 from cognis.runtime_context import scoped_runtime_context
-from cognis.store.models import Conversation
+from cognis.store.models import Agent, Conversation
 from cognis.store.queries import initialize_conversation_icon, initialize_conversation_title
 
 RETRY_SECONDS = 300
@@ -146,7 +147,8 @@ class ConversationTitleService:
                 task_type="auxiliary_generation",
                 temperature=0,
                 max_tokens=100,
-                acting_user_email=user_email,
+                # The title of a turn is written for whoever the turn runs for.
+                acting_user_email=acting_owner(user_email, agent_owner_email),
                 cognis_conversation_id=conversation_id,
                 cognis_session_id=session_id,
                 cognis_agent_id=agent_id,
@@ -209,6 +211,11 @@ class ConversationTitleService:
             agent_id = row.agent_id
             project_id = row.project_id
             session_id = row.active_session_id
+            # The icon is written for whoever the conversation's agent works for.
+            owner = acting_owner(
+                user_email,
+                await db.scalar(select(Agent.owner_email).where(Agent.agent_id == agent_id)),
+            )
             if db.get_bind().dialect.name == "postgresql":
                 # Serialize this user's claims so concurrent controllers cannot
                 # both see one free slot under the cap. SQLite serializes writers.
@@ -266,7 +273,7 @@ class ConversationTitleService:
                 task_type="auxiliary_generation",
                 temperature=0,
                 max_tokens=10,
-                acting_user_email=user_email,
+                acting_user_email=owner,
                 cognis_conversation_id=conversation_id,
                 cognis_session_id=session_id,
                 cognis_agent_id=agent_id,

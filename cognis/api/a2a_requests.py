@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import Request
 
 from cognis.api.common import api_exception
-from cognis.api.federation import federation_service, not_found, rate_limited, verified_request
+from cognis.api.federation import not_found, rate_limited, verified_request
 from cognis.api.proxy import trusted_client_ip
 from cognis.core.a2a.access_keys import SECRET_PREFIX, KeyCaller
 from cognis.core.a2a.agents import Caller
@@ -75,14 +75,9 @@ async def _admit_program(
     request: Request, presented: str, agent_id: str, max_body_bytes: int
 ) -> ProgramRequest:
     request.state.has_access_key = True
-    runtime = federation_service(request).runtime
-    if runtime is None:
-        raise not_found()
     gate: KeyGate = request.app.state.a2a_key_gate
     try:
-        caller = await gate.admit(
-            runtime.gate, presented, agent_id, client_ip=trusted_client_ip(request)
-        )
+        caller = await gate.admit(presented, agent_id, client_ip=trusted_client_ip(request))
     except FederationInactiveError:
         raise not_found() from None
     except FederationAuthError:

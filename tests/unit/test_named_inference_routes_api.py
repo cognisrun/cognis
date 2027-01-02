@@ -1,5 +1,18 @@
+from typing import Any
+
 from cognis.store.queries import create_llm_provider
 from tests.unit.test_model_routing_routes import _auth_headers, _create_test_client, _seed_user
+
+GRADES = {f"cognis/{grade}" for grade in ("fast", "standard", "smart", "frontier")}
+
+
+def custom_routes(response: Any) -> list[str]:
+    """Listed references without the grades the background planner fills when it gets to it."""
+    return [
+        route["reference"]
+        for route in response.json()["routes"]
+        if route["reference"] not in GRADES
+    ]
 
 
 def test_private_provider_route_save_and_ownership(monkeypatch, tmp_path):
@@ -304,10 +317,9 @@ def test_global_route_serves_each_user_only_their_eligible_targets(monkeypatch, 
         assert created.status_code == 200, created.text
         route = created.json()
         assert route["owner_scope"] == "global"
-        assert [
-            r["reference"]
-            for r in client.get("/api/v1/inference-routes", headers=user).json()["routes"]
-        ] == ["cognis/mixed"]
+        assert custom_routes(client.get("/api/v1/inference-routes", headers=user)) == [
+            "cognis/mixed"
+        ]
 
         async def candidates(email: str) -> list[str]:
             plan = await app.state.providers.llm.inference_plan(
@@ -411,7 +423,7 @@ def test_global_route_serves_each_user_only_their_eligible_targets(monkeypatch, 
         )
         assert narrowed.status_code == 200, narrowed.text
         assert narrowed.json()["owner_scope"] == "user"
-        assert client.get("/api/v1/inference-routes", headers=user).json()["routes"] == []
+        assert custom_routes(client.get("/api/v1/inference-routes", headers=user)) == []
         widened = client.put(
             path,
             headers=admin,
@@ -463,10 +475,7 @@ def test_named_route_crud_role_reference_and_authorization(monkeypatch, tmp_path
         own = client.post("/api/v1/inference-routes", json={**config, "name": "mine"}, headers=user)
         assert own.status_code == 200, own.text
         assert own.json()["owner_scope"] == "user"
-        assert [
-            r["reference"]
-            for r in client.get("/api/v1/inference-routes", headers=admin).json()["routes"]
-        ] == []
+        assert custom_routes(client.get("/api/v1/inference-routes", headers=admin)) == []
         own_path = f"/api/v1/inference-routes/{own.json()['route_id']}"
         assert (
             client.put(

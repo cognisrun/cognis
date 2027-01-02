@@ -40,6 +40,7 @@ from cognis.models.session import (
     SessionEvent,
     SessionModel,
 )
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
     Agent,
@@ -201,7 +202,7 @@ def runtime(factory, *, legacy_detached=True):
 
     service = HookRuntime(
         session_factory=factory,
-        providers=SimpleNamespace(guardrails=guardrails),
+        providers=SimpleNamespace(guardrails=guardrails, memory=MemoryBackends({})),
         session_manager=SimpleNamespace(
             fork_into_new_conversation=AsyncMock(side_effect=fork_child),
             create_conversation_with_root_session=AsyncMock(side_effect=create_child),

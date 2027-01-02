@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -45,7 +45,7 @@ _acknowledgements: ContextVar[_TurnAcknowledgements | None] = ContextVar(
 
 def isolate_policy_acknowledgements[**P, T](
     function: Callable[P, Awaitable[T]],
-) -> Callable[P, Awaitable[T]]:
+) -> Callable[P, Coroutine[Any, Any, T]]:
     """Own a finite acknowledgement cache for exactly one serialized turn."""
 
     @wraps(function)
@@ -60,6 +60,17 @@ def isolate_policy_acknowledgements[**P, T](
             _acknowledgements.reset(token)
 
     return wrapped
+
+
+def acknowledged_session_policy(session_id: str) -> dict[str, Any] | None:
+    """The policy Intaris last acknowledged for the session in this turn, if settled."""
+    cache = _acknowledgements.get()
+    if cache is None or not cache.active:
+        return None
+    state = cache.sessions.get(session_id)
+    if state is None or state.in_flight or state.policy is None:
+        return None
+    return deepcopy(state.policy)
 
 
 @contextmanager

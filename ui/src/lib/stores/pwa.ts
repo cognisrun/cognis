@@ -241,7 +241,7 @@ async function waitForControllerChange(targetVersion: string | null): Promise<bo
 
 
 function installPromptEligiblePath(pathname: string): boolean {
-  return pathname === '/getting-started' || pathname === '/login' || pathname === '/setup';
+  return pathname === '/login' || pathname === '/setup';
 }
 
 export function isInstallPromptDismissed(): boolean {

@@ -792,7 +792,8 @@ class TaskExecutionFence:
         call_id: str,
         starts_unbound_dispatch: bool = False,
     ) -> int:
-        """Reserve a fresh admission attempt for a replay that reconciliation allowed.
+        """Reserve a fresh admission attempt for a replay that reconciliation allowed,
+        or for a dispatch whose admission Intaris closed as ``stale_admission``.
 
         Intaris admits each logical call once, so a replay needs its own admission.
         The attempt is committed before admission: a crash after Intaris admits it

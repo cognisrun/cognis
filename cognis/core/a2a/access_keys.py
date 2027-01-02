@@ -37,7 +37,7 @@ from cognis.core.federation.destinations import PrivateDestinations, usable_fede
 from cognis.core.federation.errors import FederationSharingError
 from cognis.core.federation.identity import InstanceOrigin
 from cognis.core.federation.instances import affected_rows, as_utc, utc_now
-from cognis.core.federation.policy import FederationPolicy, FederationState
+from cognis.core.federation.policy import FederationPolicy, FederationState, ProgramRefusal
 from cognis.core.federation.text import MAX_NAME_LENGTH, clean_line
 from cognis.core.federation.workers import wake_after_commit
 from cognis.core.runtime import ExecutorConfigurationError, require_explicit_executor
@@ -81,9 +81,10 @@ class AccessKey(BaseModel):
     access_key_id: str
     agent_id: str
     name: str
-    # ``not_shown``: nobody has the secret yet. ``unavailable``: the administrator's rules about
-    # other instances exclude it at the moment.
+    # ``not_shown``: nobody has the secret yet. ``unavailable``: it does not work at the moment,
+    # for the reason in ``unavailable_reason``.
     status: KeyStatus
+    unavailable_reason: ProgramRefusal | None = None
     step_profile_id: str
     returns_documents: bool
     # Where the program runs, for push notifications.
@@ -142,7 +143,7 @@ class AccessKeys:
         if expires_at is not None and (expires_at.tzinfo is None or expires_at <= now):
             raise _invalid("The key has to expire in the future.")
         place = self._parse_origin(origin)
-        await self._require_federation()
+        await self._require_keys()
         async with self._session_factory() as session:
             await self._owned(session, owner_email, agent_id)
             exposure = await read_exposure(session, agent_id)
@@ -189,7 +190,7 @@ class AccessKeys:
 
     async def show(self, owner_email: str, agent_id: str, access_key_id: str) -> str:
         """Make the secret of a key and return it, the first time only."""
-        await self._require_federation()
+        await self._require_keys()
         secret = f"{SECRET_PREFIX}{access_key_id.removeprefix(ACCESS_KEY_PREFIX)}_" + (
             secrets.token_urlsafe(32)
         )
@@ -216,8 +217,13 @@ class AccessKeys:
             )
         return secret
 
-    async def list_keys(self, owner_email: str, agent_id: str) -> list[AccessKey]:
-        """List the keys that were not revoked, the newest first."""
+    async def list_keys(
+        self, owner_email: str, agent_id: str
+    ) -> tuple[list[AccessKey], ProgramRefusal | None]:
+        """List the keys that were not revoked, the newest first.
+
+        Also says why no key works here at the moment, or None.
+        """
         async with self._session_factory() as session:
             await self._owned(session, owner_email, agent_id)
             state = await self._policy.read_in(session)
@@ -228,7 +234,7 @@ class AccessKeys:
                     AgentAccessKeyRow.created_at.desc(), AgentAccessKeyRow.access_key_id.desc()
                 )
             )
-            return [_described(row, state) for row in rows]
+            return [_described(row, state) for row in rows], state.program_refusal(None)
 
     async def revoke(self, owner_email: str, agent_id: str, access_key_id: str) -> None:
         """End a key for good. Repeating it changes nothing."""
@@ -259,9 +265,16 @@ class AccessKeys:
             raise _unknown()
         return agent
 
-    async def _require_federation(self) -> None:
-        if not (await self._policy.read()).active:
-            raise _refused(404, "federation_inactive", "Federation is not active here.")
+    async def _require_keys(self) -> None:
+        refusal = (await self._policy.read()).program_refusal(None)
+        if refusal is ProgramRefusal.ACCESS_KEYS_DISABLED:
+            raise _refused(409, refusal.value, "Access keys are turned off on this Cognis.")
+        if refusal is ProgramRefusal.NO_PUBLIC_ADDRESS:
+            raise _refused(
+                409,
+                refusal.value,
+                "This Cognis has no public HTTPS address, so no program could reach it.",
+            )
 
     def _parse_origin(self, value: str | None) -> InstanceOrigin | None:
         if value is None or not value.strip():
@@ -308,7 +321,7 @@ class AccessKeys:
         key = await session.scalar(statement.with_for_update() if lock else statement)
         if key is None or _has_expired(key):
             return None
-        if not _is_admitted(key, await self._policy.read_in(session)):
+        if _refusal(key, await self._policy.read_in(session)) is not None:
             return None
         resource = SharedResource(SharedType.AGENT, agent_id)
         title = await self._access.title(session, resource, key.owner_email)
@@ -382,15 +395,16 @@ def _has_expired(key: AgentAccessKeyRow) -> bool:
     return key.expires_at is not None and as_utc(key.expires_at) <= utc_now()
 
 
-def _is_admitted(key: AgentAccessKeyRow, state: FederationState) -> bool:
-    return state.admits_program(None if key.origin is None else InstanceOrigin(key.origin))
+def _refusal(key: AgentAccessKeyRow, state: FederationState) -> ProgramRefusal | None:
+    return state.program_refusal(None if key.origin is None else InstanceOrigin(key.origin))
 
 
 def _described(key: AgentAccessKeyRow, state: FederationState) -> AccessKey:
     status: KeyStatus = "active"
+    refusal = None
     if _has_expired(key):
         status = "expired"
-    elif not _is_admitted(key, state):
+    elif (refusal := _refusal(key, state)) is not None:
         status = "unavailable"
     elif key.secret_hash is None:
         status = "not_shown"
@@ -399,6 +413,7 @@ def _described(key: AgentAccessKeyRow, state: FederationState) -> AccessKey:
         agent_id=key.agent_id,
         name=key.name,
         status=status,
+        unavailable_reason=refusal,
         step_profile_id=key.step_profile_id or FEDERATION_STEP_PROFILE_ID,
         returns_documents=key.returns_documents,
         origin=key.origin,

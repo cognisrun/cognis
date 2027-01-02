@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import time
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 
+from cognis.core.deliverable_links import _sign_share_token
 from cognis.core.tool_output_store import ToolOutputStore
 from cognis.core.tool_router import ToolRouter
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.session import SessionModel
 from cognis.models.tool import Permission, ToolCall, ToolResult
-from cognis.store.queries import create_artifact_record
+from cognis.store.queries import create_artifact_record, create_deliverable, get_artifact_record
 from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 from cognis.tools.builtin.tool_output import tool_output_tools
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -283,3 +287,108 @@ async def test_a_materialized_tool_artifact_is_reused_only_in_its_conversation(
     ids = [result.metadata["materialized_artifact_id"] for result in (first, again, second)]
     assert ids[0] == ids[1] != ids[2]
     assert second.metadata["source_url"] == "https://second.example.org/image.png"
+
+
+@pytest.mark.asyncio
+async def test_an_image_of_this_instances_share_link_is_read_without_a_network_fetch(
+    store: ToolOutputStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The instance's own host resolves to a private address inside the controller,
+    # so a web page of its public share link leaves image refs the fetch refuses.
+    image = BytesIO()
+    Image.new("RGB", (4, 3), color="red").save(image, format="PNG")
+    picture = image.getvalue()
+    await store._artifacts.async_save(
+        "attachments", "att_plan", "plan.png", picture, "image/png", ALICE
+    )
+    async with store._session_factory() as session:
+        await create_artifact_record(
+            session,
+            artifact_id="att_plan",
+            namespace="attachments",
+            object_id="att_plan",
+            filename="plan.png",
+            owner_email=ALICE,
+            conversation_id="conv-alice",
+            purpose="chat_input",
+            kind="image",
+            mime_type="image/png",
+            size_bytes=len(picture),
+            status="temporary",
+        )
+        row = await create_deliverable(
+            session,
+            deliverable_id="dlv_kitchen",
+            conversation_id="conv-alice",
+            content="Kitchen",
+            format="rich",
+            rich={"blocks": [{"type": "figure", "media": {"ref": "att_plan", "alt": "Plan"}}]},
+            artifact_store=store._artifacts,
+        )
+        await session.commit()
+        media_key = row.rich_payload["blocks"][0]["media"]["key"]
+    token = _sign_share_token("test-secret", "dlv_kitchen", int(time.time()) + 60)
+    expired = _sign_share_token("test-secret", "dlv_kitchen", int(time.time()) - 1)
+    forged = _sign_share_token("another-secret", "dlv_kitchen", int(time.time()) + 60)
+    urls = {
+        "media:1": f"https://cognis.example.org/api/v1/deliverables/share/{token}/media/{media_key}?w=640",
+        "media:2": f"https://cognis.example.org/api/v1/deliverables/share/{expired}/media/{media_key}",
+        "media:3": f"https://cognis.example.org/api/v1/deliverables/share/{forged}/media/{media_key}",
+    }
+    await store.save(
+        SHARED_CALL_ID,
+        "\n".join(f"[[{anchor}]]" for anchor in urls),
+        anchors=[
+            {
+                "anchor": anchor,
+                "kind": "media",
+                "start_line": index,
+                "end_line": index + 1,
+                "artifact_candidate": {"source_type": "remote_url", "url": url},
+            }
+            for index, (anchor, url) in enumerate(urls.items(), start=1)
+        ],
+        owner_email=BOB,
+        conversation_id="conv-bob",
+    )
+    fetch = AsyncMock(return_value=ToolResult(output="network fetch refused", is_error=True))
+    monkeypatch.setattr(
+        "cognis.tools.builtin.artifact_tools._fetch_remote_artifact_candidate", fetch
+    )
+
+    async def materialize(anchor: str) -> ToolResult:
+        return await handle_artifact_tool(
+            "artifact_read",
+            {"artifact_id": f"tool_artifact:{SHARED_CALL_ID}:{anchor}"},
+            llm=None,
+            artifact_store=store._artifacts,
+            session_factory=store._session_factory,
+            user_email=BOB,
+            runtime_metadata={
+                "conversation_id": "conv-bob",
+                "agent_id": f"agent-{BOB}",
+                "session_id": "sess-conv-bob",
+                "tool_output_store": store,
+            },
+        )
+
+    shared = await materialize("media:1")
+    assert "materialized_artifact_id" in (shared.metadata or {}), shared.output
+    async with store._session_factory() as session:
+        saved = await get_artifact_record(session, shared.metadata["materialized_artifact_id"])
+    assert saved is not None and saved.owner_email == BOB
+    content, mime_type = await store._artifacts.async_load(
+        saved.namespace, saved.object_id, saved.filename
+    )
+    assert (content, mime_type) == (picture, "image/png")
+    fetch.assert_not_awaited()
+
+    gone = await materialize("media:2")
+    assert gone.is_error
+    assert "share link has expired" in gone.output
+    fetch.assert_not_awaited()
+
+    # A token this instance did not sign is an ordinary remote URL.
+    foreign = await materialize("media:3")
+    assert foreign.is_error
+    assert fetch.await_args.args[0] == urls["media:3"]

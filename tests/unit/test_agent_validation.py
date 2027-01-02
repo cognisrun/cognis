@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from cognis.api.routes.agents import _validate_agent_execution
+from cognis.core.agent_writes import validate_agent_execution as _validate_agent_execution
 
 
 def test_none_passes() -> None:

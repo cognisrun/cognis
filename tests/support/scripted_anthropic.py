@@ -118,6 +118,8 @@ class _Reply:
     input_tokens: int | None = None
     # Send the whole answer, then wait here with the connection open.
     linger: asyncio.Event | None = None
+    # Seconds to wait before each delta.
+    pause: float = 0.0
 
 
 class ScriptedAnthropic:
@@ -126,6 +128,8 @@ class ScriptedAnthropic:
     def __init__(self, port: int = 0) -> None:
         self.requests: list[Request] = []
         self.input_tokens = 1_000
+        # Reported as read from the prompt cache, beside the input tokens.
+        self.cache_read_tokens = 0
         self.output_tokens = 10
         self.summary = "SCRIPTED-SUMMARY of the work so far"
         # Compaction requests to reject as too long before one is answered.
@@ -165,6 +169,7 @@ class ScriptedAnthropic:
         input_tokens: int | None = None,
         linger: asyncio.Event | None = None,
         key: str | None = None,
+        pause: float = 0.0,
     ) -> None:
         """Queue one streamed answer."""
         self._waiting(key).append(
@@ -174,6 +179,7 @@ class ScriptedAnthropic:
                 hold=hold,
                 input_tokens=input_tokens,
                 linger=linger,
+                pause=pause,
             )
         )
 
@@ -234,7 +240,7 @@ class ScriptedAnthropic:
             "usage": {
                 "input_tokens": planned.input_tokens or self.input_tokens,
                 "output_tokens": 1,
-                "cache_read_input_tokens": 0,
+                "cache_read_input_tokens": self.cache_read_tokens,
                 "cache_creation_input_tokens": 0,
             },
         }
@@ -257,6 +263,7 @@ class ScriptedAnthropic:
             start, deltas = _split(block)
             await send("content_block_start", index=index, content_block=start)
             for delta in deltas:
+                await asyncio.sleep(planned.pause)
                 await send("content_block_delta", index=index, delta=delta)
             await send("content_block_stop", index=index)
             if planned.hold is not None and index == 0:
@@ -337,19 +344,27 @@ def _record(request: web.Request, body: dict[str, Any]) -> Request:
 
 
 def _split(block: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return the start block and deltas the real API would stream for ``block``."""
+    """Return the start block and deltas the real API would stream for ``block``.
+
+    Text and tool input arrive in two pieces, split in the middle.
+    """
     if block["type"] == "text":
-        middle = len(block["text"]) // 2
-        parts = [p for p in (block["text"][:middle], block["text"][middle:]) if p]
-        return {"type": "text", "text": ""}, [{"type": "text_delta", "text": p} for p in parts]
+        return {"type": "text", "text": ""}, [
+            {"type": "text_delta", "text": p} for p in _halves(block["text"])
+        ]
     if block["type"] == "thinking":
         return {"type": "thinking", "thinking": "", "signature": ""}, [
             {"type": "thinking_delta", "thinking": block["thinking"]},
             {"type": "signature_delta", "signature": block["signature"]},
         ]
     return {**block, "input": {}}, [
-        {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        {"type": "input_json_delta", "partial_json": p} for p in _halves(json.dumps(block["input"]))
     ]
+
+
+def _halves(value: str) -> list[str]:
+    middle = len(value) // 2
+    return [p for p in (value[:middle], value[middle:]) if p]
 
 
 def _content(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -421,6 +436,47 @@ def _newest(body: dict[str, Any]) -> dict[str, Any]:
 
 def _is_compaction(body: dict[str, Any]) -> bool:
     return _COMPACTION_MARKER in _block_text(_newest(body)["content"])
+
+
+CLEARED_TOOL_RESULT = "[Old tool result content cleared]"
+
+
+def is_compaction(request: Request) -> bool:
+    """Return true for a Claude Code compaction request."""
+    return _is_compaction(request.body)
+
+
+def history_rewrites(requests: list[Request]) -> list[str]:
+    """Name each request that rewrote what the model saw before the first compaction.
+
+    Up to the first compaction a request must repeat the previous one (system, tools and
+    messages, without cache markers) and add to it, so the prompt cache holds. No request
+    may clear a tool result, or ask the API to clear tool uses.
+    """
+
+    problems = []
+    previous: Request | None = None
+    compacted = False
+    for index, request in enumerate(requests):
+        if CLEARED_TOOL_RESULT in request.dump():
+            problems.append(f"request {index} has a cleared tool result")
+        edits = (request.body.get("context_management") or {}).get("edits") or []
+        if cleared := [e["type"] for e in edits if e.get("type", "").startswith("clear_tool_uses")]:
+            problems.append(f"request {index} asks the API for {cleared}")
+        compacted = compacted or is_compaction(request)
+        if compacted:
+            continue
+        if previous is not None:
+            before = _without_cache_control(
+                [previous.body.get("system"), previous.body.get("tools"), previous.messages]
+            )
+            after = _without_cache_control(
+                [request.body.get("system"), request.body.get("tools"), request.messages]
+            )
+            if before[:2] != after[:2] or after[2][: len(before[2])] != before[2]:
+                problems.append(f"request {index} does not extend request {index - 1}")
+        previous = request
+    return problems
 
 
 def _plan(body: dict[str, Any]) -> list[dict[str, Any]]:

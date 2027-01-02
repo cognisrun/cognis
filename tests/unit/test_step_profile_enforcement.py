@@ -41,6 +41,7 @@ from cognis.models.workflow import (
     StepProfileMode,
     StepToolOverrides,
 )
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.builtin.datetime_tools import DATE_ARITHMETIC_TOOL, GET_CURRENT_DATETIME_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
@@ -393,7 +394,7 @@ def _turn(mode: StepProfileMode) -> StepContext:
 
 def _loop(llm: _ScriptedLLM, router: _RecordingRouter) -> AgentLoop:
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         context_assembler=_FakeContextAssembler(),
         tool_router=router,
         session_manager=_NoopSessionManager(),

@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "plans": {
+    "claude_subscription": {
+      "label": "Claude subscription",
+      "description": "Haiku, Sonnet, Opus and Fable through Claude Code.",
+      "presets": ["claude_code"],
+      "grades": {
+        "fast": ["anthropic/claude-haiku"],
+        "standard": ["anthropic/claude-sonnet"],
+        "smart": ["anthropic/claude-opus"],
+        "frontier": ["anthropic/claude-fable"]
+      }
+    },
+    "chatgpt_subscription": {
+      "label": "ChatGPT subscription",
+      "description": "OpenAI's models through your ChatGPT plan.",
+      "presets": ["chatgpt"],
+      "grades": {
+        "fast": ["openai/gpt-luna"],
+        "standard": ["openai/gpt-terra"],
+        "smart": ["openai/gpt-sol"],
+        "frontier": ["openai/gpt-astra"]
+      }
+    },
+    "openrouter": {
+      "label": "OpenRouter",
+      "description": "A low-cost open model for quick work, Claude for the rest.",
+      "presets": ["openrouter"],
+      "grades": {
+        "fast": ["openai/gpt-oss-120b", "anthropic/claude-haiku"],
+        "standard": ["anthropic/claude-sonnet"],
+        "smart": ["anthropic/claude-opus"],
+        "frontier": ["anthropic/claude-fable"]
+      }
+    },
+    "ollama": {
+      "label": "Local models (Ollama)",
+      "description": "Your local models, ordered by size. Free and private.",
+      "presets": ["ollama"],
+      "grades": {}
+    },
+    "mixed": {
+      "label": "All shared providers",
+      "description": "The best model of each grade from every shared provider.",
+      "presets": [],
+      "grades": {
+        "fast": ["anthropic/claude-haiku", "openai/gpt-luna", "openai/gpt-oss-120b"],
+        "standard": ["anthropic/claude-sonnet", "openai/gpt-terra"],
+        "smart": ["anthropic/claude-opus", "openai/gpt-sol"],
+        "frontier": ["anthropic/claude-fable", "openai/gpt-astra"]
+      }
+    }
+  },
+  "subscription_presets": ["claude_code", "codex_cli", "chatgpt"],
+  "media": {
+    "image_generation": ["gemini-[0-9.]+-.*image", "gpt-image", "imagen", "dall-e"],
+    "text_to_speech": ["eleven_.*v3", "eleven_", "gpt-4o-mini-tts", "tts-1"],
+    "speech_to_text": ["scribe_v2$", "scribe", "gpt-4o-transcribe", "whisper"],
+    "video_generation": ["veo-"],
+    "embedding": ["text-embedding-3-small", "embedding"]
+  },
+  "retired": {}
+}

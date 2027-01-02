@@ -95,7 +95,7 @@ def rendered(language: str) -> dict[str, Any]:
         ),
         {
             "collector": {"agent_id": "riker"},
-            "handlers": [{"agent_id": "riker"}, {"agent_id": "lumi"}],
+            "handlers": [{"agent_id": "riker"}, {"agent_id": "mara"}],
             "timezone": "Europe/Prague",
             "language": language,
         },
@@ -129,8 +129,8 @@ def journal_item(item_id: str, kind: str, state: str, notes: str | None = None) 
     closed = "now() - INTERVAL 4 SECOND" if state in ("done", "dropped") else "NULL"
     note = "NULL" if notes is None else f"'{notes}'"
     return (
-        f"('{item_id}', '{kind}', '{item_id}', 'lumi', 'agent:lumi', 'check:sweep', NULL, NULL, "
-        f"'{state}', 'silent', NULL, NULL, NULL, NULL, {note}, now(), 'lumi', now(), 'lumi', "
+        f"('{item_id}', '{kind}', '{item_id}', 'mara', 'agent:mara', 'check:sweep', NULL, NULL, "
+        f"'{state}', 'silent', NULL, NULL, NULL, NULL, {note}, now(), 'mara', now(), 'mara', "
         f"{closed})"
     )
 
@@ -152,18 +152,18 @@ def test_activity_page_counts_runs_idle_runs_noise_and_snoozes(tmp_path: Path) -
             # Run 1 closes and drops triage, run 4 closes a duplicate: nothing for the
             # person. Run 2 adds a reminder; run 3 snoozes an event and notifies.
             "INSERT INTO j.events VALUES "
-            "(now() - INTERVAL 4 SECOND, 'mail:1', 'lumi', 'close', NULL), "
-            "(now() - INTERVAL 4 SECOND, 'mail:2', 'lumi', 'drop', NULL), "
-            "(now() - INTERVAL 3 SECOND, 'rem:2', 'lumi', 'add', NULL), "
-            "(now() - INTERVAL 2 SECOND, 'cal:1', 'lumi', 'snooze', NULL), "
-            "(now() - INTERVAL 1 SECOND, 'mail:3', 'lumi', 'close', NULL), "
+            "(now() - INTERVAL 4 SECOND, 'mail:1', 'mara', 'close', NULL), "
+            "(now() - INTERVAL 4 SECOND, 'mail:2', 'mara', 'drop', NULL), "
+            "(now() - INTERVAL 3 SECOND, 'rem:2', 'mara', 'add', NULL), "
+            "(now() - INTERVAL 2 SECOND, 'cal:1', 'mara', 'snooze', NULL), "
+            "(now() - INTERVAL 1 SECOND, 'mail:3', 'mara', 'close', NULL), "
             # The collector's and the person's writes are not handler runs.
             f"(now() - INTERVAL 1 SECOND, 'rem:2', '{OWNER_ACTOR}', 'update', NULL)",
-            "INSERT INTO j.events SELECT now(), id, 'lumi', 'check', NULL FROM j.items",
+            "INSERT INTO j.events SELECT now(), id, 'mara', 'check', NULL FROM j.items",
             "INSERT INTO j.notify_log VALUES "
             "(now() - INTERVAL 2 SECOND, 'cal:1', 'preferred_channel', 'digest', NULL)",
         ],
-        actor="lumi",
+        actor="mara",
         commit="seed",
     )
     page = next(item for item in rendered("en")["pages"] if item["id"] == "activity")
@@ -181,7 +181,7 @@ def test_activity_page_counts_runs_idle_runs_noise_and_snoozes(tmp_path: Path) -
     assert [
         {key: row[key] for key in ("agent", "runs", "idle_pct", "dropped", "duplicates", "snoozes")}
         for row in rows
-    ] == [{"agent": "lumi", "runs": 4, "idle_pct": 50, "dropped": 1, "duplicates": 1, "snoozes": 1}]
+    ] == [{"agent": "mara", "runs": 4, "idle_pct": 50, "dropped": 1, "duplicates": 1, "snoozes": 1}]
 
 
 PARAMS = {"search": "", "agent": ["riker"], "period": "week", "garden_hide": ["weeds", "decision"]}
@@ -204,7 +204,7 @@ async def test_rendered_dashboard_has_no_placeholders_and_every_query_runs(
     found = list(queries(payload["pages"]))
 
     assert not [text for text in strings(payload) if "${" in text]
-    assert payload["params"]["agent"]["options"] == ["lumi", "riker"]
+    assert payload["params"]["agent"]["options"] == ["mara", "riker"]
     assert payload["params"]["period"]["default"] == "day"
     for query in found:
         for period in ("day", "week", "month", "year"):
@@ -387,7 +387,7 @@ def test_the_agent_filter_narrows_a_list_to_its_agents_items() -> None:
     connection.execute(
         "INSERT INTO journal.items VALUES "
         "('a', 'commitment', 'Mine', 'riker', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'riker'), "
-        "('b', 'commitment', 'Theirs', 'lumi', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'lumi')"
+        "('b', 'commitment', 'Theirs', 'mara', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'mara')"
     )
     connection.execute("ALTER TABLE journal.items ADD COLUMN data JSON")
     connection.execute("ALTER TABLE journal.items ADD COLUMN source VARCHAR")
@@ -398,7 +398,7 @@ def test_the_agent_filter_narrows_a_list_to_its_agents_items() -> None:
     )
     query = block_of(rendered("en"), "overview", "You promised")["rows"]["query"]
 
-    assert [row["id"] for row in run(connection, query, agent=["lumi"])] == ["b"]
+    assert [row["id"] for row in run(connection, query, agent=["mara"])] == ["b"]
     assert [row["id"] for row in run(connection, query, agent=[])] == ["a", "b"]
     assert [row["id"] for row in run(connection, query, agent=["riker"], search="theirs")] == []
 
@@ -432,7 +432,7 @@ def garden_connection() -> tuple[Any, str]:
     ]
     values = [
         f"('{i}', '{kind}', 'Done {i}', 'riker', 'done', NULL, NULL, '2026-01-01 10:00:00+00', "
-        f"'riker', 'lumi', '{closed}')"
+        f"'riker', 'mara', '{closed}')"
         for i, kind, closed in done
     ]
     open_items = [
@@ -446,12 +446,12 @@ def garden_connection() -> tuple[Any, str]:
     ]
     values += [
         f"('{i}', '{kind}', 'Open {i}', 'riker', '{state}', "
-        f"{'NULL' if due is None else repr(due)}, 'note', '{created}', 'lumi', 'lumi', NULL)"
+        f"{'NULL' if due is None else repr(due)}, 'note', '{created}', 'mara', 'mara', NULL)"
         for i, kind, state, due, created in open_items
     ]
     values.append(
         "('dropped', 'decision', 'Dropped', 'riker', 'dropped', NULL, NULL, "
-        "'2026-12-01 10:00:00+00', 'lumi', 'lumi', '2026-12-05 10:00:00+00')"
+        "'2026-12-01 10:00:00+00', 'mara', 'mara', '2026-12-05 10:00:00+00')"
     )
     connection.execute("INSERT INTO journal.items VALUES " + ", ".join(values))
     connection.execute(

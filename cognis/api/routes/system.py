@@ -16,7 +16,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from cognis import __version__
 from cognis.api.common import (
     api_exception,
-    forbid_mutation_for_viewer,
     require_admin,
     require_current_user,
 )
@@ -30,15 +29,13 @@ from cognis.api.models import (
     FederationHealthResponse,
     FederationStatusResponse,
     HealthResponse,
-    OnboardingStateRequest,
-    OnboardingStateResponse,
     ResolveAmbiguousDirectTurnRequest,
     ResolveAmbiguousDirectTurnResponse,
     StaleDirectTurnResponse,
     SystemDiagnosticsResponse,
 )
 from cognis.core.controller_runtime import ControllerLifecycleState
-from cognis.core.onboarding import ONBOARDING_STATE_KEY, configuration_readiness
+from cognis.core.onboarding import configuration_readiness
 from cognis.core.trusted_evidence import TRUSTED_EVIDENCE_POLICY_VERSION
 from cognis.store.database import check_connection
 from cognis.store.direct_turns import (
@@ -47,10 +44,8 @@ from cognis.store.direct_turns import (
     DirectTurnStore,
 )
 from cognis.store.queries import (
-    get_user_ui_state_value,
     list_agent_readiness_snapshots,
     list_llm_providers,
-    upsert_user_ui_state,
 )
 
 router = APIRouter()
@@ -272,7 +267,8 @@ async def _migration_version(request: Request) -> str | None:
 async def health(request: Request) -> HealthResponse:
     providers = await request.app.state.providers.health()
     status = "healthy"
-    if any(item.status not in {"healthy", "unknown"} for item in providers.values()):
+    # "disabled": an optional service (Mnemory) that this instance did not install.
+    if any(item.status not in {"healthy", "unknown", "disabled"} for item in providers.values()):
         status = "degraded"
     # Federation is optional, so being inactive never degrades the controller. Without
     # the database its state is unknown, and readiness reports that outage.
@@ -357,28 +353,6 @@ async def pwa_reset() -> HTMLResponse:
     )
 
 
-@router.get("/api/v1/onboarding", response_model=OnboardingStateResponse)
-async def onboarding_state(request: Request) -> OnboardingStateResponse:
-    user = require_current_user(request)
-    async with request.app.state.session_factory() as session:
-        value = await get_user_ui_state_value(session, user.email, ONBOARDING_STATE_KEY)
-    return OnboardingStateResponse.model_validate(value or {})
-
-
-@router.put("/api/v1/onboarding", response_model=OnboardingStateResponse)
-async def update_onboarding_state(
-    request: Request, payload: OnboardingStateRequest
-) -> OnboardingStateResponse:
-    user = require_current_user(request)
-    forbid_mutation_for_viewer(request)
-    async with request.app.state.session_factory() as session:
-        await upsert_user_ui_state(
-            session, user.email, ONBOARDING_STATE_KEY, payload.model_dump(mode="json")
-        )
-        await session.commit()
-    return OnboardingStateResponse(status=payload.status)
-
-
 @router.get("/api/v1/system/diagnostics", response_model=SystemDiagnosticsResponse)
 async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
     require_admin(request)
@@ -393,10 +367,12 @@ async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
         request.app.state.session_factory,
         request.app.state.providers.llm,
         user.email,
+        mnemory_installed="mnemory" in request.app.state.providers.memory.installed,
         agents=agents,
     )
-    services_ready = all(
-        provider_health[key].status == "healthy" for key in ("memory", "guardrails")
+    mnemory_installed = provider_health["memory"].status != "disabled"
+    services_ready = provider_health["guardrails"].status == "healthy" and (
+        not mnemory_installed or provider_health["memory"].status == "healthy"
     )
 
     provider_test_results: dict[str, Any] = getattr(request.app.state, "provider_test_results", {})
@@ -418,6 +394,7 @@ async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
 
     return SystemDiagnosticsResponse(
         readiness={
+            "mnemory_installed": mnemory_installed,
             "mnemory_reachable": provider_health["memory"].status == "healthy",
             "intaris_reachable": provider_health["guardrails"].status == "healthy",
             "llm_provider_configured": len(providers) > 0,

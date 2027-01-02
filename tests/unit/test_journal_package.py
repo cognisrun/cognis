@@ -29,6 +29,7 @@ from cognis.core.workflow_management import workflow_definition_digest
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.models import (
     Agent,
+    AgentHookAssignmentRow,
     ArtifactGrantRow,
     ArtifactRecordRow,
     DeliverableRow,
@@ -172,6 +173,7 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
                 "extra_vars": {"note": "export"},
             },
             "dashboard": True,
+            "capture_agents": [],
         }
         assert actions(adopted) == {
             "journal": ("adopt", None),
@@ -188,6 +190,9 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
             f"schedule.handler[{BROOK}]": ("update", "repair_provenance"),
             "schedule.export": ("adopt", None),
             "schedule.review": ("adopt", None),
+            # Journal 1.6 turns on capture for the handlers.
+            f"hook.capture[{ATLAS}]": ("create", "created"),
+            f"hook.capture[{BROOK}]": ("create", "created"),
         }, json.dumps([op.model_dump() for op in adopted.operations], default=str)[:3000]
         repair = next(op for op in adopted.operations if op.action == "update")
         assert repair.resource_id == legacy.schedules[f"handler[{BROOK}]"]
@@ -554,7 +559,10 @@ async def test_the_rollout_deployment_adopts_without_a_single_write(tmp_path: Pa
 
         adopted = await plan(service, action="adopt", adopt={"journal": rollout["journal"]})
 
-        assert {op.action for op in adopted.operations} <= {"adopt", "noop"}, actions(adopted)
+        # The only writes are the capture hooks Journal 1.6 turns on for the handlers.
+        writes = {key for key, (action, _) in actions(adopted).items() if action == "create"}
+        assert writes == {f"hook.capture[{agent}]" for agent in (ATLAS, BROOK, CEDAR)}
+        assert {op.action for op in adopted.operations} <= {"adopt", "noop", "create"}
         assert all(op.detail != "repair_provenance" for op in adopted.operations)
         assert sorted(actions(adopted)) == sorted(
             [
@@ -568,6 +576,7 @@ async def test_the_rollout_deployment_adopts_without_a_single_write(tmp_path: Pa
                 "schedule.collect",
                 *(f"schedule.handler[{agent}]" for agent in (ATLAS, BROOK, CEDAR)),
                 "schedule.review",
+                *(f"hook.capture[{agent}]" for agent in (ATLAS, BROOK, CEDAR)),
             ]
         )
         assert [item["agent_id"] for item in adopted.config["handlers"]] == [ATLAS, BROOK, CEDAR]
@@ -688,10 +697,11 @@ async def test_adopting_a_journal_with_an_older_guard_installs_the_current_guard
         journal = next(op for op in adopted.operations if op.resource_key == "journal")
         assert journal.action == "update"
         assert [entry.path for entry in journal.diff or []] == ["/maintain/guard"]
-        assert {op.action for op in adopted.operations if op.resource_key != "journal"} <= {
-            "adopt",
-            "update",
-        }
+        assert {
+            op.action
+            for op in adopted.operations
+            if op.resource_key != "journal" and op.kind != "hook_assignment"
+        } <= {"adopt", "update"}
         result = await service.apply_plan(OWNER, adopted.plan_id, adopted.plan_hash)
         assert result.status == "applied", result
         added = await add_triage_item("triage:after")
@@ -769,8 +779,11 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             f"schedule.handler[{ATLAS}]",
             f"schedule.handler[{BROOK}]",
             "schedule.review",
+            f"hook.capture[{ATLAS}]",
+            f"hook.capture[{BROOK}]",
         ]
         copy = {op.resource_key: (op.title, op.summary) for op in created.operations}
+        assert copy[f"hook.capture[{ATLAS}]"][0] == "Capture open loops for Research helper"
         assert copy[f"grant[{ATLAS}]"][0] == "Access for Research helper"
         assert copy[f"grant[{BROOK}]"][0] == "Access for Inbox helper"
         assert copy["schedule.collect"] == (
@@ -903,6 +916,7 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             f"grant[{DUNE}]": ("create", "created"),
             "schedule.collect": ("update", None),
             f"schedule.handler[{DUNE}]": ("create", None),
+            f"hook.capture[{DUNE}]": ("create", "created"),
         }
         cron = next(op for op in reconfigured.operations if op.resource_key == "schedule.collect")
         assert [entry.model_dump(by_alias=True) for entry in cron.diff or []] == [
@@ -918,6 +932,7 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
         )
         assert changes(dropped) == {
             f"schedule.handler[{BROOK}]": ("delete", None),
+            f"hook.capture[{BROOK}]": ("delete", None),
             f"grant[{BROOK}]": ("delete", None),
         }
         applied = await service.apply_plan(OWNER, dropped.plan_id, dropped.plan_hash)
@@ -930,6 +945,9 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
                 )
             )
             assert brook is None
+            # The app turned it on where there was none: taking it back deletes it.
+            brook_hook = await db.get(AgentHookAssignmentRow, (BROOK, "app:cognis.journal:capture"))
+            assert brook_hook is None
 
         # Remove: schedules and workflows go, data and documents stay.
         removal = await plan(service, action="remove", configuration_id=result.configuration_id)
@@ -949,6 +967,8 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             "workflow.review",
             f"grant[{CEDAR}]",
             f"grant[{DUNE}]",
+            f"hook.capture[{ATLAS}]",
+            f"hook.capture[{DUNE}]",
         }
         done = await service.apply_plan(OWNER, removal.plan_id, removal.plan_hash)
         assert done.status == "applied", done
@@ -958,6 +978,10 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             assert await db.get(ArtifactRecordRow, journal) is not None
             assert await get_deliverable_lineage_head(db, ledger["dashboard"]) is not None
             assert list(await db.scalars(sa.select(PackageClaimRow))) == []
+            hooks_on = await db.scalars(
+                sa.select(AgentHookAssignmentRow).where(AgentHookAssignmentRow.enabled.is_(True))
+            )
+            assert list(hooks_on) == []
         detail = await service.get_configuration(OWNER, result.configuration_id)
         assert detail.status == "removed" and detail.resources == []
 
@@ -974,9 +998,260 @@ def lay_journal_without_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     del fields["review"]["properties"]["agent_profile_id"]
     for resource in manifest["resources"]:
         resource.pop("agent_profile_id", None)
+    del fields["capture_agents"]
+    manifest["resources"] = [
+        resource for resource in manifest["resources"] if resource["key"] != "hook.capture"
+    ]
     path.write_text(json.dumps(manifest))
     monkeypatch.setattr(package_manifest, "BUNDLED_ROOT", root)
     bundled_packages.cache_clear()
+
+
+def lay_journal_1_5_0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the bundled Journal 1.5.0: the capture hook, turned on by hand."""
+    root = tmp_path / "system_skills"
+    shutil.copytree(JOURNAL_ROOT, root / "journal")
+    path = root / "journal/cognis-package.json"
+    manifest = json.loads(path.read_text())
+    manifest["version"] = "1.5.0"
+    del manifest["config_schema"]["properties"]["capture_agents"]
+    manifest["resources"] = [
+        resource for resource in manifest["resources"] if resource["key"] != "hook.capture"
+    ]
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(package_manifest, "BUNDLED_ROOT", root)
+    bundled_packages.cache_clear()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_a_journal_in_use_keeps_its_entries_and_documents_through_1_6(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    from cognis.core.artifact_revisions import ContentActor
+    from cognis.core.data_sql import controller_sql
+    from cognis.core.packages.live import LiveReader
+    from cognis.store.queries import get_deliverable_lineage_head
+
+    lay_journal_1_5_0(tmp_path, monkeypatch)
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=NEW_CONFIG)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "applied", result
+        ledger = await ledger_of(env, result.configuration_id)
+        journal, dashboard = ledger["journal"], ledger["dashboard"]
+        # A journal in use: an entry an agent wrote, and one from the dashboard's action.
+        added = await controller_sql(
+            {"sources": {"j": journal}, "sql": TRIAGE_ITEM, "commit": "triage"},
+            factory=env.factory,
+            store=env.store,
+            actor=ContentActor(OWNER, ATLAS, env.conversations[ATLAS], None),
+            call_id="triage:1",
+        )
+        assert not added.is_error, added.output
+        async with env.factory() as db:
+            head = await get_deliverable_lineage_head(db, dashboard)
+        assert head is not None
+        await hydrate_deliverable_payload(head, env.store)
+        remind = head.rich_payload["actions"]["remind"]["workflow"]["steps"][0]["tool_call"]
+        reminded = await controller_sql(
+            {
+                **remind["args"],
+                "params": {"title": "Call the plumber", "when": "2026-12-11T09:00:00Z", "note": ""},
+            },
+            factory=env.factory,
+            store=env.store,
+            actor=ContentActor(OWNER, ATLAS, None, None),
+            call_id="action:remind",
+            initiated_by=f"user:{OWNER}",
+        )
+        assert not reminded.is_error, reminded.output
+
+        async def state() -> dict[str, Any]:
+            reader = LiveReader(env.factory, env.store, OWNER)
+            items = (await reader.table(journal, "j", "items", "id", "title")).values
+            async with env.factory() as db:
+                head = await get_deliverable_lineage_head(db, dashboard)
+            assert head is not None
+            await hydrate_deliverable_payload(head, env.store)
+            return {
+                "items": items,
+                "meta_dashboard": (await read_meta(env, journal))["dashboard"],
+                "ledger": await ledger_of(env, result.configuration_id),
+                "dashboard_reads_journal": journal in json.dumps(head.rich_payload),
+            }
+
+        before = await state()
+        assert sorted(before["items"].values()) == ["Call the plumber", "Mail: Parcel"]
+        assert before["meta_dashboard"] == dashboard and before["dashboard_reads_journal"]
+
+        monkeypatch.undo()
+        bundled_packages.cache_clear()
+        service = await make_service(env)
+        update = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert {
+            key: value for key, value in changes(update).items() if not key.startswith("hook.")
+        } == {}
+        applied = await service.apply_plan(OWNER, update.plan_id, update.plan_hash)
+        assert applied.status == "applied", applied
+
+        after = await state()
+        assert after["items"] == before["items"]
+        assert (after["meta_dashboard"], after["dashboard_reads_journal"]) == (dashboard, True)
+        assert {
+            key: value for key, value in after["ledger"].items() if not key.startswith("hook.")
+        } == before["ledger"]
+
+        again = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert changes(again) == {}, actions(again)
+        assert (await service.apply_plan(OWNER, again.plan_id, again.plan_hash)).status == (
+            "applied"
+        )
+        assert await state() == after
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_journal_1_6_turns_capture_on_and_keeps_what_the_person_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    lay_journal_1_5_0(tmp_path, monkeypatch)
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=NEW_CONFIG)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "applied", result
+        capture = "app:cognis.journal:capture"
+        async with env.factory() as db:
+            # Under 1.5.0 the person turned capture on for atlas by hand, and on and off
+            # again with a different setting for brook.
+            db.add(AgentHookAssignmentRow(agent_id=ATLAS, hook_id=capture, enabled=True))
+            db.add(
+                AgentHookAssignmentRow(
+                    agent_id=BROOK, hook_id=capture, enabled=False, run_separately=True
+                )
+            )
+            await db.commit()
+        monkeypatch.undo()
+        bundled_packages.cache_clear()
+        service = await make_service(env)
+
+        update = await plan(
+            service,
+            action="configure",
+            configuration_id=result.configuration_id,
+            config={**NEW_CONFIG, "capture_agents": [{"agent_id": DUNE}]},
+        )
+
+        # A capture agent also gets access to write what it captures.
+        assert changes(update) == {
+            f"grant[{DUNE}]": ("create", "created"),
+            f"hook.capture[{ATLAS}]": ("adopt", "observed"),
+            f"hook.capture[{DUNE}]": ("create", "created"),
+        }
+        assert actions(update)[f"hook.capture[{BROOK}]"] == ("noop", "changed_locally")
+        applied = await service.apply_plan(OWNER, update.plan_id, update.plan_hash)
+        assert applied.status == "applied", applied
+        async with env.factory() as db:
+            enabled = {
+                row.agent_id: row.enabled
+                for row in await db.scalars(
+                    sa.select(AgentHookAssignmentRow).where(
+                        AgentHookAssignmentRow.hook_id == capture
+                    )
+                )
+            }
+        assert enabled == {ATLAS: True, BROOK: False, DUNE: True}
+        again = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert changes(again) == {}, actions(again)
+
+        # Removing the setup restores only what it changed: the hook it turned on goes,
+        # the ones the person had set up before stay as they are.
+        removal = await plan(service, action="remove", configuration_id=result.configuration_id)
+        assert {key: value for key, value in actions(removal).items() if "hook" in key} == {
+            f"hook.capture[{ATLAS}]": ("kept", "detached"),
+            f"hook.capture[{DUNE}]": ("delete", None),
+        }
+        assert (await service.apply_plan(OWNER, removal.plan_id, removal.plan_hash)).status == (
+            "applied"
+        )
+        async with env.factory() as db:
+            left = {
+                row.agent_id: row.enabled
+                for row in await db.scalars(
+                    sa.select(AgentHookAssignmentRow).where(
+                        AgentHookAssignmentRow.hook_id == capture
+                    )
+                )
+            }
+        assert left == {ATLAS: True, BROOK: False}
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_a_removed_capture_hook_stays_removed_when_its_agent_comes_back(
+    tmp_path: Path, backend: str
+) -> None:
+    from cognis.core.agent_writes import prepare_agent_update
+    from cognis.core.hooks import manage_hooks
+    from cognis.store.queries import update_agent
+
+    capture = "app:cognis.journal:capture"
+    with_dune = {**NEW_CONFIG, "capture_agents": [{"agent_id": DUNE}]}
+    key = f"hook.capture[{DUNE}]"
+
+    async def dune_capture() -> bool | None:
+        async with env.factory() as db:
+            row = await db.get(AgentHookAssignmentRow, (DUNE, capture))
+            return None if row is None else row.enabled
+
+    async def reconfigure(config: dict[str, Any]) -> Any:
+        made = await plan(
+            service, action="configure", configuration_id=result.configuration_id, config=config
+        )
+        applied = await service.apply_plan(OWNER, made.plan_id, made.plan_hash)
+        assert applied.status == "applied", applied
+        return made
+
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=with_dune)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "applied", result
+        assert await dune_capture() is True
+
+        # The person removes the hook the app turned on, then saves the agent's settings
+        # from a client that does not know about opt-outs.
+        async with env.factory() as db:
+            await manage_hooks(
+                db, owner=OWNER, action="hook_assignments_remove", agent_id=DUNE, hook_id=capture
+            )
+            await db.commit()
+        async with env.factory() as db:
+            row = await db.get(Agent, DUNE)
+            updates, _ = await prepare_agent_update(
+                db, row, {"tools": {"delegation_tools": True}}, memory=None
+            )
+            await update_agent(db, DUNE, updates=updates)
+            await db.commit()
+
+        # The agent leaves the setup and comes back: the app never sets the hook again.
+        await reconfigure(NEW_CONFIG)
+        back = await reconfigure(with_dune)
+        assert actions(back)[key] == ("noop", "opted_out")
+        assert await dune_capture() is None
+        health = (await service.get_configuration(OWNER, result.configuration_id)).health
+        assert "hook_off" not in {issue.code for issue in health.issues}
+
+        # Only the person turning it on again lets the app manage it again.
+        async with env.factory() as db:
+            await manage_hooks(
+                db,
+                owner=OWNER,
+                action="hook_assignments_put",
+                agent_id=DUNE,
+                assignment={"hook_id": capture, "enabled": True},
+            )
+            await db.commit()
+        assert actions(await reconfigure(with_dune))[key] != ("noop", "opted_out")
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
@@ -1009,7 +1284,13 @@ async def test_an_existing_journal_gets_a_profile_for_a_handler_in_place(
         bundled_packages.cache_clear()
         service = await make_service(env)
         update = await plan(service, action="configure", configuration_id=result.configuration_id)
-        assert changes(update) == {}
+        assert changes(update) == {
+            f"hook.capture[{ATLAS}]": ("create", "created"),
+            f"hook.capture[{BROOK}]": ("create", "created"),
+        }
+        assert (await service.apply_plan(OWNER, update.plan_id, update.plan_hash)).status == (
+            "applied"
+        )
 
         chosen = {
             **NEW_CONFIG,
@@ -1080,6 +1361,8 @@ async def test_a_configuration_names_its_resources_as_a_person_knows_them(tmp_pa
             f"schedule.handler[{ATLAS}]": "Journal handler for Research helper",
             f"schedule.handler[{BROOK}]": "Journal handler for Inbox helper",
             "schedule.review": "Journal review",
+            f"hook.capture[{ATLAS}]": "Capture open loops for Research helper",
+            f"hook.capture[{BROOK}]": "Capture open loops for Inbox helper",
         }
         # The review named the same resources the same way.
         planned = {op.resource_key: op.title for op in created.operations}

@@ -9,12 +9,14 @@
   import Card from '$lib/components/ui/Card.svelte';
   import { confirmAction } from '$lib/stores/confirm';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
-  import type { AccessKey } from '$lib/types/api';
+  import type { AccessKey, AccessKeyRefusal } from '$lib/types/api';
 
-  /** Keys with which programs outside Cognis use an agent. For its owner, while federation is active. */
+  /** Keys with which programs outside Cognis use an agent. For its owner; independent of federation. */
   let { agentId, agentName }: { agentId: string; agentName: string } = $props();
 
   let keys = $state.raw<AccessKey[] | null>(null);
+  // Why no key works here at the moment.
+  let refusal = $state.raw<AccessKeyRefusal | null>(null);
   let error = $state('');
   let open = $state.raw<{ issued: AccessKey | null } | null>(null);
   let revoking = $state('');
@@ -24,7 +26,9 @@
   async function load(): Promise<void> {
     error = '';
     try {
-      keys = (await api.agents.accessKeys(agentId)).keys;
+      const page = await api.agents.accessKeys(agentId);
+      keys = page.keys;
+      refusal = page.unavailable_reason ?? null;
     } catch (caught) {
       error = asApiError(caught).message;
     }
@@ -57,6 +61,12 @@
     return parts.join(' · ');
   }
 
+  const WHY: Record<AccessKeyRefusal, string> = {
+    access_keys_disabled: 'Access keys are turned off on this Cognis. An administrator can turn them on in the settings.',
+    no_public_address: 'This Cognis has no public HTTPS address, so no program can reach it.',
+    origin_blocked: 'The address of this program is on the list of blocked instances.'
+  };
+
   const STATUS: Record<AccessKey['status'], string> = {
     active: '', not_shown: 'Not seen yet', expired: 'Expired', unavailable: 'Unavailable'
   };
@@ -66,13 +76,18 @@
   <Card class="p-4 sm:p-5">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="min-w-0 flex-1 basis-56">
-        <h2 id={titleId} class="text-lg font-semibold text-strong">Access keys</h2>
-        <p class="mt-1 text-sm text-muted">Let a program outside Cognis that speaks A2A use this agent. Your agent then works for whoever has the key.</p>
+        <h2 id={titleId} class="text-lg font-semibold text-strong">Programs outside Cognis (A2A)</h2>
+        <p class="mt-1 text-sm text-muted">Give a program that speaks A2A a key to use this agent. Your agent then works for whoever has the key. People on another Cognis need no key: share the agent with them instead.</p>
       </div>
-      <Button variant="secondary" size="sm" onclick={() => { open = { issued: null }; }}>
-        <Plus class="mr-1.5 h-4 w-4" aria-hidden="true" />New key
-      </Button>
+      {#if !refusal}
+        <Button variant="secondary" size="sm" onclick={() => { open = { issued: null }; }}>
+          <Plus class="mr-1.5 h-4 w-4" aria-hidden="true" />New key
+        </Button>
+      {/if}
     </div>
+    {#if refusal}
+      <p role="status" class="mt-4 rounded-xl border border-warning-border bg-warning-subtle px-4 py-3 text-sm text-warning" data-testid="access-keys-unavailable">{WHY[refusal]}</p>
+    {/if}
     {#if error}
       <p role="alert" class="mt-4 flex flex-wrap items-center gap-3 text-sm text-danger">{error} <Button variant="secondary" size="sm" onclick={() => void load()}>Retry</Button></p>
     {/if}
@@ -86,10 +101,10 @@
                 {#if STATUS[key.status]}<Badge class="border-warning-border bg-warning-subtle text-warning">{STATUS[key.status]}</Badge>{/if}
               </p>
               <p class="mt-0.5 text-xs text-muted [overflow-wrap:anywhere]">{describe(key)}</p>
-              {#if key.status === 'unavailable'}<p class="mt-0.5 text-xs text-muted">The rules of your administrator exclude this program at the moment.</p>{/if}
+              {#if key.status === 'unavailable' && key.unavailable_reason && key.unavailable_reason !== refusal}<p class="mt-0.5 text-xs text-muted">{WHY[key.unavailable_reason]}</p>{/if}
             </div>
             <div class="flex shrink-0 gap-2">
-              {#if key.status === 'not_shown'}
+              {#if key.status === 'not_shown' && !refusal}
                 <Button size="sm" aria-label={`Show the key of ${key.name}`} onclick={() => { open = { issued: key }; }}>Show key</Button>
               {/if}
               <Button size="sm" variant="danger" aria-label={`Revoke the key of ${key.name}`} disabled={revoking === key.access_key_id} onclick={() => void revoke(key)}>Revoke</Button>

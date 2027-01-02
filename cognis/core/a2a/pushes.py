@@ -170,7 +170,12 @@ class Pushes:
             raise TaskRefusedError(Refusal.PUSH_ELSEWHERE)
 
     async def origin(self, caller: KeyCaller) -> InstanceOrigin | None:
-        """Return where the program runs, as the owner of the key registered it."""
+        """Return where the program runs, as the owner of the key registered it.
+
+        None also while this instance cannot send anything to programs.
+        """
+        if self._federation.program_client is None:
+            return None
         async with self._session_factory() as session:
             return await _origin_of(session, caller)
 
@@ -358,8 +363,7 @@ class Pushes:
             )
 
     async def _post(self, push: _Push) -> None:
-        runtime = self._federation.runtime
-        assert runtime is not None  # The access needs an active federation.
+        client = self._federation.program_client
         token, scheme, credentials = push.values
         headers = {"Content-Type": "application/json"}
         if token:
@@ -367,7 +371,10 @@ class Pushes:
         if credentials:
             headers["Authorization"] = f"{scheme} {credentials}"
         try:
-            answer = await runtime.client.request(
+            if client is None:
+                # Stays so until the next start: the HTTPS context could not be loaded.
+                raise FederationUnreachableError(unsent=True)
+            answer = await client.request(
                 push.origin,
                 "POST",
                 push.target,

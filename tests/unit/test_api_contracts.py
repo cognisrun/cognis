@@ -40,6 +40,8 @@ from cognis.api.chat_v2.schemas import (
 from cognis.api.chat_v2.sync import conversation_summary_from_row
 from cognis.api.models import (
     AgentGrantResponse,
+    AgentMemoryImportRequest,
+    AgentMemoryImportResponse,
     AgentResponse,
     AgentSkillUsageResponse,
     BackgroundCommandDetailResponse,
@@ -64,7 +66,6 @@ from cognis.api.models import (
     ModelRoutingEntry,
     ModelRoutingResponse,
     NavigationSummaryResponse,
-    OnboardingStateResponse,
     PendingPauseResponse,
     ProjectTaskSummaryResponse,
     ProviderMonitorResponse,
@@ -397,9 +398,55 @@ def test_skill_share_contracts_match_ui_types() -> None:
     assert "skills" in ui_fields("Project") and "skills" in ProjectResponse.model_fields
 
 
+def test_model_plan_contracts_match_ui_types() -> None:
+    from fastapi import FastAPI
+
+    from cognis.api import models
+    from cognis.api.routes import model_plans
+
+    app = FastAPI()
+    app.include_router(model_plans.router)
+    paths = app.openapi()["paths"]
+    for path, method, name in (
+        ("/api/v1/model-plans", "get", "ModelPlansResponse"),
+        ("/api/v1/model-plans/apply", "post", "ModelReconcileResponse"),
+        ("/api/v1/model-grades/{grade}/mode", "post", "ModelReconcileResponse"),
+        ("/api/v1/model-routing/{role}/mode", "post", "ModelReconcileResponse"),
+        ("/api/v1/model-capabilities", "get", "ModelCapabilitiesResponse"),
+        ("/api/v1/model-offers/{offer_id}/accept", "post", "ModelOfferAcceptResponse"),
+        ("/api/v1/model-offers/{offer_id}/dismiss", "post", "ModelOfferView"),
+    ):
+        schema = paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        assert schema == {"$ref": f"#/components/schemas/{name}"}, path
+    source = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^  (\w+)\??:", body.group(1), re.M))
+
+    for name in (
+        "ModelRoutingEntry",
+        "ModelTarget",
+        "ModelGradeView",
+        "ModelPlanGrade",
+        "ModelPlanView",
+        "ModelPlansResponse",
+        "ModelPlanApplyRequest",
+        "ModelChange",
+        "ModelReconcileResponse",
+        "ModelCapabilitiesResponse",
+        "ModelOfferView",
+        "ModelOfferAcceptResponse",
+        "ModelDiscoveryResult",
+    ):
+        assert ui_fields(name) == set(getattr(models, name).model_fields), name
+
+
 def test_profile_and_sharing_contracts_match_ui_types() -> None:
     from cognis.api.models import (
         AgentGrantResponse,
+        AgentTemplateResponse,
         ProfileResponse,
         ProfileUpdateRequest,
         ProjectGrantResponse,
@@ -429,6 +476,7 @@ def test_profile_and_sharing_contracts_match_ui_types() -> None:
         ("UserUpdatePayload", UserUpdateRequest),
         ("ProjectGrant", ProjectGrantResponse),
         ("AgentGrant", AgentGrantResponse),
+        ("AgentTemplateResponse", AgentTemplateResponse),
         ("KnowledgebaseShareModel", KnowledgebaseShareModel),
         ("KnowledgebaseShareCandidate", KnowledgebaseShareCandidate),
     ):
@@ -1406,12 +1454,6 @@ def test_chat_v2_error_turn_identity_contract() -> None:
     )
 
 
-def test_onboarding_state_response_contract() -> None:
-    assert OnboardingStateResponse().model_dump() == {"status": "pending"}
-    for status in ("completed", "dismissed"):
-        assert OnboardingStateResponse.model_validate({"status": status}).status == status
-
-
 def test_executor_monitor_update_contract() -> None:
     frame = WebSocketExecutorMonitorUpdate(
         executor_id="host-linux",
@@ -1651,14 +1693,17 @@ def test_project_task_page_preserves_readable_card_metadata_without_runtime() ->
     assert "progress_summary" not in item
 
 
-def test_provider_monitor_contract_includes_freshness_policy_and_usage() -> None:
+@pytest.mark.parametrize(
+    "source", ["anthropic_subscription_usage", "claude_code_subscription_usage"]
+)
+def test_provider_monitor_contract_includes_freshness_policy_and_usage(source: str) -> None:
     response = ProviderMonitorResponse(
         provider_id="claude",
         display_name="Claude",
         monitoring={},
         usage={
             "provider_id": "claude",
-            "source": "anthropic_subscription_usage",
+            "source": source,
             "primary": {"used_percent": 85},
         },
         alert_severity="warning",
@@ -1671,6 +1716,7 @@ def test_provider_monitor_contract_includes_freshness_policy_and_usage() -> None
         "critical_percent": 0,
     }
     assert payload["usage"]["primary"]["used_percent"] == 85
+    assert payload["usage"]["source"] == source
     assert {
         "checked_at",
         "health_checked_at",
@@ -1956,6 +2002,23 @@ def test_agent_skill_usage_response_accepts_every_report_row(assignment: str) ->
         assert response.assignment == assignment
 
 
+def test_agent_memory_import_contract_matches_the_copy_result() -> None:
+    from cognis.providers.memory.migration import CopyResult
+
+    result = CopyResult(copied=2, already_copied=1)
+    result.skip("over_budget", 3)
+    response = AgentMemoryImportResponse(source="mnemory", target="notes", **result.as_dict())
+    assert response.model_dump() == {
+        "source": "mnemory",
+        "target": "notes",
+        "copied": 2,
+        "already_copied": 1,
+        "skipped": {"over_budget": 3},
+    }
+    with pytest.raises(ValidationError):
+        AgentMemoryImportRequest.model_validate({"source": "none"})
+
+
 def test_agent_grant_response_round_trip() -> None:
     response = AgentGrantResponse(
         grant_id="grant-1",
@@ -2115,12 +2178,12 @@ class TestTaskCreateRequest:
             title="Task",
             session_policy={
                 "allow_policies": ["Session may pass AWS SSO"],
-                "deny_policies": ["Session must not write through SSM"],
+                "deny_policies": ["Session must not write to production"],
             },
         )
 
         assert create.session_policy.allow_policies == ["Session may pass AWS SSO"]
-        assert create.session_policy.deny_policies == ["Session must not write through SSM"]
+        assert create.session_policy.deny_policies == ["Session must not write to production"]
 
 
 class TestScheduleRequests:
@@ -3519,6 +3582,10 @@ def test_package_routes_return_the_contract_models() -> None:
         ("/api/v1/packages/{package_id}", "get"): "PackageDetail",
         ("/api/v1/package-configurations", "get"): "PackageConfigurationSummary[]",
         ("/api/v1/package-configurations/{configuration_id}", "get"): "PackageConfigurationDetail",
+        (
+            "/api/v1/package-configurations/{configuration_id}/checks",
+            "post",
+        ): "PackageCheckOutcome[]",
         ("/api/v1/package-plans", "post"): "PackagePlan",
         ("/api/v1/package-plans/{plan_id}", "get"): "PackagePlan",
         ("/api/v1/package-plans/{plan_id}/apply", "post"): "PackagePlanResult",
@@ -3609,9 +3676,16 @@ def test_package_routes_return_the_contract_models() -> None:
     assert {"status", "configuration_id", "applied_by_agent_id", "operation_results"} <= set(
         package_models.PackagePlanResult.model_fields
     )
-    assert {"id", "name", "summary", "version", "app", "skills", "configuration_count"} <= set(
-        package_models.PackageSummary.model_fields
-    )
+    assert {
+        "id",
+        "name",
+        "summary",
+        "version",
+        "app",
+        "skills",
+        "configuration_count",
+        "template",
+    } <= set(package_models.PackageSummary.model_fields)
     assert {
         "description",
         "config_schema",
@@ -3619,7 +3693,14 @@ def test_package_routes_return_the_contract_models() -> None:
         "resources",
         "permissions",
         "configurations",
+        "sign_in",
+        "integration_choices",
     } <= set(package_models.PackageDetail.model_fields)
+    assert set(package_models.PackageIntegrationChoice.model_fields) == {
+        "configuration_id",
+        "title",
+    }
+    assert set(package_models.PackageSignIn.model_fields) == {"mode", "client_type", "redirect_uri"}
     assert {
         "id",
         "package_id",
@@ -3658,6 +3739,12 @@ def test_package_routes_return_the_contract_models() -> None:
         "kind",
         "resource_id",
         "title",
+    }
+    assert set(package_models.PackageCheckOutcome.model_fields) == {
+        "key",
+        "status",
+        "error_code",
+        "duration_ms",
     }
     # Adopt inputs keep the manifest's widget keys on the wire.
     adopt_input = package_models.PackageAdoptInput(
@@ -3996,3 +4083,49 @@ def test_federated_sharing_models_match_the_routes_and_the_ui_types() -> None:
         ("GET", "/people"): PeopleResult,
         ("GET", "/short-handle"): ShortHandleCheck | None,
     }
+
+
+def test_setup_doctor_and_system_notice_contracts_match_ui_types() -> None:
+    from cognis.api.models import TaskAgentFix
+    from cognis.api.routes import inbox, setup
+    from cognis.core.doctor import DoctorCheck, DoctorReport
+    from cognis.core.inbox import InboxItem, NoticeSubject
+    from cognis.core.setup import MainAssistant, SetupAction, SetupChat, SetupState, SetupView
+    from cognis.core.setup_starters import StarterOption, StarterPackage
+
+    routes = {
+        (method, route.path): route.response_model
+        for router in (setup.router, inbox.router)
+        for route in router.routes
+        for method in route.methods
+    }
+    assert routes[("GET", "/api/v1/setup")] is SetupView
+    assert routes[("PUT", "/api/v1/setup")] is SetupView
+    assert routes[("POST", "/api/v1/setup/chat")] is SetupChat
+    assert routes[("GET", "/api/v1/doctor")] is DoctorReport
+    assert routes[("POST", "/api/v1/doctor/run")] is DoctorReport
+    assert routes[("GET", "/api/v1/inbox/{notification_id}/fix")] is TaskAgentFix
+    assert routes[("POST", "/api/v1/inbox/{notification_id}/fix")] is TaskAgentFix
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    for name, model in (
+        ("InboxItem", InboxItem),
+        ("NoticeSubject", NoticeSubject),
+        ("SetupState", SetupState),
+        ("SetupAction", SetupAction),
+        ("MainAssistant", MainAssistant),
+        ("SetupView", SetupView),
+        ("SetupChat", SetupChat),
+        ("StarterOption", StarterOption),
+        ("StarterPackage", StarterPackage),
+        ("DoctorCheck", DoctorCheck),
+        ("DoctorReport", DoctorReport),
+        ("NoticeFixRequest", inbox.NoticeFixRequest),
+    ):
+        assert ui_fields(name) == set(model.model_fields), name

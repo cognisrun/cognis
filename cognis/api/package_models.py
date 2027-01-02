@@ -29,6 +29,15 @@ PackageHealthCode = Literal[
     "task_waiting",
     "data_stale",
     "profile_missing",
+    "hook_off",
+    "grade_unavailable",
+    # Integration system checks (``package_checks``).
+    "integration_check_failed",
+    "integration_needs_authorization",
+    "integration_unchecked",
+    # An app's ``requires``: the chosen integration is gone, or it does not work.
+    "requirement_missing",
+    "requirement_unhealthy",
 ]
 
 
@@ -48,9 +57,13 @@ class PackageSummary(BaseModel):
     name: str
     summary: str
     version: str
+    # What the package is: an integration (a connection), an app, else skills only.
+    kind: Literal["integration", "app", "skill"]
     app: PackageAppInfo | None = None
     skills: list[str] = Field(default_factory=list)
     configuration_count: int = 0
+    # An agent template: its setup makes one agent, offered where a person makes agents.
+    template: bool = False
 
 
 class PackageAdoptInput(BaseModel):
@@ -176,6 +189,17 @@ class PackageLedgerResource(BaseModel):
     title: str
 
 
+class PackageCheckOutcome(BaseModel):
+    """The result of one system check of an integration setup, just run."""
+
+    key: str
+    # None: the checked account runs on another controller, which judges it.
+    status: Literal["ok", "failed", "needs_authorization"] | None
+    # A fixed code, never an upstream error message.
+    error_code: str | None = None
+    duration_ms: int = 0
+
+
 class PackageConfigurationDetail(PackageConfigurationSummary):
     """A configuration with its config values and resources."""
 
@@ -183,6 +207,22 @@ class PackageConfigurationDetail(PackageConfigurationSummary):
     resources: list[PackageLedgerResource]
     created_at: datetime
     health: PackageHealth
+
+
+class PackageIntegrationChoice(BaseModel):
+    """One of the person's integration setups an app can use."""
+
+    configuration_id: str
+    title: str
+
+
+class PackageSignIn(BaseModel):
+    """The OAuth client to create for an integration, as this instance needs it."""
+
+    mode: Literal["controller_public", "loopback_manual"]
+    client_type: Literal["web", "desktop"]
+    # What to enter as the client's redirect URI (web clients only need it).
+    redirect_uri: str
 
 
 class PackageDetail(PackageSummary):
@@ -197,6 +237,11 @@ class PackageDetail(PackageSummary):
     # Plain-language lines on what applying the package can do.
     permissions: list[str] = Field(default_factory=list)
     configurations: list[PackageConfigurationSummary] = Field(default_factory=list)
+    # An integration: how the person's own OAuth client returns to this instance.
+    sign_in: PackageSignIn | None = None
+    # An app that requires capabilities: the person's integrations that provide each
+    # one with every operation it uses (the choices of ``integrations.<capability>``).
+    integration_choices: dict[str, list[PackageIntegrationChoice]] = Field(default_factory=dict)
 
 
 class StoreCategory(BaseModel):
@@ -263,7 +308,7 @@ class StoreListing(BaseModel):
     tagline: str
     category: StoreCategoryId
     keywords: list[str]
-    kind: Literal["app", "skill"]
+    kind: Literal["integration", "app", "skill"]
     publisher: StorePublisher
     icon_url: str
     banner_url: str | None
@@ -324,6 +369,7 @@ StoreCapabilityCode = Literal[
     "uses_tools",
     "network",
     "credentials",
+    "creates_agents",
 ]
 
 

@@ -67,9 +67,13 @@ def test_snapshot_preserves_specialist_identity_routing_and_access() -> None:
     assert child.capabilities.guardrails_enabled is False
     assert child.capabilities.analytics_enabled is False
     assert child.capabilities.memory_backend_options["mode"] == "on_demand"
-    assert resolve_memory_policy(child, resolve_agent_profile(child, "review")).enabled is False
+    installed = frozenset({"mnemory", "none"})
+    assert (
+        resolve_memory_policy(child, resolve_agent_profile(child, "review"), installed).enabled
+        is False
+    )
     assert SECONDARY_AGENT_DELEGATION_POLICY.skip_memory is True
-    assert specialist.capabilities.analytics_enabled is True
+    assert specialist.capabilities.analytics_enabled is False
     assert specialist.agent_profiles["review"].memory_backend_options == {"mode": "full_auto"}
 
 
@@ -120,7 +124,12 @@ async def test_memory_disabled_parent_profile_snapshot_and_child_creation(tmp_pa
             owner_email=parent.user_email,
         )
         effective = AgentDefinition.model_validate(restored.apply(specialist).model_dump())
-        assert resolve_memory_policy(effective, resolve_agent_profile(effective)).enabled is False
+        assert (
+            resolve_memory_policy(
+                effective, resolve_agent_profile(effective), frozenset({"mnemory", "none"})
+            ).enabled
+            is False
+        )
         legacy = child.model_copy(update={"delegation_metadata": {}})
         recovered = await manager.effective_session_agent(legacy, specialist)
         assert recovered.capabilities.memory_backend == "none"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -59,7 +61,9 @@ async def deps(tmp_path: Any) -> Any:
         await engine.dispose()
 
 
-async def call(deps: Any, action: str, **fields: Any) -> Any:
+async def call(deps: Any, action: str, *, approved: bool = True, **fields: Any) -> Any:
+    """One manage_agents call; a person approved it unless ``approved=False``
+    (an agent's change to an agent needs that)."""
     return await handle_agent_management_tool(
         tool_name="manage_agents",
         arguments={"action": action, **fields},
@@ -67,6 +71,7 @@ async def call(deps: Any, action: str, **fields: Any) -> Any:
         user_email=OWNER,
         current_agent_id="manager",
         runtime_access=ACCESS,
+        self_mutation_approved=approved,
     )
 
 
@@ -75,6 +80,7 @@ async def test_guardrail_create_update_roundtrip_and_validation(deps: Any) -> No
     created = await call(
         deps,
         "create",
+        approved=True,
         name="New policy agent",
         intaris_evaluation="bounded_autonomy",
         approval_mode="unattended",
@@ -91,7 +97,9 @@ async def test_guardrail_create_update_roundtrip_and_validation(deps: Any) -> No
         "minimum_outcome": "escalate",
         "maximum_outcome": "approve",
     }
-    updated = await call(deps, "settings_update", agent_id="target", settings=settings)
+    updated = await call(
+        deps, "settings_update", approved=True, agent_id="target", settings=settings
+    )
     assert not updated.is_error, updated.output
     read = await call(deps, "settings_get", agent_id="target")
     actual = json.loads(read.output)["settings"]
@@ -101,11 +109,15 @@ async def test_guardrail_create_update_roundtrip_and_validation(deps: Any) -> No
         {"intaris_evaluation": "unsupported"},
         {"approval_mode": "unsupported"},
     ):
-        rejected = await call(deps, "settings_update", agent_id="target", settings=patch)
+        rejected = await call(
+            deps, "settings_update", approved=True, agent_id="target", settings=patch
+        )
         assert rejected.is_error
+        assert "requires explicit user approval" not in rejected.output
     cleared = await call(
         deps,
         "settings_update",
+        approved=True,
         agent_id="target",
         settings={
             "guardrails_backend": "none",
@@ -129,7 +141,7 @@ async def test_mcp_assignment_roundtrip_and_default_denies(deps: Any) -> None:
         "intaris_mcp_servers": ["network"],
         "mcp_servers": [{"name": "legacy", "command": "mcp-server"}],
     }
-    updated = await call(deps, "tools_set", agent_id="target", **assigned)
+    updated = await call(deps, "tools_set", approved=True, agent_id="target", **assigned)
     assert not updated.is_error, updated.output
     payload = json.loads(updated.output)["tools"]
     assert payload["validation"]["valid"]
@@ -141,7 +153,10 @@ async def test_mcp_assignment_roundtrip_and_default_denies(deps: Any) -> None:
     assert json.loads(denied.output)["tools"]["effective_tools"] == []
     added = await call(deps, "tools_add", agent_id="target", disabled_mcp_servers=["network"])
     assert not added.is_error, added.output
-    removed = await call(deps, "tools_remove", agent_id="target", disabled_mcp_servers=["offline"])
+    # Re-enabling a server widens the grant: a person approved it.
+    removed = await call(
+        deps, "tools_remove", approved=True, agent_id="target", disabled_mcp_servers=["offline"]
+    )
     assert not removed.is_error, removed.output
     read = await call(deps, "tools_get", agent_id="target")
     assert json.loads(read.output)["tools"]["configured"]["disabled_mcp_servers"] == ["network"]
@@ -160,3 +175,34 @@ async def test_mcp_assignment_roundtrip_and_default_denies(deps: Any) -> None:
     agent_id = json.loads(created.output)["agent"]["agent_id"]
     defaults = await call(deps, "tools_get", agent_id=agent_id)
     assert json.loads(defaults.output)["tools"]["validation"]["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_switching_an_agent_to_mnemory_gets_the_new_agent_write_mode(deps: Any) -> None:
+    deps = dataclasses.replace(
+        deps,
+        memory=SimpleNamespace(
+            installed=frozenset({"mnemory", "notes", "none"}), new_agent_backend="notes"
+        ),
+    )
+
+    async def memory_of(agent_id: str) -> dict[str, Any]:
+        read = await call(deps, "settings_get", agent_id=agent_id)
+        assert not read.is_error, read.output
+        return dict(json.loads(read.output)["settings"]["memory"])
+
+    # "target" was stored before Mnemory had a write mode: naming its backend
+    # again keeps extraction.
+    kept = await call(
+        deps, "settings_update", agent_id="target", settings={"memory_backend": "mnemory"}
+    )
+    assert not kept.is_error, kept.output
+    assert (await memory_of("target"))["options"].get("write") is None
+
+    for backend in ("notes", "mnemory"):
+        switched = await call(
+            deps, "settings_update", agent_id="target", settings={"memory_backend": backend}
+        )
+        assert not switched.is_error, switched.output
+    memory = await memory_of("target")
+    assert (memory["backend"], memory["options"].get("write")) == ("mnemory", "auto")

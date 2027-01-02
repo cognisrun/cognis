@@ -38,11 +38,16 @@ ANTHROPIC_OAUTH_SCOPES = (
     "user:mcp_servers",
     "user:file_upload",
 )
-# What `claude setup-token` requests: a token that can only run inference and lasts a year,
-# so nobody has to refresh it (Claude Code 1.0.128 `cli.js`: `inferenceOnly` selects the
-# single scope, `expiresIn: 31536000` becomes `expires_in` of the code exchange).
-CLAUDE_CODE_TOKEN_SCOPES = ("user:inference",)
+# The Claude Code sign-in follows `claude setup-token`: a token that lasts a year, so nobody
+# has to refresh it (Claude Code 1.0.128 `cli.js`: `expiresIn: 31536000` becomes `expires_in`
+# of the code exchange). setup-token asks only for `user:inference`; Cognis also asks for
+# `user:profile`, which the OAuth usage endpoint needs to report the account's limits. If
+# Anthropic stops issuing a long-lived token for both, set this back to ("user:inference",).
+CLAUDE_CODE_TOKEN_SCOPES = ("user:inference", "user:profile")
 CLAUDE_CODE_TOKEN_LIFETIME_SECONDS = 31_536_000
+# Claude Code breaks when its token expires and nothing renews it; a sign-in refuses less.
+CLAUDE_CODE_MIN_TOKEN_LIFETIME_SECONDS = 30 * 24 * 60 * 60
+CLAUDE_CODE_USAGE_SCOPE = "user:profile"
 ANTHROPIC_REQUIRED_BETAS = (
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
@@ -183,6 +188,9 @@ async def exchange_long_lived_token(
     """Exchange the code for the one-year token `claude setup-token` creates.
 
     The record has no refresh token: Cognis never renews this token, the user signs in again.
+    It also says what Anthropic granted: ``granted_scopes`` (``None`` when the response does
+    not say) and ``expires_in``. A token that expires within
+    ``CLAUDE_CODE_MIN_TOKEN_LIFETIME_SECONDS`` is refused, never stored.
     """
 
     data = await _exchange_code(
@@ -192,7 +200,33 @@ async def exchange_long_lived_token(
     )
     record = _auth_record_from_token_response(data, require_refresh_token=False)
     record.pop("refresh_token", None)
+    expires_in = data.get("expires_in")
+    expires_in = float(expires_in) if isinstance(expires_in, int | float) else None
+    if expires_in is not None and expires_in < CLAUDE_CODE_MIN_TOKEN_LIFETIME_SECONDS:
+        raise RuntimeError(
+            f"Claude issued a token that expires in {_describe_duration(expires_in)}, "
+            "not in a year, so Cognis did not save it: Claude Code would stop working "
+            "when it expires. Nothing changed; sign in again or paste a token from "
+            "`claude setup-token`."
+        )
+    scope = data.get("scope")
+    granted = sorted(scope.split()) if isinstance(scope, str) else None
+    if granted is not None and "user:inference" not in granted:
+        raise RuntimeError(
+            "Claude did not allow this token to run models, so Cognis did not save it. "
+            "Nothing changed; sign in again."
+        )
+    record["granted_scopes"] = granted
+    record["expires_in"] = expires_in
     return record
+
+
+def _describe_duration(seconds: float) -> str:
+    if seconds >= 2 * 24 * 60 * 60:
+        return f"{int(seconds // (24 * 60 * 60))} days"
+    if seconds >= 2 * 60 * 60:
+        return f"{int(seconds // (60 * 60))} hours"
+    return f"{max(int(seconds // 60), 0)} minutes"
 
 
 async def _exchange_code(

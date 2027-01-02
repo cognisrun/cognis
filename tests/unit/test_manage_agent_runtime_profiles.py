@@ -5,17 +5,16 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import select
 
 import cognis.core.agent_management as agent_management
-from cognis.api.routes.agents import _validate_agent_definition_payload
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.agent_management import (
     AgentManagementDependencies,
     AgentManagementError,
     handle_agent_management_action,
 )
+from cognis.core.agent_writes import AgentWriteError, validate_agent_definition
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
     AuditLog,
@@ -101,6 +100,8 @@ async def _action(
         actor_email="owner@example.com",
         current_agent_id="manager",
         arguments=arguments,
+        # A person approved it: an agent's change to an agent needs that.
+        self_mutation_approved=True,
     )
 
 
@@ -823,9 +824,9 @@ def test_api_rejects_dangling_or_disabled_default_profile() -> None:
         },
         "default_agent_profile_id": "fast",
     }
-    with pytest.raises(HTTPException) as exc_info:
-        _validate_agent_definition_payload(payload)
-    assert exc_info.value.status_code == 400
+    with pytest.raises(AgentWriteError) as exc_info:
+        validate_agent_definition(payload, installed_memory_backends=frozenset({"mnemory", "none"}))
+    assert exc_info.value.status == 400
 
 
 def test_runtime_profile_operations_are_introspectable() -> None:
@@ -878,8 +879,8 @@ def test_settings_update_schema_exposes_supported_memory_and_delegation_fields()
 async def test_analytics_settings_roundtrip_and_validation(tmp_path: Path) -> None:
     deps, _ = await _deps(tmp_path)
     initial = await _action(deps, {"action": "settings_get", "agent_id": "target"})
-    assert initial["settings"]["analytics_enabled"] is True
-    for enabled in (False, True):
+    assert initial["settings"]["analytics_enabled"] is False
+    for enabled in (True, False):
         await _action(
             deps,
             {

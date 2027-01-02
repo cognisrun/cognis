@@ -21,6 +21,7 @@ from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.executor.websocket import WebSocketExecutorProvider
 from cognis.providers.llm.harness_contracts import HARNESS_PROTOCOL
 from cognis.providers.llm.inference_router import InferenceRouter
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.models import ExecutorRow, LLMProvider, User
 from cognis.store.queries import create_executor, get_executor_row
 
@@ -48,8 +49,11 @@ class ScriptedExecutor:
         harness: bool = True,
         runtimes: dict[str, Any] | None = None,
         without_local_inference: bool = True,
+        executor_mode: str | None = None,
     ) -> None:
         self.executor_id = executor_id
+        # What the host set in COGNIS_EXECUTOR_MODE; None for an executor that predates it.
+        self.executor_mode = executor_mode
         self.harness = harness
         # False for an executor that needs local inference on for harness sessions.
         self.without_local_inference = without_local_inference
@@ -72,6 +76,8 @@ class ScriptedExecutor:
             params |= {"harness_protocol": HARNESS_PROTOCOL, "harness_runtimes": self.runtimes}
             if self.without_local_inference:
                 params["harness_without_local_inference"] = True
+        if self.executor_mode is not None:
+            params["executor_mode"] = self.executor_mode
         return {"jsonrpc": "2.0", "id": "ready", "method": "executor.ready", "params": params}
 
     def heartbeat(self, runtimes: dict[str, Any] | None = None) -> None:
@@ -173,6 +179,7 @@ class Controller:
             ),
             executor=SimpleNamespace(websocket=self.websocket),
             credentials=None,
+            memory=MemoryBackends({}),
             secrets=SimpleNamespace(get_secret=self._no_secret),
         )
         self.state = SimpleNamespace(

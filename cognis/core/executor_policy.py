@@ -51,6 +51,29 @@ def is_executor_type_allowed(executor_type: str, policy: ExecutorPolicy) -> bool
     return True
 
 
+def executor_is_inference_only(row: Any) -> bool:
+    """Whether the executor's host runs it in inference-only mode.
+
+    The executor announces the mode at executor.ready (``COGNIS_EXECUTOR_MODE=inference``)
+    and the controller keeps the last announcement in ``runtime_metadata``. It is a mirror of
+    the host's setting: nothing in the controller can set or clear it.
+    """
+
+    metadata = getattr(row, "runtime_metadata", None)
+    capabilities = metadata.get("capabilities") if isinstance(metadata, dict) else None
+    return isinstance(capabilities, dict) and capabilities.get("inference_only") is True
+
+
+def inference_only_refusal(executor_id: str) -> str:
+    """The message for an attempt to use an inference-only executor for tool work."""
+
+    return (
+        f"Executor '{executor_id}' serves inference only (COGNIS_EXECUTOR_MODE=inference "
+        "on its host): it runs no tools, MCP servers, channels or browsers and is never "
+        "assigned to agents or executor rules. It only hosts harness sessions."
+    )
+
+
 def is_executor_row_usable(
     row: Any, policy: ExecutorPolicy, *, owner_email: str | None = None
 ) -> bool:
@@ -64,6 +87,8 @@ def is_executor_row_usable(
     ):
         return False
     if getattr(row, "status", None) != "active":
+        return False
+    if executor_is_inference_only(row):
         return False
     return is_executor_type_allowed(getattr(row, "executor_type", ""), policy)
 
@@ -103,4 +128,10 @@ async def validate_executor_mcp_scope(
             getattr(row, "owner_email", None)
         ):
             msg = f"MCP server '{server_id}' is private and cannot be assigned to a shared executor"
+            raise ValueError(msg)
+        if getattr(row, "host", "executor") == "controller":
+            msg = (
+                f"MCP server '{server_id}' is run by the controller and reaches every "
+                "executor without an assignment"
+            )
             raise ValueError(msg)

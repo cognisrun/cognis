@@ -34,7 +34,10 @@ A2A_CONVERSATION_PREFIX: Final = "conv_a2a_"
 RESULT_TOOLS: Final = frozenset({"write_deliverable", "attach_artifact"})
 # How an agent of a project uses the project's knowledge bases and skills, for its members here
 # and elsewhere. For those elsewhere the tools reach nothing else of the agent's owner
-# (``WorkProject.only``, ``KnowledgebaseAccessContext.project_only``).
+# (``WorkProject.only``, ``KnowledgebaseAccessContext.project_only``). The seed of the default
+# profile has them too, for the agent's own knowledge bases and attached skills outside a
+# project (``WorkProject.agent_skills_only``); they stay here for an instance whose default
+# profile was customized before.
 PROJECT_TOOLS: Final = frozenset(
     {
         "builtin:knowledgebase_search",
@@ -141,10 +144,25 @@ class AgentExposure:
 async def storable_profile(registry: StepProfileRegistry, step_profile_id: str) -> str | None:
     """Check a profile that an owner chose. Returns what to store: None for the default.
 
-    Raises ``StepProfileUnavailableError`` unless it exists and is hard.
+    Raises ``StepProfileUnavailableError`` unless it exists and is hard, and is either the
+    default or one that a user created: other system profiles are made for other surfaces (a
+    document's chat, for example) and say nothing sensible about work for others. Values stored
+    before this rule stay readable and keep working.
     """
+    from cognis.core.step_profiles import StepProfileUnavailableError
+
     await registry.ensure_current()
-    registry.require_definition(step_profile_id, FEDERATION_LEVEL, hard=True)
+    definition = registry.require_definition(step_profile_id, FEDERATION_LEVEL, hard=True)
+    if definition.is_system and step_profile_id != FEDERATION_STEP_PROFILE_ID:
+        raise StepProfileUnavailableError(
+            step_profile_id,
+            FEDERATION_LEVEL,
+            message=(
+                f"Step profile {step_profile_id!r} cannot bound the work for people on other "
+                f"instances or for programs with a key. Choose {FEDERATION_STEP_PROFILE_ID} or a "
+                "hard profile that a user created."
+            ),
+        )
     return None if step_profile_id == FEDERATION_STEP_PROFILE_ID else step_profile_id
 
 
@@ -246,8 +264,8 @@ def a2a_tool_allowed(
     remote person, if ``takes_questions``.
     """
     from cognis.core.external_managed_policy import (
-        PERSONAL_ACCOUNT_TOOLS,
         is_external_memory_floor_excluded,
+        is_personal_account_tool,
     )
     from cognis.core.step_profiles import channel_grant_admission, step_profile_scope_admits
     from cognis.core.tool_router import (
@@ -269,7 +287,8 @@ def a2a_tool_allowed(
     if tool is None:
         return False
     if (
-        tool_name in PERSONAL_ACCOUNT_TOOLS
+        # Including the owner's private MCP servers the controller hosts.
+        is_personal_account_tool(tool_name, tool)
         or is_external_memory_floor_excluded(tool_name)
         or tool_name in controller_capability_tool_definitions()
         or tool_name == CREDENTIAL_SAVING_TOOL

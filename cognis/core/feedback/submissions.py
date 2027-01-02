@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -30,6 +30,7 @@ from cognis.core.feedback.threads import Threads, packet_subjects
 from cognis.core.initial_profile_selection import SELECTION_KEY, initial_profile_metadata
 from cognis.core.message_envelope import message_metadata
 from cognis.core.project_access import (
+    is_own_primary_agent,
     resolve_agent_use_grant,
     resolve_project_role_by_id,
     role_satisfies,
@@ -49,6 +50,8 @@ from cognis.store.queries import (
     create_conversation,
     get_artifact_lineage_head,
     get_deliverable_lineage_head,
+    get_project,
+    list_agents,
 )
 
 if TYPE_CHECKING:
@@ -209,6 +212,91 @@ class Submissions:
         await self._agent_access(db, actor, conversation.agent_id, conversation.project_id)
         return conversation
 
+    async def _require_sender_scope(
+        self,
+        db: AsyncSession,
+        actor: Actor,
+        destination: dto.Destination,
+        *,
+        subjects: Sequence[rows.FeedbackSubjectRow],
+        selected: Sequence[tuple[rows.FeedbackSubjectRow, rows.FeedbackEntryRow]] = (),
+        created_conversation_id: str | None = None,
+    ) -> None:
+        """Bound what a sender may do with content that somebody else owns.
+
+        They send only their own comments, only to their own primary agent, and only
+        into a chat of the content's current project. This applies however they got
+        ``dispatch``; owners are not limited. Preflight and admission both call it,
+        the latter also with the chat that the submission created.
+        """
+        touched = [*subjects, *(subject for subject, _ in selected)]
+        if all(subject.owner_email == actor.user_email for subject in touched):
+            return
+        if any(
+            subject.owner_email != actor.user_email and entry.author_id != actor.identity
+            for subject, entry in selected
+        ):
+            raise FeedbackError(403, "feedback_forbidden", "You can send only your own comments")
+        if destination.kind == "task_revision":
+            raise FeedbackError(409, "invalid_destination", "Only the owner can revise the task")
+        targets: list[tuple[str, str | None]] = []
+        if destination.kind == "new_followup":
+            if destination.project_id is None:
+                raise FeedbackError(
+                    409, "invalid_destination", "Start the chat in the document's project"
+                )
+            targets.append((destination.agent_id, destination.project_id))
+            conversation_id = created_conversation_id
+        else:
+            conversation_id = destination.conversation_id
+        if conversation_id is not None:
+            conversation = await self._writable_conversation(db, actor, conversation_id)
+            targets.append((conversation.agent_id, conversation.project_id))
+        current = {await self.sources.current_project_id(db, subject) for subject in touched}
+        for agent_id, project_id in targets:
+            agent = await db.get(Agent, agent_id)
+            if (
+                agent is None
+                or agent.status != "active"
+                or not is_own_primary_agent(agent, actor.user_email or "")
+            ):
+                raise FeedbackError(403, "feedback_forbidden", "Send comments to your own agent")
+            if project_id is None or current != {project_id}:
+                raise FeedbackError(
+                    409, "invalid_destination", "Use a chat in the document's project"
+                )
+            project = await get_project(db, project_id)
+            if project is None or project.status != "active":
+                raise FeedbackError(409, "invalid_destination", "The project is not active")
+
+    async def _hold_sender_authority(
+        self, db: AsyncSession, actor: Actor, review: FrozenReview
+    ) -> None:
+        """Keep what a non-owner may send as it is until admission commits.
+
+        A project archive, role change, move or new revision then either commits
+        first and is seen by the checks that follow, or waits. Owners are not
+        limited by project membership.
+        """
+        # Imported here: rich actions import this module.
+        from cognis.core.rich_actions import lock_act_authority
+
+        subjects = []
+        for source in review.manifest.sources:
+            subject = await db.get(rows.FeedbackSubjectRow, source.subject_id)
+            if subject is not None:
+                subjects.append(subject)
+        if all(subject.owner_email == actor.user_email for subject in subjects):
+            return
+        documents = [subject for subject in subjects if subject.source["kind"] == "document"]
+        lineages = [item.lineage_id or item.source["content_ref"] for item in documents]
+        # Lineages first: the current project can change until they are held.
+        await lock_act_authority(db, actor, lineages, [])
+        projects = [subject.project_id for subject in documents]
+        for subject in documents:
+            projects.append(await self.sources.current_project_id(db, subject))
+        await lock_act_authority(db, actor, lineages, projects)
+
     async def destination(
         self,
         db: AsyncSession,
@@ -217,9 +305,14 @@ class Submissions:
         *,
         context: dto.FeedbackContext,
         evidence: list[SourceEvidence],
+        subjects: Sequence[rows.FeedbackSubjectRow],
+        selected: Sequence[tuple[rows.FeedbackSubjectRow, rows.FeedbackEntryRow]] = (),
     ) -> tuple[dto.TaskConsequences | None, int | None]:
         if actor.user_email is None or actor.is_external:
             raise FeedbackError(403, "feedback_forbidden", "Guests cannot dispatch feedback")
+        await self._require_sender_scope(
+            db, actor, destination, subjects=subjects, selected=selected
+        )
         if destination.kind == "task_revision":
             if context.kind == "chat" or any(
                 item.task_id != destination.task_id for item in evidence
@@ -259,6 +352,7 @@ class Submissions:
         ]
         # (label, description, destination, rank); the lowest rank is recommended.
         candidates: list[tuple[str, str, dto.Destination, int]] = []
+        foreign = any(subject.owner_email != actor.user_email for subject, _ in subjects)
 
         async def title(conversation_id: str) -> str | None:
             async with self.factory() as db:
@@ -358,7 +452,32 @@ class Submissions:
                             )
                         )
             agents = {item.producer_agent_id for item in evidence}
-            if len(agents) == 1 and next(iter(agents)) is not None:
+            if foreign:
+                # The producing agent is the owner's; offer the sender's own agents instead.
+                async with self.factory() as db:
+                    projects = {
+                        await self.sources.current_project_id(db, subject)
+                        for subject, _ in subjects
+                    }
+                    project_id = next(iter(projects)) if len(projects) == 1 else None
+                    sender_agents = (
+                        await list_agents(db, actor.user_email)
+                        if project_id and actor.user_email
+                        else []
+                    )
+                candidates.extend(
+                    (
+                        f"New conversation with {agent.display_name or agent.name}",
+                        "Start a fresh chat with your agent in this project.",
+                        dto.NewFollowupDestination(
+                            kind="new_followup", agent_id=agent.agent_id, project_id=project_id
+                        ),
+                        5,
+                    )
+                    for agent in sender_agents
+                    if not agent.hidden and is_own_primary_agent(agent, actor.user_email or "")
+                )
+            elif len(agents) == 1 and next(iter(agents)) is not None:
                 candidates.append(
                     (
                         "New conversation",
@@ -380,7 +499,12 @@ class Submissions:
             try:
                 async with self.factory() as db:
                     await self.destination(
-                        db, actor, candidate, context=request.context, evidence=evidence
+                        db,
+                        actor,
+                        candidate,
+                        context=request.context,
+                        evidence=evidence,
+                        subjects=[subject for subject, _ in subjects],
                     )
                 options.append(
                     dto.DestinationOption(
@@ -392,6 +516,9 @@ class Submissions:
                 )
                 ranks.append(rank)
             except FeedbackError:
+                if foreign:
+                    # A label could name a chat of the owner; offer only usable choices.
+                    continue
                 options.append(
                     dto.DestinationOption(
                         destination=None,
@@ -421,6 +548,7 @@ class Submissions:
         entries: list[dto.ManifestEntry] = []
         pinned: set[str] = set()
         subjects: dict[str, rows.FeedbackSubjectRow] = {}
+        selected_entries: list[tuple[rows.FeedbackSubjectRow, rows.FeedbackEntryRow]] = []
         evidence_by_id: dict[str, SourceEvidence] = {}
         summaries = []
         includes_guest = False
@@ -467,6 +595,7 @@ class Submissions:
                         )
                     includes_guest = True
                 subjects[subject.subject_id] = subject
+                selected_entries.append((subject, entry))
                 if entry.creation_key.startswith("rich-follow-up:"):
                     pinned.add(subject.subject_id)
                 if request.context.kind == "chat":
@@ -544,6 +673,8 @@ class Submissions:
                 request.destination,
                 context=request.context,
                 evidence=list(evidence_by_id.values()),
+                subjects=list(subjects.values()),
+                selected=selected_entries,
             )
         manifest = dto.SubmissionManifest(
             context=request.context,
@@ -662,7 +793,12 @@ class Submissions:
             raise FeedbackError(409, "source_head_changed", "a newer version exists")
 
     async def _validate_review(
-        self, db: AsyncSession, actor: Actor, review: FrozenReview
+        self,
+        db: AsyncSession,
+        actor: Actor,
+        review: FrozenReview,
+        *,
+        created_conversation_id: str | None = None,
     ) -> Conversation | None:
         await self.sources.context(db, actor, review.request.context)
         destination = review.request.destination
@@ -671,8 +807,11 @@ class Submissions:
             if isinstance(destination, (dto.OriginChatDestination, dto.ConversationDestination))
             else None
         )
+        subjects: list[rows.FeedbackSubjectRow] = []
+        selected_entries: list[tuple[rows.FeedbackSubjectRow, rows.FeedbackEntryRow]] = []
         for source in review.manifest.sources:
             subject, caps = await self.sources.authorize(db, actor, source.subject_id, "dispatch")
+            subjects.append(subject)
             if not caps.disclose or subject.content_digest != source.content_digest:
                 raise FeedbackError(409, "source_changed", "Source access or content changed")
             expected_head = review.heads[source.subject_id]
@@ -714,9 +853,12 @@ class Submissions:
             if affected(unchanged) != 1:
                 raise FeedbackError(409, "selection_changed", "Selected entry changed; reconfirm")
             # A comment sent on a newer revision still discloses the revision it was written on.
-            _, written_caps = await self.sources.authorize(db, actor, thread.subject_id, "dispatch")
+            written, written_caps = await self.sources.authorize(
+                db, actor, thread.subject_id, "dispatch"
+            )
             if not written_caps.disclose:
                 raise FeedbackError(409, "source_changed", "Source access or content changed")
+            selected_entries.append((written, entry))
             if entry.author_kind in EXTERNAL_AUTHOR_KINDS:
                 await self.sources.authorize(db, actor, thread.subject_id, "moderate")
             if review.request.context.kind == "chat":
@@ -732,6 +874,14 @@ class Submissions:
                 ):
                     raise FeedbackError(409, "staging_changed", "Included feedback changed")
 
+        await self._require_sender_scope(
+            db,
+            actor,
+            destination,
+            subjects=subjects,
+            selected=selected_entries,
+            created_conversation_id=created_conversation_id,
+        )
         return target
 
     async def prepare(
@@ -943,7 +1093,10 @@ class Submissions:
             raise FeedbackError(
                 409, "submission_rejected", "Rejected packet requires a new confirmation"
             )
-        await self._validate_review(db, actor, review)
+        await self._hold_sender_authority(db, actor, review)
+        await self._validate_review(
+            db, actor, review, created_conversation_id=submission.destination_conversation_id
+        )
         submission.delivery = "accepted"
         submission.request_id, submission.turn_id = request_id, turn_id
         submission.attempt_number = attempt
@@ -1028,7 +1181,9 @@ class Submissions:
         )
         try:
             async with self.factory() as db:
-                await self._validate_review(db, actor, review)
+                await self._validate_review(
+                    db, actor, review, created_conversation_id=row.destination_conversation_id
+                )
             if review.request.destination.kind == "task_revision":
                 destination = review.request.destination
 

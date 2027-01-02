@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from time import monotonic, perf_counter
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from prometheus_client import Counter
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.artifacts.store import sanitize_artifact_filename
+from cognis.channels.target_refs import ChannelTargetRefCodec
 from cognis.core.admitted_dispatch import dispatch_admitted_tool
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.artifact_revisions import ArtifactWriteParticipant, DocumentWriteFence
@@ -47,6 +49,12 @@ from cognis.core.content_refs import (
     is_deliverable_ref,
     is_document_ref,
     record_deliverable_access,
+)
+from cognis.core.controller_mcp import (
+    checked_client_options,
+    controller_dispatch_refusal,
+    is_controller_hosted,
+    serves_only,
 )
 from cognis.core.credential_grants import (
     CREDENTIAL_OWNER_CHANGED,
@@ -75,6 +83,8 @@ from cognis.core.lsp_telemetry import record_lsp_tool_result
 from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.mcp_values import applied_revision, mcp_value_references, revision_has_token
 from cognis.core.memory_aliases import MemoryAliasState
+from cognis.core.owner_recipients import channel_send_recipients
+from cognis.core.policy_acknowledgements import acknowledged_session_policy
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.session import executor_home_from_workspace_root
 from cognis.core.skill_program_tools import (
@@ -104,6 +114,7 @@ from cognis.core.workflow_step_scope import (
     WorkflowStepDeclarationError,
     WorkflowStepScope,
     admission_call_id,
+    canonical_digest,
     evaluation_binding,
 )
 from cognis.logging import get_logger
@@ -128,6 +139,7 @@ from cognis.models.credential import (
     is_canonical_credential_id,
 )
 from cognis.models.deliverable import DeliverableRevisionError
+from cognis.models.intaris_policy import acknowledged_evaluation
 from cognis.models.program import (
     PROGRAM_APPROVAL_RESULT_GRACE_SECONDS,
     PROGRAM_ENVIRONMENT_PREPARE_SECONDS,
@@ -195,7 +207,12 @@ from cognis.tools.builtin.mcp_management import (
     handle_mcp_management_tool,
     is_mcp_management_tool,
 )
-from cognis.tools.builtin.memory import handle_memory_tool, is_memory_tool
+from cognis.tools.builtin.memory import (
+    handle_memory_tool,
+    is_memory_tool,
+    memory_backend_owns_tools,
+    memory_tool_for_backend,
+)
 from cognis.tools.builtin.orchestration import handle_delegate_tool_call, is_orchestration_tool
 from cognis.tools.builtin.schedule import handle_schedule_tool, is_schedule_tool
 from cognis.tools.builtin.skill_management import (
@@ -432,6 +449,9 @@ _GUARDRAILS_RUNTIME_CONTEXT_KEYS = (
     "shell_target",
     "executed_scripts",
     "loaded_skills",
+    # "untrusted" once text from outside the session reached the turn; Intaris
+    # keeps the mark for the session (rules profile).
+    "content_trust",
 )
 _GUARDRAILS_EXECUTOR_ENVIRONMENT_KEYS = (
     "available",
@@ -439,18 +459,143 @@ _GUARDRAILS_EXECUTOR_ENVIRONMENT_KEYS = (
     "executor_type",
     "cwd",
     "home",
+    "isolation",
 )
 _GUARDRAILS_CONTEXT_STRING_LIMIT = 1200
+# Context only the rules profile reads. Other profiles keep their pre-rules
+# request bodies, so these are sent only for an acknowledged rules session.
+_RULES_ONLY_CONTEXT_KEYS = ("content_trust",)
+# Runtime metadata of a controller tool handler's call: the agent a person approved
+# this very call for, or None. The router writes it for every handler call; a handler
+# that needs a person for a change (a package plan that changes agents) accepts it only
+# for the agent it acts as, the one the router judged the call for.
+PERSON_APPROVED = "person_approved"
 
 
-def _decision_cache_scope(session_id: str, tool_call: ToolCall) -> str:
-    """Scope cached approvals to one workflow step run, even when steps share a session.
+def _person_approved(decision: PermissionDecision, tool_call: ToolCall) -> str | None:
+    """The agent a person approved this call for, or None.
 
-    Task steps have their own sessions; a schedule precheck runs every step of
-    every fire in one daily session, and must not reuse another step's approval.
+    Only under the escalate floor the router sent for this call: Intaris then
+    approves its re-evaluation (``approval_call_id``) only after a person answered
+    the escalation. Any other approval, a Judge's included, is none.
     """
+    if (
+        decision.person_floor_agent_id is not None
+        and decision.source == "guardrails"
+        and decision.decision == "approve"
+        and bool((tool_call.runtime_metadata or {}).get("approval_call_id"))
+    ):
+        return decision.person_floor_agent_id
+    return None
+
+
+def _acknowledged_rules(session: SessionModel) -> bool:
+    effective = acknowledged_evaluation(
+        acknowledged_session_policy(_guardrails_session_id(session))
+    )
+    return effective is not None and effective.evaluation == "rules"
+
+
+def _acting_owner(tool_call: ToolCall, session: SessionModel) -> str:
+    """Whose models and billing inference started by this call uses.
+
+    The turn records its acting owner on each call; a call made outside an agent
+    turn carries none and belongs to its session's user.
+    """
+    owner = tool_call.runtime_metadata.get("acting_owner")
+    return owner if isinstance(owner, str) and owner else session.user_email
+
+
+def rules_configured(agent: AgentDefinition, session_policy: Mapping[str, Any] | None) -> bool:
+    """Whether Intaris evaluates this agent's calls with the rules profile, as
+    configured (the agent's setting or a task's ``intaris_evaluation``)."""
+    configured = (session_policy or {}).get(
+        "intaris_evaluation"
+    ) or agent.capabilities.intaris_evaluation
+    return agent.capabilities.guardrails_enabled and configured == "rules"
+
+
+def rules_session(agent: AgentDefinition, session: SessionModel) -> bool:
+    """Whether the rules profile decides this turn's calls: configured for the
+    agent or task, or acknowledged for the session, with guardrails on."""
+    if not agent.capabilities.guardrails_enabled:
+        return False
+    runtime_access = current_runtime_access_context.get()
+    return rules_configured(
+        agent, runtime_access.session_policy if runtime_access else None
+    ) or _acknowledged_rules(session)
+
+
+def rules_controller_write(
+    agent: AgentDefinition,
+    session: SessionModel,
+    definition: ToolDefinition,
+    arguments: Mapping[str, Any],
+) -> bool:
+    """Whether Intaris must decide this call of a Cognis tool before it runs.
+
+    Under the rules profile (configured, or acknowledged for the session)
+    every call of a Cognis tool that its declaration does not make read-only
+    is evaluated, whichever route runs it and whatever the agent's allow
+    rules say; the runtime limits count only what Intaris sees.
+    """
+    from cognis.tools.builtin.guardrail_effects import controller_tool_declaration
+
+    if not agent.capabilities.guardrails_enabled:
+        return False
+    declaration = controller_tool_declaration(definition, arguments)
+    if declaration is None or declaration["read_only"]:
+        return False
+    return rules_session(agent, session)
+
+
+def _unacknowledged_rules(
+    agent: AgentDefinition, session: SessionModel
+) -> PermissionDecision | None:
+    """Refuse a Rules agent's evaluation until Intaris acknowledged the session.
+
+    Rules call facts and content trust are sent only for an acknowledged rules
+    session (``_acknowledged_rules``); without an acknowledgement, a Rules
+    agent's call would go out without them. Turn admission, a task step, a
+    session rotated mid-turn and a delegated child acknowledge their session
+    before they dispatch (scheduler, workflow engine, agent loop); anything
+    else that misses it fails closed here.
+    """
+    runtime_access = current_runtime_access_context.get()
+    if (
+        not rules_configured(agent, runtime_access.session_policy if runtime_access else None)
+        or acknowledged_session_policy(_guardrails_session_id(session)) is not None
+    ):
+        return None
+    return PermissionDecision(
+        decision="deny",
+        reasoning=(
+            "Tool not executed: the guardrails policy of this session is not "
+            "confirmed yet (policy_unacknowledged). Try again."
+        ),
+        source="guardrails",
+        conflict_code="policy_unacknowledged",
+    )
+
+
+def _read_cache_scope(session: SessionModel, tool_call: ToolCall) -> str | None:
+    """Scope cached read approvals, or ``None`` when no cache may be used.
+
+    Only a profile Intaris acknowledged in this turn admits the cache, and never
+    ``rules``, which decides every read by its path (secrets, other users'
+    homes). The profile is part of the scope, so a policy switch never reuses an
+    approval made under another profile. Approvals are also scoped to one
+    workflow step run: a schedule precheck runs every step of every fire in one
+    daily session and must not reuse another step's approval.
+    """
+    effective = acknowledged_evaluation(
+        acknowledged_session_policy(_guardrails_session_id(session))
+    )
+    if effective is None or effective.evaluation == "rules":
+        return None
+    scope = f"{session.session_id}\0{effective.evaluation}"
     step_run_id = (tool_call.runtime_metadata or {}).get("step_run_id")
-    return f"{session_id}\0{step_run_id}" if step_run_id else session_id
+    return f"{scope}\0{step_run_id}" if step_run_id else scope
 
 
 _AUTH_STATE_KIND_HINT = (
@@ -771,6 +916,19 @@ class PermissionDecision:
     status_reason: str | None = None
     conflict_code: str | None = None
     process_scope_digest: str | None = None
+    # Intaris evaluated a projection: only arguments with this digest run.
+    dispatch_args_digest: str | None = None
+    # The agent a person must approve this call for: set only when the router sent
+    # Intaris the escalate floor for it, under which only a person's answer to the
+    # escalation (``resolved_by == "user"``, same arguments) approves; a Judge's
+    # approval without the floor is not a person's (``_person_approved``).
+    person_floor_agent_id: str | None = None
+
+    def admits_dispatch(self, arguments: dict[str, Any]) -> bool:
+        """Whether these are the arguments the approval covers."""
+        return self.dispatch_args_digest is None or (
+            canonical_digest(arguments) == self.dispatch_args_digest
+        )
 
 
 def _evaluation_metadata(decision: PermissionDecision) -> dict[str, Any]:
@@ -814,8 +972,13 @@ def caller_assignable_tools(
     ):
         candidates.update(
             (stable_tool_id(tool), tool)
+            # Only default-off management tools are taken; memory tools are not
+            # among them, so the installed memory backends do not matter here.
             for tool in select_static_tools(
-                agent, access_context=access, for_management_assignment=True
+                agent,
+                memory_installed=frozenset(),
+                access_context=access,
+                for_management_assignment=True,
             )
             if tool.name in DEFAULT_OFF_BUILTIN_TOOLS
         )
@@ -862,6 +1025,36 @@ def _guardrails_context_value(value: Any, depth: int = 0) -> Any:
             for key, item in list(value.items())[:30]
         } | ({"_omitted_fields": len(value) - 30} if len(value) > 30 else {})
     return str(value)[:_GUARDRAILS_CONTEXT_STRING_LIMIT]
+
+
+def _execution_facts(runtime: dict[str, Any]) -> dict[str, str]:
+    """Where a rules call runs, from the controller's own per-call records.
+
+    Intaris places the call by these signed facts only (executor, workspace,
+    home); values it would refuse (relative or over-long) are left out, so the
+    session's declared workspace applies instead.
+    """
+    environment = runtime.get("executor_environment")
+    environment = environment if isinstance(environment, dict) else {}
+
+    def path(value: Any) -> str | None:
+        ok = isinstance(value, str) and value.startswith("/") and len(value) <= 4096
+        return value if ok else None
+
+    facts = {
+        "executor_id": environment.get("executor_id"),
+        "working_directory": path(runtime.get("working_directory")) or path(environment.get("cwd")),
+        "home": path(environment.get("home"))
+        or path(executor_home_from_workspace_root(runtime.get("workspace_root"))),
+    }
+    return {
+        key: value
+        for key, value in facts.items()
+        if isinstance(value, str)
+        and value
+        and len(value) <= 4096
+        and (key != "executor_id" or len(value) <= 256)
+    }
 
 
 def _compact_executor_environment(value: Any) -> dict[str, Any] | None:
@@ -928,8 +1121,10 @@ class ToolRouter:
         task_queue: Any | None = None,
         mcp_oauth_service: Any | None = None,
         session_cache: Any | None = None,
+        channel_target_refs: ChannelTargetRefCodec | None = None,
     ) -> None:
         self.guardrails = guardrails
+        self._channel_target_refs = channel_target_refs
         self.llm = llm
         self.memory = memory
         self.credentials_provider = credentials_provider
@@ -1024,6 +1219,7 @@ class ToolRouter:
         task_queue: Any | None = None,
         mcp_oauth_service: Any | None = None,
         session_cache: Any | None = None,
+        channel_target_refs: ChannelTargetRefCodec | None = None,
     ) -> ToolRouter:
         """Create a router with cached non-bypassable patterns from settings."""
 
@@ -1045,6 +1241,7 @@ class ToolRouter:
             task_queue=task_queue,
             mcp_oauth_service=mcp_oauth_service,
             session_cache=session_cache,
+            channel_target_refs=channel_target_refs,
         )
 
     def classify(self, tool_name: str, registry: ToolRegistry) -> ToolRoute:
@@ -1089,7 +1286,7 @@ class ToolRouter:
         # occur here; cancellation remains owned by the calling turn.
         for attempt in range(2):
             try:
-                return cast(
+                evaluation = cast(
                     EvaluationResult,
                     await self.guardrails.evaluate(
                         session_id=session_id,
@@ -1117,14 +1314,135 @@ class ToolRouter:
                 exc.admission_failure = True
                 raise
             except EvaluationConflict as conflict:
-                if attempt == 0 and conflict.code in {
-                    "stale_admission",
-                    "stale_task_context",
-                    "expired_admission",
-                }:
+                # A stale admission of a call with an admission identity is a new
+                # admission under changed state: Intaris never decides that
+                # identity again, and the task dispatch reserves the next attempt.
+                # An approval re-evaluation is bound by its receipt instead.
+                identified = (
+                    logical_call_id is not None or workflow_binding is not None
+                ) and "approval_call_id" not in context
+                if attempt == 0 and (
+                    conflict.code in {"stale_task_context", "expired_admission"}
+                    or (conflict.code == "stale_admission" and not identified)
+                ):
                     continue
                 raise
+            await self._notify_unattended_denial(evaluation, session_id, tool_name)
+            return evaluation
         raise AssertionError("evaluation did not return")
+
+    async def _notify_unattended_denial(
+        self, evaluation: EvaluationResult, session_id: str, tool_name: str
+    ) -> None:
+        """Tell the person about a rules denial nobody was there to answer."""
+        if self._session_factory is None or getattr(evaluation, "rules", None) is None:
+            return
+        from cognis.core.guardrail_notices import (
+            denied_unattended_notice,
+            record_unattended_denial,
+        )
+
+        access = current_runtime_access_context.get()
+        user_email = (access.user_email if access else None) or current_user_email.get()
+        agent_id = (access.agent_id if access else None) or current_agent_id.get()
+        conversation_id = access.conversation_id if access else None
+        task_id = access.task_id if access else None
+        if not user_email or not agent_id or not (task_id or conversation_id):
+            return
+        notice = denied_unattended_notice(
+            evaluation,
+            user_email=user_email,
+            session_id=session_id,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            task_id=task_id,
+            conversation_id=conversation_id,
+        )
+        if notice is not None:
+            await record_unattended_denial(self._session_factory, self.event_bus, notice)
+
+    async def admit_controller_call(
+        self,
+        tool_call: ToolCall,
+        agent: AgentDefinition,
+        session: SessionModel,
+        definition: ToolDefinition,
+    ) -> ToolResult | None:
+        """Intaris's decision for a Cognis tool call that runs outside
+        :meth:`execute` (the agent loop's own orchestration dispatch) and that
+        :func:`rules_controller_write` says Intaris must decide first.
+
+        Returns the refusal, or ``None`` when the call may run.
+        """
+        registry = ToolRegistry()
+        registry.register(RegisteredTool(definition=definition))
+        decision = await self.evaluate_tool_call(tool_call, agent, session, registry)
+        if decision.decision != "approve":
+            TOOL_ROUTE_OUTCOMES.labels(
+                route=str(ToolRoute.ORCHESTRATION),
+                outcome="denied" if decision.decision == "deny" else "escalated",
+            ).inc()
+            return self._sanitize_result(
+                tool_call.name,
+                ToolResult(
+                    output=decision.reasoning
+                    or (
+                        "Tool execution denied."
+                        if decision.decision == "deny"
+                        else "Tool requires user approval."
+                    ),
+                    is_error=True,
+                    metadata={
+                        "evaluation": _evaluation_metadata(decision),
+                        "execution_state": "not_dispatched",
+                    },
+                ),
+                _tool_max_size(registry, tool_call.name),
+                call_id=tool_call.call_id,
+                runtime_metadata=tool_call.runtime_metadata,
+            )
+        return self._unapproved_arguments(
+            decision,
+            tool_call.arguments,
+            route=ToolRoute.ORCHESTRATION,
+            registry=registry,
+            tool_call=tool_call,
+        )
+
+    def _unapproved_arguments(
+        self,
+        approval: PermissionDecision | None,
+        arguments: dict[str, Any],
+        *,
+        route: ToolRoute,
+        registry: ToolRegistry,
+        tool_call: ToolCall,
+    ) -> ToolResult | None:
+        """Refuse dispatching arguments other than the ones Intaris approved.
+
+        Intaris may evaluate a projection of a call; its approval then names
+        the only arguments that may run (``dispatch_args_digest``). Every route
+        checks every approval it dispatches under, chat turn or task.
+        """
+        if approval is None or approval.decision != "approve":
+            return None
+        if approval.admits_dispatch(arguments):
+            return None
+        TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
+        return self._sanitize_result(
+            tool_call.name,
+            ToolResult(
+                output="The arguments differ from the ones that were evaluated.",
+                is_error=True,
+                metadata={
+                    "code": "dispatch_arguments_changed",
+                    "execution_state": "not_dispatched",
+                },
+            ),
+            _tool_max_size(registry, tool_call.name),
+            call_id=tool_call.call_id,
+            runtime_metadata=tool_call.runtime_metadata,
+        )
 
     async def _conflict_decision(
         self,
@@ -1142,7 +1460,7 @@ class ToolRouter:
             )
             registered = registry.get(tool_call.name)
             if registered is not None:
-                context = await self._evaluation_context(tool_call, registered.definition)
+                context = await self._evaluation_context(tool_call, registered.definition, session)
                 context.pop("approval_call_id", None)
                 context["minimum_outcome"] = (
                     "deny" if agent.capabilities.minimum_outcome == "deny" else "escalate"
@@ -1207,7 +1525,10 @@ class ToolRouter:
         registered_tool = registry.get(tool_call.name)
         if registered_tool is None:
             return PermissionDecision(decision="deny", reasoning="Unknown tool", source="registry")
-        evaluation_context = await self._evaluation_context(tool_call, registered_tool.definition)
+        evaluation_context = await self._evaluation_context(
+            tool_call, registered_tool.definition, session
+        )
+        unacknowledged = _unacknowledged_rules(agent, session)
         from cognis.providers.guardrails.process_scope import ProcessEvaluationBinding
 
         candidate = (tool_call.runtime_metadata or {}).get("_process_binding")
@@ -1230,12 +1551,14 @@ class ToolRouter:
                 source="chat_mode",
             )
         self_mutation = False
+        # The agent the person checks below judge the call for; a handler accepts the
+        # person's approval only for this agent (``PERSON_APPROVED``).
+        caller_id = current_agent_id.get() or agent.agent_id
         if stable_tool_id(
             registered_tool.definition
         ) == "builtin:manage_agents" and is_plan_mutating_tool_call(
             registered_tool.definition, tool_call.arguments
         ):
-            caller_id = current_agent_id.get() or agent.agent_id
             self_mutation = str(tool_call.arguments.get("agent_id") or "").strip() == caller_id
             if tool_call.arguments.get("action") in {"hooks_update", "hooks_delete"}:
                 from cognis.core.hooks import hook_affects_agent
@@ -1250,6 +1573,28 @@ class ToolRouter:
                     self_mutation = self_mutation or await hook_affects_agent(
                         db, str(tool_call.arguments.get("hook_id") or ""), caller_id
                     )
+            if not self_mutation and self._session_factory is not None:
+                from cognis.core.agent_management import agent_change_needs_person
+
+                # A change to any agent asks a person, like a change an agent
+                # makes to itself (agent_management enforces).
+                self_mutation = await agent_change_needs_person(
+                    self._session_factory, session.user_email, dict(tool_call.arguments)
+                )
+        elif (
+            stable_tool_id(registered_tool.definition) == "builtin:package_apply"
+            and self._session_factory is not None
+        ):
+            from cognis.core.packages.service import plan_needs_person
+
+            # A package plan that creates or changes agents asks a person too
+            # (PackageService.apply_plan enforces); other plans keep their path.
+            self_mutation = await plan_needs_person(
+                self._session_factory,
+                session.user_email,
+                str(tool_call.arguments.get("plan_id") or ""),
+                caller_id,
+            )
         if self_mutation:
             if (
                 agent.permissions is not None
@@ -1266,6 +1611,8 @@ class ToolRouter:
             evaluation_context["approval_call_id"] = (tool_call.runtime_metadata or {}).get(
                 "approval_call_id"
             )
+            if unacknowledged is not None:
+                return unacknowledged
             evaluation = await self._evaluate_guardrails(
                 session_id=_guardrails_session_id(session),
                 tool_name=tool_call.name,
@@ -1282,12 +1629,19 @@ class ToolRouter:
                 path=evaluation.path,
                 latency_ms=evaluation.latency_ms,
                 call_id=evaluation.call_id,
+                dispatch_args_digest=getattr(evaluation, "dispatch_args_digest", None),
+                person_floor_agent_id=(
+                    caller_id if evaluation_context.get("minimum_outcome") == "escalate" else None
+                ),
             )
 
         # The owner's explicit deny is a permission, not a guardrail decision.
         guardrails_enabled = agent.capabilities.guardrails_enabled
+        rules_write = rules_controller_write(
+            agent, session, registered_tool.definition, tool_call.arguments
+        )
         if (
-            (workflow_step or plan_command or not guardrails_enabled)
+            (workflow_step or plan_command or rules_write or not guardrails_enabled)
             and agent.permissions is not None
             and agent.permissions.resolve_permission(
                 tool_call.name, tool_id=stable_tool_id(registered_tool.definition)
@@ -1310,11 +1664,14 @@ class ToolRouter:
         if (
             workflow_step
             or plan_command
+            or rules_write
             or process_binding is not None
             or self._is_non_bypassable(
                 registered_tool.definition.name, registered_tool.definition.non_bypassable
             )
         ):
+            if unacknowledged is not None:
+                return unacknowledged
             evaluation = await self._evaluate_guardrails(
                 session_id=_guardrails_session_id(session),
                 tool_name=tool_call.name,
@@ -1335,6 +1692,7 @@ class ToolRouter:
                 session_status=getattr(evaluation, "session_status", None),
                 status_reason=getattr(evaluation, "status_reason", None),
                 process_scope_digest=getattr(evaluation, "process_scope_digest", None),
+                dispatch_args_digest=getattr(evaluation, "dispatch_args_digest", None),
             )
 
         permission = Permission.EVALUATE
@@ -1352,20 +1710,23 @@ class ToolRouter:
 
         # An identified call is admitted once, so a re-entry must reach Intaris:
         # it neither borrows nor lends a cached approval.
+        cache_scope = _read_cache_scope(session, tool_call) if logical_call_id is None else None
         cached = (
             self._get_cached_decision(
-                _decision_cache_scope(session.session_id, tool_call),
+                cache_scope,
                 tool_call.name,
                 tool_call.arguments,
                 registered_tool.definition.read_only,
                 context=evaluation_context,
             )
-            if logical_call_id is None
+            if cache_scope is not None
             else None
         )
         if cached is not None:
             TOOL_DECISION_CACHE_HITS.labels(decision=cached.decision).inc()
             return cached
+        if unacknowledged is not None:
+            return unacknowledged
 
         evaluation = await self._evaluate_guardrails(
             session_id=_guardrails_session_id(session),
@@ -1384,10 +1745,11 @@ class ToolRouter:
             call_id=evaluation.call_id,
             session_status=getattr(evaluation, "session_status", None),
             status_reason=getattr(evaluation, "status_reason", None),
+            dispatch_args_digest=getattr(evaluation, "dispatch_args_digest", None),
         )
-        if logical_call_id is None:
+        if cache_scope is not None:
             self._cache_decision(
-                _decision_cache_scope(session.session_id, tool_call),
+                cache_scope,
                 tool_call.name,
                 tool_call.arguments,
                 registered_tool.definition.read_only,
@@ -1399,19 +1761,24 @@ class ToolRouter:
     async def _evaluation_context(
         self,
         tool_call: ToolCall,
-        tool_definition: ToolDefinition | None = None,
+        tool_definition: ToolDefinition | None,
+        session: SessionModel,
     ) -> dict[str, Any]:
         """Build non-content runtime context for Intaris tool evaluation."""
 
         runtime = tool_call.runtime_metadata or {}
+        rules = _acknowledged_rules(session)
         context: dict[str, Any] = {}
         context["tool_call_id"] = tool_call.call_id
         for key in _GUARDRAILS_RUNTIME_CONTEXT_KEYS:
             value = runtime.get(key)
-            if value is not None:
+            if value is not None and (rules or key not in _RULES_ONLY_CONTEXT_KEYS):
                 context[key] = _guardrails_context_value(value)
         executor_env = _compact_executor_environment(runtime.get("executor_environment"))
-        if executor_env is not None:
+        # Isolation lowers rules scrutiny, so it never travels in the ordinary
+        # context; rules sessions get it as a signed call fact below.
+        isolation = executor_env.pop("isolation", None) if executor_env is not None else None
+        if executor_env:
             context["executor_environment"] = executor_env
         runtime_access = current_runtime_access_context.get()
         if runtime_access and runtime_access.interaction_mode:
@@ -1499,6 +1866,45 @@ class ToolRouter:
         skill_context = await self._skill_evaluation_context(tool_call)
         if skill_context:
             context["skill"] = skill_context
+        if not rules:
+            return context
+        # Facts only the controller can assert (Intaris rules profile). The
+        # provider binds them to this call with a controller token; Intaris
+        # trusts nothing of the ordinary context that would lower scrutiny.
+        from cognis.providers.guardrails.evaluation_context import CALL_FACTS_KEY
+
+        facts: dict[str, Any] = _execution_facts(runtime)
+        if isolation is not None:
+            facts["isolation"] = isolation
+        declared = context.get("tool")
+        if isinstance(declared, dict):
+            facts["declaration"] = {
+                key: declared[key]
+                for key in ("source", "read_only", "capabilities")
+                if key in declared
+            }
+            if tool_definition is not None:
+                from cognis.tools.builtin.guardrail_effects import controller_tool_declaration
+
+                # Governance and effects of Cognis's own tools (one owner).
+                call_declaration = controller_tool_declaration(tool_definition, tool_call.arguments)
+                facts["declaration"].update(call_declaration or {})
+                if call_declaration and "capabilities" in call_declaration:
+                    # Intaris adds the ordinary context's claims to the
+                    # declaration; they describe this call too.
+                    declared["capabilities"] = call_declaration["capabilities"]
+        if self._session_factory is not None and self._channel_target_refs is not None:
+            recipients = await channel_send_recipients(
+                self._session_factory,
+                self._channel_target_refs,
+                user_email=session.user_email,
+                tool_name=tool_call.name,
+                arguments=tool_call.arguments,
+            )
+            if recipients is not None:
+                facts["recipients"] = recipients
+        if facts:
+            context[CALL_FACTS_KEY] = facts
         return context
 
     async def _skill_evaluation_context(self, tool_call: ToolCall) -> dict[str, Any] | None:
@@ -2046,11 +2452,20 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
-        # Program children, and controller orchestration reads the caller runs
-        # directly (deterministic steps, prechecks), are evaluated here; an
-        # approved step declaration already counts.
-        if isinstance(program_caller, dict) or (
-            route is ToolRoute.ORCHESTRATION and orchestration_handler is not None
+        # Program children, controller orchestration reads the caller runs
+        # directly (deterministic steps, prechecks), and under the rules profile
+        # every Cognis tool call that is not a read, are evaluated here, before
+        # any route runs; an approved step declaration already counts. Routes
+        # below that evaluate reuse this decision.
+        if (
+            isinstance(program_caller, dict)
+            or (route is ToolRoute.ORCHESTRATION and orchestration_handler is not None)
+            or (
+                registered_tool is not None
+                and rules_controller_write(
+                    agent, session, registered_tool.definition, guardrails_tool_call.arguments
+                )
+            )
         ):
             program_decision = workflow_decision or await self.evaluate_tool_call(
                 guardrails_tool_call,
@@ -2090,6 +2505,17 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
+        # A decision made above covers only the arguments it names; a route
+        # below checks the decision it makes itself where it makes it.
+        refusal = self._unapproved_arguments(
+            workflow_decision or program_decision,
+            guardrails_tool_call.arguments,
+            route=route,
+            registry=registry,
+            tool_call=tool_call,
+        )
+        if refusal is not None:
+            return refusal
         if route is ToolRoute.ORCHESTRATION:
             if orchestration_handler is not None and program_evaluation is not None:
                 result = await orchestration_handler(tool_call)
@@ -2123,11 +2549,23 @@ class ToolRouter:
                 )
             elif self.memory is None:
                 result = ToolResult(output="Memory provider not available.", is_error=True)
+            elif (
+                capabilities is None
+                or capabilities.memory_backend not in self.memory.installed
+                or memory_tool_for_backend(tool_call.name, capabilities.memory_backend) is None
+            ):
+                result = ToolResult(
+                    output=f"{tool_call.name} is not supported by this agent's memory.",
+                    is_error=True,
+                    metadata={"error_code": "memory_capability_unsupported"},
+                )
+            elif memory_backend_owns_tools(capabilities.memory_backend):
+                result = await self._handle_notes_tool(tool_call, session=session, agent=agent)
             else:
                 result = await handle_memory_tool(
                     tool_name=tool_call.name,
                     arguments=dict(tool_call.arguments),
-                    memory_provider=self.memory,
+                    memory_provider=self.memory.for_agent(agent),
                     agent_id=agent.agent_id if agent else None,
                     user_email=current_memory_subject.get()
                     or current_user_email.get()
@@ -2138,6 +2576,7 @@ class ToolRouter:
                         if self._session_cache is not None
                         else None
                     ),
+                    verbatim=tool_call.runtime_metadata.get("memory_write") == "verbatim",
                 )
             if program_evaluation is not None:
                 result = result.model_copy(
@@ -2251,6 +2690,12 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
+            refusal = self._unapproved_arguments(
+                decision, tool_call.arguments, route=route, registry=registry, tool_call=tool_call
+            )
+            if refusal is not None:
+                return refusal
+            program_decision = decision
         if route is ToolRoute.ARTIFACT:
             artifact_runtime_metadata = dict(tool_call.runtime_metadata)
             artifact_runtime_metadata["conversation_id"] = session.conversation_id
@@ -2283,6 +2728,8 @@ class ToolRouter:
                     if isinstance(artifact_runtime_metadata.get("resolved_provider_id"), str)
                     else None
                 ),
+                # Analysis runs on the turn's models; reading stays user_email's.
+                models_owner=_acting_owner(tool_call, session),
                 runtime_metadata=artifact_runtime_metadata,
             )
             outcome = "success" if not result.is_error else "failure"
@@ -2334,6 +2781,7 @@ class ToolRouter:
                     llm=self.llm,
                 ),
                 owner=session.user_email,
+                acting_owner=_acting_owner(tool_call, session),
                 conversation_id=session.conversation_id,
             )
             return self._sanitize_result(
@@ -2455,6 +2903,11 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
+            refusal = self._unapproved_arguments(
+                decision, tool_call.arguments, route=route, registry=registry, tool_call=tool_call
+            )
+            if refusal is not None:
+                return refusal
             from cognis.core.agent_management import AgentManagementDependencies
 
             if self._session_factory is None:
@@ -2508,9 +2961,7 @@ class ToolRouter:
                         current_agent_id=current_id,
                         runtime_access=self._runtime_access_from_tool_call(tool_call),
                         self_mutation_approved=(
-                            decision.source == "guardrails"
-                            and decision.decision == "approve"
-                            and bool((tool_call.runtime_metadata or {}).get("approval_call_id"))
+                            _person_approved(decision, tool_call) == current_id
                         ),
                     )
             combined_meta: dict[str, Any] = {"evaluation": eval_meta}
@@ -2579,6 +3030,15 @@ class ToolRouter:
                             admission_attempt=undeclared_attempt,
                         )
                     )
+                    refusal = self._unapproved_arguments(
+                        decision,
+                        tool_call.arguments,
+                        route=route,
+                        registry=registry,
+                        tool_call=tool_call,
+                    )
+                    if refusal is not None:
+                        return refusal
                     if decision.decision in {"deny", "escalate"}:
                         result = ToolResult(
                             output=decision.reasoning
@@ -2677,8 +3137,12 @@ class ToolRouter:
                 )
             # Skill management mutations go through guardrails evaluation
             # (non-bypassable tools are always evaluated).
-            decision = workflow_decision or await self.evaluate_tool_call(
-                tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+            decision = (
+                workflow_decision
+                or program_decision
+                or await self.evaluate_tool_call(
+                    tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+                )
             )
             eval_meta = {
                 "decision": decision.decision,
@@ -2716,6 +3180,11 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
+            refusal = self._unapproved_arguments(
+                decision, tool_call.arguments, route=route, registry=registry, tool_call=tool_call
+            )
+            if refusal is not None:
+                return refusal
             if self._session_factory is None:
                 result = ToolResult(output="Skill management not available.", is_error=True)
             else:
@@ -2921,6 +3390,15 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
+        refusal = self._unapproved_arguments(
+            decision,
+            guardrails_tool_call.arguments,
+            route=route,
+            registry=registry,
+            tool_call=tool_call,
+        )
+        if refusal is not None:
+            return refusal
 
         # Values resolved from sensitive refs for this call. They live only in
         # this frame, in bounded process memory for recovery, and in the
@@ -3168,9 +3646,18 @@ class ToolRouter:
             )
         provider_owned_program_tool = scoped_tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES
         if registered_tool.handler is not None and not provider_owned_program_tool:
+            # Written for every handler call, so no earlier value survives.
+            handler_call = scoped_tool_call.model_copy(
+                update={
+                    "runtime_metadata": {
+                        **scoped_tool_call.runtime_metadata,
+                        PERSON_APPROVED: _person_approved(decision, tool_call),
+                    }
+                }
+            )
             try:
                 result = await self._execute_binary_capable_tool(
-                    scoped_tool_call,
+                    handler_call,
                     registered_tool=registered_tool,
                     executor=executor,
                     session=session,
@@ -3730,6 +4217,36 @@ class ToolRouter:
 
         base_headers = mcp_row.headers or {}
         auth_config = effective_mcp_auth_config(mcp_row.auth_config, base_headers)
+        # A controller-hosted server (core/controller_mcp.py) is called here and never
+        # falls through to an executor, which does not carry it.
+        hosted = is_controller_hosted(mcp_row)
+        if hosted:
+            # Read per call: an inventory planned for the owner does not admit a call of work
+            # that serves somebody else (federated, contacts, inherited from its task).
+            async with self._session_factory() as store_session:
+                owner_audience = await serves_only(
+                    store_session,
+                    user_email=session.user_email,
+                    conversation_id=session.conversation_id,
+                    task_id=tool_call.runtime_metadata.get("task_id"),
+                )
+            refusal = controller_dispatch_refusal(
+                mcp_row,
+                user_email=session.user_email,
+                owner_audience=owner_audience,
+                service_ready=self._mcp_oauth_service is not None,
+            )
+            if refusal is not None:
+                return ToolResult(
+                    output=f"MCP server {mcp_row.name} cannot be used here.",
+                    is_error=True,
+                    metadata={
+                        "code": refusal,
+                        "server_id": source.server_id,
+                        "server_name": mcp_row.name,
+                        "retryable": False,
+                    },
+                )
         if auth_config.type == "credential_bearer":
             from cognis.core.mcp_credentials import (
                 authorize_mcp_dispatch,
@@ -3750,7 +4267,7 @@ class ToolRouter:
             )
             tool_call.runtime_metadata["mcp_binding_revision"] = revision
             return None
-        if auth_config.type != "oauth2":
+        if auth_config.type != "oauth2" and not hosted:
             return None
         if self._mcp_oauth_service is None:
             return None
@@ -3760,8 +4277,9 @@ class ToolRouter:
             getattr(mcp_row, "owner_email", None)
         ):
             return None
-        if mcp_headers_have_authorization(base_headers):
+        if mcp_headers_have_authorization(base_headers) and not hosted:
             return None
+        oauth = auth_config.type == "oauth2"
         header_values = (
             await self._mcp_oauth_service.resolve_header_values(
                 mcp_row, user_email=session.user_email
@@ -3794,16 +4312,21 @@ class ToolRouter:
             )
 
         try:
-            token_result = await self._mcp_oauth_service.inject_authorization_header(
-                user_email=session.user_email,
-                server=mcp_row,
-                headers={k: v for k, v in base_headers.items() if k.lower() != "authorization"},
-                conversation_id=session.conversation_id,
-                session_id=session.session_id,
-                task_id=tool_call.runtime_metadata.get("task_id"),
-                step_name=tool_call.runtime_metadata.get("step_name"),
-                step_run_id=tool_call.runtime_metadata.get("step_run_id"),
-                delivery_mode="same_conversation",
+            # A controller-hosted server without OAuth sends its own headers.
+            token_result = (
+                SimpleNamespace(authorization_required=False, headers=dict(base_headers))
+                if not oauth
+                else await self._mcp_oauth_service.inject_authorization_header(
+                    user_email=session.user_email,
+                    server=mcp_row,
+                    headers={k: v for k, v in base_headers.items() if k.lower() != "authorization"},
+                    conversation_id=session.conversation_id,
+                    session_id=session.session_id,
+                    task_id=tool_call.runtime_metadata.get("task_id"),
+                    step_name=tool_call.runtime_metadata.get("step_name"),
+                    step_run_id=tool_call.runtime_metadata.get("step_run_id"),
+                    delivery_mode="same_conversation",
+                )
             )
         except MCPOAuthError as exc:
             return _mcp_oauth_setup_failed_result(
@@ -3857,7 +4380,10 @@ class ToolRouter:
             connect_timeout_seconds=connect_timeout_seconds,
             server_id=mcp_row.server_id,
         )
-        client = build_mcp_client(config, secrets=header_secrets)
+        # A controller-hosted server's destination is checked on every request.
+        refused: list[str] = []
+        client_options = checked_client_options(refused) if hosted else {}
+        client = build_mcp_client(config, secrets=header_secrets, **client_options)
         try:
             await client.connect()
             if header_values is not None:
@@ -3869,7 +4395,7 @@ class ToolRouter:
             metadata = dict(result.metadata or {})
             metadata.update(
                 {
-                    "executed_by": "controller_oauth_mcp",
+                    "executed_by": "controller_oauth_mcp" if oauth else "controller_mcp",
                     "server_id": source.server_id,
                     "server_name": mcp_row.name,
                     "raw_tool_name": source.raw_tool_name or tool_call.name,
@@ -3879,6 +4405,36 @@ class ToolRouter:
             )
             return result.model_copy(update={"metadata": metadata})
         except MCPClientError as exc:
+            if refused:
+                return ToolResult(
+                    output=(
+                        f"MCP server {mcp_row.name} answered with a redirect, which the "
+                        "controller does not follow."
+                        if refused[0] == "redirect_refused"
+                        else f"MCP server {mcp_row.name} is at an address the controller does "
+                        "not connect to (not public, or not HTTPS)."
+                    ),
+                    is_error=True,
+                    metadata={
+                        "code": refused[0],
+                        "server_id": source.server_id,
+                        "server_name": mcp_row.name,
+                        "retryable": False,
+                    },
+                )
+            if exc.authorization_required and not oauth:
+                # Stored header values were refused; there is no sign-in to renew.
+                return ToolResult(
+                    output=f"MCP server {mcp_row.name} refused its stored credential.",
+                    is_error=True,
+                    metadata={
+                        "code": "mcp_credential_rejected",
+                        "server_id": source.server_id,
+                        "server_name": mcp_row.name,
+                        "status_code": exc.status_code,
+                        "retryable": False,
+                    },
+                )
             if exc.authorization_required:
                 challenge = (
                     {str(key): str(value) for key, value in exc.authorization_challenge.items()}
@@ -3964,7 +4520,9 @@ class ToolRouter:
                     )
                     if not retry_token.authorization_required:
                         retry_config = config.model_copy(update={"headers": retry_token.headers})
-                        retry_client = build_mcp_client(retry_config, secrets=header_secrets)
+                        retry_client = build_mcp_client(
+                            retry_config, secrets=header_secrets, **client_options
+                        )
                         try:
                             await retry_client.connect()
                             retried_raw = await retry_client.call_tool(
@@ -4140,6 +4698,7 @@ class ToolRouter:
                 metadata={k: v for k, v in metadata.items() if k != "attachment_analysis_request"},
             )
         next_metadata = {k: v for k, v in metadata.items() if k != "attachment_analysis_request"}
+        owner = _acting_owner(tool_call, session)
         resolved_model = (
             str(tool_call.runtime_metadata.get("resolved_model"))
             if isinstance(tool_call.runtime_metadata.get("resolved_model"), str)
@@ -4155,7 +4714,7 @@ class ToolRouter:
                 model_info = await self.llm.get_model_info(
                     resolved_model,
                     provider_id=resolved_provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 model_info = await self.llm.get_model_info(
@@ -4220,7 +4779,7 @@ class ToolRouter:
                 session_factory=self._session_factory,
                 current_model=resolved_model,
                 current_provider_id=resolved_provider_id,
-                owner_email=session.user_email,
+                owner_email=owner,
             )
         if analysis.metadata:
             next_metadata.update(analysis.metadata)
@@ -6736,7 +7295,7 @@ class ToolRouter:
             server_name=source.server_name,
             tool_name=raw_tool_name,
             arguments=tool_call.arguments,
-            context=await self._evaluation_context(tool_call, registered_tool.definition),
+            context=await self._evaluation_context(tool_call, registered_tool.definition, session),
         )
         if isinstance(result, ToolResult):
             return result
@@ -6803,6 +7362,47 @@ class ToolRouter:
             conversation_id=session.conversation_id,
             session_id=session.session_id,
             seqs=seqs,
+        )
+
+    async def _handle_notes_tool(
+        self, tool_call: ToolCall, *, session: Any, agent: Any
+    ) -> ToolResult:
+        """Run a notes memory tool for the agent and person of this turn.
+
+        Evidence for stated notes is read from the messages of the current
+        Intaris session (since the last rotation) that the controller marked as
+        written by the memory subject (``SUBJECT_AUTHORED_KEY``); a message
+        admitted in any other way is never evidence.
+        """
+        from cognis.core.trusted_evidence import SUBJECT_AUTHORED_KEY
+        from cognis.providers.memory.notes.tools import SubjectMessage, handle_notes_tool
+
+        if self.memory is None:
+            raise RuntimeError("notes memory tool routed without installed memory backends")
+        memory = self.memory.for_agent(agent)
+        user_email = current_memory_subject.get() or current_user_email.get() or session.user_email
+        user_messages: list[SubjectMessage] = []
+        if self._session_cache is not None:
+            for event in self._session_cache.get_events_since_compaction(
+                session.session_id, types=["user_message"]
+            ):
+                data = event.data
+                if data.get(SUBJECT_AUTHORED_KEY) != user_email:
+                    continue
+                text = data.get("user_visible_content") or data.get("content")
+                if isinstance(text, str):
+                    user_messages.append(
+                        SubjectMessage(event_ref=f"{session.session_id}:{event.seq}", text=text)
+                    )
+
+        return await handle_notes_tool(
+            tool_call.name,
+            dict(tool_call.arguments),
+            memory=memory,
+            agent_id=agent.agent_id,
+            user_email=user_email,
+            call_id=tool_call.call_id,
+            user_messages=user_messages,
         )
 
     def _sanitize_result(

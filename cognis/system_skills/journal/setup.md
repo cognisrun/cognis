@@ -55,15 +55,18 @@ learns about mail, calendars and other sources only through the checks of step 3
 - **language** of the dashboard (`en` or `cs`, default the person's Cognis
   language). Changing it later re-renders the dashboard.
 
-Once the setup is applied, turn on the app's hook for the agents the person
-talks to, usually their main agent; ask which ones. When a chat with such an
+- **capture_agents**: other agents whose chats should feed the journal, as
+  `[{"agent_id": …}]`. Ask which agents the person talks to, usually their
+  main agent. Default none.
+
+The setup turns on the app's hook "Capture open loops"
+(`app:cognis.journal:capture`) for every handler and every agent in
+`capture_agents`, and lets them write to the journal. When a chat with such an
 agent goes quiet, the hook writes the open loops of the chat into the journal
-and updates the items the chat moved on. Enable it with `manage_agents`
-`hook_assignments_put` and `{"hook_id": "app:cognis.journal:capture",
-"enabled": true}` for each agent; it runs together with the agent's other idle
-hooks in one pass. Without that tool, tell the person to tick "Capture open
-loops" under Hooks in the agent's settings. A setup made with an older version
-of the app gets the hook when it is updated.
+and updates the items the chat moved on; it runs together with the agent's
+other idle hooks in one pass. A hook the person turned off or changed for an
+agent stays as they set it: the plan says so. Removing the setup turns the
+hook off again where the app turned it on.
 
 An existing journal is adopted with `action` `adopt` and `adopt.journal` set to
 its artifact ID; leave `config` out so the plan takes the settings from what it
@@ -105,6 +108,13 @@ and its `params`.
 The Google recipes need an MCP server whose name contains `googleworkspace`, the
 others one containing `matrix` or `todoist`. A source without a read tool needs
 one first; tell the person instead of leaving it out silently.
+
+When the person's Google account comes only through the Google Workspace
+integration (Google's own MCP servers), the Google recipes do not fit: they
+parse the `googleworkspace` server's text. Add a custom check against the
+integration's tools instead (sample the output first, then write the
+transform). Recipes for the integration follow once one real response has been
+recorded.
 
 - Add the checks as the collector agent. `journal_add_check` tests with the
   calling agent's tools, so a test by another agent does not prove that the

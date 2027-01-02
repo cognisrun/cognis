@@ -17,7 +17,7 @@ from typing import Any
 from prometheus_client import Counter
 
 from cognis import json_codec as json
-from cognis.json_stream import merge_incremental_json_fragment
+from cognis.json_stream import REPLACE_ARGUMENTS, merge_json_snapshot
 from cognis.logging import get_logger
 from cognis.models.config import ModelInfo
 from cognis.providers.llm.errors import classify_response_failure
@@ -1266,13 +1266,13 @@ class _ResponsesStreamState:
                 existing["name"] = item_name
             initial_arguments = _tool_call_item_arguments(item)
             if initial_arguments:
-                merge_result = merge_incremental_json_fragment(
+                merge_result = merge_json_snapshot(
                     str(existing.get("arguments") or ""),
                     initial_arguments,
                 )
                 existing["arguments"] = merge_result.merged
                 if merge_result.replaced:
-                    existing["emitted"] = 0
+                    existing["replace_pending"] = True
             self._bind_item_aliases(existing["state_key"], aliases)
             return existing, False
         index = self._next_tool_index
@@ -1314,6 +1314,11 @@ class _ResponsesStreamState:
         state, is_new = self.register_item(item)
         if state is not None:
             self._active_item_key = str(state.get("state_key") or "") or None
+            if not is_new and state.get("item_type") == "function_call" and state.get("arguments"):
+                # A replayed item restarts its argument deltas from a point the
+                # stream does not name. Its output_item.done carries the whole
+                # arguments; until then the deltas are not passed on.
+                state["replaying"] = True
         return state, is_new
 
     def complete_item(self, item: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
@@ -1670,6 +1675,9 @@ class _ResponsesStreamState:
             function["name"] = state["name"]
             state["name_emitted"] = True
             state["name_emitted_placeholder"] = state["name"] == "unknown_tool"
+        if state.pop("replace_pending", False):
+            chunk["choices"][0]["delta"]["tool_calls"][0][REPLACE_ARGUMENTS] = True
+            state["emitted"] = 0
         unseen_arguments = str(state["arguments"])[int(state["emitted"]) :]
         if unseen_arguments:
             function["arguments"] = unseen_arguments
@@ -1685,15 +1693,10 @@ class _ResponsesStreamState:
         delta = event.get("delta")
         if state is None or not isinstance(delta, str) or not delta:
             return None
-        existing_arguments = str(state.get("arguments") or "")
-        merge_result = merge_incremental_json_fragment(existing_arguments, delta)
-        state["arguments"] = merge_result.merged
-        if not merge_result.emitted:
+        if state.get("replaying"):
             return None
-        if merge_result.replaced:
-            state["emitted"] = len(state["arguments"])
-        else:
-            state["emitted"] += len(merge_result.emitted)
+        state["arguments"] = str(state.get("arguments") or "") + delta
+        state["emitted"] += len(delta)
         return {
             "choices": [
                 {
@@ -1702,7 +1705,7 @@ class _ResponsesStreamState:
                             {
                                 "index": state["index"],
                                 "id": state["call_id"],
-                                "function": {"arguments": merge_result.emitted},
+                                "function": {"arguments": delta},
                             }
                         ]
                     }
@@ -1754,6 +1757,7 @@ class _ResponsesStreamState:
                                 "index": state["index"],
                                 "id": state["call_id"],
                                 "function": {"arguments": target_arguments},
+                                REPLACE_ARGUMENTS: True,
                             }
                         ]
                     }
@@ -1845,39 +1849,25 @@ class _ResponsesStreamState:
         if state is None:
             return None
         final_arguments = _tool_call_item_arguments(item)
-        merge_result = merge_incremental_json_fragment(
+        merge_result = merge_json_snapshot(
             str(state.get("arguments") or ""),
             final_arguments,
         )
-        merged_arguments = merge_result.merged
-        emitted = int(state.get("emitted", 0))
-        if merge_result.replaced:
-            delta = merge_result.emitted
-            state["arguments"] = merged_arguments
-            state["emitted"] = len(merged_arguments)
-        else:
-            if len(merged_arguments) <= emitted:
-                return None
-            delta = merged_arguments[emitted:]
-            state["arguments"] = merged_arguments
-            state["emitted"] = len(merged_arguments)
+        state["arguments"] = merge_result.merged
+        replace = merge_result.replaced or bool(state.pop("replace_pending", False))
+        emitted = 0 if replace else int(state.get("emitted", 0))
+        delta = merge_result.merged[emitted:]
+        state["emitted"] = len(merge_result.merged)
         if not delta:
             return None
-        return {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": state["index"],
-                                "id": state["call_id"],
-                                "function": {"arguments": delta},
-                            }
-                        ]
-                    }
-                }
-            ]
+        tool_call: dict[str, Any] = {
+            "index": state["index"],
+            "id": state["call_id"],
+            "function": {"arguments": delta},
         }
+        if replace:
+            tool_call[REPLACE_ARGUMENTS] = True
+        return {"choices": [{"delta": {"tool_calls": [tool_call]}}]}
 
     def final_tool_fallback(self, response_payload: dict[str, Any]) -> list[dict[str, Any]]:
         envelope = _extract_response_envelope(response_payload)

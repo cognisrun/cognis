@@ -738,11 +738,14 @@ class WebPushService:
     async def _event_payload(self, event: Event) -> dict[str, Any] | None:
         if event.type == EventType.INBOX_CREATED:
             from cognis.core.action_outcomes import is_action_href
+            from cognis.core.inbox import notice_visible
             from cognis.store.models import InboxNotificationRow
 
             async with self._session_factory() as session:
                 item = await session.get(InboxNotificationRow, event.data.get("notification_id"))
                 if item is None or item.user_email != event.data.get("user_email") or item.read_at:
+                    return None
+                if not await notice_visible(session, item):
                     return None
                 return {
                     "user_email": item.user_email,

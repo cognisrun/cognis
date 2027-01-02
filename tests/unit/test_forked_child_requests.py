@@ -53,6 +53,7 @@ from cognis.providers.llm.message_projection import project_messages_for_provide
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.route_store import InferenceRouteStore
 from cognis.providers.llm.service import LLMService
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.queries import create_llm_provider
 from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
 from cognis.tools.builtin.memory import MEMORY_ADD_TOOL
@@ -311,12 +312,13 @@ async def _source_turn_then_fork(
         runtime_requests.append(kwargs)
         return runtime
 
+    memory = MemoryBackends({"mnemory": _Memory()})
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=streams),
+        providers=SimpleNamespace(memory=memory, llm=llm, guardrails=streams),
         session_manager=_NoopSessionManager(factory),
         session_cache=cache,
         context_assembler=ContextAssembler(
-            memory=_Memory(),
+            memory=memory,
             guardrails=streams,
             llm=llm,
             session_cache=cache,

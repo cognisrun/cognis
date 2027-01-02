@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 import cognis.providers.llm.codex as codex_support  # type: ignore[import-not-found]
 import cognis.providers.llm.litellm as litellm_provider_module
+from cognis.core.agent_loop import StreamAccumulator
 from cognis.core.tool_exposure import ToolDiscoveryMode
 from cognis.models.config import (
     DEFAULT_MODEL_INFO,
@@ -29,6 +30,7 @@ from cognis.models.config import (
 )
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm import retry as llm_retry
+from cognis.providers.llm.discovery_errors import LiveModelListUnavailable
 from cognis.providers.llm.errors import (
     LLMStreamProviderError,
     MidStreamErrorCategory,
@@ -1445,8 +1447,10 @@ async def test_chatgpt_discovery_uses_codex_catalog_fallback(tmp_path: object) -
         await session.commit()
 
     provider = LiteLLMProvider(session_factory, secrets_provider=_MemorySecrets())
-    models = await provider.discover_models("chatgpt")
-    by_id = {model["model_id"]: model for model in models}
+    # Without a sign-in the live list fails; the bundled catalog comes as a fallback.
+    with pytest.raises(LiveModelListUnavailable) as failed:
+        await provider.discover_models("chatgpt")
+    by_id = {model["model_id"]: model for model in failed.value.fallback}
 
     assert "gpt-5.5" in by_id
     assert by_id["gpt-5.5"]["source"] == "codex_catalog"
@@ -1519,6 +1523,55 @@ async def test_chatgpt_discovery_merges_live_codex_models(
     assert by_id["gpt-5.6-sol"]["reasoning_efforts"][-1] == "ultra"
     assert by_id["gpt-5.5"]["source"] == "codex_remote"
     assert by_id["gpt-5.5"]["context_window"] == 401_000
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sign_in", ["chatgpt", "claude"])
+async def test_a_failed_live_model_list_is_a_failure_with_the_bundled_list_aside(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, sign_in: str
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    config: dict[str, Any] = (
+        {"preset": "chatgpt"}
+        if sign_in == "chatgpt"
+        else {
+            "preset": "anthropic",
+            "auth_config": {"mode": "oauth", "provider": "anthropic_subscription"},
+        }
+    )
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="sub",
+                display_name="Subscription",
+                location="controller",
+                backend="litellm",
+                config=config,
+                status="active",
+            )
+        )
+        await session.commit()
+    provider = LiteLLMProvider(session_factory, secrets_provider=_MemorySecrets())
+
+    async def auth(*_args: Any) -> Any:
+        return object()
+
+    async def unreachable(_auth: Any) -> list[dict[str, Any]]:
+        raise ConnectionError("upstream down")
+
+    if sign_in == "chatgpt":
+        monkeypatch.setattr(provider, "_chatgpt_codex_auth", auth)
+        monkeypatch.setattr(litellm_provider_module, "fetch_codex_models", unreachable)
+    else:
+        monkeypatch.setattr(provider, "_anthropic_subscription_auth", auth)
+        monkeypatch.setattr(litellm_provider_module, "fetch_subscription_models", unreachable)
+
+    with pytest.raises(LiveModelListUnavailable) as failed:
+        await provider.discover_models("sub")
+    # The bundled list is still there for people, but only as a fallback.
+    assert failed.value.fallback
+    assert all(isinstance(entry.get("model_id"), str) for entry in failed.value.fallback)
     await engine.dispose()
 
 
@@ -6781,6 +6834,72 @@ async def test_litellm_provider_stream_generate_serializes_tool_call_models(
 
     json.dumps(chunks[0])
     assert chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "bash"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_tool_arguments_split_between_equal_characters(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openrouter",
+                display_name="OpenRouter",
+                location="controller",
+                backend="litellm",
+                config={"preset": "openrouter", "default_model": "openrouter/example/model"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    pieces = ['{"command": "printf a', "a; echo cancel", 'led"}']
+
+    async def _fake_stream() -> object:
+        yield {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": ""},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }
+        for piece in pieces:
+            yield {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {}}
+
+    async def _fake_acompletion(**_: object) -> object:
+        return _fake_stream()
+
+    monkeypatch.setattr("cognis.providers.llm.litellm.litellm.acompletion", _fake_acompletion)
+
+    accumulator = StreamAccumulator()
+    async for chunk in LiteLLMProvider(session_factory).stream_generate(
+        [{"role": "user", "content": "hi"}], model="openrouter/example/model"
+    ):
+        accumulator.feed(chunk)
+
+    (call,) = accumulator.get_tool_calls()
+    assert call.arguments == {"command": "printf aa; echo cancelled"}
     await engine.dispose()
 
 

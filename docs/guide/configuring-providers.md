@@ -246,10 +246,15 @@ The form offers **Codex** once a connected executor supports it.
 3. Choose the credential:
    - Claude subscription: save the provider, then choose **Sign in with Claude**.
      Sign in on the Claude page and paste the code it shows into the form. Cognis
-     creates the same token as `claude setup-token`: it can only run models and
-     works for one year. The form shows when it expires; sign in again before
-     that. You can still paste a token from `claude setup-token` instead, under
-     **Use a token from `claude setup-token`**.
+     asks Claude for a one-year token like `claude setup-token` does, and also for
+     permission to read your account's usage. With it the dashboard and the provider
+     status show your 5-hour and weekly limits. If Claude offers a token that expires
+     within 30 days, Cognis refuses it, tells you its lifetime and keeps your earlier
+     token.
+     The form shows when the token expires; sign in again before that. You can still
+     paste a token from `claude setup-token` instead, under **Use a token from
+     `claude setup-token`**; such a token cannot read usage, so the limits appear only
+     after Claude Code reports a change of a limit.
    - ChatGPT subscription: save the provider, then sign in from the form.
    - API key: select a saved key or choose **New**.
 4. Check the default model. A new provider starts with all current models; open the
@@ -265,6 +270,14 @@ Reconnecting the executor or changing its settings also starts it again.
 **Test provider** checks the executor, the installation and the start of a
 session. It does not call the model, so it does not prove that the credential
 works.
+
+The program compacts its own conversation. An agent's or runtime profile's **context
+window limit** applies to it as to other models: the program treats the limit as the
+model's window. Claude Code compacts about 33,000 tokens below it, Codex at 90% of it.
+Claude Code takes no window under 100,000: an updated executor compacts a smaller limit at
+about 80% of it, an older one at about 67,000 tokens. Without a limit they use the model's whole window, so a 1M
+Claude model compacts only near 967,000 tokens; set a limit to keep long sessions cheaper.
+A changed limit applies from the next request of a running chat.
 
 A shared provider uses one credential for everyone on the instance. Read the note
 in the form before you share a subscription. Agents manage the same settings with
@@ -579,6 +592,50 @@ The test confirms:
 - basic credentials
 - connectivity
 - sanitized error details when something fails
+
+## Model grades and plans
+
+Agents and features ask for a grade instead of a model: `cognis/fast` for titles and
+quick lookups, `cognis/standard` for everyday work and coding, `cognis/smart` for your
+agents and planning, and `cognis/frontier` for the hardest problems. A plan decides
+which providers fill them:
+
+| Plan | Fast | Standard | Smart | Frontier |
+|---|---|---|---|---|
+| Claude subscription | Haiku | Sonnet | Opus | Fable |
+| ChatGPT subscription | GPT Luna | GPT Terra | GPT Sol | GPT Astra |
+| OpenRouter | a low-cost open model (gpt-oss-120b class) | Sonnet | Opus | Fable |
+| Local models | the smallest local model | … by size … | | the largest |
+| All providers | the best model of each grade from every provider the plan may use | | | |
+
+The instance has grades of its own, filled from its shared providers: an
+administrator picks that plan. Onboarding asks the first administrator for it after
+the first provider is connected; change it later in **Settings → Routing → Model
+grades → Change instance plan**, or ask your agent (`manage_routes plan_apply`).
+
+Everyone else chooses in **Settings → Routing → Model grades → Choose my models**:
+
+- **Use this instance's models** sets nothing up: your agents use the instance's grades.
+- **Add my own subscription** fills your own grades from a provider you added yourself,
+  for example Claude Code on your own computer (ask your agent: `manage_routes
+  plan_apply` with `scope: user`). Only your work uses it: your chats, tasks, the
+  system agents your agents start, titles, and `/v1` with your token. Nobody else ever
+  runs on your subscription, and your plan never changes the instance's grades.
+
+An instance without shared providers works too: each person adds their own. A grade
+marked **Yours** is your own; the others are the instance's. Your agents use your own
+grade where you have one and the instance's otherwise. A route you named like a grade
+yourself (for example `smart`) stays yours until you apply a plan.
+
+Cognis asks every provider for its models every few hours. An **Auto** grade or role
+moves to new versions by itself and you get a notice. A **Pinned** one keeps its model;
+Cognis offers newer versions under **Model updates** and in a notification, and moves
+it only when its model is retired. **Fix it** on such a notification asks your main
+assistant to decide it with you. Changing a model yourself pins it; **Use automatic**
+returns it to Cognis.
+
+System agents (explore, research, implement, architect, code review, committer) use the
+grades of whoever's agent started them unless you override their model.
 
 ## Model routing
 

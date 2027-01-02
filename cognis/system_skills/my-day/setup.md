@@ -20,7 +20,7 @@ for it.
 
 | They want | Set |
 |---|---|
-| Google Calendar, Gmail | `sources.calendar`, `sources.mail`: on. The writer needs an MCP server whose name contains `googleworkspace`, with `get_events` for the calendar and `search_gmail_messages` for mail |
+| Google Calendar, Gmail, or another calendar and mail service | `sources.calendar`, `sources.mail`: on. Set up a connection that provides `calendar` and `email` first (Google Workspace, in Apps → Integrations). The plan picks it; with several, set `integrations.calendar` and `integrations.email` to the connection's setup ID (the package detail lists them in `integration_choices`). Without a connection the writer falls back to an MCP server whose name contains `googleworkspace`, with `get_events` and `search_gmail_messages`, and the plan warns |
 | Another calendar, mail or work system | `sources.feeds`: up to four DuckDB data files (`art_` IDs) the writer can read. Something else must keep them current, for example a scheduled task of the agent that can read the system. The README has the tables: `morning`, `morning_sections`, `evening` |
 | News | `sources.news` on, then `sources.rss` (https feed addresses), `sources.interests` (topics for web search) or both (see below); `sources.limit` stories (1 to 10, default 5). The writer needs `web_fetch`, and `web_search` for topics |
 | Less of something | `sources.exclude`: comma-separated words or outlets |

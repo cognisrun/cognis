@@ -1,4 +1,5 @@
 import { apiUrl } from '$lib/config';
+import type { TaskAgentFix } from '$lib/agent-fix';
 import type { SpeechCapabilities, SpeechStreamEvent } from '$lib/speech';
 import type { EntityKind, PalettePage } from '$lib/palette/model';
 import type { VideoJob, VideoPolicy } from '$lib/video';
@@ -24,7 +25,13 @@ import { MetadataReadInvalidatedError, metadataReadFlights, type MetadataInvalid
 import { loadCompleteWaiting, type WaitingActivity } from '$lib/complete-waiting';
 import type { MCPOAuthStatus } from '$lib/mcp-oauth-status';
 import type {
+  DoctorReport,
+  NoticeFixRequest,
+  SetupAction,
+  SetupChat,
+  SetupView,
   InboxPage,
+  PackageCheckOutcome,
   PackageConfigurationDetail,
   PackageConfigurationSummary,
   ShareTarget,
@@ -51,6 +58,7 @@ import type {
   SsoIdentity,
   Agent,
   AgentGrant,
+  AgentTemplateResponse,
   AttentionActionDetail,
   AttentionActionResolvePayload,
   AttentionActionResolveResponse,
@@ -63,7 +71,9 @@ import type {
   StartWorkResponse,
   DashboardIssuesResponse,
   ProviderMonitor,
-  MemoryBackendDescriptor,
+  MemoryBackendList,
+  MemoryImportBackend,
+  AgentMemoryImportResult,
   ContextWindowPreview,
   ContextWindowPreviewRequest,
   AttachmentRef,
@@ -172,6 +182,15 @@ import type {
   PushSubscriptionStatusResponse,
   PushSubscriptionTestResponse,
   ModelRouting,
+  ModelCapabilitiesResponse,
+  ModelDiscoveryResult,
+  ModelGrade,
+  ModelGradeView,
+  ModelOfferAcceptResponse,
+  ModelOfferView,
+  ModelPlanApplyRequest,
+  ModelPlansResponse,
+  ModelReconcileResponse,
   HarnessPrepareResult,
   ProviderTestResult,
   PairingRequest,
@@ -893,12 +912,6 @@ export const api = {
   },
 
   system: {
-    onboarding(): Promise<{ status: 'pending' | 'completed' | 'dismissed' }> {
-      return request('/api/v1/onboarding');
-    },
-    finishOnboarding(status: 'completed' | 'dismissed'): Promise<{ status: 'completed' | 'dismissed' }> {
-      return request('/api/v1/onboarding', { method: 'PUT', body: JSON.stringify({ status }) });
-    },
     bootstrapStatus(): Promise<BootstrapStatusResponse> {
       return request<BootstrapStatusResponse>('/api/bootstrap-status', { auth: false });
     },
@@ -1365,8 +1378,15 @@ export const api = {
   },
 
   agents: {
-    memoryBackends(): Promise<{ items: MemoryBackendDescriptor[] }> {
-      return request<{ items: MemoryBackendDescriptor[] }>('/api/v1/agents/memory-backends');
+    memoryBackends(): Promise<MemoryBackendList> {
+      return request<MemoryBackendList>('/api/v1/agents/memory-backends');
+    },
+
+    importMemories(agentId: string, source: MemoryImportBackend): Promise<AgentMemoryImportResult> {
+      return request<AgentMemoryImportResult>(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/memory/import`,
+        { method: 'POST', body: JSON.stringify({ source }) }
+      );
     },
 
     list(
@@ -1473,6 +1493,11 @@ export const api = {
       return request<AgentGrant[]>(`/api/v1/agents/${agentId}/shares`);
     },
 
+    /** The app setup (agent template) that made the agent, or null. Owner only. */
+    template(agentId: string): Promise<AgentTemplateResponse | null> {
+      return request<AgentTemplateResponse | null>(`/api/v1/agents/${encodeURIComponent(agentId)}/template`);
+    },
+
     myShare(agentId: string): Promise<AgentGrant> {
       return request<AgentGrant>(`/api/v1/agents/${agentId}/my-share`);
     },
@@ -1513,7 +1538,7 @@ export const api = {
       return request(`/api/v1/agents/${encodeURIComponent(agentId)}/federation`);
     },
 
-    accessKeys(agentId: string): Promise<{ keys: import('$lib/types/api').AccessKey[]; card_url: string | null }> {
+    accessKeys(agentId: string): Promise<import('$lib/types/api').AccessKeyPage> {
       return request(`/api/v1/agents/${encodeURIComponent(agentId)}/access-keys`);
     },
 
@@ -2988,8 +3013,9 @@ export const api = {
       });
     },
 
-    discoverModels(providerId: string): Promise<{ provider_id: string; models: ModelEntry[] }> {
-      return request<{ provider_id: string; models: ModelEntry[] }>(`/api/v1/llm-providers/${providerId}/discover-models`, {
+    /** `fallback` is true when the live list failed and `models` is the bundled catalog. */
+    discoverModels(providerId: string): Promise<{ provider_id: string; models: ModelEntry[]; fallback: boolean }> {
+      return request<{ provider_id: string; models: ModelEntry[]; fallback: boolean }>(`/api/v1/llm-providers/${providerId}/discover-models`, {
         method: 'POST'
       });
     },
@@ -3132,6 +3158,68 @@ export const api = {
       return request<ModelRouting>('/api/v1/model-routing', {
         method: 'PUT',
         body: JSON.stringify(payload)
+      });
+    },
+
+    setMode(role: string, mode: 'auto' | 'pinned'): Promise<ModelReconcileResponse> {
+      return request(`/api/v1/model-routing/${encodeURIComponent(role)}/mode`, {
+        method: 'POST',
+        body: JSON.stringify({ mode })
+      });
+    }
+  },
+  modelPlans: {
+    list(): Promise<ModelPlansResponse> {
+      return request<ModelPlansResponse>('/api/v1/model-plans');
+    },
+
+    apply(payload: ModelPlanApplyRequest): Promise<ModelReconcileResponse> {
+      return request<ModelReconcileResponse>('/api/v1/model-plans/apply', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
+    grades(): Promise<{ grades: ModelGradeView[] }> {
+      return request('/api/v1/model-grades');
+    },
+
+    /** `scope` `user` sets the caller's own grade, `global` the instance's (administrators). */
+    setGradeMode(
+      grade: ModelGrade,
+      mode: 'auto' | 'pinned',
+      versionPolicy?: 'latest' | 'pinned',
+      scope: 'global' | 'user' = 'global'
+    ): Promise<ModelReconcileResponse> {
+      return request(`/api/v1/model-grades/${grade}/mode`, {
+        method: 'POST',
+        body: JSON.stringify({ mode, version_policy: versionPolicy ?? null, scope })
+      });
+    },
+
+    capabilities(): Promise<ModelCapabilitiesResponse> {
+      return request<ModelCapabilitiesResponse>('/api/v1/model-capabilities');
+    },
+
+    refresh(providerId?: string): Promise<{ results: ModelDiscoveryResult[] }> {
+      const query = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : '';
+      return request(`/api/v1/model-discovery/refresh${query}`, { method: 'POST' });
+    },
+
+    offers(status: string | null = 'open'): Promise<{ offers: ModelOfferView[] }> {
+      return request(`/api/v1/model-offers${status ? `?status=${status}` : '?status='}`);
+    },
+
+    acceptOffer(offerId: string, preview = false): Promise<ModelOfferAcceptResponse> {
+      return request(
+        `/api/v1/model-offers/${encodeURIComponent(offerId)}/accept${preview ? '?preview=true' : ''}`,
+        { method: 'POST' }
+      );
+    },
+
+    dismissOffer(offerId: string): Promise<ModelOfferView> {
+      return request(`/api/v1/model-offers/${encodeURIComponent(offerId)}/dismiss`, {
+        method: 'POST'
       });
     }
   },
@@ -3476,7 +3564,38 @@ export const api = {
     }
   },
 
+  setup: {
+    get(): Promise<SetupView> {
+      return request<SetupView>('/api/v1/setup');
+    },
+    update(action: SetupAction): Promise<SetupView> {
+      return request<SetupView>('/api/v1/setup', { method: 'PUT', body: JSON.stringify(action) });
+    },
+    /** Sends the first message to the main assistant and finishes setup. */
+    startChat(): Promise<SetupChat> {
+      return request<SetupChat>('/api/v1/setup/chat', { method: 'POST' });
+    },
+  },
+
+  doctor: {
+    /** 404 until Doctor ran for this person. */
+    latest(): Promise<DoctorReport> {
+      return request<DoctorReport>('/api/v1/doctor');
+    },
+    /** Real calls to models and executors; can take minutes. */
+    run(): Promise<DoctorReport> {
+      return request<DoctorReport>('/api/v1/doctor/run', { method: 'POST', timeoutMs: 600_000 });
+    },
+  },
+
   inbox: {
+    /** Who would fix this occurrence of a system notice, and how far a request got. */
+    fixStatus(notificationId: string, occurrence: number): Promise<TaskAgentFix> {
+      return request<TaskAgentFix>(`/api/v1/inbox/${encodeURIComponent(notificationId)}/fix${encodeQuery({ occurrence })}`);
+    },
+    requestFix(notificationId: string, payload: NoticeFixRequest): Promise<TaskAgentFix> {
+      return request<TaskAgentFix>(`/api/v1/inbox/${encodeURIComponent(notificationId)}/fix`, { method: 'POST', body: JSON.stringify(payload) });
+    },
     list(params: { cursor?: string | null; unread?: boolean; limit?: number } = {}): Promise<InboxPage> {
       return request<InboxPage>(`/api/v1/inbox${encodeQuery(params)}`);
     },
@@ -3595,6 +3714,13 @@ export const api = {
 
     configuration(configurationId: string): Promise<PackageConfigurationDetail> {
       return request<PackageConfigurationDetail>(`/api/v1/package-configurations/${encodeURIComponent(configurationId)}`);
+    },
+
+    /** Runs an integration setup's system checks now; the health then shows their results. */
+    runChecks(configurationId: string): Promise<PackageCheckOutcome[]> {
+      return request<PackageCheckOutcome[]>(
+        `/api/v1/package-configurations/${encodeURIComponent(configurationId)}/checks`, { method: 'POST' }
+      );
     },
 
     createPlan(body: PackagePlanRequest): Promise<PackagePlan> {

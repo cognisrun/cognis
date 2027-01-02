@@ -8,6 +8,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 from cognis.store.models import (
     ArtifactRecordRow,
     DeliverableRow,
@@ -16,11 +17,20 @@ from cognis.store.models import (
     PackageVersionRow,
 )
 
+# What ``personal_setup`` names for a notes memory store, which no setup protects.
+MEMORY_STORE_SETUP = "memory_store"
+
 
 async def personal_setup(
     session: AsyncSession, row: ArtifactRecordRow | DeliverableRow
 ) -> str | None:
-    """Return the protecting configuration, including older revisions and mirrors."""
+    """Return the protecting configuration, including older revisions and mirrors.
+
+    A notes memory store is personal too (``MEMORY_STORE_SETUP``): the person's
+    own file, never shared, published or read by other members.
+    """
+    if isinstance(row, ArtifactRecordRow) and row.purpose in MEMORY_STORE_PURPOSES:
+        return MEMORY_STORE_SETUP
     lineage = row.lineage_id or (
         row.deliverable_id if isinstance(row, DeliverableRow) else row.artifact_id
     )
@@ -32,6 +42,7 @@ async def personal_setups(
     session: AsyncSession, rows: Iterable[ArtifactRecordRow | DeliverableRow]
 ) -> dict[str, str | None]:
     """``personal_setup`` for many rows in one statement, keyed by lineage ID."""
+    rows = list(rows)
     lineages = sorted(
         {
             row.lineage_id
@@ -52,13 +63,22 @@ async def personal_setups(
             )
         )
     )
-    return {lineage: setup for lineage, setup in found.all()}
+    personal = {lineage: setup for lineage, setup in found.all()}
+    for row in rows:
+        if isinstance(row, ArtifactRecordRow) and row.purpose in MEMORY_STORE_PURPOSES:
+            personal[row.lineage_id or row.artifact_id] = MEMORY_STORE_SETUP
+    return personal
 
 
 def within_personal_scope(model: Any, email: str | None) -> Any:
     """Apply a ceiling to existing rights, including project and direct grants."""
     ref = model.artifact_id if model is ArtifactRecordRow else model.deliverable_id
     ordinary = ~protecting_setup(sa.func.coalesce(model.lineage_id, ref)).exists()
+    if model is ArtifactRecordRow:
+        ordinary = sa.and_(
+            ordinary,
+            sa.or_(model.purpose.is_(None), model.purpose.not_in(MEMORY_STORE_PURPOSES)),
+        )
     return sa.or_(model.owner_email == email, ordinary) if email else ordinary
 
 

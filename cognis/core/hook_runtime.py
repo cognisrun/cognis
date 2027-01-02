@@ -90,6 +90,7 @@ MAX_IDLE_EVIDENCE = 1024
 CHILD_EVENT_OVERHEAD = 16_000
 MAX_HOOK_JOBS = 16
 IDLE_PAGE_SIZE = 100
+MEMORY_CONSOLIDATION_HOOK = "system:memory-consolidation"
 
 
 def _aware(value: datetime) -> datetime:
@@ -830,6 +831,12 @@ class HookRuntime:
                     for unit_id, parts in units
                     if context.get("idle", {}).get("seconds", 0) >= unit_idle_seconds(parts)
                 )
+        memory_context: dict[str, Any] | None = None
+        if any(
+            part.hook_id == MEMORY_CONSOLIDATION_HOOK for _, parts in configured for part in parts
+        ):
+            memory_context = await self._memory_context(conversation)
+            context = {**context, "memory": memory_context}
         # Static reminders must not read history on every cycle.
         evidence_failed = False
         idle_contexts: dict[str, dict[str, Any]] = {}
@@ -1068,9 +1075,73 @@ class HookRuntime:
                     },
                 )
                 await self._finish(row, "failed")
+                continue
+            if (
+                memory_context is not None
+                and memory_context["consolidate"]
+                and MEMORY_CONSOLIDATION_HOOK in run_parts(row)
+            ):
+                try:
+                    await self._mark_consolidated(conversation, row.run_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Notes consolidation mark failed",
+                        extra={"hook_run_id": row.run_id, "error_type": type(exc).__name__},
+                    )
         for run_id in ready:
             self._wake_run(run_id)
         return messages
+
+    async def _memory_context(self, conversation: Any) -> dict[str, Any]:
+        """What the memory hook's prompt depends on: the agent's backend and, for
+        notes, whether this pass should also consolidate.
+
+        Notes that cannot be read degrade to a pass without consolidation.
+        """
+        from cognis.core.memory_subject import memory_subject_for
+        from cognis.providers.memory.notes.provider import consolidation_due
+
+        agent = await self.agent_registry.get(conversation.agent_id)
+        capabilities = getattr(agent, "capabilities", None)
+        backend = getattr(capabilities, "memory_backend", None) or ""
+        if backend != "notes" or backend not in self.providers.memory.installed:
+            return {"backend": backend, "consolidate": False}
+        try:
+            with scoped_runtime_context(
+                user_email=conversation.user_email,
+                agent_id=conversation.agent_id,
+                agent_owner_email=conversation.user_email,
+            ):
+                usage = await self.providers.memory.provider(backend).usage(
+                    conversation.agent_id,
+                    memory_subject_for(conversation) or conversation.user_email,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Notes memory usage unavailable",
+                extra={"agent_id": conversation.agent_id, "error_type": type(exc).__name__},
+            )
+            return {"backend": backend, "consolidate": False}
+        return {"backend": backend, "consolidate": consolidation_due(usage, datetime.now(UTC))}
+
+    async def _mark_consolidated(self, conversation: Any, run_id: str) -> None:
+        """Record that a started hook run consolidates the agent's notes.
+
+        It is recorded when the run starts, so a run that fails leaves the next
+        consolidation to the budget rule or the next week.
+        """
+        from cognis.core.memory_subject import memory_subject_for
+
+        with scoped_runtime_context(
+            user_email=conversation.user_email,
+            agent_id=conversation.agent_id,
+            agent_owner_email=conversation.user_email,
+        ):
+            await self.providers.memory.provider("notes").mark_consolidated(
+                conversation.agent_id,
+                memory_subject_for(conversation) or conversation.user_email,
+                call_id=run_id,
+            )
 
     @staticmethod
     def _run_id(hook_id: str, conversation_id: str, occurrence: str) -> str:

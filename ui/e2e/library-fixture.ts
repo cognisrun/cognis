@@ -49,7 +49,7 @@ export const libraryCatalog: LibraryItem[] = [
   document('dlv_release_review', 'Release readiness review — October', 'cognis', 'Release planning', 3),
   document('dlv_library_design', 'Library: a home for finished work', 'cognis', 'Product design', 2),
   document('dlv_access_review', 'Content access and sharing security review', 'cognis', 'Release planning'),
-  { ...document('dlv_station_health', 'Exhibit health · Weekly demonstration report', 'museum', 'Exhibit reliability'), agent_name: 'Riker' },
+  { ...document('dlv_exhibit_health', 'Exhibit health · Weekly demonstration report', 'museum', 'Exhibit reliability'), agent_name: 'Riker' },
   { ...document('dlv_renovation', 'Kitchen renovation — materials and budget', 'home', 'Kitchen renovation'), agent_name: 'Riker' },
   // A real-shaped ID: the Rich viewer mounts the audio control only for `dlv_` + 32 hex characters.
   document('dlv_5e5ea4c4c0a14b1d9a6d4a2b5c3e7f10', 'Research notes: local inference options', null, null),
@@ -60,7 +60,7 @@ export const libraryCatalog: LibraryItem[] = [
   { ...document('art_report', 'Release validation results.json', 'cognis', 'Release planning'), kind: 'artifact', format: 'application/json', size_bytes: 12300 },
   { ...document('att_photo', 'Gallery wall — site photo.png', 'museum', 'Exhibit reliability'), kind: 'artifact', format: 'image/png', origin: 'other', agent_name: null, size_bytes: 91000, sharing: ['link'] },
   { ...document('att_broken_photo', 'Corrupt scan.jpg', null, null), kind: 'artifact', format: 'image/jpeg', origin: 'other', agent_name: null, size_bytes: 4000 },
-  { ...document('att_archive', 'Exhibit exports — all stations.zip', 'museum', 'Exhibit reliability'), kind: 'artifact', format: 'application/zip', size_bytes: 3_400_000 },
+  { ...document('att_archive', 'Exhibit exports — all rooms.zip', 'museum', 'Exhibit reliability'), kind: 'artifact', format: 'application/zip', size_bytes: 3_400_000 },
   { ...document('att_unknown', 'Controller dump.bin', null, null), kind: 'artifact', format: 'application/octet-stream', size_bytes: 900 },
 ];
 

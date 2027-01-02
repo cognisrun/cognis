@@ -10,7 +10,12 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from cognis.logging import get_logger
 from cognis.models.config import NORMALIZED_REASONING_LEVELS, normalize_reasoning_level
-from cognis.models.intaris_policy import DEFAULT_INTARIS_EVALUATION, IntarisEvaluation
+from cognis.models.intaris_policy import (
+    DEFAULT_GUARDRAILS_PRESET,
+    DEFAULT_INTARIS_EVALUATION,
+    GuardrailsPreset,
+    IntarisEvaluation,
+)
 from cognis.models.tool import Permission
 
 logger = get_logger(__name__)
@@ -35,7 +40,8 @@ _KNOWN_GUARDRAILS_BACKENDS = {"intaris", "none"}
 
 
 # Written explicitly to every new agent. The AgentCapabilities defaults instead give the
-# meaning of a missing value in stored agents, so they must not follow this default.
+# meaning of a missing value in stored agents. Analytics is off in both since the
+# easy-setup release; the explicit value keeps new agents independent of that default.
 NEW_AGENT_CAPABILITIES: dict[str, Any] = {"analytics_enabled": False}
 
 
@@ -63,8 +69,10 @@ class AgentCapabilities(BaseModel):
     memory_backend: str = "mnemory"
     memory_backend_options: dict[str, Any] = Field(default_factory=dict)
     guardrails_backend: str = "intaris"
-    analytics_enabled: bool = Field(default=True, strict=True)
+    analytics_enabled: bool = Field(default=False, strict=True)
     intaris_evaluation: IntarisEvaluation = DEFAULT_INTARIS_EVALUATION
+    # Used only by the "rules" evaluation: how much runs without asking.
+    guardrails_preset: GuardrailsPreset = DEFAULT_GUARDRAILS_PRESET
     minimum_outcome: Literal["deny", "escalate", "approve"] | None = None
     maximum_outcome: Literal["deny", "escalate", "approve"] | None = None
     # "unattended" applies interaction_mode "none" approval semantics to every
@@ -304,12 +312,19 @@ class AgentDefinition(BaseModel):
         return "\n".join(lines) if lines else None
 
 
+DirectedBy = Literal["main", "own", "nobody"]
+
+
 class PrimaryDelegationPolicy(BaseModel):
     """Primary-agent delegation controls."""
 
     enabled: bool = True
     max_managed_depth: int = Field(default=1, ge=0, le=2)
     allowed_controller_agent_ids: list[str] | None = None
+    # Who may direct this agent in a managed conversation: the owner's main assistant,
+    # any agent of the owner, or nobody. When set it decides and the controller list
+    # above is ignored; unset keeps that list (None: any agent that may see it).
+    directed_by: DirectedBy | None = None
 
     @field_validator("allowed_controller_agent_ids")
     @classmethod

@@ -6,11 +6,9 @@
     ruleChoice,
     ruleNote,
     ruleOptions,
-    SAME_AS_USUAL,
     type ExecutorAudience,
     type ExecutorRuleChoices
   } from '$lib/executor-rules';
-  import { federationAvailable } from '$lib/federation';
   import type { ExecutorConfig } from '$lib/types/api';
 
   let {
@@ -26,13 +24,12 @@
   const titleId = $props.id();
   const audiences: { id: ExecutorAudience; label: string; detail: string }[] = [
     { id: 'shared', label: 'People it is shared with', detail: 'On this Cognis, using your executors' },
-    { id: 'federated', label: 'People and programs elsewhere', detail: 'On other instances, or with an access key' },
+    { id: 'federated', label: 'People and programs elsewhere', detail: 'On other instances, or programs with an access key' },
     { id: 'contacts', label: 'Contacts', detail: 'Whom it writes to for you in a channel' }
   ];
 
-  // Without federation nobody on another instance can use an agent. A rule that was made before stays visible.
-  const shown = $derived(audiences.filter(({ id }) =>
-    id !== 'federated' || $federationAvailable || ruleChoice(rules, id) !== SAME_AS_USUAL));
+  // Every audience can occur: programs with an access key use an agent also without federation.
+  const shown = audiences;
 
   function choose(audience: ExecutorAudience, choice: string): void {
     const next = { ...choices };

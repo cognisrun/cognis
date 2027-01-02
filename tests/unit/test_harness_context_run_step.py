@@ -43,6 +43,7 @@ from cognis.providers.llm.litellm import LiteLLMProvider
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.route_store import InferenceRouteStore
 from cognis.providers.llm.service import LLMService
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store import queries
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_hooks import factory  # noqa: F401
@@ -218,6 +219,8 @@ class Chat:
     # Turns run under the direct-chat contract, as in a Cognis chat: its forks and
     # compactions offer exactly its tools.
     direct_chat: bool = False
+    # The agent's context window limit.
+    context_window_limit: int | None = None
 
     @property
     def agent(self) -> AgentDefinition:
@@ -225,7 +228,9 @@ class Chat:
             agent_id="agent-hooks",
             owner_email=OWNER,
             name="Hooks",
-            llm_config=AgentLLMConfig(model=self.model),
+            llm_config=AgentLLMConfig(
+                model=self.model, context_window_limit=self.context_window_limit
+            ),
         )
 
     @property
@@ -242,7 +247,9 @@ class Chat:
         """Start a replica: empty caches over the shared log and database."""
         cache = SessionCache(self.intaris)
         self.cache = cache
-        providers = SimpleNamespace(llm=self.llm, guardrails=self.intaris)
+        providers = SimpleNamespace(
+            llm=self.llm, guardrails=self.intaris, memory=MemoryBackends({"mnemory": _Memory()})
+        )
         manager = SessionManager(self.factory, providers, cache)
         if self.rotate is not None:
             manager.rotate_session = self.rotate(manager.rotate_session)
@@ -282,7 +289,7 @@ class Chat:
             session_manager=manager,
             session_cache=cache,
             context_assembler=ContextAssembler(
-                memory=_Memory(),
+                memory=MemoryBackends({"mnemory": _Memory()}),
                 guardrails=self.intaris,
                 llm=self.llm,
                 session_cache=cache,
@@ -416,7 +423,10 @@ async def test_only_a_harness_gets_a_transcript_far_above_its_window(factory, ow
         for kwargs in llm.kwargs:
             assert not kwargs.get("cache_breakpoint_index")
             assert not kwargs.get("cognis_prompt_cache_keepalive")
-            assert _harness_keys(kwargs) == {"cognis_harness_after_compaction"}
+            assert _harness_keys(kwargs) == {
+                "cognis_harness_after_compaction",
+                "cognis_harness_cache_ttl",
+            }
     else:
         assert projected or llm.summary_calls
         assert all(_anchors(request) == [] for request in llm.requests)
@@ -1052,7 +1062,10 @@ async def test_each_fallback_candidate_follows_its_own_context_owner(
     assert not any(PLACEHOLDER in str(message) for message in served["harness"])
     for owner, messages, kwargs in sent:
         if owner == "harness":
-            assert _harness_keys(kwargs) == {"cognis_harness_after_compaction"}
+            assert _harness_keys(kwargs) == {
+                "cognis_harness_after_compaction",
+                "cognis_harness_cache_ttl",
+            }
             assert not kwargs.get("cache_breakpoint_index")
         else:
             assert "harness_response_id" not in json.dumps(messages, default=str)

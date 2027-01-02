@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -11,7 +12,10 @@ from typing import Any
 
 import pytest
 
+from cognis.core.context_projection import tool_result_ceiling_chars
+from cognis.core.untrusted_content import untrusted_frame_max_overhead
 from cognis.executor.harness.adapter import ExchangeSink, Outcome, SessionSpec, Turn
+from cognis.executor.harness.claude import MCP_RESULT_MAX_CHARS
 from cognis.executor.harness.host import HarnessHost
 from cognis.executor.harness.install import HarnessRelease
 from cognis.providers.llm.harness_contracts import (
@@ -557,3 +561,9 @@ async def test_leftovers_of_a_crashed_executor_are_removed(env: Env) -> None:
     crashed.with_suffix(".lock").write_text("")
     await env.session().send(user("a"))
     assert not crashed.exists()
+
+
+def test_claude_code_never_saves_a_cognis_result_to_a_file() -> None:
+    # Above this limit Claude Code replaces a result with a file its model cannot open.
+    largest = tool_result_ceiling_chars(sys.maxsize) + untrusted_frame_max_overhead("tool_result")
+    assert largest < MCP_RESULT_MAX_CHARS

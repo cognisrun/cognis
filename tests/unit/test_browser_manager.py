@@ -1820,12 +1820,12 @@ async def test_ensure_playwright_ready_restarts_for_new_display(
         async def start(self) -> object:
             return object()
 
-    async def _fake_ensure_playwright_browser(**_: object) -> tuple[bool, str]:
+    async def _fake_ensure_browser_runtime(**_: object) -> tuple[bool, str]:
         return True, "available"
 
     monkeypatch.setattr(
-        "cognis.tools.executor.browser.manager.ensure_playwright_browser",
-        _fake_ensure_playwright_browser,
+        "cognis.tools.executor.browser.manager.ensure_browser_runtime",
+        _fake_ensure_browser_runtime,
     )
     monkeypatch.setattr(
         manager, "_ensure_virtual_display_locked", _fake_ensure_virtual_display_locked
@@ -1853,12 +1853,12 @@ async def test_ensure_playwright_ready_blocks_restart_with_live_generation_sessi
 ) -> None:
     manager = BrowserManager(headed_allowed=True, channel=None)
 
-    async def _fake_ensure_playwright_browser(**_: object) -> tuple[bool, str]:
+    async def _fake_ensure_browser_runtime(**_: object) -> tuple[bool, str]:
         return True, "available"
 
     monkeypatch.setattr(
-        "cognis.tools.executor.browser.manager.ensure_playwright_browser",
-        _fake_ensure_playwright_browser,
+        "cognis.tools.executor.browser.manager.ensure_browser_runtime",
+        _fake_ensure_browser_runtime,
     )
     monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.delenv("DISPLAY", raising=False)
@@ -1890,7 +1890,7 @@ async def test_headed_runtime_can_start_while_headless_session_is_live(
 ) -> None:
     manager = BrowserManager(headed_allowed=True, channel=None)
 
-    async def _fake_ensure_playwright_browser(**_: object) -> tuple[bool, str]:
+    async def _fake_ensure_browser_runtime(**_: object) -> tuple[bool, str]:
         return True, "available"
 
     async def _fake_ensure_virtual_display_locked() -> None:
@@ -1901,8 +1901,8 @@ async def test_headed_runtime_can_start_while_headless_session_is_live(
             return object()
 
     monkeypatch.setattr(
-        "cognis.tools.executor.browser.manager.ensure_playwright_browser",
-        _fake_ensure_playwright_browser,
+        "cognis.tools.executor.browser.manager.ensure_browser_runtime",
+        _fake_ensure_browser_runtime,
     )
     monkeypatch.setattr(
         manager, "_ensure_virtual_display_locked", _fake_ensure_virtual_display_locked

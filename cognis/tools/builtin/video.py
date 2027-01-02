@@ -139,20 +139,31 @@ def video_tools() -> list[NativeToolDefinition]:
 
 
 async def handle_video_tool(
-    name: str, arguments: dict[str, Any], *, service: Any, owner: str, conversation_id: str
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    service: Any,
+    owner: str,
+    acting_owner: str,
+    conversation_id: str,
 ) -> ToolResult:
+    """Run a video tool in ``owner``'s conversation.
+
+    ``acting_owner`` is the calling turn's: renders and analyses run on, and are
+    billed to, their providers; the jobs, sources and outputs stay ``owner``'s.
+    """
     try:
         value = _TOOLS[name][0].model_validate(arguments)
         if name == "video_models":
             assert isinstance(value, VideoModelArguments)
-            output = await service.models(owner, value.model, value.provider_id)
+            output = await service.models(owner, value.model, value.provider_id, payer=acting_owner)
         elif name == "video_analyze":
             assert isinstance(value, VideoAnalysis)
             current = await service.current_revisions([value.source_artifact_id])
             value = value.model_copy(
                 update={"source_artifact_id": current[value.source_artifact_id]}
             )
-            output = await service.analyze(owner, conversation_id, value)
+            output = await service.analyze(owner, conversation_id, value, payer=acting_owner)
             note_content_access("artifact", value.source_artifact_id, "agent")
         elif name in {"video_generate", "video_edit", "video_extend"}:
             assert isinstance(value, VideoCreateArguments)
@@ -175,7 +186,9 @@ async def handle_video_tool(
                 )
                 value = value.model_copy(update={"request": request})
             output = await service.create(
-                owner, VideoJobCreate(conversation_id=conversation_id, **value.model_dump())
+                owner,
+                VideoJobCreate(conversation_id=conversation_id, **value.model_dump()),
+                payer=acting_owner,
             )
         elif name == "video_job_get":
             assert isinstance(value, VideoGetArguments)

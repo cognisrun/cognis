@@ -11,7 +11,7 @@
   import { auth } from '$lib/stores/auth';
   import AgentForm from '$lib/components/agents/AgentForm.svelte';
   import AccessKeys from '$lib/components/federation/AccessKeys.svelte';
-  import { ensureFederationState, federationAvailable } from '$lib/federation';
+  import { ensureFederationState, federationAvailable, isRemoteHandle } from '$lib/federation';
   import AgentHooks from '$lib/components/AgentHooks.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -21,13 +21,14 @@
   import { addToast } from '$lib/stores/toasts';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import UserIdentity from '$lib/components/UserIdentity.svelte';
-  import type { Agent, AgentGrant, AgentProjectAssignment, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, EffectiveToolsResponse, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, SecretMetadata, Skill, Workflow } from '$lib/types/api';
+  import type { Agent, AgentGrant, AgentProjectAssignment, AgentTemplateResponse, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, EffectiveToolsResponse, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, SecretMetadata, Skill, Workflow } from '$lib/types/api';
 
   let { agentId } = $props<{ agentId: string }>();
   let loading = $state(true);
   let saving = $state(false);
   let error = $state('');
   let agent = $state<Agent | null>(null);
+  let template = $state.raw<AgentTemplateResponse | null>(null);
   let agentProjects = $state<AgentProjectAssignment[]>([]);
   let remoteSaving = $state(false);
   // In a project of the agent's own owner, adding somebody from another instance is their decision already.
@@ -68,6 +69,9 @@
   let shareEmail = $state('');
   let shareExecutorScope = $state<'owner_executor' | 'grantee_executor'>('owner_executor');
   let shareNote = $state('');
+  // A person on another Cognis uses the agent on the owner's executors, as the agent's rules say.
+  const shareToRemote = $derived($federationAvailable && isRemoteHandle(shareEmail));
+  const REMOTE_EXECUTORS = 'It runs on your executors, as chosen under “When working for others”.';
   let shareSaving = $state(false);
   let shareError = $state('');
   let updatingShareId = $state<string | null>(null);
@@ -163,6 +167,11 @@
     }
   }
 
+  async function loadTemplate(): Promise<void> {
+    // Optional context like skill usage: the editor stays usable without it.
+    template = agent && canManageShares() ? await api.agents.template(agent.agent_id).catch(() => null) : null;
+  }
+
   async function loadShares(): Promise<void> {
     if (!agent || !canManageShares()) {
       shares = [];
@@ -206,6 +215,7 @@
         ? []
         : await api.agents.skillUsage(agentId).catch(() => []);
       await loadMyShare();
+      await loadTemplate();
       optionsLoading = false;
       await tick();
       initialSnapshot = JSON.stringify($state.snapshot(form));
@@ -292,7 +302,7 @@
     try {
       await api.agents.createShare(agent.agent_id, {
         grantee_email: granteeEmail,
-        executor_scope: shareExecutorScope,
+        executor_scope: shareToRemote ? 'owner_executor' : shareExecutorScope,
         note: shareNote.trim() || null,
       });
       shareEmail = '';
@@ -606,6 +616,21 @@
     {/snippet}
     {#snippet identityActions()}
       {@render identityNotices()}
+    {#if template}
+      <Card class="p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0" data-testid="agent-template-row">
+            <p class="text-sm font-medium text-strong">Made from {template.title}</p>
+            <p class="mt-1 text-sm text-muted">
+              {template.kept_groups.length
+                ? `Its updates keep what you changed: ${template.kept_labels.join(', ')}.`
+                : 'Updates of the template change this agent until you change it yourself.'}
+            </p>
+          </div>
+          <Button size="sm" variant="secondary" onclick={() => template && goto(`/apps/${encodeURIComponent(template.configuration_id)}`)}>Open setup</Button>
+        </div>
+      </Card>
+    {/if}
     {#if agent && !agent.is_system && !agent.is_readonly_for_caller}
       <Card class="p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -667,31 +692,39 @@
           <div>
             <p class="text-sm uppercase tracking-[0.22em] text-quiet">Sharing</p>
             <h2 class="mt-1 text-lg font-semibold text-strong">Share this agent</h2>
-            <p class="mt-1 text-sm text-muted">Grant another Cognis user access by email or username. They can use the agent but cannot edit it.</p>
+            {#if $federationAvailable}
+              <p class="mt-1 text-sm text-muted">Give a person access by email or username, or by their handle when they use another Cognis. They can use the agent but cannot edit it. A person on another Cognis accepts the share there and uses the agent in their own Cognis, with no key.</p>
+            {:else}
+              <p class="mt-1 text-sm text-muted">Grant another Cognis user access by email or username. They can use the agent but cannot edit it.</p>
+            {/if}
           </div>
         </div>
 
         <form class="mt-4 grid gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]" onsubmit={createShare}>
           <label class="space-y-1 text-sm text-secondary">
-            <span>Email or username</span>
+            <span>{$federationAvailable ? 'Email, username or handle on another Cognis' : 'Email or username'}</span>
             <input
               bind:value={shareEmail}
               type="text"
               autocapitalize="none"
               spellcheck="false"
-              placeholder="user@example.com"
+              placeholder={$federationAvailable ? 'user@example.com or @name@their-cognis.example' : 'user@example.com'}
               class="w-full rounded-xl border border-control-border bg-canvas px-3 py-2 text-sm text-foreground outline-none focus:border-accent"
               disabled={shareSaving}
               required
             />
           </label>
-          <label class="space-y-1 text-sm text-secondary">
-            <span>Executor access</span>
-            <select bind:value={shareExecutorScope} class="w-full rounded-xl border border-control-border bg-canvas px-3 py-2 text-sm text-foreground outline-none focus:border-accent" disabled={shareSaving}>
-              <option value="owner_executor">Use owner executor setup</option>
-              <option value="grantee_executor">Use grantee executor setup</option>
-            </select>
-          </label>
+          {#if shareToRemote}
+            <p class="self-end text-sm text-muted" data-testid="share-remote-executors">{REMOTE_EXECUTORS}</p>
+          {:else}
+            <label class="space-y-1 text-sm text-secondary">
+              <span>Executor access</span>
+              <select bind:value={shareExecutorScope} class="w-full rounded-xl border border-control-border bg-canvas px-3 py-2 text-sm text-foreground outline-none focus:border-accent" disabled={shareSaving}>
+                <option value="owner_executor">Use owner executor setup</option>
+                <option value="grantee_executor">Use grantee executor setup</option>
+              </select>
+            </label>
+          {/if}
           <label class="space-y-1 text-sm text-secondary lg:col-span-2">
             <span>Note <span class="text-quiet">optional</span></span>
             <input
@@ -720,15 +753,19 @@
                 <p class="mt-1 text-xs text-quiet">Permission: {grant.permission}{grant.note ? ` · ${grant.note}` : ''}</p>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <select
-                  value={grant.executor_scope}
-                  onchange={(event) => updateShareScope(grant, event)}
-                  class="rounded-xl border border-control-border bg-canvas px-3 py-1.5 text-xs text-foreground outline-none focus:border-accent"
-                  disabled={updatingShareId === grant.grant_id || grant.grantee_disabled || grant.grantee_type === 'remote_person'}
-                >
-                  <option value="owner_executor">Owner executor</option>
-                  <option value="grantee_executor">Grantee executor</option>
-                </select>
+                {#if grant.grantee_type === 'remote_person'}
+                  <p class="max-w-xs text-xs text-muted">{REMOTE_EXECUTORS}</p>
+                {:else}
+                  <select
+                    value={grant.executor_scope}
+                    onchange={(event) => updateShareScope(grant, event)}
+                    class="rounded-xl border border-control-border bg-canvas px-3 py-1.5 text-xs text-foreground outline-none focus:border-accent"
+                    disabled={updatingShareId === grant.grant_id || grant.grantee_disabled}
+                  >
+                    <option value="owner_executor">Owner executor</option>
+                    <option value="grantee_executor">Grantee executor</option>
+                  </select>
+                {/if}
                 <Button size="sm" variant="danger" disabled={updatingShareId === grant.grant_id} onclick={() => revokeShare(grant)}>Revoke</Button>
               </div>
             </div>
@@ -737,7 +774,7 @@
           {/each}
         </div>
       </Card>
-      {#if agent && $federationAvailable}
+      {#if agent}
         <AccessKeys agentId={agent.agent_id} agentName={agent.display_name || agent.name} />
       {/if}
     {/if}
@@ -758,6 +795,7 @@
       {workflows}
       {providers}
       {memoryBackends}
+      savedMemoryBackend={agent?.capabilities?.memory_backend ?? ''}
       {executors}
       {secrets}
       {credentials}

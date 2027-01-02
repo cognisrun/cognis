@@ -8,6 +8,11 @@ export function sendableEntry(entry: FeedbackEntryVersion): boolean {
   return entry.author.kind !== 'agent';
 }
 
+/** Only someone who moderates the document sends other people's comments. */
+export function sendableBy(entry: FeedbackEntryVersion, capabilities: { moderate: boolean } | undefined): boolean {
+  return sendableEntry(entry) && (!!capabilities?.moderate || entry.author.is_self);
+}
+
 export function entrySent(entry: FeedbackEntryVersion): boolean {
   return entry.delivery.some(item => item.delivery === 'accepted' || item.delivery === 'pending');
 }

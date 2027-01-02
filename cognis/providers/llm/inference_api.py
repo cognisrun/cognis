@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Any
 
 from prometheus_client import Counter, Histogram
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from cognis.logging import get_logger
 from cognis.ownership import SYSTEM_USER_EMAIL
@@ -24,17 +24,16 @@ from cognis.providers.llm.inference_accounting import (
     pricing_snapshot,
     usage_log_fields,
 )
-from cognis.providers.llm.litellm import llm_token_values
+from cognis.providers.llm.litellm import LiteLLMProvider, llm_token_values
+from cognis.providers.llm.route_store import InferenceRouteStore
 from cognis.providers.llm.routing import (
     COMPANION_DEFAULTS,
     COMPANION_ROUTES,
     EMBEDDING_ROUTES,
-    INHERIT_COMPANION_MODEL,
     ROUTING_TASK_TYPES,
     companion_routes,
-    route_chain,
 )
-from cognis.store.models import InferenceCompanion, LLMProvider, ModelRouting
+from cognis.store.models import InferenceCompanion, LLMProvider
 
 logger = get_logger(__name__)
 LABELS = ("client_id", "auth_type", "provider_id", "model", "operation", "requested_route")
@@ -119,46 +118,20 @@ class InferenceAPIService:
                 raise InferenceError(400, "invalid_model", "Unsupported inference routing alias")
             if (operation == "embeddings") != (role in EMBEDDING_ROUTES):
                 raise InferenceError(400, "invalid_model", "Route does not support this operation")
-            async with self.session_factory() as session:
-                owners = (
-                    [SYSTEM_USER_EMAIL]
-                    if global_only
-                    else list(dict.fromkeys([owner, SYSTEM_USER_EMAIL]))
+            # The role resolves as a turn's does (companion restrictions, effort
+            # inheritance, grade scope); one owner decides it for both.
+            try:
+                selection = await InferenceRouteStore(self.session_factory).role(role, owner)
+            except ValueError as exc:
+                raise InferenceError(503, "model_unavailable", str(exc)) from exc
+            if selection is not None:
+                model, provider_id = selection.model, selection.provider_id
+                reasoning = selection.reasoning_effort
+            else:
+                model, provider_id = await self.llm.resolve_model_target(
+                    task_type=role,
+                    acting_user_email=owner,
                 )
-                route = None
-                model_route = None
-                for candidate in route_chain(role):
-                    for route_owner in owners:
-                        route = (
-                            await session.execute(
-                                select(ModelRouting).where(
-                                    ModelRouting.owner_email == route_owner,
-                                    ModelRouting.task_type == candidate,
-                                )
-                            )
-                        ).scalar_one_or_none()
-                        if route:
-                            break
-                    if route:
-                        if reasoning is None:
-                            reasoning = (route.config or {}).get("reasoning_effort")
-                        if model_route is None and route.model != INHERIT_COMPANION_MODEL:
-                            model_route = route
-                route = model_route
-                if route is None and global_only:
-                    raise InferenceError(
-                        503,
-                        "model_unavailable",
-                        "Configure global companion models in Settings → Routing",
-                    )
-                if route:
-                    model = str(route.model)
-                    provider_id = route.provider_id
-                else:
-                    model, provider_id = await self.llm.resolve_model_target(
-                        task_type=role,
-                        acting_user_email=owner,
-                    )
             if not provider_id:
                 model, provider_id = await self.llm.resolve_model_reference(
                     model,
@@ -172,6 +145,11 @@ class InferenceAPIService:
             )
         named_reference = model if model.startswith("cognis/") else None
         if named_reference is not None:
+            if role is not None:
+                # Planned and served as the role, not as the bare name: a global grade
+                # binding then uses the caller's plan-made grade or the instance's,
+                # never a route the caller named so by hand.
+                named_reference = reference
             plan = await self.llm.inference_plan(model=named_reference, acting_user_email=owner)
             if operation == "embeddings" and len(plan.candidates) != 1:
                 raise InferenceError(
@@ -195,19 +173,19 @@ class InferenceAPIService:
             model, provider_id = first.model, first.provider_id
         async with self.session_factory() as session:
             provider = await session.get(LLMProvider, provider_id)
+            # Recheck configuration at admission, including explicit route targets. The
+            # pair is checked as a pair: rejoined into one string, a provider's model
+            # could be read as another provider's saved literal ID (openai/gpt-oss).
+            offered = provider is not None and await LiteLLMProvider._provider_offers_model(
+                session, provider, model
+            )
         if (
             provider is None
             or provider.status != "active"
             or provider.owner_email not in {owner, SYSTEM_USER_EMAIL}
             or (global_only and provider.owner_email != SYSTEM_USER_EMAIL)
+            or not offered
         ):
-            raise InferenceError(503, "model_unavailable", "Inference provider unavailable")
-        # Recheck configuration at admission, including explicit route references.
-        model, checked_id = await self.llm.resolve_model_reference(
-            f"{provider.provider_id}/{model}",
-            acting_user_email=owner,
-        )
-        if checked_id != provider.provider_id:
             raise InferenceError(503, "model_unavailable", "Inference provider unavailable")
         info = await self.llm.get_model_info(
             model,

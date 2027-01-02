@@ -112,7 +112,10 @@ from cognis.core.errors import ImmutablePrefixUnavailable
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.execution_liveness import sessions_with_live_execution
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
-from cognis.core.external_managed_policy import conversation_auto_remembers
+from cognis.core.external_managed_policy import (
+    conversation_auto_remembers,
+    resolve_conversation_memory_policy,
+)
 from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
 from cognis.core.followups import (
     DOCUMENT_WORK_ENDED,
@@ -198,6 +201,7 @@ from cognis.core.tool_result_settlement import (
     restore_missing_tool_call,
 )
 from cognis.core.trusted_evidence import (
+    SUBJECT_AUTHORED_KEY,
     TRUSTED_EVIDENCE_ADMISSION_KEY,
     TRUSTED_EVIDENCE_MARKER_KEY,
     EvidenceOrigin,
@@ -255,6 +259,10 @@ from cognis.models.task import (
 )
 from cognis.models.tool import executor_retry_call_id
 from cognis.models.workflow import StepOutput
+from cognis.ownership import acting_owner
+from cognis.providers.backends.memory.mnemory import (
+    settle_write_mode as settle_mnemory_write_mode,
+)
 from cognis.providers.executor.delivery import AmbiguousToolOutcome
 from cognis.providers.guardrails.event_keys import event_idempotency_key
 from cognis.providers.retry import is_retryable_http_error
@@ -2990,6 +2998,30 @@ class TurnScheduler:
             or getattr(session, "intaris_session_id", None)
             or session.session_id
         )
+        subject_authored = bool(
+            turn_id
+            and is_eligible_user_event(
+                content=content,
+                user_visible_content=content,
+                source=origin.source,
+                role=origin.role,
+                prompt_visibility=origin.prompt_visibility,
+                prompt_provenance={"kind": origin.prompt_provenance},
+                system_initiated=origin.system_initiated,
+                is_retry=origin.retry,
+                internal_workflow_prompt=origin.workflow,
+                delegated=origin.delegated,
+                profile_switch_reentry=False,
+                origin=origin,
+            )
+        )
+        if subject_authored:
+            # The sealed admission names the memory subject, which need not be the user.
+            event_data[SUBJECT_AUTHORED_KEY] = (
+                str(evidence_admission.event_binding["user_id"])
+                if evidence_admission is not None and evidence_admission.admitted
+                else user_email
+            )
         if (
             evidence_admission_authorizes(
                 evidence_admission,
@@ -3556,6 +3588,31 @@ class TurnScheduler:
             if evidence_selected and evidence_eligible and callable(self._session_factory):
                 async with self._session_factory() as database_session:
                     evidence_admitted_at = (await database_now(database_session)).isoformat()
+            # Evidence is a memory write: agents whose memory mode does not remember
+            # automatically never admit it, nor do turns whose Mnemory writes are
+            # verbatim (no extraction model, or write=verbatim).
+            evidence_remembers = (
+                evidence_selected
+                and evidence_eligible
+                and conversation_auto_remembers(
+                    agent,
+                    session,
+                    conversation,
+                    self._agent_loop.providers.memory.installed,
+                )
+                and (
+                    await settle_mnemory_write_mode(
+                        resolve_conversation_memory_policy(
+                            agent,
+                            session,
+                            conversation,
+                            self._agent_loop.providers.memory.installed,
+                        ),
+                        self._agent_loop.providers.llm,
+                        self._session_factory,
+                    )
+                ).auto_remember
+            )
 
             def _build_current_evidence_admission() -> TrustedEvidenceAdmission:
                 current_session_id = getattr(session, "session_id", None) or conversation_id
@@ -3567,11 +3624,7 @@ class TurnScheduler:
                             b"",
                         )
                     ),
-                    # Evidence is a memory write: agents whose memory mode does not
-                    # remember automatically never admit it.
-                    admitted=evidence_selected
-                    and evidence_eligible
-                    and conversation_auto_remembers(agent, session, conversation),
+                    admitted=evidence_remembers,
                     owner_id=getattr(agent, "owner_email", None),
                     policy_fingerprint=str(
                         getattr(
@@ -3664,11 +3717,12 @@ class TurnScheduler:
             # That would have a model here describe files for one that does not run here.
             attachment_notice, attachment_context = None, None
         elif prepared_attachment_notice is None and prepared_attachment_context is None:
+            # Prepared for the models the turn runs on: the agent owner's for a guest.
             attachment_notice, attachment_context = await self._build_attachment_support_messages(
                 session=session,
                 agent=agent,
                 attachments=normalized_attachments,
-                acting_user_email=user_email,
+                acting_user_email=acting_owner(user_email, agent.owner_email),
                 has_reader=not is_a2a_conversation(conversation),
             )
         else:
@@ -4301,7 +4355,7 @@ class TurnScheduler:
                     session=session,
                     agent=agent,
                     attachments=normalized_attachments,
-                    acting_user_email=user_email,
+                    acting_user_email=acting_owner(user_email, agent.owner_email),
                     has_reader=not is_a2a_conversation(conversation),
                 )
 
@@ -14611,7 +14665,8 @@ async def classify_turn_error(providers: Any, error: Exception) -> TurnError:
             continue
 
     for provider_name, health in provider_checks:
-        if health.status == "healthy":
+        # "disabled": an optional service (Mnemory) this instance did not install.
+        if health.status in {"healthy", "disabled"}:
             continue
         if provider_name == "guardrails":
             return TurnError(

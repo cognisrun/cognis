@@ -69,7 +69,7 @@ def store(tmp_path: Path) -> JournalStore:
     journal = create_journal(tmp_path / "journal.duckdb", meta={"quiet_hours": "0-24"})
     journal.sql(
         [
-            "INSERT INTO j.items VALUES ($id, 'decision', 'Accept the movers offer?', 'lumi', "
+            "INSERT INTO j.items VALUES ($id, 'decision', 'Accept the movers offer?', 'mara', "
             "$owner, 'chat', $conv, NULL, 'open', 'immediate', NULL, NULL, NULL, $data, "
             "'Offer 12 000 CZK', now(), current_actor(), now(), current_actor(), NULL)",
             "INSERT INTO j.events VALUES (now(), $id, current_actor(), 'add', NULL)",
@@ -80,7 +80,7 @@ def store(tmp_path: Path) -> JournalStore:
             "conv": CONVERSATION,
             "data": json.dumps({"deliver_to": CONVERSATION, "context": ["art_" + "e" * 32]}),
         },
-        actor="lumi",
+        actor="mara",
         commit="add",
     )
     return journal
@@ -102,7 +102,7 @@ def test_owner_click_records_the_choice_and_hands_the_item_to_its_handler(
     click(store)
 
     row = item(store)
-    assert row["owner"] == "agent:lumi"
+    assert row["owner"] == "agent:mara"
     assert row["updated_by"] == OWNER_ACTOR
     assert row["due_now"] is True
     assert (row["title"], row["notes"], row["state"]) == (
@@ -142,7 +142,7 @@ def test_closed_decision_is_refused(store: JournalStore) -> None:
             "INSERT INTO j.events VALUES (now(), $id, current_actor(), 'drop', NULL)",
         ],
         {"id": ITEM},
-        actor="lumi",
+        actor="mara",
         commit="drop",
     )
 
@@ -151,8 +151,8 @@ def test_closed_decision_is_refused(store: JournalStore) -> None:
 
 
 def test_an_agent_cannot_record_a_decision(store: JournalStore) -> None:
-    with pytest.raises(SQLFailure, match="only a person records a decision, not lumi"):
-        click(store, actor="lumi")
+    with pytest.raises(SQLFailure, match="only a person records a decision, not mara"):
+        click(store, actor="mara")
 
 
 @pytest.mark.parametrize(
@@ -217,7 +217,7 @@ def test_another_persons_choice_can_be_reopened_for_the_owner(store: JournalStor
             "INSERT INTO j.events VALUES (now(), $id, current_actor(), 'update', 'reopened')",
         ],
         {"id": ITEM},
-        actor="lumi",
+        actor="mara",
         commit="reopen",
     )
     assert item(store)["owner"] == OWNER_ACTOR
@@ -263,7 +263,7 @@ def handler() -> dict[str, Any]:
 
 CONTEXT = {
     "vars": {"journal": JOURNAL, "active_days": [1, 2, 3, 4, 5, 6, 7]},
-    "task": {"agent_id": "lumi"},
+    "task": {"agent_id": "mara"},
 }
 
 
@@ -271,7 +271,7 @@ def due(store: JournalStore) -> dict[str, Any]:
     """The due step's outputs, rendered as the engine renders them."""
     tool_call = handler()["steps"][0]["tool_call"]
     args = WorkflowRenderer().render_native(tool_call["args"], CONTEXT)
-    value = store.sql(args["sql"], args["params"], actor="lumi")
+    value = store.sql(args["sql"], args["params"], actor="mara")
     return WorkflowRenderer().render_native(tool_call["outputs"], {"result": {"value": value}})
 
 
@@ -285,13 +285,13 @@ def act_prompt(outputs: dict[str, Any]) -> str:
 def test_quiet_hours_wake_the_handler_only_for_a_fresh_decision(store: JournalStore) -> None:
     store.sql(
         [
-            "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call the bank', 'lumi', $owner, "
+            "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call the bank', 'mara', $owner, "
             "'task', NULL, NULL, 'open', 'digest', NULL, now() - INTERVAL 1 HOUR, NULL, NULL, "
             "NULL, now(), current_actor(), now(), current_actor(), NULL)",
             "INSERT INTO j.events VALUES (now(), 'rem:1', current_actor(), 'add', NULL)",
         ],
         {"owner": OWNER_ACTOR},
-        actor="lumi",
+        actor="mara",
         commit="add",
     )
     assert due(store)["due"] == 0
@@ -302,7 +302,7 @@ def test_quiet_hours_wake_the_handler_only_for_a_fresh_decision(store: JournalSt
     assert (outputs["due"], outputs["decisions_only"]) == (1, True)
     query = re.search(r"`(SELECT id, kind.*?)`", act_prompt(outputs), re.S)
     assert query is not None
-    picked = store.sql(query[1], actor="lumi")["rows"]
+    picked = store.sql(query[1], actor="mara")["rows"]
     assert [row["id"] for row in picked] == [ITEM]
     assert "outside your working hours" in act_prompt(outputs)
 

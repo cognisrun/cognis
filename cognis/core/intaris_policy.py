@@ -10,6 +10,7 @@ from cognis.models.workflow import normalize_session_policy
 
 _HUMAN_ONLY_KEYS = {
     "intaris_evaluation": "Intaris evaluation",
+    "guardrails_preset": "Guardrails preset",
     "approval_mode": "Agent approval mode",
 }
 

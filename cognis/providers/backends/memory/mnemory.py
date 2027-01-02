@@ -1,9 +1,11 @@
-"""Memory backend: mnemory — wraps the global MnemoryProvider."""
+"""Memory backend: mnemory — the Mnemory HTTP provider, when Mnemory is installed."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.backends import register_backend
 from cognis.providers.memory.policy import (
     MemoryModeDescriptor,
@@ -12,8 +14,16 @@ from cognis.providers.memory.policy import (
 )
 
 if TYPE_CHECKING:
-    from cognis.config import CognisConfig
-    from cognis.providers.registry import ProviderRegistry
+    from cognis.providers.memory.backends import MemoryBackendDeps
+
+# ``write`` option: "extract" lets Mnemory's memory model turn text into facts,
+# "verbatim" stores explicit memories as written (infer=false), and "auto"
+# lets the turn decide: verbatim when no model serves the mnemory_extraction
+# route, so a Mnemory without a memory model still stores what agents save.
+# Agents created since "auto" exists get it; an agent without the option
+# extracts, as agents always did (Mnemory may have its own model configured).
+WRITE_MODES = ("extract", "verbatim", "auto")
+EXTRACTION_ROUTE = "mnemory_extraction"
 
 
 _PROACTIVE_INSTRUCTIONS = """Mnemory is available as explicit tools.
@@ -33,6 +43,7 @@ class MnemoryOptions:
     """Strict provider-owned Mnemory mode configuration."""
 
     defaults = {"mode": "full_auto"}
+    new_agent_options: dict[str, Any] = {"write": "auto"}
     modes = (
         MemoryModeDescriptor(
             id="full_auto",
@@ -78,13 +89,20 @@ class MnemoryOptions:
     def validate_options(self, options: object) -> dict[str, Any]:
         if not isinstance(options, dict):
             raise ValueError("memory_backend_options must be an object")
-        unknown = sorted(set(options) - {"mode"})
+        unknown = sorted(set(options) - {"mode", "write"})
         if unknown:
             raise ValueError(f"Unknown Mnemory option(s): {', '.join(unknown)}")
         mode = options.get("mode", "full_auto")
         if mode not in {item.id for item in self.modes}:
             raise ValueError("Mnemory mode must be one of: full_auto, proactive, on_demand")
-        return {"mode": mode}
+        write = options.get("write")
+        if write is None:
+            # Leaving it out keeps the stored options (and the policy fingerprint)
+            # of existing agents unchanged.
+            return {"mode": mode}
+        if write not in WRITE_MODES:
+            raise ValueError("Mnemory write must be one of: extract, verbatim, auto")
+        return {"mode": mode, "write": write}
 
     def resolve_policy(
         self,
@@ -123,10 +141,62 @@ class MnemoryOptions:
             policy_fingerprint=fingerprint,
             mode_id=mode,
             profile_id=profile_id,
+            write_mode=options.get("write"),
         )
 
 
 MNEMORY_OPTIONS = MnemoryOptions()
+
+
+async def extraction_available(llm: Any, session_factory: Any) -> bool:
+    """Whether Mnemory's own extraction requests would find a model.
+
+    Resolves the route exactly as the inference endpoint does for the Mnemory
+    companion (global routes only, companion-model inheritance, provider
+    checks), without sending a request.
+    """
+    from cognis.providers.llm.inference_api import (
+        InferenceAPIService,
+        InferenceError,
+        InferencePrincipal,
+    )
+
+    principal = InferencePrincipal(
+        owner=SYSTEM_USER_EMAIL,
+        client_id="mnemory",
+        auth_type="inference_companion",
+        service="mnemory",
+    )
+    try:
+        await InferenceAPIService(llm, session_factory).resolve(
+            principal, f"routes/{EXTRACTION_ROUTE}", "chat"
+        )
+    except (InferenceError, ValueError):
+        return False
+    return True
+
+
+async def settle_write_mode(
+    policy: MemoryRuntimePolicy, llm: Any, session_factory: Any
+) -> MemoryRuntimePolicy:
+    """Decide how this turn's Mnemory writes are stored.
+
+    Without a ``write`` option the agent extracts, as before the option existed.
+    ``auto`` is verbatim when Mnemory's extraction route would find no model
+    (``extraction_available``). Verbatim turns do not remember automatically:
+    turn remembering always extracts, so without a memory model it could only
+    fail.
+    """
+    if policy.backend_id != "mnemory" or not policy.enabled:
+        return policy
+    write = policy.write_mode or "extract"
+    if write == "auto":
+        write = "extract" if await extraction_available(llm, session_factory) else "verbatim"
+    return replace(
+        policy,
+        write_mode=write,
+        auto_remember=policy.auto_remember and write == "extract",
+    )
 
 
 @register_backend(
@@ -135,7 +205,11 @@ MNEMORY_OPTIONS = MnemoryOptions()
     display_name="Mnemory",
     description="Persistent personal and agent memory backed by Mnemory.",
     memory_options=MNEMORY_OPTIONS,
+    capabilities=frozenset({"remember", "ask", "categories", "artifacts"}),
+    installed=lambda deps: bool(deps.config.mnemory_url),
 )
-def _factory(config: CognisConfig, registry: ProviderRegistry) -> Any:
-    """Return the global Mnemory provider from the registry."""
-    return registry.memory
+def _factory(deps: MemoryBackendDeps) -> Any:
+    """Build the Mnemory client (installed only when COGNIS_MNEMORY_URL is set)."""
+    from cognis.providers.memory.mnemory import MnemoryProvider
+
+    return MnemoryProvider(deps.config.mnemory_url, deps.auth_provider)

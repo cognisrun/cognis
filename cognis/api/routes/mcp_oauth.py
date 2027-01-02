@@ -81,10 +81,14 @@ async def complete_mcp_oauth_from_pasted_url(
     body: MCPOAuthPastedCallbackRequest,
 ) -> dict[str, Any]:
     user = require_current_user(request)
+    service = _service(request)
     try:
-        await _service(request).complete_pasted_callback(
+        await service.complete_pasted_callback(
             user_email=user.email,
-            server_id=server_id,
+            # The transaction belongs to the server that holds the group's sign-in.
+            server_id=await service.authorization_holder_id(
+                user_email=user.email, server_id=server_id
+            ),
             callback_url=body.callback_url,
         )
     except MCPOAuthError as exc:
@@ -153,15 +157,18 @@ async def _mcp_oauth_status_payload_for_user(
         )
         if server is None:
             return None
-        auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
+    # A group member shows its holder's sign-in (token and pending authorization).
+    holder = await _holder(app, server)
+    async with app.state.session_factory() as session:
+        auth_config = effective_mcp_auth_config(holder.auth_config, holder.headers)
         issuer = (auth_config.issuer or auth_config.authorization_server or "").rstrip("/")
-        resource = auth_config.resource or server.url
+        resource = auth_config.resource or holder.url
         row = None
         if issuer:
             row = await get_mcp_oauth_token(
                 session,
                 user_email=user_email,
-                mcp_server_id=server.server_id,
+                mcp_server_id=holder.server_id,
                 issuer=issuer,
                 resource=resource,
             )
@@ -169,7 +176,7 @@ async def _mcp_oauth_status_payload_for_user(
             row = await get_mcp_oauth_token_for_server(
                 session,
                 user_email=user_email,
-                mcp_server_id=server.server_id,
+                mcp_server_id=holder.server_id,
             )
     token_payload = None
     if row is not None:
@@ -254,7 +261,7 @@ async def _mcp_oauth_status_payload_for_user(
             pending_rows = await list_pending_mcp_oauth_transactions(
                 session,
                 user_email=user_email,
-                mcp_server_id=server.server_id,
+                mcp_server_id=holder.server_id,
             )
             for pending in pending_rows:
                 try:
@@ -290,6 +297,11 @@ async def _mcp_oauth_status_payload_for_user(
     if pending_authorization is not None:
         payload["pending_authorization"] = pending_authorization
     return payload
+
+
+async def _holder(app: Any, server: Any) -> Any:
+    svc = getattr(app.state, "mcp_oauth_service", None)
+    return server if svc is None else await svc.authorization_holder(server)
 
 
 async def _emit_mcp_oauth_status_changed(
@@ -347,8 +359,15 @@ async def disconnect_mcp_oauth_for_user(
     user_email: str,
     server_id: str,
 ) -> dict[str, Any]:
-    """Disconnect one user's MCP OAuth token and publish runtime status changes."""
+    """Disconnect one user's MCP OAuth token and publish runtime status changes.
+
+    A group member disconnects the group's one sign-in.
+    """
     should_reconfigure = False
+    requested_id = server_id
+    svc = getattr(app.state, "mcp_oauth_service", None)
+    if svc is not None:
+        server_id = await svc.authorization_holder_id(user_email=user_email, server_id=server_id)
     async with app.state.session_factory() as session:
         server = await get_mcp_server(
             session, server_id, owner_email=user_email, include_shared=True
@@ -397,7 +416,8 @@ async def disconnect_mcp_oauth_for_user(
             server_id=server_id,
             reason="mcp_oauth_disconnect",
         )
-    await _emit_mcp_oauth_status_changed(app=app, user_email=user_email, server_id=server_id)
+    for changed_id in dict.fromkeys((server_id, requested_id)):
+        await _emit_mcp_oauth_status_changed(app=app, user_email=user_email, server_id=changed_id)
     return {"status": "disconnected"}
 
 

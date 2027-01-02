@@ -31,7 +31,8 @@ from cognis.core.feedback.sources import SOURCE_ADAPTER, Sources
 from cognis.core.feedback.threads import Threads
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
-from cognis.store.models import ArtifactRecordRow, User
+from cognis.store.document_locks import lock_document_lineages
+from cognis.store.models import ArtifactRecordRow, DeliverableRow, User
 from cognis.store.queries import get_active_user
 
 
@@ -91,6 +92,14 @@ class PublicFeedback:
             if actor.is_external or actor.user_email != subject.owner_email:
                 raise FeedbackError(
                     403, "feedback_forbidden", "Only the source owner can grant feedback"
+                )
+            if subject.source["kind"] == "document":
+                # Admission holds this lock while it relies on the grant, or on its absence.
+                ref = subject.source["content_ref"]
+                await lock_document_lineages(
+                    db,
+                    DeliverableRow if ref.startswith("dlv_") else ArtifactRecordRow,
+                    [subject.lineage_id or ref],
                 )
             # Clearing every capability is a revocation and stays possible for disabled users.
             revoking = not any(request.capabilities.model_dump().values())

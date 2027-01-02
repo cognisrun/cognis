@@ -6,6 +6,7 @@ import copy
 
 from cognis.core.context import ContextAssembler, events_to_messages
 from cognis.core.injection_replay import freeze_rendered_tools
+from cognis.providers.memory.backends import MemoryBackends
 from tests.unit.test_context_assembler import (
     _LLM,
     _Guardrails,
@@ -25,7 +26,7 @@ class ExactCounter(_LLM):
 
 def test_threshold_policy_survives_snapshot_removal() -> None:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=ExactCounter(),
         session_cache=_SessionCache(),

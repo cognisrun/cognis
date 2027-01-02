@@ -54,6 +54,8 @@ export interface DockLauncher {
   /** The kept chats of this dashboard's scope, in the person's pin order. */
   chats: DockChatEntry[];
   pins: string[];
+  /** The main assistant's agent key: always shown, first, whatever is pinned or recent. */
+  lead?: string;
   caps: DockCaps;
   openAgent(agent: Agent): void;
   newTopicChat(agent: Agent): void;

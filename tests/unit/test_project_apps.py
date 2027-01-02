@@ -588,6 +588,17 @@ async def test_the_store_counts_the_configurations_a_user_can_read(
                 item.package_id: (item.configuration_count, item.health_status) for item in listings
             } == {
                 JOURNAL: (count, status),
+                **{
+                    f"cognis.{name}": (0, None)
+                    for name in (
+                        "github",
+                        "google-workspace",
+                        "linear",
+                        "notion",
+                        "telegram",
+                        "todoist",
+                    )
+                },
                 "cognis.my-day": (0, None),
                 "cognis.work-board": (0, None),
             }

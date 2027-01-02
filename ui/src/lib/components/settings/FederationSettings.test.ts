@@ -14,7 +14,8 @@ const ACTIVE: FederationStatus = {
   mode: 'open',
   origin: 'https://cognis.example.org',
   trusted_instances: ['https://a.example.org'],
-  blocked_instances: ['https://b.example.org']
+  blocked_instances: ['https://b.example.org'],
+  access_keys_enabled: true
 };
 
 let server: FederationStatus;
@@ -25,7 +26,7 @@ beforeEach(() => {
   vi.spyOn(api.system, 'federation').mockImplementation(async () => structuredClone(server));
   vi.spyOn(api.system, 'health').mockResolvedValue({ status: 'healthy', providers: {} } as HealthResponse);
   update.mockReset().mockImplementation(async (key: string, value: unknown) => {
-    server = { ...server, [key.replace('federation.', '')]: value };
+    server = { ...server, [key.replace('federation.', '').replace('a2a.', '')]: value };
     return {} as Setting;
   });
   vi.spyOn(api.settings, 'update').mockImplementation(update);
@@ -125,6 +126,28 @@ describe('federation settings', () => {
       expect(update).toHaveBeenCalledWith(key, ['https://added-by-agent.example.org']);
       expect(screen.queryByText(existing)).not.toBeInTheDocument();
     });
+  });
+
+  it('turns access keys off after a warning, whatever the mode is', async () => {
+    server = { ...ACTIVE, active: false, reason: 'federation_disabled', mode: 'off' };
+    await open();
+    const keys = screen.getByRole('switch', { name: 'Allow access keys' });
+    expect(keys).toBeChecked();
+    expect(keys).toHaveAccessibleDescription(/does not depend on who may connect/);
+
+    vi.mocked(confirmAction).mockResolvedValueOnce(false);
+    await fireEvent.click(keys);
+    await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
+    expect(update).not.toHaveBeenCalled();
+    expect(keys).toBeChecked();
+
+    await fireEvent.click(keys);
+    await waitFor(() => expect(update).toHaveBeenCalledWith('a2a.access_keys_enabled', false));
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Allow access keys' })).not.toBeChecked());
+
+    await fireEvent.click(screen.getByRole('switch', { name: 'Allow access keys' }));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith('a2a.access_keys_enabled', true));
+    expect(confirmAction).toHaveBeenCalledTimes(2);
   });
 
   it('can read the status again after a failure', async () => {

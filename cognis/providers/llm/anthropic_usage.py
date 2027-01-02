@@ -31,6 +31,10 @@ ANTHROPIC_USAGE_DASHBOARD_URL = "https://claude.ai/settings/usage"
 ANTHROPIC_CONSOLE_LIMITS_URL = "https://platform.claude.com/settings/limits"
 SUBSCRIPTION_USAGE_SOURCE = "anthropic_subscription_usage"
 RATE_LIMIT_HEADERS_SOURCE = "anthropic_rate_limit_headers"
+# The windows Claude Code reported, kept for every replica; see ``harness_limits``.
+HARNESS_RATE_LIMITS_SOURCE = "claude_code_rate_limit_events"
+# The OAuth usage endpoint read with a Claude Code provider's signed-in token.
+CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE = "claude_code_subscription_usage"
 UNSUPPORTED_USAGE_SOURCE = "unsupported"
 _RATE_LIMIT_HEADER_PREFIXES = ("anthropic-ratelimit-", "anthropic-priority-", "anthropic-fast-")
 _RATE_LIMIT_BUCKETS: tuple[tuple[str, str], ...] = (
@@ -191,48 +195,69 @@ def rate_limit_usage_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[s
     }
 
 
-def rate_limit_snapshot_from_harness(
-    previous: Mapping[str, Any] | None, event: HarnessRateLimitEvent
-) -> dict[str, Any]:
-    """Add the window one Claude Code event reports to the latest ones of the account."""
+def harness_rate_limit_report(
+    event: HarnessRateLimitEvent,
+) -> tuple[tuple[str, dict[str, Any]] | None, dict[str, Any]]:
+    """Split one Claude Code event into the window it reports, if any, and its report.
 
-    windows = dict((previous or {}).get("windows") or {})
+    The report (time, reached limit and its reset) replaces the previous one; the
+    window replaces only the earlier report of the same window.
+    """
+
     rejected = event.status == "rejected"
+    resets_at = (
+        datetime.fromtimestamp(event.resets_at, UTC).isoformat()
+        if event.resets_at is not None
+        else None
+    )
+    window: tuple[str, dict[str, Any]] | None = None
     if event.window is not None and (rejected or event.utilization is not None):
         used = 100.0 if rejected else (event.utilization or 0.0) * 100
-        windows[event.window] = {
-            "used_percent": max(0.0, min(100.0, used)),
-            "window_duration_mins": _FIVE_HOURS_MINS
-            if event.window == "five_hour"
-            else _SEVEN_DAYS_MINS
-            if event.window.startswith("seven_day")
-            else None,
-            "resets_at": datetime.fromtimestamp(event.resets_at, UTC).isoformat()
-            if event.resets_at is not None
-            else None,
-        }
-    return {
+        window = (
+            event.window,
+            {
+                "used_percent": max(0.0, min(100.0, used)),
+                "window_duration_mins": _FIVE_HOURS_MINS
+                if event.window == "five_hour"
+                else _SEVEN_DAYS_MINS
+                if event.window.startswith("seven_day")
+                else None,
+                "resets_at": resets_at,
+            },
+        )
+    return window, {
         "observed_at": datetime.now(UTC).isoformat(),
-        "windows": windows,
         "limit_reached": event.window or "rate_limit" if rejected else None,
+        "limit_resets_at": resets_at if rejected else None,
     }
 
 
 def harness_rate_limit_usage(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Render what Claude Code last reported as provider usage windows."""
+    """Render what Claude Code last reported as provider usage windows.
+
+    Claude Code does not age its reports: a window or a reached limit whose reset has
+    passed is left out. Any report of the account is a current answer (``ok``), also when
+    all its windows have reset, so that it replaces an earlier observation of a limit.
+    ``fetched_at`` is when the reports were read, ``observed_at`` when Claude Code sent
+    the latest one: a report stays true until its window resets, but a kept copy of it
+    ages like any other usage that was read.
+    """
 
     snapshot = snapshot or {}
     windows = {
         name: {**window, "reset_after_seconds": _seconds_until(window["resets_at"])}
         for name, window in (snapshot.get("windows") or {}).items()
+        if not _has_reset(window["resets_at"])
     }
     reached = snapshot.get("limit_reached")
+    if reached is not None and _has_reset(snapshot.get("limit_resets_at")):
+        reached = None
     observed_at = snapshot.get("observed_at")
     return {
-        "ok": bool(windows),
-        "source": RATE_LIMIT_HEADERS_SOURCE,
+        "ok": observed_at is not None,
+        "source": HARNESS_RATE_LIMITS_SOURCE,
         "usage_url": ANTHROPIC_USAGE_DASHBOARD_URL,
-        "fetched_at": observed_at,
+        "fetched_at": datetime.now(UTC).isoformat(),
         "observed_at": observed_at,
         "plan_type": None,
         "primary": windows.pop("five_hour", None),
@@ -316,6 +341,11 @@ def _seconds_until(resets_at: str | None) -> int | None:
         target = target.replace(tzinfo=UTC)
     remaining = int((target - datetime.now(UTC)).total_seconds())
     return remaining if remaining > 0 else None
+
+
+def _has_reset(resets_at: str | None) -> bool:
+    """Whether a reset recorded by ``harness_rate_limit_report`` has passed."""
+    return resets_at is not None and datetime.fromisoformat(resets_at) <= datetime.now(UTC)
 
 
 def _iso_or_none(value: Any) -> str | None:

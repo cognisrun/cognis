@@ -24,6 +24,7 @@ from cognis.models.channel import ChannelCapabilities
 from cognis.models.config import ModelInfo
 from cognis.models.tool import ToolCall
 from cognis.models.workflow import StepProfileMode
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store import queries
 from cognis.tools.builtin.memory import MEMORY_ADD_TOOL as MEMORY_ADD
 from tests.unit.test_agent_loop import _background_work_ctx, _FakeReminderLLM, _RecordingGuardrails
@@ -69,6 +70,7 @@ async def channel_app(tmp_path, monkeypatch):
     llm = _ChildLLM()
     llm.set_artifact_store = lambda store: None
     llm.set_reauthorization_observer = lambda observer: None
+    llm.set_executor_recovery_notices = lambda dispatcher: None
     llm.close = AsyncMock()
     llm.aclose = AsyncMock()
     llm.resolve_model = AsyncMock(return_value="test-model")
@@ -125,7 +127,7 @@ async def channel_app(tmp_path, monkeypatch):
         providers = build_registry(*args, **kwargs)
         providers.llm = llm
         providers.guardrails = guardrails
-        providers.memory = memory
+        providers.memory = MemoryBackends({"mnemory": memory})
         return providers
 
     monkeypatch.setattr(app_module, "build_provider_registry", external_providers)

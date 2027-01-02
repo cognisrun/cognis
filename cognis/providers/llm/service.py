@@ -37,12 +37,14 @@ from cognis.providers.llm.execution import (
     validate_request_compatibility,
 )
 from cognis.providers.llm.harness_check import harness_connectivity
+from cognis.providers.llm.harness_limits import HarnessRateLimits
 from cognis.providers.llm.harness_presets import harness_kind_for_preset
 from cognis.providers.llm.hosted import is_systemone_model
 from cognis.providers.llm.litellm import LiteLLMProvider
 from cognis.providers.llm.monitoring import probe_connectivity
 from cognis.providers.llm.recovery import (
     AttemptBudget,
+    IncompatibleCandidate,
     InferenceCandidate,
     InferencePlan,
     InferenceRecovery,
@@ -86,9 +88,28 @@ class LLMService(LiteLLMProvider):
     ):
         super().__init__(*args, usage_capture=usage_capture, **kwargs)
         self.inference_activity = InferenceActivity(redis_service)
+        self._harness_rate_limits = HarnessRateLimits(redis_service)
         self.inference_recovery = InferenceRecovery(
             InferenceAvailability(redis_service), InferenceBindings(self.session_factory)
         )
+
+    async def _require_still_offered(self, candidate: InferenceCandidate) -> None:
+        """Refuse a route target its provider stopped offering after the plan was made.
+
+        The plan checked the target against the provider configuration its account
+        fingerprint names. When the provider now has another one, the target must be
+        a saved model or listed under the new configuration; otherwise the candidate
+        is incompatible and recovery moves on to the route's next target.
+        """
+        async with self.session_factory() as session:
+            row = await session.get(LLMProvider, candidate.target.provider_id)
+            if row is None or provider_account_fingerprint(row) == candidate.account_fingerprint:
+                return
+            offered = await self._provider_offers_model(session, row, candidate.target.model)
+        if not offered:
+            raise IncompatibleCandidate(
+                f"{candidate.target.reference} is no longer offered by its provider"
+            )
 
     async def clear_inference_limits(self, provider: LLMProvider) -> int:
         """Lift recorded rate/quota resets once the account reports capacity again."""
@@ -146,6 +167,15 @@ class LLMService(LiteLLMProvider):
         self, reference: str, acting_user_email: str | None = None
     ) -> tuple[str, str | None]:
         if reference.startswith("cognis/"):
+            from cognis.ownership import SYSTEM_USER_EMAIL
+            from cognis.providers.llm.route_store import InferenceRouteStore
+
+            # A reference is checked against the route it names, which must exist:
+            # inference falls back from a missing grade to the role binding, but a
+            # stored reference to a missing route would fail once the binding is used.
+            await InferenceRouteStore(self.session_factory).get(
+                reference, acting_user_email or SYSTEM_USER_EMAIL
+            )
             await self.inference_plan(model=reference, acting_user_email=acting_user_email)
             return reference, None
         return await super().resolve_model_reference(reference, acting_user_email)
@@ -237,6 +267,9 @@ class LLMService(LiteLLMProvider):
         emit_selection = kwargs.pop("cognis_emit_selection", False)
         idle_timeout = kwargs.pop("cognis_stream_idle_timeout_seconds", 120)
         timeout = float(kwargs.get("timeout") or 600)
+        # A check that must be one billed request gets no recovery retry.
+        if kwargs.pop("cognis_single_attempt", False):
+            replay_safe = False
         deadline = time.monotonic() + timeout
         cache_seconds: float | None = None
         async with asyncio.timeout_at(deadline):
@@ -256,6 +289,8 @@ class LLMService(LiteLLMProvider):
             ) -> PreparedCall:
                 nonlocal cache_seconds
                 target = candidate.target
+                if plan.policy_scope != "direct":
+                    await self._require_still_offered(candidate)
                 if operation in {"stream_generate", "generate"}:
                     info = await super(LLMService, self).get_model_info(
                         target.model, provider_id=target.provider_id, acting_user_email=plan.owner

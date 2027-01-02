@@ -17,7 +17,7 @@ async function signIn(browser: Browser): Promise<{ state: State; context: Browse
   const context = await browser.newContext({ ...test.info().project.use, ignoreHTTPSErrors: true, serviceWorkers: 'block' });
   const signedIn = await context.request.post(`${state.b}/api/auth/login`, { data: { email: 'bob@example.com', password: state.password } });
   expect(signedIn.ok(), await signedIn.text()).toBe(true);
-  await context.request.put(`${state.b}/api/v1/onboarding`, { data: { status: 'dismissed' } });
+  await context.request.put(`${state.b}/api/v1/setup`, { data: { action: 'dismiss' } });
   // The prompt for browser notifications would cover a part of every picture.
   await context.addInitScript(() => localStorage.setItem('cognis_web_push_prompt_dismissed', 'true'));
   const page = await context.newPage();

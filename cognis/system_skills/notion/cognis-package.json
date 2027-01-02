@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "cognis.notion",
+  "publisher": "cognis",
+  "name": "Notion",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Your Notion pages and databases for your agents, through Notion's own MCP server and one sign-in.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your notes and databases",
+    "category": "productivity",
+    "keywords": ["notion", "notes", "wiki", "databases"],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {"type": "object", "additionalProperties": false, "properties": {}},
+  "integration": {
+    "provides": {
+      "docs": {
+        "resource": "notion",
+        "operations": {
+          "search_documents": "notion-search",
+          "read_document": "notion-fetch",
+          "create_document": "notion-create-pages",
+          "update_document": "notion-update-page"
+        }
+      }
+    },
+    "checks": [
+      {"key": "notion", "kind": "tools_present", "resource": "notion"}
+    ]
+  },
+  "resources": [
+    {
+      "key": "notion",
+      "kind": "mcp_server",
+      "name": "notion",
+      "description": "Notion through Notion's MCP server",
+      "transport": "streamable_http",
+      "url": "https://mcp.notion.com/mcp",
+      "auth": {
+        "type": "oauth2",
+        "resource": "https://mcp.notion.com/mcp",
+        "callback_mode": {"$eval": "sign_in.mode"}
+      }
+    }
+  ]
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import hmac
 import secrets
@@ -88,6 +89,7 @@ from cognis.api.routes.search import router as search_router
 from cognis.api.routes.secrets import router as secrets_router
 from cognis.api.routes.sessions import router as sessions_router
 from cognis.api.routes.settings import router as settings_router
+from cognis.api.routes.setup import router as setup_router
 from cognis.api.routes.skills import router as skills_router
 from cognis.api.routes.store import router as store_router
 from cognis.api.routes.stt import router as stt_router
@@ -102,6 +104,7 @@ from cognis.api.routes.workflows import router as workflows_router
 from cognis.api.runtime_support import build_shared_runtime, build_step_runtime_factory
 from cognis.api.websocket import WebSocketConnectionManager, handle_websocket
 from cognis.bootstrap import bootstrap_runtime
+from cognis.channels.target_refs import ChannelTargetRefCodec
 from cognis.config import load_config
 from cognis.core.agent_loop import AgentLoop, PauseWaiter, SessionLock
 from cognis.core.agent_registry import AgentRegistry
@@ -111,6 +114,7 @@ from cognis.core.content_access import ContentAccessRecorder
 from cognis.core.context import ContextAssembler
 from cognis.core.credential_stores import CredentialStoreService
 from cognis.core.decision import DecisionEngine
+from cognis.core.doctor import DoctorDependencies
 from cognis.core.event_append_invalidation import EventAppendInvalidationDispatcher
 from cognis.core.events import EventBus, EventType
 from cognis.core.harness_preparation import HarnessPreparation
@@ -145,6 +149,9 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.logging import get_logger, setup_logging
 from cognis.models.config import ProviderHealth
 from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.backends.memory.mnemory import (
+    extraction_available as mnemory_extraction_available,
+)
 from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.providers.registry import ProviderRegistry, build_provider_registry
 from cognis.security import LoginRateLimiter, RequestRateLimiter, create_password_hasher
@@ -245,7 +252,7 @@ async def _check_startup_provider_health(
                 status="degraded",
                 error=str(exc),
             )
-        if last_health.status == "healthy":
+        if last_health.status in {"healthy", "disabled"}:
             return last_health
         if attempt < bounded_attempts:
             await asyncio.sleep(retry_delay_seconds)
@@ -282,7 +289,9 @@ async def _print_startup_status(
     else:
         sys.stdout.write("\nWeb UI: disabled (COGNIS_SERVE_UI=false)\n")
 
-    if memory_health.status == "healthy":
+    if memory_health.status == "disabled":
+        sys.stdout.write("Mnemory: not installed (COGNIS_MNEMORY_URL is empty)\n")
+    elif memory_health.status == "healthy":
         sys.stdout.write(f"Mnemory: reachable at {config.mnemory_url}\n")  # type: ignore[attr-defined]
     else:
         sys.stdout.write(
@@ -573,15 +582,41 @@ def create_app(
         app.state.usage_maintenance = usage_runtime.maintenance if usage_runtime else None
         app.state.usage_capture = usage_runtime.capture if usage_runtime else None
         app.state.usage_quota_recorder = usage_runtime.quota if usage_runtime else None
+        # Artifact store for images and other binary content; notes memory keeps
+        # its stores there, so it is built before the providers.
+        from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+
+        artifact_signing_secret = (
+            config_runtime.artifact_signing_secret
+            or _ensure_artifact_signing_secret(config_runtime)
+        )
+        artifact_store = ArtifactStore(
+            ArtifactStoreConfig(
+                backend=config_runtime.artifact_backend,
+                path=str(config_runtime.artifact_path),
+                s3_endpoint=config_runtime.artifact_s3_endpoint,
+                s3_access_key=config_runtime.artifact_s3_access_key,
+                s3_secret_key=config_runtime.artifact_s3_secret_key,
+                s3_bucket=config_runtime.artifact_s3_bucket,
+                s3_region=config_runtime.artifact_s3_region,
+                max_size_bytes=config_runtime.artifact_max_size_bytes,
+                base_url=_build_user_facing_url(config_runtime),
+                signing_secret=artifact_signing_secret,
+                signed_url_ttl_seconds=config_runtime.artifact_signed_url_ttl_seconds,
+                compression=config_runtime.artifact_compression,
+            )
+        )
         providers = build_provider_registry(
             config_runtime,
             session_factory,
             auth_provider,
+            artifact_store=artifact_store,
             redis_service=redis_service,
             usage_capture=app.state.usage_capture,
         )
-        # Registered for cleanup before anything can use it: accounted_lifespan closes it on
-        # every startup failure and on every shutdown.
+        # Registered for cleanup before anything can use them: accounted_lifespan closes
+        # them on every startup failure and on every shutdown.
+        app.state.memory_backends = providers.memory
         app.state.vault_connections = providers.vault_connections
         app.state.credential_stores = CredentialStoreService(
             session_factory, connections=providers.vault_connections
@@ -625,6 +660,13 @@ def create_app(
 
         user_preferences_service = UserPreferencesService(session_factory, event_bus)
         providers.user_preferences = user_preferences_service
+        providers.doctor = DoctorDependencies(
+            session_factory=session_factory,
+            providers=providers,
+            inbox=inbox_service,
+            mnemory_configured=bool(config_runtime.mnemory_url),
+            packages=lambda: getattr(app.state, "package_service", None),
+        )
         app.state.user_preferences = user_preferences_service
         from cognis.core.dock_open_items import DockOpenItemsService
 
@@ -641,9 +683,12 @@ def create_app(
         providers.executor_pin_notice_dispatcher = (  # type: ignore[attr-defined]
             executor_pin_notice_dispatcher
         )
+        providers.llm.set_executor_recovery_notices(executor_pin_notice_dispatcher)
+        remembering_memory = providers.memory.remembering()
         remember_queue = RememberRetryQueue(
-            providers.memory,
+            remembering_memory[1] if remembering_memory is not None else None,
             session_factory=session_factory,
+            backend_id=remembering_memory[0] if remembering_memory is not None else "none",
             event_reader=providers.guardrails,
             event_bus=event_bus,
             trusted_evidence_enabled=config_runtime.trusted_evidence_enabled,
@@ -652,6 +697,11 @@ def create_app(
             trusted_evidence_max_age_seconds=config_runtime.trusted_evidence_max_age_seconds,
             trusted_evidence_policy_fingerprint=evidence_policy_fingerprint,
             trusted_evidence_admission_key=mfa_cipher.key_material,
+            extraction_available=(
+                functools.partial(mnemory_extraction_available, providers.llm, session_factory)
+                if remembering_memory is not None and remembering_memory[0] == "mnemory"
+                else None
+            ),
         )
         await remember_queue.start()
         tool_classification_queue = ToolClassificationQueue(
@@ -792,31 +842,17 @@ def create_app(
         )
         providers.llm.set_reauthorization_observer(provider_monitor.report_reauthorization_required)
         app.state.provider_monitor = provider_monitor
+        from cognis.core.model_setup import ModelSetup
 
-        # Artifact store for images and other binary content
-        from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
-
-        artifact_signing_secret = (
-            config_runtime.artifact_signing_secret
-            or _ensure_artifact_signing_secret(config_runtime)
+        model_setup = ModelSetup(
+            session_factory,
+            providers.llm,
+            inbox=inbox_service,
+            mnemory_installed="mnemory" in providers.memory.installed,
         )
+        app.state.model_setup = model_setup
+
         providers.channel_target_ref_secret = artifact_signing_secret
-        artifact_store = ArtifactStore(
-            ArtifactStoreConfig(
-                backend=config_runtime.artifact_backend,
-                path=str(config_runtime.artifact_path),
-                s3_endpoint=config_runtime.artifact_s3_endpoint,
-                s3_access_key=config_runtime.artifact_s3_access_key,
-                s3_secret_key=config_runtime.artifact_s3_secret_key,
-                s3_bucket=config_runtime.artifact_s3_bucket,
-                s3_region=config_runtime.artifact_s3_region,
-                max_size_bytes=config_runtime.artifact_max_size_bytes,
-                base_url=_build_user_facing_url(config_runtime),
-                signing_secret=artifact_signing_secret,
-                signed_url_ttl_seconds=config_runtime.artifact_signed_url_ttl_seconds,
-                compression=config_runtime.artifact_compression,
-            )
-        )
         context_assembler.set_artifact_store(artifact_store)
         tool_output_store = ToolOutputStore(
             artifact_store,
@@ -976,6 +1012,7 @@ def create_app(
             lease_store=maintenance_leases,
         )
         app.state.content_lifecycle_rules = content_lifecycle_rules
+        await content_lifecycle_rules.ensure_default_instance_rules()
         if runs_background_loops:
             await content_lifecycle_rules.start()
 
@@ -1178,6 +1215,11 @@ def create_app(
             artifact_store=artifact_store,
             event_bus=event_bus,
             session_cache=session_cache,
+            channel_target_refs=(
+                ChannelTargetRefCodec(providers.channel_target_ref_secret)
+                if providers.channel_target_ref_secret
+                else None
+            ),
         )
         agent_registry = AgentRegistry(session_factory)
         workflow_registry = WorkflowRegistry(session_factory)
@@ -1673,14 +1715,16 @@ def create_app(
             federation.policy,
             federation_sharing.access,
             step_profile_registry,
-            own_origin=federation.runtime.local.origin if federation.runtime else None,
+            own_origin=federation.public_origin,
             private_destinations=config_runtime.federation_private_destinations,
         )
         app.state.access_keys = access_keys
         remote_agents = RemoteAgents(
             session_factory, federation_sharing, step_profile_registry, access_keys
         )
-        app.state.a2a_key_gate = KeyGate(session_factory, access_keys, remote_agents)
+        app.state.a2a_key_gate = KeyGate(
+            session_factory, federation.policy, access_keys, remote_agents
+        )
         app.state.remote_agents = remote_agents
         tool_router.remote_agents = remote_agents
         tool_router.access_keys = access_keys
@@ -1923,6 +1967,15 @@ def create_app(
                 notification_service=notification_service,
                 controller_owner_id=controller_runtime.owner_id,
                 content_lifecycle=content_lifecycle,
+                memory=providers.memory,
+                reconfigure_executor=lambda executor_id: schedule_executor_reconfigure(
+                    app, executor_id
+                ),
+                channel_manager=lambda: getattr(app.state, "channel_manager", None),
+                event_bus=event_bus,
+                mcp_oauth_service=mcp_oauth_service,
+                credentials=providers.credentials,
+                inbox=inbox_service,
             )
         )
         # Plans claimed by a controller that is gone can never finish.
@@ -2092,6 +2145,7 @@ def create_app(
             ),
             executors=management_dependencies(app),
             provider_monitor=app.state.provider_monitor,
+            model_setup=app.state.model_setup,
             provider_test_cooldowns=app.state.provider_test_cooldowns,
             provider_test_results=app.state.provider_test_results,
             step_profiles=StepProfileManagement(session_factory, step_profile_registry),
@@ -2537,11 +2591,11 @@ def create_app(
             ws_provider=providers.executor.websocket
             if hasattr(providers.executor, "websocket")
             else None,
+            credentials_provider=providers.credentials,
         )
         _channel_manager_holder[0] = channel_manager
         providers.channel_manager_ref = _get_channel_manager  # type: ignore[attr-defined]
         from cognis.channels.recipients import RecipientResolutionService
-        from cognis.channels.target_refs import ChannelTargetRefCodec
 
         providers.recipient_resolution_service = RecipientResolutionService(
             session_factory,
@@ -2610,9 +2664,11 @@ def create_app(
         mcp_oauth_service.start_refresh_maintenance()
         # On every replica: each one watches the executors connected to it.
         mcp_value_watcher.start()
+        await model_setup.preload()
         if runs_background_loops:
             await tool_output_maintenance.start()
             await provider_monitor.start()
+            await model_setup.start()
 
         await redis_service.start()
         if side_thread_delta_relay is not None:
@@ -2735,18 +2791,22 @@ def create_app(
         if runs_background_loops:
             work_finish_reconciler.start()
         await conversation_drivers.start()
-        if ends_federated_work:
+        # Programs with an access key need no federation key, only a public address
+        # (spec 08, section 11.6), so their tasks and pushes run there as well.
+        runs_a2a_work = ends_federated_work or federation.public_origin is not None
+        if runs_a2a_work:
             # Also while federation cannot be used, because turns that were admitted before end.
             # On every replica, because each one hears of its own turns first.
             start_periodic_loop(
                 a2a_tasks.run, interval_seconds=30, resource_key="a2a-settle", lease_store=None
             )
-        if runs_background_loops and ends_federated_work:
+        if runs_background_loops and runs_a2a_work:
             start_periodic_loop(
                 a2a_tasks.reconcile, interval_seconds=30, resource_key="a2a-reconcile"
             )
             start_periodic_loop(a2a_pushes.run, interval_seconds=10, resource_key="a2a-pushes")
             start_periodic_loop(a2a_tasks.guard, interval_seconds=5, resource_key="a2a-guard")
+        if runs_background_loops and ends_federated_work:
             start_periodic_loop(
                 app.state.login_provider.clean_up,
                 interval_seconds=3600,
@@ -2856,6 +2916,7 @@ def create_app(
         await local_model_runtime_manager.stop()
         await tool_output_maintenance.stop()
         await provider_monitor.stop()
+        await model_setup.stop()
         await managed_conversation_maintenance.stop()
         await managed_background_waits.stop()
         await content_access.stop()
@@ -2912,7 +2973,6 @@ def create_app(
         await shared_chat_snapshot_cache.aclose()
         await cached_event_store.aclose()
         await redis_service.aclose()
-        await providers.memory.client.aclose()
         await providers.guardrails.client.aclose()
         await local_model_catalog.aclose()
         await observability_service.stop()
@@ -2965,9 +3025,14 @@ def create_app(
                 if runtime is not None:
                     await runtime.aclose()
             finally:
-                vault_connections = getattr(app.state, "vault_connections", None)
-                if vault_connections is not None:
-                    await vault_connections.aclose()
+                try:
+                    memory_backends = getattr(app.state, "memory_backends", None)
+                    if memory_backends is not None:
+                        await memory_backends.aclose()
+                finally:
+                    vault_connections = getattr(app.state, "vault_connections", None)
+                    if vault_connections is not None:
+                        await vault_connections.aclose()
 
     app = FastAPI(title="Cognis", version=__version__, lifespan=accounted_lifespan)
 
@@ -3059,9 +3124,11 @@ def create_app(
     app.include_router(command_descriptions_router)
     from cognis.api.routes.inference import router as inference_router
     from cognis.api.routes.inference_routes import router as inference_routes_router
+    from cognis.api.routes.model_plans import router as model_plans_router
 
     app.include_router(inference_router)
     app.include_router(inference_routes_router)
+    app.include_router(model_plans_router)
     app.include_router(system_router)
     app.include_router(artifacts_router)
     from cognis.api.routes.feedback import (
@@ -3169,6 +3236,7 @@ def create_app(
     app.include_router(notifications_router)
     app.include_router(work_items_router)
     app.include_router(inbox_router)
+    app.include_router(setup_router)
     app.include_router(app_contacts_router)
     app.include_router(attention_router)
     app.include_router(projects_router)

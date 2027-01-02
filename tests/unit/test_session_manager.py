@@ -34,6 +34,7 @@ from cognis.models.session import (
     SessionTransition,
 )
 from cognis.providers.llm.responses_bridge import messages_to_responses_input
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.providers.memory.policy import resolve_memory_policy
 from cognis.runtime_context import current_agent_id, current_agent_owner_email, current_user_email
 from cognis.store.database import create_engine, create_session_factory
@@ -413,6 +414,11 @@ class _Cache:
     def __init__(self) -> None:
         self.evicted: list[str] = []
         self.appended_events: list[tuple[SessionModel, list[SessionEvent], object]] = []
+        # Sessions whose canonical events record an outside-content delivery.
+        self.untrusted: set[str] = set()
+
+    async def load_untrusted_content(self, session: SessionModel) -> bool:
+        return session.session_id in self.untrusted
 
     async def evict(self, session_id: str) -> bool:
         self.evicted.append(session_id)
@@ -1524,9 +1530,10 @@ async def test_managed_policy_snapshot_rotates_once_from_creation_flow(tmp_path)
     memory_policy = resolve_memory_policy(
         agent,
         resolve_conversation_agent_profile(agent, managed_session, conversation),
+        frozenset({"mnemory", "none"}),
     )
     assembler = ContextAssembler(
-        memory=providers.memory,
+        memory=MemoryBackends({"mnemory": providers.memory}),
         guardrails=providers.guardrails,
         llm=_ContextLLM(),
         session_cache=cache,
@@ -1610,7 +1617,7 @@ async def test_a_rotated_session_lists_the_current_skills(tmp_path) -> None:
         agent = _agent_planning({"release": description})
         agent.capabilities.memory_backend = "none"
         assembled = await ContextAssembler(
-            memory=providers.memory,
+            memory=MemoryBackends({"mnemory": providers.memory}),
             guardrails=providers.guardrails,
             llm=_ContextLLM(),
             session_cache=replica,
@@ -2110,6 +2117,42 @@ async def test_session_manager_recovery_commits_when_intaris_rejects_notice(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("untrusted", [True, False])
+async def test_rotation_carries_the_outside_content_mark(tmp_path, untrusted: bool) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    providers = _Providers()
+    cache = _Cache()
+    manager = SessionManager(session_factory, providers, cache)
+    conversation, root_session = await manager.create_conversation_with_root_session(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="web"),
+        title="Rotation test",
+    )
+    if untrusted:
+        cache.untrusted.add(root_session.session_id)
+
+    new_session = await manager.rotate_session(
+        conversation_id=conversation.conversation_id,
+        current_session=root_session,
+        intention="Continued after compaction",
+        completion_reason="compacted",
+    )
+
+    seeded = [
+        event.data["event"]
+        for session_id, events, key in providers.guardrails.recorded_events
+        if session_id == new_session.session_id and key.endswith(":rotation_seed")
+        for event in events
+    ]
+    expected = (
+        ["session_rotated", "untrusted_content_delivered"] if untrusted else ["session_rotated"]
+    )
+    assert seeded == expected
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_rotate_session_creates_new_root_and_marks_old_completed(tmp_path) -> None:
     engine, session_factory = await _session_factory(tmp_path)
     providers = _Providers()
@@ -2280,7 +2323,7 @@ async def test_rotated_execution_admission_survives_cold_context_assembly(tmp_pa
         capabilities=AgentCapabilities(memory_backend="none"),
     )
     assembler = ContextAssembler(
-        memory=providers.memory,
+        memory=MemoryBackends({"mnemory": providers.memory}),
         guardrails=providers.guardrails,
         llm=_ContextLLM(),
         session_cache=cold_cache,
@@ -2294,7 +2337,9 @@ async def test_rotated_execution_admission_survives_cold_context_assembly(tmp_pa
         user_message="Continue after controller restart.",
         tool_definitions=[],
         memory_policy=resolve_memory_policy(
-            agent, resolve_conversation_agent_profile(agent, successor, conversation)
+            agent,
+            resolve_conversation_agent_profile(agent, successor, conversation),
+            frozenset({"mnemory", "none"}),
         ),
         required_turn_id="retry-two",
         require_user_event=True,

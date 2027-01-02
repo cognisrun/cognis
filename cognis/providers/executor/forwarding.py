@@ -52,6 +52,7 @@ from cognis.providers.executor.delivery import (
 )
 from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_key_from_params
 from cognis.providers.executor.shell_status import ShellStatusReads
+from cognis.providers.llm.harness_contracts import without_harness_cache_ttl
 from cognis.tools.registry import (
     TOOL_BACKGROUND_RPC_TIMEOUT_SECONDS,
     ToolBackgroundRequestOutcome,
@@ -68,6 +69,7 @@ BRIDGE_CAPABILITIES = (
     "request_chunks_v1",
     "program_rpc_chunks_v1",
     "event_chunks_v1",
+    "harness_cache_ttl_v1",
 )
 BRIDGE_MAX_FRAME_BYTES = 1024 * 1024
 _RESULT_LABEL = "forwarded result"
@@ -1106,6 +1108,7 @@ class ForwardedExecutorConnection:
                 ("request_chunks_v1", 2),
                 ("program_rpc_chunks_v1", 2),
                 ("event_chunks_v1", 2),
+                ("harness_cache_ttl_v1", 2),
             )
             if server_version >= minimum_version
             and isinstance(server_capabilities, list)
@@ -1865,6 +1868,16 @@ class ForwardedExecutorConnection:
                     raise ForwardedDeliveryError(str(exc), "not_sent") from exc
                 # The call's frames go only to the socket it was admitted on.
                 pending.ws = self._ws
+                if (
+                    operation == "inference"
+                    and "harness_cache_ttl_v1" not in self._negotiated_capabilities
+                ):
+                    # An owner from before it passes the field on unchanged, also to an
+                    # executor that refuses it. Decided for the socket just opened.
+                    call_frame["payload"] = {
+                        **payload,
+                        "kwargs": without_harness_cache_ttl(payload["kwargs"]),
+                    }
                 await self._submit_call(
                     call_id,
                     pending,
@@ -2269,6 +2282,9 @@ class ForwardedExecutorConnection:
     async def background_shell_status(self, *, include_completed: bool = False) -> dict[str, Any]:
         """Share concurrent status reads while this proxy accepts new calls."""
         self._check_admission_open()
+        if self.capabilities.inference_only:
+            # It runs no shells, and the owner's boundary would refuse the read.
+            return {"shells": []}
         return await self._shell_status_reads.read(include_completed=include_completed)
 
     async def _fetch_background_shell_status(self, include_completed: bool) -> dict[str, Any]:
@@ -2303,6 +2319,21 @@ class ForwardedExecutorConnection:
             if exc.delivery_state.value == "terminal" and exc.code == "-32601":
                 from cognis.providers.executor.websocket import ExecutorRPCError
 
+                raise ExecutorRPCError(-32601, str(exc)) from exc
+            raise
+
+    async def self_test(self) -> dict[str, Any]:
+        """Run the forwarded executor's fixed self-test; never replayed."""
+        from cognis.providers.executor.websocket import (
+            SELF_TEST_TIMEOUT_SECONDS,
+            ExecutorRPCError,
+        )
+
+        self._check_admission_open()
+        try:
+            return await self.rpc_call("executor.self_test", {}, timeout=SELF_TEST_TIMEOUT_SECONDS)
+        except ForwardedDeliveryError as exc:
+            if exc.delivery_state.value == "terminal" and exc.code == "-32601":
                 raise ExecutorRPCError(-32601, str(exc)) from exc
             raise
 

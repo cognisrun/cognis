@@ -15,6 +15,7 @@ from cognis.core.agent_loop import (
     StreamAccumulator,
     _anthropic_native_envelope_for_persistence,
 )
+from cognis.json_stream import REPLACE_ARGUMENTS
 from cognis.providers.llm.errors import ToolArgumentParseFailure
 
 
@@ -95,18 +96,49 @@ def test_longer_restart_replaces_shorter_prefix() -> None:
     assert calls[0].arguments == {"todos": []}
 
 
-def test_overlap_restart_appends_only_unseen_suffix() -> None:
+@pytest.mark.parametrize(
+    ("pieces", "expected"),
+    [
+        (['{"command": "cancel', 'led"}'], {"command": "cancelled"}),
+        (['{"text": "a', 'a"}'], {"text": "aa"}),
+        (['{"path": "providers/l', 'lm.py"}'], {"path": "providers/llm.py"}),
+        (['{"code": "f = ', "{}", '"}'], {"code": "f = {}"}),
+        (['{"outer": ', '{"', 'inner": 1}}'], {"outer": {"inner": 1}}),
+        (['{"', '{"', ":1}"], {"{": 1}),
+        (['{"items":["', '{",":1}', '"]}'], {"items": ["{", ":1}"]}),
+    ],
+)
+def test_pieces_are_appended_exactly(pieces: list[str], expected: dict[str, object]) -> None:
     acc = StreamAccumulator()
-    _feed_tool_delta(acc, '{"todos":[{"content":"Load `daily-brief`')
-    _feed_tool_delta(
-        acc,
-        'Load `daily-brief` skill","status":"completed"}]}',
-    )
+    for piece in pieces:
+        _feed_tool_delta(acc, piece)
     calls = acc.get_tool_calls()
     assert len(calls) == 1
-    assert calls[0].arguments == {
-        "todos": [{"content": "Load `daily-brief` skill", "status": "completed"}]
-    }
+    assert calls[0].arguments == expected
+
+
+def test_a_marked_replacement_within_the_limit_lifts_an_exceeded_limit() -> None:
+    acc = StreamAccumulator()
+    _feed_tool_delta(acc, '{"text":"' + "a" * _MAX_TOOL_CALL_ARGUMENT_CHARS)
+    acc.feed(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"arguments": '{"text":"short"}'},
+                                REPLACE_ARGUMENTS: True,
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    (call,) = acc.get_tool_calls()
+    assert call.arguments == {"text": "short"}
 
 
 def test_corrected_full_object_replaces_invalid_partial_payload() -> None:

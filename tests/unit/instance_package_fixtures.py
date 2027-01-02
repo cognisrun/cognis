@@ -24,7 +24,9 @@ the default); the Rich document of ``config_actions`` titles itself with ``${t:h
 Cognis 0.24 per-resource ``labels`` file instead of catalogs, in that language (a literal
 or an expression). ``images`` ships ``images/<file>`` files (name to file name and bytes)
 and declares them; ``app_icon`` makes the package an app whose entry is the
-``config_actions`` document, with that image as its icon.
+``config_actions`` document, with that image as its icon. ``hook_prompt`` gives the package
+an agent of its own (``Reminder``) and a ``remind`` hook with that prompt, turned on for
+that agent.
 """
 
 from __future__ import annotations
@@ -161,6 +163,7 @@ def notes_release(
     resources: list[dict[str, Any]] | None = None,
     images: dict[str, tuple[str, bytes]] | None = None,
     app_icon: str | None = None,
+    hook_prompt: str | None = None,
 ) -> bytes:
     """Pack one release of the synthetic notes package and return its bytes."""
     directory = root / f"{package_id}-{version}"
@@ -309,6 +312,38 @@ def notes_release(
                 json.dumps({"en": {"heading": "Notes"}, "cs": {"heading": "Poznámky"}})
             )
     manifest["resources"][:0] = resources or []
+    if hook_prompt is not None:
+        manifest["hooks"] = [
+            {
+                "name": "remind",
+                "definition": {
+                    "name": "Remind",
+                    "trigger": "turn_completed",
+                    "mode": "follow_up",
+                    "prompt": hook_prompt,
+                },
+            }
+        ]
+        # A published package turns hooks on only for the agents it makes.
+        manifest["config_schema"]["properties"]["executor_id"] = {
+            "type": "string",
+            "title": "Computer",
+            "x-cognis": "executor",
+        }
+        manifest["resources"] += [
+            {
+                "key": "agent",
+                "kind": "agent",
+                "name": "Reminder",
+                "executor": {"$eval": "config.executor_id"},
+            },
+            {
+                "key": "hook.remind",
+                "kind": "hook_assignment",
+                "agent_id": {"$eval": "res.agent.id"},
+                "hook": f"app:{package_id}:remind",
+            },
+        ]
     if images:
         (directory / "images").mkdir(exist_ok=True)
         manifest["images"] = []

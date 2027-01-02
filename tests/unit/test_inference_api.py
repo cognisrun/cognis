@@ -27,6 +27,7 @@ from cognis.providers.llm.inference_api import (
     INFERENCE_TOKENS,
     InferenceAPIService,
 )
+from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.providers.llm.service import LLMService
 from cognis.providers.llm.usage_delivery import UsageDeliveryMiddleware
 from cognis.security import generate_api_key_material
@@ -37,6 +38,7 @@ from cognis.store.queries import (
     create_user,
     upsert_model_routing,
 )
+from tests.unit.test_inference_router import _StreamingExecutor, _tool_piece, _tool_start
 
 
 @pytest.fixture
@@ -239,7 +241,12 @@ def test_companion_effort_roundtrip_and_request_precedence(
     }
     saved = client.put("/api/v1/model-routing", headers=admin, json=payload)
     assert saved.status_code == 200, saved.text
-    assert saved.json()["intaris_evaluation"] == payload["intaris_evaluation"]
+    # A role with nothing of its own stored is automatic; anything stored pins it.
+    stored = override_model or override_effort is not None
+    assert saved.json()["intaris_evaluation"] == {
+        **payload["intaris_evaluation"],
+        "mode": "pinned" if stored else "auto",
+    }
     loaded = client.get("/api/v1/model-routing", headers=admin).json()
     assert loaded == saved.json()
     assert client.put("/api/v1/model-routing", headers=admin, json=loaded).json() == loaded
@@ -823,6 +830,39 @@ def test_stream_has_usage_and_releases_admission(gateway, include_usage):
     assert app.state.inference_api._total == 0
 
 
+@pytest.mark.parametrize("announced", [True, False], ids=["current-executor", "older-executor"])
+def test_stream_relays_tool_argument_pieces_as_the_executor_sent_them(gateway, announced):
+    client, _, _, _, llm = gateway
+    pieces = ['{"command": "cancel', 'led"}']
+    executor = _StreamingExecutor(
+        [_tool_start(0, "bash"), *(_tool_piece(0, piece) for piece in pieces)],
+        announced=announced,
+    )
+
+    async def stream(messages, *, model, **kwargs):
+        async for chunk in InferenceRouter(executor).route_stream(
+            messages=messages, model="gpt-5.4", executor_labels={"location": "local"}
+        ):
+            yield chunk
+
+    llm.stream_generate = stream
+    response = client.post(
+        "/v1/chat/completions", headers=companion(gateway), json=body(stream=True)
+    )
+
+    assert response.status_code == 200
+    relayed = [
+        tool_call["function"].get("arguments")
+        for line in response.text.splitlines()
+        if line.startswith("data: {")
+        for choice in json.loads(line.removeprefix("data: "))["choices"]
+        for tool_call in choice["delta"].get("tool_calls") or []
+        if tool_call["function"].get("arguments")
+    ]
+    assert relayed == pieces
+    assert "legacy_tool_argument_merge" not in response.text
+
+
 def test_body_limit_and_untrusted_upstream_parameters(gateway):
     client, _, _, _, llm = gateway
     assert (
@@ -894,6 +934,310 @@ def test_bearer_api_key_policy(gateway):
     assert client.get("/api/v1/model-routing", headers={"X-API-Key": key}).status_code == 403
     visible = client.get("/v1/models", headers=headers).json()["data"]
     assert [model["id"] for model in visible] == ["providers/shared-inference/gpt-4o-mini"]
+
+
+def discovered(gateway, model_id: str, provider_id: str = "shared-inference", **metadata) -> None:
+    """``provider_id`` lists ``model_id``, not saved by anyone, under its current config."""
+    from datetime import UTC, datetime
+
+    from cognis.providers.llm.discovered_models import provider_revision
+    from cognis.store.models import ProviderModelPresence
+
+    client, _, _, factory, _ = gateway
+
+    async def observe():
+        now = datetime.now(UTC)
+        async with factory() as session:
+            provider = await session.get(LLMProvider, provider_id)
+            session.add(
+                ProviderModelPresence(
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    consecutive_misses=0,
+                    saved_once=False,
+                    source="live",
+                    entry={"model_id": model_id, **metadata},
+                    provider_revision=provider_revision(provider),
+                )
+            )
+            await session.commit()
+
+    client.portal.call(observe)
+
+
+def test_a_person_s_token_runs_on_their_own_grades(gateway, monkeypatch):
+    from cognis.providers.llm.litellm import LiteLLMProvider
+    from cognis.providers.llm.recovery_policy import NamedRouteConfig
+    from cognis.providers.llm.route_store import InferenceRouteStore
+
+    client, app, auth, factory, llm = gateway
+    store = InferenceRouteStore(factory)
+
+    async def grades():
+        # The instance's grade, and the operator's own on their own provider.
+        for owner, provider_id in (
+            (SYSTEM_USER_EMAIL, "shared-inference"),
+            ("operator@cognis.local", "private-inference"),
+        ):
+            await store.save(
+                NamedRouteConfig(
+                    name="standard", targets=[{"provider_id": provider_id, "model": "gpt-4o-mini"}]
+                ),
+                owner=owner,
+                selection={"kind": "grade", "grade": "standard", "mode": "auto"},
+            )
+
+    client.portal.call(grades)
+    served = []
+
+    async def generate(self, messages, model=None, **kwargs):
+        served.append((kwargs.get("provider_id"), model))
+        return {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Ready"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+    # The real service plans and dispatches the request; only the provider call is fake.
+    del llm.generate
+    monkeypatch.setattr(LiteLLMProvider, "generate", generate)
+
+    def ask(email: str, role: str) -> tuple[str | None, str | None]:
+        served.clear()
+        token = auth.sign_access_token(email, None, role)
+        response = client.post(
+            "/v1/chat/completions", headers=bearer(token), json=body("cognis/standard")
+        )
+        assert response.status_code == 200, response.text
+        return served[-1]
+
+    assert ask("operator@cognis.local", "admin") == ("private-inference", "gpt-4o-mini")
+    assert ask("reader@cognis.local", "user") == ("shared-inference", "gpt-4o-mini")
+
+
+def test_a_role_bound_to_a_grade_never_uses_a_route_the_caller_named_so(gateway, monkeypatch):
+    from cognis.providers.llm.litellm import LiteLLMProvider
+    from cognis.providers.llm.recovery_policy import NamedRouteConfig
+    from cognis.providers.llm.route_store import InferenceRouteStore
+
+    client, app, auth, factory, llm = gateway
+    store = InferenceRouteStore(factory)
+    operator = "operator@cognis.local"
+
+    async def setup():
+        await store.save(
+            NamedRouteConfig(
+                name="standard",
+                targets=[{"provider_id": "shared-inference", "model": "gpt-4o-mini"}],
+            ),
+            owner=SYSTEM_USER_EMAIL,
+            selection={"kind": "grade", "grade": "standard", "mode": "auto"},
+        )
+        # The operator named a route of their own "standard" by hand; no plan made it.
+        own = await store.save(
+            NamedRouteConfig(
+                name="standard",
+                targets=[{"provider_id": "private-inference", "model": "gpt-4o-mini"}],
+            ),
+            owner=operator,
+        )
+        async with factory() as session:
+            await upsert_model_routing(
+                session, task_type="default", model="cognis/standard", provider_id=None
+            )
+            await session.commit()
+        return own
+
+    own = client.portal.call(setup)
+    served = []
+
+    async def generate(self, messages, model=None, **kwargs):
+        served.append(kwargs.get("provider_id"))
+        return {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Ready"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+    del llm.generate
+    monkeypatch.setattr(LiteLLMProvider, "generate", generate)
+    token = auth.sign_access_token(operator, None, "admin")
+
+    def ask() -> str | None:
+        served.clear()
+        response = client.post(
+            "/v1/chat/completions", headers=bearer(token), json=body("routes/default")
+        )
+        assert response.status_code == 200, response.text
+        return served[-1]
+
+    # The instance's grade serves the role, as it serves the operator's turns.
+    assert ask() == "shared-inference"
+
+    async def plan_made():
+        await store.save(
+            own.config,
+            owner=operator,
+            route_id=own.route_id,
+            expected_revision=own.revision,
+            selection={"kind": "grade", "grade": "standard", "mode": "auto"},
+        )
+
+    # Once a plan of theirs makes it their grade, it serves their role traffic.
+    client.portal.call(plan_made)
+    assert ask() == "private-inference"
+
+
+def test_a_grade_target_is_admitted_as_its_exact_provider_and_model(gateway):
+    from cognis.store.models import InferenceRoute
+
+    client, _, _, factory, llm = gateway
+
+    async def providers():
+        # Groq saved the literal ID "openai/gpt-oss"; a provider named "openai" lists
+        # "gpt-oss" and the grade targets exactly that pair.
+        async with factory() as session:
+            for provider_id, models in (("groq", ["openai/gpt-oss"]), ("openai", [])):
+                await create_llm_provider(
+                    session,
+                    provider_id=provider_id,
+                    display_name=provider_id,
+                    location="controller",
+                    backend="litellm",
+                    owner_email=SYSTEM_USER_EMAIL,
+                    config={"preset": "openai", "models": [{"model_id": m} for m in models]},
+                )
+            await session.commit()
+
+    client.portal.call(providers)
+    discovered(gateway, "gpt-oss", provider_id="openai")
+
+    async def grade():
+        async with factory() as session:
+            session.add(
+                InferenceRoute(
+                    route_id="iroute_standard",
+                    owner_email=SYSTEM_USER_EMAIL,
+                    name="standard",
+                    revision=1,
+                    config={
+                        "name": "standard",
+                        "targets": [{"provider_id": "openai", "model": "gpt-oss"}],
+                    },
+                    selection={"kind": "grade", "grade": "standard", "mode": "auto"},
+                )
+            )
+            await upsert_model_routing(
+                session, task_type="intaris_evaluation", model="cognis/standard", provider_id=None
+            )
+            await session.commit()
+
+    client.portal.call(grade)
+    response = client.post("/v1/chat/completions", headers=companion(gateway), json=body())
+    assert response.status_code == 200, response.text
+    # Served as the role, which plans its grade route.
+    assert llm.generate.call_args.kwargs["model"] == "routes/intaris_evaluation"
+    # The same characters as a string still mean Groq's saved literal ID.
+    assert client.portal.call(llm.resolve_model_reference, "openai/gpt-oss") == (
+        "openai/gpt-oss",
+        "groq",
+    )
+
+
+def test_a_grade_served_by_a_discovered_model_is_admitted(gateway):
+    from cognis.store.models import InferenceRoute
+
+    client, _, _, factory, llm = gateway
+    discovered(gateway, "gpt-6.2-terra")
+
+    async def grade():
+        async with factory() as session:
+            session.add(
+                InferenceRoute(
+                    route_id="iroute_standard",
+                    owner_email=SYSTEM_USER_EMAIL,
+                    name="standard",
+                    revision=1,
+                    config={
+                        "name": "standard",
+                        "targets": [{"provider_id": "shared-inference", "model": "gpt-6.2-terra"}],
+                    },
+                    selection={"kind": "grade", "grade": "standard", "mode": "auto"},
+                )
+            )
+            await upsert_model_routing(
+                session, task_type="intaris_evaluation", model="cognis/standard", provider_id=None
+            )
+            await session.commit()
+
+    client.portal.call(grade)
+    # Admission checks the grade's target, the discovered model, and lets it through.
+    response = client.post("/v1/chat/completions", headers=companion(gateway), json=body())
+    assert response.status_code == 200, response.text
+    assert llm.generate.call_args.kwargs["model"] == "routes/intaris_evaluation"
+    # Only a provider-qualified reference may name it; a bare name is the saved catalog's.
+    with pytest.raises(ValueError, match="not present"):
+        client.portal.call(llm.resolve_model_reference, "gpt-6.2-terra")
+
+    async def move_endpoint():
+        async with factory() as session:
+            provider = await session.get(LLMProvider, "shared-inference")
+            provider.config = {**provider.config, "api_base": "https://other.example.org/v1"}
+            await session.commit()
+
+    # What the old endpoint listed is not admitted once the endpoint changed.
+    client.portal.call(move_endpoint)
+    response = client.post("/v1/chat/completions", headers=companion(gateway), json=body())
+    assert response.status_code != 200
+
+
+def test_a_routing_round_trip_keeps_a_discovered_media_binding(gateway):
+    from sqlalchemy import update
+
+    from cognis.store.models import ModelRouting
+
+    client, _, auth, factory, _ = gateway
+    discovered(gateway, "gpt-image-9", model_mode="image_generation")
+
+    async def bind():
+        async with factory() as session:
+            await upsert_model_routing(
+                session,
+                task_type="image_generation",
+                model="gpt-image-9",
+                provider_id="shared-inference",
+            )
+            await session.execute(
+                update(ModelRouting)
+                .where(ModelRouting.task_type == "image_generation")
+                .values(selection={"mode": "auto"})
+            )
+            await session.commit()
+
+    client.portal.call(bind)
+    admin = bearer(auth.sign_access_token("operator@cognis.local", None, "admin"))
+    read = client.get("/api/v1/model-routing", headers=admin)
+    assert read.status_code == 200, read.text
+    assert read.json()["image_generation"] == {
+        "model": "shared-inference/gpt-image-9",
+        "reasoning_effort": None,
+        "mode": "auto",
+    }
+    saved = client.put("/api/v1/model-routing", headers=admin, json=read.json())
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["image_generation"] == read.json()["image_generation"]
 
 
 def test_embedding_space_remains_pinned_until_explicit_admin_reset(gateway):

@@ -43,11 +43,14 @@ from cognis.models.local_models import (
 )
 from cognis.models.program import ProgramRuntimeBinding
 from cognis.models.tool import (
+    INFERENCE_ONLY_EXECUTOR_CODE,
+    INFERENCE_ONLY_EXECUTOR_MESSAGE,
     ExecutorCapabilities,
     ExecutorConfig,
     ExecutorHandle,
     ToolCall,
     ToolResult,
+    inference_only_allows,
 )
 from cognis.ownership import is_shared_owner_email
 from cognis.providers.base import ToolOutputChunkCallback
@@ -56,7 +59,10 @@ from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryEr
 from cognis.providers.executor.forwarding import ForwardedExecutorConnection
 from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_key_from_params
 from cognis.providers.executor.shell_status import ShellStatusReads
-from cognis.providers.llm.harness_contracts import HARNESS_RUNTIMES_KEY
+from cognis.providers.llm.harness_contracts import (
+    HARNESS_RUNTIMES_KEY,
+    without_harness_cache_ttl,
+)
 from cognis.store.coordination import DatabaseLeaseStore, Lease, database_now_expression
 from cognis.store.models import CoordinationLeaseRow, ExecutorRow, executor_observed_tools_deferred
 from cognis.tool_result_masking import SECRET_VALUES_KEY
@@ -134,6 +140,8 @@ _RPC_TIMEOUT_SECONDS = 300  # default per-call timeout
 _HEARTBEAT_INTERVAL = 15  # seconds between executor heartbeats
 _HEARTBEAT_TIMEOUT = 45  # mark unhealthy after this many seconds
 _LSP_STATUS_TIMEOUT_SECONDS = 5.0
+# The executor bounds its command (15 s) and browser (60 s) checks itself.
+SELF_TEST_TIMEOUT_SECONDS = 90.0
 _RESOURCE_SNAPSHOT_DISPATCH_INTERVAL_SECONDS = 30.0
 _RESOURCE_SNAPSHOT_MAX_NODES = 256
 _RESOURCE_SNAPSHOT_MAX_DEPTH = 8
@@ -639,6 +647,16 @@ class WebSocketExecutorConnection:
         _retry_attempted: bool = False,
     ) -> dict[str, Any]:
         """Send a JSON-RPC request and await the correlated response."""
+        if self.capabilities.inference_only and not inference_only_allows(method):
+            # The physical boundary: whatever path built the request (MCP credentials,
+            # channel start, a replay from an earlier connection), nothing but inference
+            # and configuration reaches an executor whose host announced inference only.
+            raise ExecutorDeliveryError(
+                f"{method} was not sent. {INFERENCE_ONLY_EXECUTOR_MESSAGE}",
+                DeliveryState.NOT_SENT,
+                code=INFERENCE_ONLY_EXECUTOR_CODE,
+                executor_id=self.executor_id,
+            )
         if method in {"executor.configure", "executor.mcp.retry", "executor.mcp.replace_server"}:
             self._invalidate_tool_catalog()
         if not self._connected:
@@ -1050,6 +1068,19 @@ class WebSocketExecutorConnection:
     ) -> ToolResult:
         """Execute a tool call on the remote executor."""
         call_id = tool_call.executor_call_id
+        if self.capabilities.inference_only:
+            # Announced by the executor's host; the executor refuses too, nothing is sent.
+            return ToolResult(
+                output=f"Tool was not executed. {INFERENCE_ONLY_EXECUTOR_MESSAGE}",
+                is_error=True,
+                metadata={
+                    "code": INFERENCE_ONLY_EXECUTOR_CODE,
+                    "outcome_certainty": "known",
+                    "execution_state": "not_dispatched",
+                    "delivery_state": DeliveryState.NOT_SENT.value,
+                    "retryable": False,
+                },
+            )
         if (
             tool_call.runtime_metadata.get(SECRET_VALUES_KEY)
             and tool_call.arguments.get("run_in_background") is True
@@ -1309,6 +1340,10 @@ class WebSocketExecutorConnection:
         ``rpc_call("llm.complete", ...)`` and an ``asyncio.Queue`` bridge
         fed by ``llm.chunk`` / ``llm.done`` notifications from the receiver.
         """
+        if self.capabilities.harness_prompt_cache_ttl is not True:
+            # Decided on this physical connection, also for a forwarded request: an
+            # executor from before the field refuses it, and its harness keeps its default.
+            kwargs = without_harness_cache_ttl(kwargs)
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=_INFERENCE_EVENT_QUEUE_MAX_PENDING
         )
@@ -1547,6 +1582,9 @@ class WebSocketExecutorConnection:
                 retry_after=1.0,
             )
         await self._ensure_current_ownership()
+        if self.capabilities.inference_only:
+            # It runs no shells, and the boundary would refuse the read.
+            return {"shells": []}
         return await self._shell_status_reads.read(include_completed=include_completed)
 
     async def _fetch_background_shell_status(self, include_completed: bool) -> dict[str, Any]:
@@ -1581,6 +1619,19 @@ class WebSocketExecutorConnection:
             {"shell_id": shell_id, "conversation_id": conversation_id, "incarnation": incarnation},
             timeout=15.0,
         )
+
+    async def self_test(self) -> dict[str, Any]:
+        """Run the executor's fixed self-test; read-only, but never resent after a lost reply."""
+        if not self._connected:
+            raise ExecutorDisconnectedError(
+                f"Executor {self.executor_id} is not connected",
+                DeliveryState.NOT_SENT,
+                code="executor_disconnected",
+                executor_id=self.executor_id,
+                retry_after=1.0,
+            )
+        await self._ensure_current_ownership()
+        return await self.rpc_call("executor.self_test", {}, timeout=SELF_TEST_TIMEOUT_SECONDS)
 
     async def file_digests(self, *, paths: list[str]) -> dict[str, Any]:
         """Read-only SHA-256 of regular files on this executor, without caching."""
@@ -3535,7 +3586,8 @@ class WebSocketExecutorProvider:
                 state="unavailable",
                 warning="Executor is not connected.",
             )
-        if LSP_STATUS_CAPABILITY not in configure_capabilities:
+        # An inference-only executor runs no language servers.
+        if LSP_STATUS_CAPABILITY not in configure_capabilities or conn.capabilities.inference_only:
             return build_lsp_unavailable_report(
                 executor_id=handle.executor_id,
                 executor_type=handle.executor_type,

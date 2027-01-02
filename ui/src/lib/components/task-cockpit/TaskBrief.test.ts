@@ -22,7 +22,7 @@ describe('TaskBrief', () => {
       queue_name: 'default'
     } as TaskDetail;
 
-    render(TaskBrief, { task, workflowLabel: 'Production triage', projectLabel: 'Operations', agentLabel: 'Lumi' });
+    render(TaskBrief, { task, workflowLabel: 'Production triage', projectLabel: 'Operations', agentLabel: 'Mara' });
 
     expect(screen.getByTestId('task-brief')).toHaveTextContent('Investigate the production alert.');
     expect(screen.getByTestId('task-brief')).toHaveTextContent('A verified mitigation');

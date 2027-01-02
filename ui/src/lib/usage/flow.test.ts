@@ -14,8 +14,8 @@ describe('cost flow', () => {
       if (level === 'model') return [group('opus', 'claude-opus', 10), group('sol', 'gpt-sol', 6), group(null, 'Unknown model', 0)];
       // Agents under each model.
       return filters.model_ids?.[0] === 'opus'
-        ? [group('laforge', 'LaForge', 5), group('lumi', 'Lumi', 3), group('riker', 'Riker', 1), group('a4', 'A4', .5), group('a5', 'A5', .5)]
-        : [group('laforge', 'LaForge', 4), group('lumi', 'Lumi', 2)];
+        ? [group('laforge', 'LaForge', 5), group('mara', 'Mara', 3), group('riker', 'Riker', 1), group('a4', 'A4', .5), group('a5', 'A5', .5)]
+        : [group('laforge', 'LaForge', 4), group('mara', 'Mara', 2)];
     });
     const flow = await loadFlow({ ranking } as unknown as UsageDataSource, fixtureQuery, ['model', 'agent'], new AbortController().signal);
     expect(ranking.mock.calls.map((call) => [call[1], call[2]])).toEqual([['model', {}], ['agent', { model_ids: ['opus'] }], ['agent', { model_ids: ['sol'] }]]);
@@ -23,7 +23,7 @@ describe('cost flow', () => {
     // A shared agent merges across models; its total is the sum of incoming links.
     expect(node('1:laforge').value).toBe(9);
     expect(flow.nodes.find((item) => item.depth === 1 && item.other)).toMatchObject({ label: 'Other', value: .5 });
-    expect(flow.links.find((item) => item.source === '0:opus' && item.target === '1:lumi')?.value).toBe(3);
+    expect(flow.links.find((item) => item.source === '0:opus' && item.target === '1:mara')?.value).toBe(3);
     // Zero-cost groups carry no flow.
     expect(flow.nodes.some((item) => item.label === 'Unknown model')).toBe(false);
     expect(flow.currency).toBe('USD');
@@ -54,22 +54,22 @@ describe('cost flow', () => {
   it('highlights every full path through the hovered node or link', async () => {
     const ranking = vi.fn<NonNullable<UsageDataSource['ranking']>>(async (_q, level, filters: W.Filters) => {
       if (level === 'provider') return [group('anthropic', 'anthropic', 10), group('codex', 'codex', 4)];
-      if (level === 'agent') return filters.provider_ids?.[0] === 'anthropic' ? [group('laforge', 'LaForge', 6), group('lumi', 'Lumi', 4)] : [group('laforge', 'LaForge', 4)];
-      if (filters.agent_ids?.[0] === 'lumi') return [group('opus', 'opus', 4)];
+      if (level === 'agent') return filters.provider_ids?.[0] === 'anthropic' ? [group('laforge', 'LaForge', 6), group('mara', 'Mara', 4)] : [group('laforge', 'LaForge', 4)];
+      if (filters.agent_ids?.[0] === 'mara') return [group('opus', 'opus', 4)];
       return filters.provider_ids?.[0] === 'anthropic' ? [group('opus', 'opus', 6)] : [group('sol', 'sol', 4)];
     });
     const flow = await loadFlow({ ranking } as unknown as UsageDataSource, fixtureQuery, ['provider', 'agent', 'model'], new AbortController().signal);
     const pair = (a: string, b: string) => `${a}\u0001${b}`;
-    const lumi = flowPaths(flow, { node: '1:lumi' });
-    expect([...lumi.links].sort()).toEqual([pair('0:anthropic', '1:lumi'), pair('1:lumi', '2:opus')].sort());
-    expect([...lumi.nodes].sort()).toEqual(['0:anthropic', '1:lumi', '2:opus']);
+    const mara = flowPaths(flow, { node: '1:mara' });
+    expect([...mara.links].sort()).toEqual([pair('0:anthropic', '1:mara'), pair('1:mara', '2:opus')].sort());
+    expect([...mara.nodes].sort()).toEqual(['0:anthropic', '1:mara', '2:opus']);
     // Hovering codex → LaForge follows only codex's own cost downstream, not Anthropic's through the shared LaForge node.
     const codex = flowPaths(flow, { source: '0:codex', target: '1:laforge' });
     expect([...codex.links].sort()).toEqual([pair('0:codex', '1:laforge'), pair('1:laforge', '2:sol')].sort());
   });
   it('lays nodes out proportionally with link widths that fill their source', async () => {
     const ranking = vi.fn<NonNullable<UsageDataSource['ranking']>>(async (_q, level) =>
-      level === 'model' ? [group('opus', 'claude-opus', 10)] : [group('laforge', 'LaForge', 6), group('lumi', 'Lumi', 4)]);
+      level === 'model' ? [group('opus', 'claude-opus', 10)] : [group('laforge', 'LaForge', 6), group('mara', 'Mara', 4)]);
     const flow = await loadFlow({ ranking } as unknown as UsageDataSource, fixtureQuery, ['model', 'agent'], new AbortController().signal);
     const layout = layoutFlow(flow, 400, 200, ['red'], 10, 10);
     const opus = layout.nodes.find((item) => item.key === '0:opus')!;

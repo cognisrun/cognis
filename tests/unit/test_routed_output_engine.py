@@ -157,7 +157,7 @@ async def test_routed_two_primary_handoff_keeps_collector_internal_and_final_str
             attempt_number=attempt,
         )
         async with factory() as db:
-            for agent_id, name in [(collector_id, "Lumi"), (final_id, "Riker")]:
+            for agent_id, name in [(collector_id, "Mara"), (final_id, "Riker")]:
                 db.add(
                     Agent(
                         agent_id=agent_id,

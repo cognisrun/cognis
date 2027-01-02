@@ -34,6 +34,7 @@ from cognis.models.workflow import (
     StepToolOverrides,
 )
 from cognis.providers.llm.responses_bridge import messages_to_responses_input
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, materialize_loaded_skill_context
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
@@ -244,7 +245,7 @@ async def test_skill_load_preserves_complete_tools_prefix_and_cold_eligibility(
         finalize_skill_result=result_router.finalize_skill_result,
     )
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=cache,
         context_assembler=_FakeContextAssembler(),

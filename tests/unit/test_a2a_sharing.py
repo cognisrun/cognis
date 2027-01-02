@@ -52,6 +52,7 @@ async def manage(controller: Controller, action: str, agent: str, **arguments: A
             deps=deps,
             actor_email=OWNER,
             current_agent_id="assistant",
+            self_mutation_approved=True,  # a person approved the change
             arguments={"action": action, "agent_id": agent, **arguments},
         )
     )

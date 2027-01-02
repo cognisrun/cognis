@@ -37,6 +37,7 @@ from cognis.core.notifications import NotificationService
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.workflow import StepDefinition
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.models import Base, NotificationRow
 from cognis.store.queries import (
     create_agent,
@@ -149,7 +150,12 @@ async def _worker_requests_a_credential(
         "request_credential", {**_REQUEST, "timeout_seconds": timeout_seconds}
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails(), credentials=credentials),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+            llm=llm,
+            guardrails=_NoopGuardrails(),
+            credentials=credentials,
+        ),
         session_manager=_NoopSessionManager(session_factory=factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),

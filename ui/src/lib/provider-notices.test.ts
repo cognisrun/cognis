@@ -46,6 +46,10 @@ describe('provider notices', () => {
     }))).toEqual([]);
   });
 
+  it('stays quiet when no external memory service is installed', () => {
+    expect(providerNotices(health({ memory: { name: 'memory', status: 'disabled' } }))).toEqual([]);
+  });
+
   it('merges service and quickstart state into regular dashboard notifications', () => {
     const merged = mergeDashboardIssues(null, [
       ...providerNoticeIssues(health({

@@ -57,7 +57,8 @@ export interface LibraryItem {
   updated_at: string;
   size_bytes: number;
   status: string;
-  origin: 'user' | 'agent' | 'other';
+  /** `memory`: an agent's notes store or the person's profile (About you). */
+  origin: 'user' | 'agent' | 'other' | 'memory';
   is_readonly: boolean;
   /** May move it to Trash: the owner, or an owner or manager of its project. */
   can_trash?: boolean;
@@ -382,7 +383,7 @@ export function libraryHref(item: Pick<LibraryItem, 'kind' | 'id'>): string {
 }
 
 export function originLabel(origin: LibraryItem['origin']): string {
-  return origin === 'user' ? 'User upload' : origin === 'agent' ? 'Agent output' : 'File';
+  return origin === 'user' ? 'User upload' : origin === 'agent' ? 'Agent output' : origin === 'memory' ? 'Memory' : 'File';
 }
 
 export function formatLabel(format: string): string {

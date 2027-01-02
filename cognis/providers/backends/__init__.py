@@ -11,8 +11,14 @@ can also register backends via Python entrypoints without breaking changes.
 Current backends
 ----------------
 memory:
-  mnemory  — Mnemory HTTP provider (default)
+  mnemory  — Mnemory HTTP provider (installed when COGNIS_MNEMORY_URL is set)
   none     — NullMemoryProvider (no-op, for testing / trusted agents)
+
+A memory backend's ``installed(deps)`` predicate says whether this controller
+installs it (default: always), without allocating anything; its factory then
+receives ``MemoryBackendDeps`` and returns the provider. Descriptors are
+process-wide metadata; which backends one application installed is owned by its
+``MemoryBackends`` (``cognis.providers.memory.backends``), never by this module.
 
 guardrails:
   intaris  — Intaris HTTP provider (default)
@@ -29,11 +35,7 @@ import importlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from cognis.config import CognisConfig
-    from cognis.providers.registry import ProviderRegistry
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,20 @@ class BackendDescriptor:
     display_name: str = ""
     description: str = ""
     memory_options: Any | None = None
+    # Optional memory capabilities the backend offers: "remember", "ask",
+    # "categories", "artifacts". Tools of a missing capability are hidden.
+    capabilities: frozenset[str] = frozenset()
+    # Memory: whether this controller installs the backend, decided from its
+    # dependencies before any client is allocated. None means always.
+    installed: Callable[[Any], bool] | None = None
+    # Memory: the backend's own definitions of memory tools. When set, they
+    # replace the shared memory tool schemas for its agents, name by name, and
+    # memory tools it does not define are not offered.
+    tools: tuple[Any, ...] = ()
+
+    def is_installed(self, deps: Any) -> bool:
+        """Whether ``deps`` install this backend."""
+        return self.installed is None or self.installed(deps)
 
 
 _registry: dict[tuple[str, str], BackendDescriptor] = {}
@@ -61,6 +77,9 @@ def register_backend(
     display_name: str = "",
     description: str = "",
     memory_options: Any | None = None,
+    capabilities: frozenset[str] = frozenset(),
+    installed: Callable[[Any], bool] | None = None,
+    tools: tuple[Any, ...] = (),
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator that registers a backend factory.
 
@@ -87,6 +106,9 @@ def register_backend(
             display_name=display_name or id,
             description=description,
             memory_options=memory_options,
+            capabilities=capabilities,
+            installed=installed,
+            tools=tools,
         )
         return factory
 
@@ -114,6 +136,12 @@ def list_backends(kind: str) -> list[str]:
     return sorted(bid for (k, bid) in _registry if k == kind)
 
 
+def registered_backends(kind: str) -> list[BackendDescriptor]:
+    """Every registered backend of ``kind``."""
+    _ensure_loaded()
+    return [_registry[key] for key in sorted(_registry) if key[0] == kind]
+
+
 # ---------------------------------------------------------------------------
 # Lazy load — import all built-in backend modules on first use
 # ---------------------------------------------------------------------------
@@ -122,6 +150,7 @@ _loaded = False
 
 _BUILTIN_MODULES = [
     "cognis.providers.backends.memory.mnemory",
+    "cognis.providers.backends.memory.notes",
     "cognis.providers.backends.memory.null",
     "cognis.providers.backends.guardrails.intaris",
     "cognis.providers.backends.guardrails.null",
@@ -138,60 +167,3 @@ def _ensure_loaded() -> None:
             importlib.import_module(module_path)
         except Exception:
             logger.exception("Failed to load backend module %s", module_path)
-
-
-# ---------------------------------------------------------------------------
-# Per-turn backend resolution
-# ---------------------------------------------------------------------------
-
-
-def resolve_agent_backends(
-    agent: Any,
-    config: CognisConfig,
-    registry: ProviderRegistry,
-) -> tuple[Any, Any]:
-    """Return (memory_provider, guardrails_provider) for a given agent turn.
-
-    Reads ``agent.capabilities.memory_backend`` and
-    ``agent.capabilities.guardrails_backend``, falling back to the system
-    defaults from ``config``.
-
-    Returns the effective providers — either the real providers from the
-    global registry or null/no-op providers when the backend is ``"none"``.
-    """
-    capabilities = getattr(agent, "capabilities", None)
-
-    memory_id = (
-        capabilities.memory_backend
-        if capabilities and capabilities.memory_backend
-        else config.default_memory_backend
-    )
-    guardrails_id = (
-        capabilities.guardrails_backend
-        if capabilities and capabilities.guardrails_backend
-        else config.default_guardrails_backend
-    )
-
-    try:
-        memory_backend = get_backend("memory", memory_id)
-    except ValueError:
-        logger.warning(
-            "Agent %s references unavailable memory backend %s; failing closed",
-            getattr(agent, "agent_id", "?"),
-            memory_id,
-        )
-        memory_backend = get_backend("memory", "none")
-    guardrails_backend = get_backend("guardrails", guardrails_id)
-
-    memory = memory_backend.factory(config, registry)
-    guardrails = guardrails_backend.factory(config, registry)
-
-    if memory_id != "mnemory" or guardrails_id != "intaris":
-        logger.debug(
-            "Agent %s using non-default backends: memory=%s guardrails=%s",
-            getattr(agent, "agent_id", "?"),
-            memory_id,
-            guardrails_id,
-        )
-
-    return memory, guardrails

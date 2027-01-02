@@ -1,7 +1,7 @@
 <script lang="ts">
   import TaskFinishInstructions from '$lib/components/tasks/TaskFinishInstructions.svelte';
   import { COMPLETION_MODE_OPTIONS, completionModeLabel as completionFamilyName } from '$lib/task-delivery';
-  import type { CompletionModeFamily, GateDraftResponse } from '$lib/types/api';
+  import type { CompletionModeFamily, GateDraftResponse, IntarisEvaluation } from '$lib/types/api';
   import ConversationPendingInteractions from '$lib/components/chat-v2/ConversationPendingInteractions.svelte';
 import { DEFAULT_INTARIS_EVALUATION } from '$lib/session-policy';
 import { goto } from '$app/navigation';
@@ -167,7 +167,7 @@ import Info from 'lucide-svelte/icons/info';
     interaction_mode_override: '' as '' | 'none' | 'explicit_gates' | 'step_requests',
     escalation_timeout_seconds: '',
     allow_policy_text: '',
-    intaris_evaluation: '' as '' | 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy',
+    intaris_evaluation: '' as '' | IntarisEvaluation,
     deny_policy_text: ''
   });
   let projects = $state<Project[]>([]);

@@ -26,6 +26,7 @@ from cognis.core.content_lifecycle_rule_service import (
     UseCount,
 )
 from cognis.core.content_lifecycle_rules import LifecycleRuleInput
+from cognis.models.artifact import MEMORY_PROFILE_STORE_PURPOSE
 from cognis.store.content_trash_schema import CHAT_ATTACHMENTS_BACKFILLED_KEY
 from cognis.store.feedback_models import FeedbackSubjectRow
 from cognis.store.models import (
@@ -1223,3 +1224,113 @@ async def test_a_removal_keeps_its_run_item_when_the_sweep_dies_right_after(rule
     found = await items_after_a_stop(MINE, images.rule_id)
     (entry,) = await _entries(env, image)
     assert found == [(image, "trashed", entry.trash_id)]
+
+
+async def _data_file(
+    env: Any, revisions: int, *, filename: str, purpose: str = "artifact_write"
+) -> list[str]:
+    """A document of ``revisions`` revisions, all written 400 days ago."""
+    refs = [
+        await env.file(kind="file", mime="application/octet-stream", content=b"0", purpose=purpose)
+    ]
+    for number in range(2, revisions + 1):
+        refs.append(
+            await env.file(
+                kind="file",
+                mime="application/octet-stream",
+                content=str(number).encode(),
+                purpose=purpose,
+                lineage_id=refs[0],
+                revision=number,
+                supersedes=refs[-1],
+            )
+        )
+    async with env.factory() as session:
+        await session.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id.in_(refs))
+            .values(created_at=datetime.now(UTC) - timedelta(days=400), filename=filename)
+        )
+        await session.commit()
+    return refs
+
+
+async def test_a_fresh_instance_thins_data_files_by_default(rules):
+    env, service = rules.env, rules.service
+    ledger = await _data_file(env, 23, filename="dataset.duckdb")
+    kept = await _data_file(env, 23, filename="Ledger.DuckDB")
+    await _label(env, "artifact", kept[0], "keep", "yes")
+    other = await _data_file(env, 23, filename="table.csv")
+
+    assert await service.ensure_default_instance_rules() is True
+    (seeded,) = await service.list_rules(ADMIN, "instance")
+    assert (seeded.name, seeded.state, seeded.mode) == (
+        "Thin out revisions of data files",
+        "active",
+        "default",
+    )
+    await _sweep(rules)
+    # 20 newest stay, and the first revision names the document: 2 of 23 go.
+    statuses = [await env.status(ref) for ref in ledger]
+    assert statuses.count("trashed") == 2
+    assert statuses[0] != "trashed" and "trashed" not in statuses[-20:]
+    assert statuses[1:3] == ["trashed", "trashed"]
+    assert "trashed" not in [await env.status(ref) for ref in kept + other]
+
+
+async def test_no_rule_trashes_a_memory_store_and_only_thinning_applies(rules):
+    env, service = rules.env, rules.service
+    memory = await _data_file(
+        env, 23, filename="memory.duckdb", purpose=MEMORY_PROFILE_STORE_PURPOSE
+    )
+    plain = await _data_file(env, 1, filename="plain.duckdb")
+    files = {"field": "kind", "op": "eq", "value": "file"}
+    # The person's agent may write personal rules; they never reach memory stores.
+    mine = await service.create_rule(MINE, rule(files, TRASH, state="active"))
+    await service.ensure_default_instance_rules()
+    await _sweep(rules)
+
+    assert await env.status(plain[0]) == "trashed"
+    statuses = [await env.status(ref) for ref in memory]
+    # The instance default thins the history: 20 newest and the first stay.
+    assert statuses.count("trashed") == 2
+    assert statuses[0] != "trashed" and "trashed" not in statuses[-20:]
+    run = await _last_run(rules, MINE, mine.rule_id)
+    assert await _items(rules, MINE, run.run_id) == [(plain[0], "trashed")]
+
+    # Nor does an instance rule trash a whole store.
+    draft = rule(files, TRASH, level="instance", mode="enforced", state="monitor")
+    instance = await service.create_rule(ADMIN, draft)
+    rules.clock.now += timedelta(days=7)
+    active = draft.model_copy(update={"state": "active"})
+    await service.update_rule(ADMIN, instance.rule_id, active, expected_revision=1)
+    await _sweep(rules)
+    assert [await env.status(ref) for ref in memory] == statuses
+
+
+async def test_default_rules_are_seeded_once_and_never_come_back(rules):
+    service = rules.service
+    assert await service.ensure_default_instance_rules() is True
+    assert await service.ensure_default_instance_rules() is False
+    (seeded,) = await service.list_rules(ADMIN, "instance")
+    await service.delete_rule(ADMIN, seeded.rule_id, expected_revision=1)
+    assert await service.ensure_default_instance_rules() is False
+    assert await service.list_rules(ADMIN, "instance") == []
+
+
+async def test_an_instance_with_its_own_rules_gets_no_defaults(rules):
+    service = rules.service
+    own = await service.create_rule(
+        ADMIN,
+        rule(
+            {"field": "mime_type", "op": "eq", "value": "text/csv"},
+            {"type": "trash_revisions", "keep_last": 5},
+            level="instance",
+            mode="default",
+        ),
+    )
+    assert await service.ensure_default_instance_rules() is False
+    assert [view.rule_id for view in await service.list_rules(ADMIN, "instance")] == [own.rule_id]
+    await service.delete_rule(ADMIN, own.rule_id, expected_revision=1)
+    # The instance was offered the defaults once; an admin emptying it is a choice.
+    assert await service.ensure_default_instance_rules() is False

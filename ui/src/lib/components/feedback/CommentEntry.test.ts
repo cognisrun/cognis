@@ -11,8 +11,8 @@ const entry = (author: FeedbackEntryVersion['author']): FeedbackEntryVersion => 
 afterEach(cleanup);
 
 it("shows the author's avatar image when the comment carries one", () => {
-  const avatar = 'https://cognis.test/api/v1/artifacts/view/avatars/img_lumi/image?exp=1&sig=s';
-  const { container } = render(CommentEntry, { entry: entry({ kind: 'agent', label: 'Lumi', is_self: false, avatar_url: avatar }) });
+  const avatar = 'https://cognis.test/api/v1/artifacts/view/avatars/img_mara/image?exp=1&sig=s';
+  const { container } = render(CommentEntry, { entry: entry({ kind: 'agent', label: 'Mara', is_self: false, avatar_url: avatar }) });
   expect(container.querySelector('img')).toHaveAttribute('src', avatar);
   expect(screen.queryByText('L')).not.toBeInTheDocument();
 });

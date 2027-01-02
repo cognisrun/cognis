@@ -50,7 +50,9 @@ def test_agent_step_profile_must_name_an_existing_profile(
     with _create_test_client(monkeypatch, tmp_path) as client:
         client.portal.call(_seed_user, client.app)
         monkeypatch.setattr(
-            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+            client.app.state.providers.memory.provider("mnemory"),
+            "replace_bootstrap_identity",
+            AsyncMock(),
         )
         headers = _auth_headers(client.app, email=USER)
         payload = {

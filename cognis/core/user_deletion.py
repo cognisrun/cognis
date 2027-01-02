@@ -107,6 +107,7 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("inference_routes", "owner_email"),
         ("llm_provider_auth_sessions", "owner_email"),
         ("llm_providers", "owner_email"),
+        ("model_offers", "owner_email"),
         ("model_routing", "owner_email"),
         # A person's package setups; their ledger rows and claims go with them by
         # foreign key, and plans (which may outlive a removed setup) by owner.

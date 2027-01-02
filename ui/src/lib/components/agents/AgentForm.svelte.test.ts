@@ -201,6 +201,18 @@ describe('AgentForm sections', () => {
       escalation_timeout_seconds: 120
     });
   });
+  it('offers a preset only for the Rules evaluation and saves it', async () => {
+    const { onSave } = setup();
+    await fireEvent.click(screen.getByRole('tab', { name: 'Providers & models' }));
+    expect(screen.queryByRole('combobox', { name: /^Preset/ })).not.toBeInTheDocument();
+    await fireEvent.change(screen.getByRole('combobox', { name: /^Intaris evaluation/ }), { target: { value: 'rules' } });
+    const preset = screen.getByRole('combobox', { name: /^Preset/ });
+    expect(preset).toHaveValue('balanced');
+    await fireEvent.change(preset, { target: { value: 'autonomous' } });
+    expect(screen.getByText(/Almost everything runs on an isolated executor/)).toBeVisible();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
+    expect(onSave.mock.calls[0][0].capabilities).toMatchObject({ intaris_evaluation: 'rules', guardrails_preset: 'autonomous' });
+  });
   it('starts a saved None agent with only backend and analytics controls in Guardrails', async () => {
     const form = createReactiveAgentForm();
     Object.assign(form, agentToFormState({
@@ -342,7 +354,7 @@ describe('AgentForm sections', () => {
   it('uses agent pickers for delegation and keeps self implicitly allowed', async () => {
     const { form } = setup(false, [
       { agent_id: 'worker', name: 'Worker', agent_type: 'primary', status: 'active' },
-      { agent_id: 'lumi', name: 'Lumi', agent_type: 'primary', status: 'active' },
+      { agent_id: 'mara', name: 'Mara', agent_type: 'primary', status: 'active' },
       { agent_id: 'system:explore', name: 'Explore', agent_type: 'secondary', is_system: true, status: 'active' }
     ]);
     form.agentId = 'worker';
@@ -353,12 +365,12 @@ describe('AgentForm sections', () => {
 
     expect(screen.getByText('worker')).toBeVisible();
     expect(screen.getByText('always allowed')).toBeVisible();
-    await fireEvent.click(screen.getByRole('checkbox', { name: /Lumi/ }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Mara/ }));
     await fireEvent.click(screen.getByRole('checkbox', { name: /Explore/ }));
-    expect(form.allowedAgentIds).toEqual(['lumi', 'system:explore']);
+    expect(form.allowedAgentIds).toEqual(['mara', 'system:explore']);
     await fireEvent.click(screen.getByRole('checkbox', { name: 'Restrict agents allowed to target this primary agent' }));
-    const lumiChoices = screen.getAllByRole('checkbox', { name: /Lumi/ });
-    await fireEvent.click(lumiChoices[lumiChoices.length - 1]);
-    expect(form.allowedControllerAgentIds).toEqual(['lumi']);
+    const maraChoices = screen.getAllByRole('checkbox', { name: /Mara/ });
+    await fireEvent.click(maraChoices[maraChoices.length - 1]);
+    expect(form.allowedControllerAgentIds).toEqual(['mara']);
   });
 });

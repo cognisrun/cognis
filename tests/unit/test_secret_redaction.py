@@ -8,6 +8,7 @@ from cognis.guardrails_redaction import (
     SecretStreamRedactor,
     contains_secret_value,
     redact_credential_text,
+    redact_runtime_evidence,
     redact_secret_text,
     redact_secret_values,
 )
@@ -71,3 +72,49 @@ def test_only_what_looks_like_a_credential_leaves_a_message(
 ) -> None:
     shown = text if expected is None else expected.replace("*", "[REDACTED:secret]")
     assert redact_credential_text(text) == shown
+
+
+def test_model_prices_and_sizes_stay_readable() -> None:
+    provider = {
+        "models": [
+            {
+                "max_input_tokens": 1_000_000,
+                "max_output_tokens": 128_000,
+                "input_cost_per_mtok": 4.0,
+                "pricing": {
+                    "input_cost_per_token": 4e-06,
+                    "output_cost_per_token_above_272k_tokens": 3e-05,
+                    "output_cost_per_reasoning_token": 0,
+                    "input_cost_per_image_token": 1e-05,
+                    "cache_read_input_token_cost": 4e-07,
+                    "cache_creation_input_token_cost_1hr": 8e-06,
+                    "cache_read_input_token_cost_per_audio_token": 1e-07,
+                },
+            }
+        ]
+    }
+
+    assert redact_runtime_evidence(provider) == provider
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("token", 1234567890),
+        ("api_token", 1234567890),
+        ("access_token", 1234567890),
+        ("refresh_token", "synthetic-value"),
+        ("id_token", "synthetic-value"),
+        ("input_cost_per_token", "synthetic-value"),
+        ("cache_creation_input_token_cost_1hr", "1234567890"),
+        ("cache_read_input_token_cost", [1234567890]),
+        ("input_cost_per_token", True),
+        # Only whole price names count, not a price-like part of another name.
+        ("secret_token_cost", 1234567890),
+        ("access_token_cost", 1234567890),
+        ("access_token_cost_per_token", 1234567890),
+        ("input_cost_per_token_secret", 1234567890),
+    ],
+)
+def test_credentials_stay_redacted(key: str, value: object) -> None:
+    assert redact_runtime_evidence({key: value}) == {key: "[REDACTED:credential]"}

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.0] - 2026-12-31
+
+### Changed
+
+- The setup turns on "Capture open loops" by itself for the agents who follow up, and for other agents you add under "Other agents who capture open loops". A hook you turned off or changed for an agent stays as you set it. Removing the setup turns the hook off where the setup turned it on.
+
 ## [1.5.0] - 2026-12-31
 
 ### Added

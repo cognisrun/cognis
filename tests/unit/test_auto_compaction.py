@@ -548,6 +548,55 @@ def _step_context(session: SessionModel | None = None) -> StepContext:
     )
 
 
+_RULES_POLICY = {"evaluation_policy_version": "hybrid_v1", "profile": "rules"}
+
+
+class _AcknowledgingSessionManager(_FakeSessionManager):
+    """Stands in for the Intaris policy write; the acknowledgement registry
+    it fills is the real one the router reads."""
+
+    async def refresh_intaris_session_policy(
+        self, session: SessionModel, **_: Any
+    ) -> dict[str, Any]:
+        from cognis.core.policy_acknowledgements import policy_acknowledgement
+
+        key = session.intaris_session_id or session.session_id
+        with policy_acknowledgement(key, {"session": key}) as acknowledgement:
+            acknowledgement.acknowledge(_RULES_POLICY)
+        return _RULES_POLICY
+
+
+@pytest.mark.asyncio
+async def test_a_mid_turn_rotation_acknowledges_the_successor_policy() -> None:
+    from cognis.core.policy_acknowledgements import (
+        acknowledged_session_policy,
+        isolate_policy_acknowledgements,
+    )
+
+    loop = _minimal_agent_loop(
+        compaction=_FakeCompactionStrategy(),
+        session_manager=_AcknowledgingSessionManager(),
+        session_cache=_FakeSessionCache(entry=_cache_entry_with_events(5)),
+        event_bus=EventBus(),
+    )
+
+    @isolate_policy_acknowledgements
+    async def rotate() -> dict[str, Any] | None:
+        from cognis.models.agent import AgentCapabilities
+
+        ctx = _step_context()
+        ctx.agent = ctx.agent.model_copy(
+            update={"capabilities": AgentCapabilities(intaris_evaluation="rules")}
+        )
+        result = await loop._auto_compact(ctx, prepare_summary_request=PREPARE)
+        assert result is not None
+        successor = await loop._rotate_after_compaction(ctx, result, trigger="automatic")
+        assert successor is not None
+        return acknowledged_session_policy(successor.intaris_session_id or "")
+
+    assert await rotate() == _RULES_POLICY
+
+
 @pytest.mark.asyncio
 async def test_auto_compact_triggers_rotation_and_caches() -> None:
     """Full happy path: compaction + rotation + cache pre-population."""
@@ -981,6 +1030,7 @@ async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger(
             model="session-model",
             provider_id="provider-1",
             request_kwargs={},
+            acting_owner=kwargs["agent"].owner_email,
         )
 
     monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", prepare)
@@ -1152,6 +1202,7 @@ async def test_idle_checkpoint_starts_only_when_the_prepared_target_would_summar
             model="session-model",
             provider_id="provider-1",
             request_kwargs={},
+            acting_owner=kwargs["agent"].owner_email,
             # A 3,000-token verbatim tail; one long reply counts 1,000 tokens.
             prompt_budget_tokens=10_000,
         )

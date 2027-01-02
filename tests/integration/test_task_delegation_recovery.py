@@ -1327,6 +1327,7 @@ async def test_reserved_delegation_recovers_exact_input_from_canonical_history(d
         providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
         session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
         _handle_orchestration_tool=rejoin,
+        _record_untrusted_content=AsyncMock(),
     )
     ctx = _parallel_group_ctx()
     ctx.session = SimpleNamespace(session_id=parent_id, intaris_session_id=parent_id)
@@ -1405,6 +1406,7 @@ async def test_delegate_queued_behind_parallel_limit_runs_fresh_after_takeover(d
         providers=SimpleNamespace(guardrails=ledger, llm=SimpleNamespace()),
         session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
         _handle_orchestration_tool=delegate,
+        _record_untrusted_content=AsyncMock(),
     )
     ctx = _parallel_group_ctx()
     ctx.session = SimpleNamespace(session_id=parent_id, intaris_session_id=parent_id)

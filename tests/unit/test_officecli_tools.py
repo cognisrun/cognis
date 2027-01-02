@@ -207,7 +207,11 @@ def test_office_tool_group_selects_only_certified_runtime_office_tools() -> None
         tools={"builtin_tools": [], "tool_groups": ["office"]},
     )
 
-    selected = {tool.name for tool in select_static_tools(agent) if tool.category == "office"}
+    selected = {
+        tool.name
+        for tool in select_static_tools(agent, memory_installed=frozenset())
+        if tool.category == "office"
+    }
     assert selected == set()
     selected = {
         tool.name

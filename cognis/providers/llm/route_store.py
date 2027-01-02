@@ -6,11 +6,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.model_plans import GRADE_ROLES, GRADES
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.providers.llm.routing import (
     COMPANION_DEFAULTS,
@@ -28,12 +29,21 @@ from cognis.store.models import (
 )
 
 
+class _Keep:
+    """Marker: leave a stored value unchanged."""
+
+
+KEEP = _Keep()
+
+
 @dataclass(frozen=True)
 class NamedRoute:
     route_id: str
     owner: str
     revision: int
     config: NamedRouteConfig
+    # Grade and auto/pinned maintenance; ``None`` is a pinned custom route.
+    selection: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -42,9 +52,51 @@ class RoleSelection:
     provider_id: str | None
     owner: str
     reasoning_effort: str | None
-    # Scope that configured the binding; its named route resolves there, so a
-    # user's same-named private route cannot replace an admin's global binding.
+    # Scope the binding's named route resolves in: where the binding was configured,
+    # so a user's same-named private route cannot replace an admin's global binding.
+    # A grade (``cognis/<grade>``) resolves in the acting person's scope when a plan
+    # of theirs made that grade (``InferenceRouteStore.role``).
     binding_owner: str
+
+
+async def write_route(
+    session: AsyncSession,
+    *,
+    route_id: str,
+    owner: str,
+    revision: int,
+    values: dict[str, Any],
+) -> bool:
+    """The one write of a route row: only while ``owner`` and ``revision`` still match.
+
+    The row gets revision ``revision + 1``. Returns ``False``, writing nothing, when
+    someone else changed, moved or deleted the row since ``revision`` was read.
+    """
+    result = await session.execute(
+        update(InferenceRoute)
+        .where(
+            InferenceRoute.route_id == route_id,
+            InferenceRoute.owner_email == owner,
+            InferenceRoute.revision == revision,
+        )
+        .values(**values, revision=revision + 1)
+        .execution_options(synchronize_session=False)
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def delete_route(session: AsyncSession, *, route_id: str, owner: str, revision: int) -> bool:
+    """Delete a route row under the same owner and revision condition as ``write_route``."""
+    result = await session.execute(
+        delete(InferenceRoute)
+        .where(
+            InferenceRoute.route_id == route_id,
+            InferenceRoute.owner_email == owner,
+            InferenceRoute.revision == revision,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
 
 
 class InferenceRouteStore:
@@ -92,11 +144,13 @@ class InferenceRouteStore:
         current_owner: str | None = None,
         route_id: str | None = None,
         expected_revision: int | None = None,
+        selection: dict[str, Any] | None | _Keep = KEEP,
     ) -> NamedRoute:
         """Create or compare-and-swap an owner-scoped validated route.
 
         ``current_owner`` names the stored owner when an update moves the route
-        to ``owner``; it defaults to ``owner``.
+        to ``owner``; it defaults to ``owner``. ``selection`` replaces the stored
+        selection unless it is ``KEEP``.
         """
         async with self.sessions() as session:
             if route_id is None:
@@ -106,6 +160,7 @@ class InferenceRouteStore:
                     name=config.name,
                     revision=1,
                     config=config.model_dump(mode="json"),
+                    selection=None if isinstance(selection, _Keep) else selection,
                 )
                 session.add(row)
                 await session.flush()
@@ -122,23 +177,26 @@ class InferenceRouteStore:
                     current_owner == SYSTEM_USER_EMAIL and owner != SYSTEM_USER_EMAIL
                 ):
                     await self.assert_unreferenced(session, current)
-                result_row = await session.execute(
-                    update(InferenceRoute)
-                    .where(
-                        InferenceRoute.route_id == route_id,
-                        InferenceRoute.owner_email == current_owner,
-                        InferenceRoute.revision == expected_revision,
-                    )
-                    .values(
-                        owner_email=owner,
-                        name=config.name,
-                        config=config.model_dump(mode="json"),
-                        revision=expected_revision + 1,
-                    )
-                )
-                if cast(CursorResult[Any], result_row).rowcount != 1:
+                if not await write_route(
+                    session,
+                    route_id=route_id,
+                    owner=current_owner,
+                    revision=expected_revision,
+                    values={
+                        "owner_email": owner,
+                        "name": config.name,
+                        "config": config.model_dump(mode="json"),
+                        **({} if isinstance(selection, _Keep) else {"selection": selection}),
+                    },
+                ):
                     raise ValueError("Inference route changed or is not owned by this user")
-                result = NamedRoute(route_id, owner, expected_revision + 1, config)
+                result = NamedRoute(
+                    route_id,
+                    owner,
+                    expected_revision + 1,
+                    config,
+                    current.selection if isinstance(selection, _Keep) else selection,
+                )
             await session.commit()
             return result
 
@@ -200,7 +258,16 @@ class InferenceRouteStore:
                     raise ValueError("Route is referenced by an agent; replace it first")
 
     async def role(self, role: str, owner: str) -> RoleSelection | None:
-        """Resolve companion restrictions and effort inheritance in one place."""
+        """Resolve companion restrictions and effort inheritance in one place.
+
+        ``owner`` is the person the request runs for. A binding to ``cognis/<grade>``
+        uses ``owner``'s grade when a plan of theirs made it (selection kind
+        ``grade``); a route they named so by hand never takes over role traffic. A role
+        without any binding whose model Cognis chooses from a grade (``GRADE_ROLES``)
+        uses that grade by the same rule when ``owner`` or the instance has it: a
+        person's own grades serve their work even on an instance without grades of its
+        own, where no binding exists.
+        """
         global_only = role in {*COMPANION_DEFAULTS, *COMPANION_ROUTES}
         if global_only:
             owner = SYSTEM_USER_EMAIL
@@ -228,10 +295,42 @@ class InferenceRouteStore:
         if selected is None:
             if global_only:
                 raise ValueError("Configure global companion models in Settings → Routing")
-            return None
-        return RoleSelection(
-            selected.model, selected.provider_id, owner, reasoning, selected.owner_email
-        )
+            choice = GRADE_ROLES.get(role)
+            if choice is None:
+                return None
+            grade, effort = choice
+            scope = await self._grade_scope(grade, owner)
+            if scope is None:
+                return None
+            return RoleSelection(f"cognis/{grade}", None, owner, reasoning or effort, scope)
+        binding_owner = selected.owner_email
+        bound = (selected.model or "").removeprefix("cognis/")
+        if not global_only and selected.model == f"cognis/{bound}" and bound in GRADES:
+            binding_owner = await self._grade_scope(bound, owner) or binding_owner
+        return RoleSelection(selected.model, selected.provider_id, owner, reasoning, binding_owner)
+
+    async def _grade_scope(self, grade: str, owner: str) -> str | None:
+        """Where ``grade`` resolves for ``owner``'s role traffic, if it exists at all.
+
+        ``owner``'s own grade counts only when a plan made it (selection kind
+        ``grade``); otherwise the instance's grade, if there is one.
+        """
+        async with self.sessions() as session:
+            rows = await session.execute(
+                select(InferenceRoute.owner_email, InferenceRoute.selection).where(
+                    InferenceRoute.name == grade,
+                    InferenceRoute.owner_email.in_({owner, SYSTEM_USER_EMAIL}),
+                )
+            )
+            scopes = {
+                row_owner
+                for row_owner, selection in rows
+                if row_owner == SYSTEM_USER_EMAIL
+                or (isinstance(selection, dict) and selection.get("kind") == "grade")
+            }
+        if owner in scopes:
+            return owner
+        return SYSTEM_USER_EMAIL if SYSTEM_USER_EMAIL in scopes else None
 
     @staticmethod
     def _route(row: InferenceRoute) -> NamedRoute:
@@ -240,4 +339,5 @@ class InferenceRouteStore:
             row.owner_email,
             row.revision,
             NamedRouteConfig.model_validate(row.config),
+            row.selection,
         )

@@ -32,6 +32,7 @@ from cognis.models.tool import ExecutorCapabilities, ExecutorConfig, ExecutorHan
 from cognis.providers.circuit_breaker import CircuitBreaker
 from cognis.providers.executor.in_process import InProcessExecutorConnection
 from cognis.providers.executor.websocket import ExecutorRPCError, WebSocketExecutorConnection
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import create_executor, create_user, get_skill_scoped, get_skill_version
 from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, handle_skill_management_tool
@@ -327,7 +328,7 @@ async def test_shared_agent_skill_read_use_assets_and_mutation_boundary(
                 "_resolve_eligible_executor_config",
                 AsyncMock(return_value=config),
             )
-            providers = SimpleNamespace(_session_factory=factory)
+            providers = SimpleNamespace(_session_factory=factory, memory=MemoryBackends({}))
             runtime_factory = runtime_support.build_step_runtime_factory(
                 providers=providers,
                 shared_registry=ToolRegistry(),

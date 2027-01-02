@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
-from sqlalchemy import select
+from sqlalchemy import exists, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.channels.addressing import ADDRESS_KINDS
 from cognis.channels.constants import ONE_SHOT_TO_REMOTE_PERSON
+from cognis.channels.manager import ChannelOwnershipLost
 from cognis.channels.route_admission import active_managed_binding_id, lock_channel_route
 from cognis.channels.target_refs import ChannelTargetRefCodec
 from cognis.models.channel import (
@@ -420,18 +421,23 @@ class RecipientResolutionService:
                     or account.channel_type != recipient.channel_type
                     or not account.allow_new_conversations
                 ):
+                    blocked = ChannelRecipientError(
+                        code="account_route_blocked",
+                        message="Recipient account route is not available",
+                    )
+                    await _settle_unclaimed(session, intent_id, "blocked", blocked)
                     return ChannelRecipientResult(
-                        status="blocked",
-                        intent_id=intent_id,
-                        error=ChannelRecipientError(
-                            code="account_route_blocked",
-                            message="Recipient account route is not available",
-                        ),
+                        status="blocked", intent_id=intent_id, error=blocked
                     )
                 capability_error = await self._runtime_capability_error(
-                    recipient, account.account_id
+                    session, recipient, account.account_id
                 )
                 if capability_error is not None:
+                    refusal = capability_error.error
+                    if refusal is not None and refusal.code != "account_unavailable":
+                        # The account's own adapter refused an intent that a controller without
+                        # it admitted.
+                        await _settle_unclaimed(session, intent_id, "failed", refusal)
                     return capability_error
                 target = _canonical_target(recipient, account.account_id)
                 if isinstance(existing.resolved_route_json, dict):
@@ -545,7 +551,9 @@ class RecipientResolutionService:
                         message="Recipient account route is not available",
                     ),
                 )
-            capability_error = await self._runtime_capability_error(recipient, account.account_id)
+            capability_error = await self._runtime_capability_error(
+                session, recipient, account.account_id
+            )
             if capability_error is not None:
                 return capability_error
             row = ChannelRecipientIntentRow(
@@ -612,20 +620,44 @@ class RecipientResolutionService:
         """Reconstruct durable recipient payloads after a controller restart."""
 
         now = datetime.now(UTC)
+        statement = select(ChannelRecipientIntentRow).where(
+            ChannelRecipientIntentRow.resolution_state.in_(
+                ["pending", "resolving", "resolved", "promoted"]
+            ),
+            (ChannelRecipientIntentRow.resolution_state != "resolving")
+            | (ChannelRecipientIntentRow.resolution_lease_expires_at <= now),
+            # Intents whose delivery exists are done here; the outbox owns them.
+            ~exists().where(
+                ChannelDeliveryOutboxRow.delivery_id
+                == literal("cdel_recipient_") + ChannelRecipientIntentRow.intent_id
+            ),
+        )
+        manager = self._channel_manager_ref() if self._channel_manager_ref else None
+        if manager is not None:
+            # Take only intents this controller can move on, so ones it cannot do not hold up
+            # the batch: an external account's intents advance on the controller that runs it,
+            # and any controller settles the pending intents of a closed account as blocked.
+            intent = ChannelRecipientIntentRow
+            open_accounts = select(ChannelAccountRow.account_id).where(
+                ChannelAccountRow.enabled.is_(True),
+                ChannelAccountRow.allow_new_conversations.is_(True),
+            )
+            closed_accounts = select(ChannelAccountRow.account_id).where(
+                ChannelAccountRow.enabled.is_(False)
+                | ChannelAccountRow.allow_new_conversations.is_(False)
+            )
+            runs_here = (intent.channel_type == "web") | intent.account_id.in_(
+                manager.owned_account_ids()
+            )
+            statement = statement.where(
+                (intent.account_id.in_(open_accounts) & runs_here)
+                | ((intent.resolution_state == "pending") & intent.account_id.in_(closed_accounts))
+            )
         async with self._session_factory() as session:
             rows = list(
                 (
                     await session.execute(
-                        select(ChannelRecipientIntentRow)
-                        .where(
-                            ChannelRecipientIntentRow.resolution_state.in_(
-                                ["pending", "resolving", "resolved", "promoted"]
-                            ),
-                            (ChannelRecipientIntentRow.resolution_state != "resolving")
-                            | (ChannelRecipientIntentRow.resolution_lease_expires_at <= now),
-                        )
-                        .order_by(ChannelRecipientIntentRow.created_at.asc())
-                        .limit(limit)
+                        statement.order_by(ChannelRecipientIntentRow.created_at.asc()).limit(limit)
                     )
                 ).scalars()
             )
@@ -677,10 +709,27 @@ class RecipientResolutionService:
                 and isinstance(route, dict)
             ):
                 return ResolvedChannelTarget.model_validate(route)
+            target = _canonical_target(recipient, admission.account.account_id)
+            manager = self._channel_manager_ref() if self._channel_manager_ref else None
+            adapter = (
+                manager.get_adapter(admission.account.account_id)
+                if target is None and manager is not None
+                else None
+            )
+            if target is None and manager is not None and adapter is None:
+                # Admission found the account on another controller. That controller's
+                # delivery loop resolves the intent through recover_pending, so it stays
+                # pending and unclaimed here.
+                return ChannelRecipientResult(
+                    status="resolving",
+                    intent_id=admission.intent_id,
+                    delivery_id=_recipient_delivery_id(admission.intent_id),
+                )
+            lease_token = f"rslv_{uuid.uuid4().hex}"
             claimed = await claim_channel_recipient_intent(
                 session,
                 intent_id=admission.intent_id,
-                lease_token=f"rslv_{uuid.uuid4().hex}",
+                lease_token=lease_token,
                 lease_expires_at=datetime.now(UTC) + timedelta(minutes=2),
                 side_effect_certainty=("uncertain" if recipient.allow_creation else "none"),
             )
@@ -691,7 +740,6 @@ class RecipientResolutionService:
                     delivery_id=_recipient_delivery_id(admission.intent_id),
                 )
             await session.commit()
-        target = _canonical_target(recipient, admission.account.account_id)
         if target is not None and recipient.channel_type == "web":
             from sqlalchemy import func
 
@@ -736,15 +784,7 @@ class RecipientResolutionService:
                     )
             await self._mark_resolved(admission.intent_id, target)
             return target
-        manager = self._channel_manager_ref() if self._channel_manager_ref else None
-        adapter = manager.get_adapter(admission.account.account_id) if manager else None
         if adapter is None:
-            if manager is not None:
-                return await self._mark_error(
-                    admission.intent_id,
-                    "account_unavailable",
-                    "Recipient account is unavailable",
-                )
             return await self._mark_error(
                 admission.intent_id, "resolution_unavailable", "Recipient resolution is unavailable"
             )
@@ -753,6 +793,15 @@ class RecipientResolutionService:
                 recipient, resolution_key=admission.intent_id
             )
             target = ResolvedChannelTarget.model_validate(raw_target)
+        except ChannelOwnershipLost:
+            # Raised before the adapter ran: another controller took the account over and
+            # resolves the intent from pending.
+            await self._release_claim(admission.intent_id, lease_token)
+            return ChannelRecipientResult(
+                status="resolving",
+                intent_id=admission.intent_id,
+                delivery_id=_recipient_delivery_id(admission.intent_id),
+            )
         except Exception as exc:
             raw_code = str(getattr(exc, "code", "resolution_failed"))
             code = raw_code if re.fullmatch(r"[a-z0-9_]{1,64}", raw_code) else "resolution_failed"
@@ -791,8 +840,26 @@ class RecipientResolutionService:
                 row.resolution_lease_expires_at = None
                 await session.commit()
 
+    async def _release_claim(self, intent_id: str, lease_token: str) -> None:
+        async with self._session_factory() as session:
+            await session.execute(
+                update(ChannelRecipientIntentRow)
+                .where(
+                    ChannelRecipientIntentRow.intent_id == intent_id,
+                    ChannelRecipientIntentRow.resolution_state == "resolving",
+                    ChannelRecipientIntentRow.resolution_lease_token == lease_token,
+                )
+                .values(
+                    resolution_state="pending",
+                    resolution_lease_token=None,
+                    resolution_lease_expires_at=None,
+                    side_effect_certainty="none",
+                )
+            )
+            await session.commit()
+
     async def _runtime_capability_error(
-        self, recipient: ChannelRecipient, account_id: str
+        self, session: AsyncSession, recipient: ChannelRecipient, account_id: str
     ) -> ChannelRecipientResult | None:
         if _canonical_target(recipient, account_id) is not None:
             return None
@@ -801,6 +868,10 @@ class RecipientResolutionService:
             return None
         adapter = manager.get_adapter(account_id)
         if adapter is None:
+            if await manager.account_runs_elsewhere(session, account_id):
+                # Capabilities can depend on the account's configuration, so only the
+                # controller that runs its adapter checks them, when it resolves the intent.
+                return None
             return ChannelRecipientResult(
                 status="failed",
                 error=ChannelRecipientError(
@@ -996,6 +1067,24 @@ def _canonical_target(recipient: ChannelRecipient, account_id: str) -> ResolvedC
             chat_kind=recipient.chat_kind or "direct",
         )
     return None
+
+
+async def _settle_unclaimed(
+    session: AsyncSession, intent_id: str, state: str, error: ChannelRecipientError
+) -> None:
+    """Finish an intent no controller has claimed, so recovery stops retrying it."""
+    await session.execute(
+        update(ChannelRecipientIntentRow)
+        .where(
+            ChannelRecipientIntentRow.intent_id == intent_id,
+            ChannelRecipientIntentRow.resolution_state == "pending",
+        )
+        .values(
+            resolution_state=state,
+            safe_error_json={"code": error.code, "message": error.message},
+        )
+    )
+    await session.commit()
 
 
 def _intent_result(row: ChannelRecipientIntentRow) -> ChannelRecipientResult:

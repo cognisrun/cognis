@@ -799,6 +799,7 @@ def test_only_an_administrator_reads_the_federation_status(client: TestClient) -
         "origin": HERE,
         "trusted_instances": [],
         "blocked_instances": [A],
+        "access_keys_enabled": True,
     }
     set_setting(client, "mode", "off")
     status = read(ADMIN, "admin").json()

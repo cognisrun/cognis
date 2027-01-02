@@ -14,6 +14,7 @@ from typing import Any
 
 from cognis.core.executor_pool import ExecutorPoolRefresher
 from cognis.core.executor_rules import without_executor_names
+from cognis.models.executor_isolation import ExecutorIsolation, parse_isolation
 
 EXECUTOR_CONFIGURATION_INVALID = "executor_configuration_invalid"
 
@@ -93,6 +94,12 @@ class ExecutorEnvironmentSnapshot:
     platform_python: str | None = None
     source: str | None = None
     observed_at: str | None = None
+    # Policy: what an administrator set on the executor record (``unknown``
+    # until set). Intaris gets only this one.
+    isolation: ExecutorIsolation = "unknown"
+    # Telemetry: what the executor says about itself; older executors report
+    # nothing. Shown in the UI, never sent as policy.
+    reported_isolation: ExecutorIsolation = "unknown"
 
     @classmethod
     def unavailable(
@@ -168,14 +175,26 @@ def build_local_executor_environment(
     )
 
 
+# The environment fields an executor may report about itself, kept in its
+# runtime metadata. ``isolation`` feeds only ``reported_isolation``.
+REPORTED_ENVIRONMENT_KEYS = frozenset(
+    {"user", "home", "cwd", "hostname", "isolation", "source", "observed_at"}
+)
+
+
 def environment_from_metadata(
     metadata: dict[str, Any] | None,
     *,
     executor_id: str | None = None,
     executor_type: str | None = None,
     fallback_source: str = "executor_metadata",
+    isolation: ExecutorIsolation = "unknown",
 ) -> ExecutorEnvironmentSnapshot:
-    """Build a normalized executor environment snapshot from metadata."""
+    """Build a normalized executor environment snapshot from metadata.
+
+    ``isolation`` is the controller-owned value from the executor record; the
+    executor's own report only fills ``reported_isolation``.
+    """
 
     payload = dict(metadata or {})
     environment = payload.get("environment")
@@ -200,6 +219,8 @@ def environment_from_metadata(
         platform_python=_string_or_none(platform_data.get("python")),
         source=_string_or_none(environment.get("source")) or fallback_source,
         observed_at=_string_or_none(environment.get("observed_at")),
+        isolation=isolation,
+        reported_isolation=parse_isolation(environment.get("isolation")),
     )
 
 

@@ -329,7 +329,7 @@ deterministic fetch/check
 Composer guidance:
 
 - use `tool_call` for one mechanical Cognis tool call, especially read-only
-  fetches such as Slack history, Alertmanager alerts, Mimir/Loki queries, file
+  fetches such as chat history, monitoring alerts, metric and log queries, file
   existence checks, or deterministic render/validation tools;
 - use `when` to skip any step whose precondition is mechanically false;
 - use `condition` for explicit branching to named workflow steps;

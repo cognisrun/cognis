@@ -12,7 +12,11 @@ from cognis.core.a2a_policy import A2A_CONTEXT_TYPE
 from cognis.core.agent_registry import REMOTE_CONTACT_AGENT_ID
 from cognis.core.federation.people import remote_authors
 from cognis.core.image_variants import avatar_image_url
-from cognis.core.project_access import resolve_agent_use_grant, resolve_project_role
+from cognis.core.project_access import (
+    resolve_agent_use_grant,
+    resolve_project_role,
+    role_satisfies,
+)
 from cognis.core.project_identity import project_color
 from cognis.store.conversation_reads import list_conversation_read_markers
 from cognis.store.models import Agent, Conversation
@@ -52,6 +56,7 @@ async def enrich_conversation_identity(
         if foreign
         else (),
     )
+    own_agents: list[str] | None = None
     for item in items:
         item.author = authors.get(item.conversation_id)
         if item.is_readonly_for_caller:
@@ -99,14 +104,46 @@ async def enrich_conversation_identity(
             and can_mutate
             and agent.status == "active"
             # What somebody elsewhere wrote stays a conversation with them.
-            and item.author is None
+            and item.context.type != A2A_CONTEXT_TYPE
         ):
-            item.can_continue = agent.owner_email == user_email or bool(
-                await resolve_agent_use_grant(
-                    session,
-                    agent_id=agent.agent_id,
-                    user_email=user_email,
-                    project_id=item.project_id,
-                )
-            )
+            candidates: list[str] = []
+            if agent.owner_email == user_email or await resolve_agent_use_grant(
+                session,
+                agent_id=agent.agent_id,
+                user_email=user_email,
+                project_id=item.project_id,
+            ):
+                candidates.append(agent.agent_id)
+            # A member continues with any of their own agents: membership is what lets a
+            # person work in the project, not the source agent being shared with them.
+            if item.project_id:
+                project = await get_project(session, item.project_id)
+                role = (await resolve_project_role(session, project, user_email)).role
+                if (
+                    project is not None
+                    and project.status == "active"
+                    and role_satisfies(role, "use")
+                ):
+                    if own_agents is None:
+                        own_agents = await _own_chat_agents(session, user_email)
+                    candidates += [
+                        agent_id for agent_id in own_agents if agent_id not in candidates
+                    ]
+            item.continue_agent_ids = candidates
+            item.can_continue = bool(candidates)
     return items
+
+
+async def _own_chat_agents(session: AsyncSession, user_email: str) -> list[str]:
+    rows = await session.scalars(
+        select(Agent.agent_id)
+        .where(
+            Agent.owner_email == user_email,
+            Agent.status == "active",
+            Agent.agent_type == "primary",
+            Agent.is_system.is_(False),
+            ~Agent.agent_id.startswith("system:"),
+        )
+        .order_by(Agent.name, Agent.agent_id)
+    )
+    return list(rows.all())

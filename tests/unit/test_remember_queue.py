@@ -526,6 +526,85 @@ async def test_durable_replay_drops_item_when_current_agent_backend_is_disabled(
 
 
 @pytest.mark.asyncio
+async def test_backend_switch_during_event_read_settles_item_without_sending(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'remember-switch.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        session.add(User(email="user@example.com", password_hash="x", role="user"))
+        session.add(
+            Agent(
+                agent_id="agent-1",
+                owner_email="user@example.com",
+                name="Remembering agent",
+                capabilities={"memory_backend": "mnemory", "memory_backend_options": {}},
+            )
+        )
+        await session.flush()
+        conversation = await create_conversation(
+            session,
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context_type="chat",
+            conversation_id="conv_switch",
+        )
+        await create_session(
+            session,
+            conversation_id=conversation.conversation_id,
+            user_email="user@example.com",
+            agent_id="agent-1",
+            session_id="sess_switch",
+            intaris_session_id="intaris-s1",
+            mnemory_session_id="s1",
+        )
+        await session.commit()
+
+    class SwitchingEventReader(_EventReader):
+        async def read_events(self, **kwargs: object) -> object:
+            # The owner turns memory off while this Intaris read is in flight.
+            async with session_factory() as session:
+                agent = await session.get(Agent, "agent-1")
+                assert agent is not None
+                agent.capabilities = {**agent.capabilities, "memory_backend": "none"}
+                await session.commit()
+            return await super().read_events(**kwargs)
+
+    worker = _Worker()
+    queue = RememberRetryQueue(
+        worker,
+        session_factory=session_factory,
+        event_reader=SwitchingEventReader(),
+        max_depth=10,
+        max_concurrent=1,
+    )
+    await queue.enqueue(
+        {
+            "session_id": "s1",
+            "cognis_session_id": "sess_switch",
+            "intaris_session_id": "intaris-s1",
+            "user_email": "user@example.com",
+            "agent_id": "agent-1",
+            "agent_owner_email": "user@example.com",
+            "user_event_seq": 1,
+            "assistant_event_seq": 2,
+        }
+    )
+    await queue.start()
+    await asyncio.sleep(0.4)
+    await queue.stop()
+
+    assert queue._event_reader.read_kwargs, "the Intaris read must have run"
+    assert worker.calls == 0
+    async with session_factory() as session:
+        count = await session.scalar(sa.select(sa.func.count()).select_from(RememberQueueRow))
+        assert count == 0
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_remember_queue_replay_falls_back_for_legacy_event_reader(
     tmp_path: Path,
 ) -> None:

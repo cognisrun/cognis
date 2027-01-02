@@ -61,8 +61,15 @@ from tests.unit.a2a_env import (
 CAROL = Caller(THERE, "carol")
 
 
-# What the default profile leaves on an executor without web tools.
-CLOCK = {"get_current_datetime", "convert_timezone", "date_arithmetic", "format_datetime"}
+# What the default profile leaves on an executor without web tools and an instance without
+# knowledge bases: the clock, and skill_load, which finds only the agent's attached skills.
+CLOCK = {
+    "get_current_datetime",
+    "convert_timezone",
+    "date_arithmetic",
+    "format_datetime",
+    "skill_load",
+}
 
 
 @pytest.fixture(scope="module", params=["sqlite", "postgres"])
@@ -476,7 +483,7 @@ async def test_messages_to_two_agents_do_not_pass_the_limit_of_their_person(
         assert {row.agent_id for row in rows} == {agents[0], accepted_by}
 
 
-@pytest.mark.parametrize("stop", ["revoke", "block", "off", "agent", "owner"])
+@pytest.mark.parametrize("stop", ["revoke", "block", "off", "allowlist", "agent", "owner"])
 async def test_ended_access_stops_the_next_request_and_the_next_turn(
     here: Instance, stop: str
 ) -> None:
@@ -494,8 +501,9 @@ async def test_ended_access_stops_the_next_request_and_the_next_turn(
             await here.one.do(state.remote_agents.revoke(OWNER, agent, grant.grant_id))
         elif stop == "block":
             await here.one.do(state.federation_sharing.incoming.block(OWNER, "@bob@b.example.org"))
-        elif stop == "off":
-            await configure(here.one, "mode", "off")
+        elif stop in {"off", "allowlist"}:
+            # Access keys do not depend on federation; requests of other instances still do.
+            await configure(here.one, "mode", stop)
         elif stop == "agent":
             await set_status("suspended")
         else:
@@ -505,7 +513,7 @@ async def test_ended_access_stops_the_next_request_and_the_next_turn(
         if stop == "block":
             [block] = await here.one.do(state.federation_sharing.incoming.list_blocks(OWNER))
             await here.one.do(state.federation_sharing.incoming.unblock(OWNER, block.block_id))
-        elif stop == "off":
+        elif stop in {"off", "allowlist"}:
             await configure(here.one, "mode", "open")
         elif stop == "agent":
             await set_status("active")

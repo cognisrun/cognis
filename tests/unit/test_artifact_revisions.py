@@ -20,22 +20,29 @@ from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.artifact_revisions import ContentActor, write_artifact_document
 from cognis.core.content_projects import content_project_ids
+from cognis.core.project_conversation_access import require_project_agent
+from cognis.knowledgebase.access import list_available_knowledgebases
 from cognis.models.deliverable import PULSE_DAILY_SKELETON, ArtifactRevisionError
 from cognis.store.content_revision_schema import ensure_content_revision_schema
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import ArtifactRecordRow
+from cognis.store.models import ArtifactRecordRow, ProjectKnowledgebaseRow
 from cognis.store.project_queries import upsert_project_agent
 from cognis.store.queries import (
     create_agent,
     create_conversation,
+    create_knowledgebase,
+    create_managed_conversation_link,
     create_project,
     create_project_grant,
+    create_session,
     create_user,
 )
 from cognis.tools.builtin.artifact_tools import handle_artifact_tool
+from cognis.tools.builtin.knowledgebase import build_knowledgebase_tool_handlers
 from cognis.tools.builtin.workflow import WRITE_DELIVERABLE_TOOL
 from cognis.tools.introspection import validate_available_tool_call_with_context
 from cognis.tools.native_validation import NativeValidationContext
+from cognis.tools.registry import ToolExecutionContext
 
 OWNER = "owner@example.com"
 WIFE = "wife@example.com"
@@ -1176,7 +1183,7 @@ async def test_unassigned_publisher_reuses_own_project_content_across_chats(env)
     assert {document.artifact_id, photo.artifact_id} <= {
         item["artifact_id"] for item in listed.metadata["items"]
     }
-    # Another unassigned agent of the same person cannot read these outputs.
+    # Any other agent of the same person reads them through the person's membership.
     async with factory() as session:
         await create_agent(
             session,
@@ -1193,7 +1200,7 @@ async def test_unassigned_publisher_reuses_own_project_content_across_chats(env)
             context_type="web",
         )
         await session.commit()
-    denied = await _tool(
+    own_reader = await _tool(
         factory,
         store,
         "artifact_get_content",
@@ -1202,7 +1209,7 @@ async def test_unassigned_publisher_reuses_own_project_content_across_chats(env)
         agent="unassigned-reader",
         conv="conv_reader",
     )
-    assert denied.is_error
+    assert not own_reader.is_error, own_reader.output
 
 
 async def test_owned_project_reads_require_current_human_access(env) -> None:
@@ -1299,7 +1306,7 @@ async def test_project_document_access_matrix(env) -> None:
         return not result.is_error
 
     assert await read(WIFE, "butler", "conv_wife")  # member, assigned agent, right project
-    assert not await read(OWNER, "private-bot", "conv_bot")  # unassigned agent
+    assert await read(OWNER, "private-bot", "conv_bot")  # the person's own, unassigned agent
     assert not await read(OUTSIDER, "outsider-bot", "conv_outsider")  # non-member
 
     # A member's agent can revise the project document; the revision keeps its project.
@@ -1375,6 +1382,234 @@ async def test_project_document_access_matrix(env) -> None:
     assert hidden.metadata["items"] == []
 
 
+async def test_members_work_on_project_documents_with_their_own_agents(env) -> None:
+    """Membership, not agent assignment, lets a person's own agents work in a project."""
+
+    factory, store = env
+    async with factory() as session:
+        for agent_id, user in (
+            ("wife-bot", WIFE),
+            ("viewer-bot", VIEWER),
+            ("outsider-helper", OUTSIDER),
+        ):
+            await create_agent(
+                session, agent_id=agent_id, owner_email=user, name=agent_id, status="active"
+            )
+        for conversation_id, user, agent, project_id in (
+            ("conv_wife_bot", WIFE, "wife-bot", "proj_home"),
+            ("conv_wife_bot_plain", WIFE, "wife-bot", None),
+            ("conv_viewer_bot", VIEWER, "viewer-bot", "proj_home"),
+            ("conv_outsider_helper", OUTSIDER, "outsider-helper", None),
+        ):
+            await create_conversation(
+                session,
+                user_email=user,
+                agent_id=agent,
+                context_type="web",
+                conversation_id=conversation_id,
+                project_id=project_id,
+                visibility="project" if project_id else "private",
+            )
+        await session.commit()
+    _, doc = await _write(factory, store, conv="conv_shared", filename="plan.json", content="{}")
+    assert doc["project_id"] == "proj_home"
+
+    async def read(user: str, agent: str, conv: str) -> bool:
+        result = await _tool(
+            factory,
+            store,
+            "artifact_get_content",
+            {"artifact_id": doc["artifact_id"]},
+            user=user,
+            agent=agent,
+            conv=conv,
+        )
+        return not result.is_error
+
+    assert await read(WIFE, "wife-bot", "conv_wife_bot")
+    assert await read(WIFE, "wife-bot", "conv_wife_bot_plain")
+    assert await read(VIEWER, "viewer-bot", "conv_viewer_bot")
+    assert not await read(OUTSIDER, "outsider-helper", "conv_outsider_helper")
+
+    found = await _tool(
+        factory,
+        store,
+        "artifact_search",
+        {"project_id": "current"},
+        user=WIFE,
+        agent="wife-bot",
+        conv="conv_wife_bot",
+    )
+    assert doc["artifact_id"] in [item["artifact_id"] for item in found.metadata["items"]]
+
+    # A member's own agent revises the document; a viewer's own agent cannot.
+    revised, by_wife = await _write(
+        factory,
+        store,
+        user=WIFE,
+        agent="wife-bot",
+        conv="conv_wife_bot",
+        filename="plan.json",
+        content='{"v": 2}',
+        supersedes=doc["artifact_id"],
+    )
+    assert not revised.is_error, revised.output
+    assert (by_wife["project_id"], by_wife["revision"]) == ("proj_home", 2)
+    refused, _ = await _write(
+        factory,
+        store,
+        user=VIEWER,
+        agent="viewer-bot",
+        conv="conv_viewer_bot",
+        filename="plan.json",
+        content='{"v": 3}',
+        supersedes=by_wife["artifact_id"],
+    )
+    assert refused.is_error
+
+    # Access ends with the membership.
+    async with factory() as session:
+        from datetime import UTC, datetime
+
+        from cognis.store.models import ProjectGrantRow
+
+        grant = await session.scalar(
+            select(ProjectGrantRow).where(ProjectGrantRow.grantee_user_email == WIFE)
+        )
+        grant.revoked_at = datetime.now(UTC)
+        await session.commit()
+    assert not await read(WIFE, "wife-bot", "conv_wife_bot_plain")
+
+
+@pytest.mark.parametrize("outside", ["a2a", "managed_channel"])
+async def test_work_for_outside_people_gets_no_projects_by_membership(env, outside) -> None:
+    """A chat with a person elsewhere, or with a channel contact, is not the owner's own work."""
+
+    factory, store = env
+    async with factory() as session:
+        for conversation_id, context_type in (
+            ("conv_own", "web"),
+            ("conv_outside", "a2a" if outside == "a2a" else "signal"),
+        ):
+            await create_conversation(
+                session,
+                user_email=OWNER,
+                agent_id="private-bot",
+                context_type=context_type,
+                conversation_id=conversation_id,
+            )
+        sessions = {
+            conversation_id: (
+                await create_session(session, conversation_id, OWNER, agent_id)
+            ).session_id
+            for conversation_id, agent_id in (
+                ("conv_own", "private-bot"),
+                ("conv_outside", "private-bot"),
+                ("conv_shared", "butler"),
+            )
+        }
+        if outside == "managed_channel":
+            await create_managed_conversation_link(
+                session,
+                user_email=OWNER,
+                controller_agent_id="butler",
+                controller_conversation_id="conv_shared",
+                controller_session_id=sessions["conv_shared"],
+                target_agent_id="private-bot",
+                target_conversation_id="conv_outside",
+                target_session_id=sessions["conv_outside"],
+                title="Contact chat",
+                kind="channel",
+            )
+        kb = await create_knowledgebase(session, owner_email=OWNER, name="Home manual")
+        session.add(
+            ProjectKnowledgebaseRow(
+                project_id="proj_home", knowledgebase_id=kb.knowledgebase_id, assigned_by=OWNER
+            )
+        )
+        await session.commit()
+    _, doc = await _write(factory, store, conv="conv_shared", filename="plan.json", content="{}")
+
+    async def read(conv: str) -> bool:
+        result = await _tool(
+            factory,
+            store,
+            "artifact_get_content",
+            {"artifact_id": doc["artifact_id"]},
+            user=OWNER,
+            agent="private-bot",
+            conv=conv,
+        )
+        return not result.is_error
+
+    async def projects(session_id: str) -> list[str]:
+        async with factory() as session:
+            return await content_project_ids(
+                session,
+                user_email=OWNER,
+                agent_id="private-bot",
+                conversation_id=None,
+                session_id=session_id,
+            )
+
+    async def project_tools(conv: str) -> tuple[bool, bool]:
+        """Whether project conversations and project knowledge are open to the turn."""
+        runtime_access = {
+            "project_id": "proj_home",
+            "agent_id": "private-bot",
+            "tool_agent_id": "private-bot",
+            "conversation_id": conv,
+        }
+        seen: list[str] = []
+
+        class Service:
+            async def list(self, *, owner_email, access_context):
+                async with factory() as session:
+                    rows = await list_available_knowledgebases(session, context=access_context)
+                seen.extend(row.knowledgebase_id for row in rows)
+                return []
+
+        await build_knowledgebase_tool_handlers(Service())["knowledgebase_list"](
+            {},
+            ToolExecutionContext(
+                executor_handle=None,
+                runtime_metadata={"user_email": OWNER, "runtime_access": runtime_access},
+            ),
+        )
+        async with factory() as session:
+            try:
+                await require_project_agent(
+                    session, actor=OWNER, project_id="proj_home", runtime_access=runtime_access
+                )
+            except ValueError:
+                conversations = False
+            else:
+                conversations = True
+        return conversations, kb.knowledgebase_id in seen
+
+    assert await read("conv_own")
+    assert "proj_home" in await projects(sessions["conv_own"])
+    assert await project_tools("conv_own") == (True, True)
+
+    assert not await read("conv_outside")
+    # The session alone says which work this is.
+    assert await projects(sessions["conv_outside"]) == []
+    # A session of another agent, or an unknown one, proves no own work.
+    assert await projects(sessions["conv_shared"]) == []
+    assert await projects("sess_unknown") == []
+    assert await project_tools("conv_outside") == (False, False)
+
+    # Assignment is the owner's decision about this agent and still applies.
+    async with factory() as session:
+        await upsert_project_agent(
+            session, project_id="proj_home", agent_id="private-bot", added_by=OWNER
+        )
+        await session.commit()
+    assert await read("conv_outside")
+    assert await projects(sessions["conv_outside"]) == ["proj_home"]
+    assert await project_tools("conv_outside") == (True, True)
+
+
 async def test_explicit_project_requires_write_access(env) -> None:
     factory, store = env
     async with factory() as session:
@@ -1391,11 +1626,24 @@ async def test_explicit_project_requires_write_access(env) -> None:
         factory, store, conv="conv_plain", filename="x.json", content="{}", project_id="proj_home"
     )
     assert not ok.is_error and created["project_id"] == "proj_home"
+    async with factory() as session:
+        await create_agent(
+            session, agent_id="viewer-own", owner_email=VIEWER, name="viewer-own", status="active"
+        )
+        await create_conversation(
+            session,
+            user_email=VIEWER,
+            agent_id="viewer-own",
+            context_type="web",
+            conversation_id="conv_viewer_own",
+        )
+        await session.commit()
     denied, _ = await _write(
         factory,
         store,
-        agent="private-bot",
-        conv="conv_bot",
+        user=VIEWER,
+        agent="viewer-own",
+        conv="conv_viewer_own",
         filename="x.json",
         content="{}",
         project_id="proj_home",

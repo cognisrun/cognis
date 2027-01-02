@@ -217,6 +217,8 @@
   const projectEntries = $derived(new Map<string, DockProjectEntry>((launcher?.projects ?? []).map((entry: DockProjectEntry) => [entry.key, entry])));
   const chatEntries = $derived(new Map<string, DockChatEntry>((launcher?.chats ?? []).map((entry: DockChatEntry) => [entry.key, entry])));
   const pins = $derived<string[]>(launcher?.pins ?? []);
+  /** What the left group always shows, in order: the main assistant, then the person's pins. */
+  const kept = $derived<string[]>(launcher?.lead ? [launcher.lead, ...pins.filter((pin) => pin !== launcher?.lead)] : pins);
 
   /**
    * The left item a window belongs to: an agent's main chat, or an app's entry document. A window shows
@@ -264,8 +266,11 @@
   // The bar scrolls and has the desktop dock's two groups, none of them capped: the agents whose main chat is open (round avatars,
   // by recency), then the windows, the pinned chats first and the other open items by recency. A pinned chat that is open is its pinned tile.
   let barSlots = $state<HTMLElement | null>(null);
+  /** The main assistant leads the bar whether or not its chat is open, so its open window is that one tile. */
+  const barLead = $derived(launcher?.lead ? agentEntries.get(launcher.lead) ?? null : null);
   const barOpen = $derived(recent.filter((window: WorkspaceWindowState) => {
     const key = leftKeyOfWindow(window);
+    if (key !== null && key === barLead?.key) return false;
     return !(key !== null && chatEntries.has(key) && shownChats.some((entry: DockChatEntry) => entry.key === key));
   }));
   const barAgents = $derived(barOpen.filter(isMainChatWindow));
@@ -391,7 +396,7 @@
   const fit = $derived.by(() => {
     const count = (entries: ReadonlyArray<{ key: string }>) => ({
       total: entries.length,
-      forced: entries.filter((entry) => pins.includes(entry.key) || openLeftKeys.has(entry.key)).length,
+      forced: entries.filter((entry) => kept.includes(entry.key) || openLeftKeys.has(entry.key)).length,
     });
     return dockFit({
       width: rowWidth,
@@ -416,7 +421,7 @@
   ]));
   const proposedLeft = $derived.by(() => {
     if (!launcher) return [] as string[];
-    const group = dockLeftGroup(launcher.agents, launcher.apps, launcher.projects, launcher.chats, openLeftKeys, launcher.pins, leftActivity, fit.caps);
+    const group = dockLeftGroup(launcher.agents, launcher.apps, launcher.projects, launcher.chats, openLeftKeys, kept, leftActivity, fit.caps);
     return [...group.agents, ...group.apps, ...group.projects, ...group.chats].map((item) => item.key);
   });
   const interacting = $derived(hovered || focusWithin || menu !== null || stackOpen !== null);
@@ -425,6 +430,7 @@
   let resortTick = $state(0);
   // Only the person's own pin change here reorders at once; pins from an agent or another page wait for the gate.
   let ownPinChange: string | undefined;
+  let placedLead: string | undefined;
   let fittedCaps = '';
   $effect(() => {
     const proposed = proposedLeft;
@@ -434,10 +440,13 @@
     fittedCaps = capacity;
     const busy = interacting;
     void resortTick;
-    const pinChange = ownPinChange;
+    // A main assistant read or changed after the dock showed moves to the front at once, like a pin.
+    const lead = launcher?.lead;
+    const pinChange = ownPinChange ?? (lead !== placedLead ? lead : undefined);
+    placedLead = lead;
     ownPinChange = undefined;
     const now = Date.now();
-    const currentPins = pins;
+    const currentPins = kept;
     const open = openLeftKeys;
     const exists = (key: string) => agentEntries.has(key) || appEntries.has(key) || projectEntries.has(key) || chatEntries.has(key);
     const mustShow = (key: string) => currentPins.includes(key) || open.has(key);
@@ -1649,11 +1658,12 @@
           <HScrollFrame class="dock-bar-frame">
             <div class="dock-bar-slots" bind:this={barSlots} use:hscroll>
               {#if !loading}
+                {#if barLead}{@render agentTile(barLead)}{/if}
                 {#each barAgents as window (window.key)}{@render openItem(window)}{/each}
-                {#if barAgents.length && (shownChats.length || barWindows.length)}<span class="dock-sep" aria-hidden="true"></span>{/if}
+                {#if (barLead || barAgents.length) && (shownChats.length || barWindows.length)}<span class="dock-sep" aria-hidden="true"></span>{/if}
                 {#each shownChats as entry (entry.key)}{@render chatTile(entry)}{/each}
                 {#each barWindows as window (window.key)}{@render openItem(window)}{/each}
-                {#if shownChats.length === 0 && barOpen.length === 0}<span class="dock-bar-empty">Nothing open. Swipe up for agents and apps.</span>{/if}
+                {#if !barLead && shownChats.length === 0 && barOpen.length === 0}<span class="dock-bar-empty">Nothing open. Swipe up for agents and apps.</span>{/if}
               {/if}
             </div>
           </HScrollFrame>

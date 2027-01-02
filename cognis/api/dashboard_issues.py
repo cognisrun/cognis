@@ -23,6 +23,7 @@ from cognis.api.models import (
     DashboardIssuesSummary,
     DismissedNotice,
 )
+from cognis.core.doctor import waiting_for_first_connection
 from cognis.core.failure_fixes import failure_fix_target
 from cognis.core.mcp_values import runtime_value_issues
 from cognis.core.packages.health import (
@@ -74,6 +75,7 @@ class ExecutorIssueSnapshot:
     applied_config_version: int | None
     runtime_metadata: Any
     has_observed_tools: bool
+    owner_email: str | None
 
 
 def schedule_incident_token(
@@ -285,6 +287,7 @@ async def collect_dashboard_issues(
                     ExecutorRow.applied_config_version,
                     ExecutorRow.runtime_metadata,
                     observed_tools_present.label("has_observed_tools"),
+                    ExecutorRow.owner_email,
                 )
                 .where(
                     sa.or_(
@@ -380,11 +383,11 @@ async def collect_dashboard_issues(
 
     issues: list[DashboardIssue] = []
     for row in executor_rows:
-        issues.extend(
-            _executor_issues(
-                ExecutorIssueSnapshot(*row), server_by_id=server_by_id, now=generated_at
-            )
-        )
+        snapshot = ExecutorIssueSnapshot(*row)
+        # The same classification as Doctor: waiting is not a problem to act on.
+        if waiting_for_first_connection(snapshot, user_email):
+            continue
+        issues.extend(_executor_issues(snapshot, server_by_id=server_by_id, now=generated_at))
     oauth_by_server: dict[str, list[MCPOAuthTokenRow]] = {}
     for oauth_row in oauth_rows:
         oauth_by_server.setdefault(oauth_row.mcp_server_id, []).append(oauth_row)

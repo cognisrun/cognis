@@ -209,6 +209,9 @@ async def handle_image_tool(
             is_error=True,
         )
 
+    # The image is generated on the models of the turn's acting owner; a call made
+    # outside an agent turn carries none and belongs to its user.
+    owner = (runtime_metadata or {}).get("acting_owner")
     try:
         result: ImageGenerationResult = await image_generation_provider.image_generate(
             prompt=prompt,
@@ -218,7 +221,7 @@ async def handle_image_tool(
             quality=quality,
             images=images_b64,
             mask=mask_b64,
-            acting_user_email=user_email,
+            acting_user_email=owner if isinstance(owner, str) and owner else user_email,
         )
     except Exception as exc:
         return ToolResult(output=f"Image generation failed: {exc}", is_error=True)

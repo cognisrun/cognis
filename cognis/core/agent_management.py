@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import re
 import uuid
@@ -14,7 +13,6 @@ from typing import Any, cast
 from sqlalchemy import select, update
 
 from cognis import json_codec as json
-from cognis.api.error_sanitizer import sanitize_client_error_detail
 from cognis.api.serializers import agent_to_response
 from cognis.core.a2a.access_keys import AccessKeys
 from cognis.core.a2a.agents import RemoteAgents, is_remote_grant
@@ -26,6 +24,16 @@ from cognis.core.agent_profiles import (
     validate_agent_profile_configuration,
 )
 from cognis.core.agent_registry import SYSTEM_AGENTS, AgentRegistry, validate_agent_id
+from cognis.core.agent_writes import (
+    AgentWriteError,
+    identity_changed,
+    insert_agent,
+    installed_memory_backends,
+    new_agent_capabilities,
+    new_agent_definition,
+    prepare_agent_update,
+    sync_agent_identity,
+)
 from cognis.core.avatar_access import delete_removed_agent_avatar
 from cognis.core.credential_grants import (
     CredentialGrantError,
@@ -61,7 +69,6 @@ from cognis.core.system_agent_overrides import (
 from cognis.logging import get_logger
 from cognis.models.agent import (
     MIN_CONTEXT_WINDOW_LIMIT,
-    NEW_AGENT_CAPABILITIES,
     AgentCapabilities,
     AgentDefinition,
     AgentDelegationPolicy,
@@ -83,7 +90,7 @@ from cognis.store.models import (
     Task,
 )
 from cognis.store.queries import (
-    create_agent,
+    AgentWriteConflict,
     create_agent_grant,
     get_active_user,
     get_agent,
@@ -132,6 +139,7 @@ KNOWLEDGEBASE_READ_TOOL_IDS = (
 GUARDRAIL_SETTING_FIELDS = (
     "guardrails_backend",
     "intaris_evaluation",
+    "guardrails_preset",
     "approval_mode",
     "minimum_outcome",
     "maximum_outcome",
@@ -150,6 +158,124 @@ TOOL_ASSIGNMENT_FIELDS = (
 
 class AgentManagementError(ValueError):
     """Expected user-facing agent-management failure."""
+
+
+# How far each guardrail setting lets an agent act without a person, as
+# ranks: a higher rank is weaker protection.
+_PRESET_RANK = {"cautious": 0, "balanced": 1, "autonomous": 2}
+_MINIMUM_RANK = {"deny": 0, "escalate": 1, "approve": 2, None: 2}
+# A maximum of "approve" is the operator waiver that approves escalations.
+_MAXIMUM_RANK = {"deny": 0, "escalate": 1, None: 2, "approve": 3}
+_APPROVAL_RANK = {"ask": 0, "unattended": 1}
+# Tool assignment keys that grant, and keys that take away.
+_GRANTING_TOOL_FIELDS = ("tool_groups", "allow_tools", "mcp_servers", "intaris_mcp_servers")
+_DENYING_TOOL_FIELDS = ("deny_tools", "disabled_tools", "disabled_mcp_servers")
+
+
+def _guardrails_weakened(current: dict[str, Any], proposed: dict[str, Any]) -> bool:
+    def changed(field: str) -> bool:
+        return field in proposed and proposed[field] != current.get(field)
+
+    def wider(field: str, ranks: dict[Any, int]) -> bool:
+        return changed(field) and ranks.get(proposed[field], max(ranks.values())) > ranks.get(
+            current.get(field), 0
+        )
+
+    return (
+        (changed("guardrails_backend") and proposed["guardrails_backend"] != "intaris")
+        # Evaluation profiles are not ordered: any change needs a person.
+        or changed("intaris_evaluation")
+        or wider("guardrails_preset", _PRESET_RANK)
+        or wider("approval_mode", _APPROVAL_RANK)
+        or wider("minimum_outcome", _MINIMUM_RANK)
+        or wider("maximum_outcome", _MAXIMUM_RANK)
+    )
+
+
+def _tools_widened(current: dict[str, Any], proposed: dict[str, Any]) -> bool:
+    def items(assignment: dict[str, Any], key: str) -> set[str]:
+        return {json.dumps(item, sort_keys=True) for item in assignment.get(key) or []}
+
+    return any(items(proposed, key) - items(current, key) for key in _GRANTING_TOOL_FIELDS) or any(
+        items(current, key) - items(proposed, key) for key in _DENYING_TOOL_FIELDS
+    )
+
+
+# The ``update`` fields that only describe an agent: its names, description,
+# avatar, personality and instructions. Its status, delegation and model
+# selection are not among them.
+_DESCRIBING_UPDATE_FIELDS = frozenset(
+    {
+        "name",
+        "display_name",
+        "description",
+        "system_prompt",
+        "personality",
+        "avatar_image_id",
+        "generate_avatar",
+    }
+)
+_TARGET_FIELDS = frozenset({"action", "agent_id"})
+
+
+async def agent_change_needs_person(
+    session_factory: Any, actor_email: str, arguments: dict[str, Any]
+) -> bool:
+    """Whether an agent's ``manage_agents`` call needs a person's approval.
+
+    Every change an agent makes to an agent does, itself or another, and so
+    does creating one, except what provably cannot widen what any agent may do
+    or reach: ``update`` of the describing fields only, a ``settings_update``
+    that only makes guardrail settings stricter, and a tool change that only
+    removes grants or adds denials. Anything else (grants, bindings, hooks,
+    knowledge bases, shares, access keys, federation, activation, system
+    overrides, runtime profiles, any other field) needs a person. Reads need
+    none. People editing agents in the UI or API are not asked.
+    """
+    from cognis.core.chat_modes import is_plan_mutating_tool_call
+    from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
+
+    if not is_plan_mutating_tool_call(MANAGE_AGENTS_TOOL, arguments):
+        return False
+    action = str(arguments.get("action") or "")
+    if action == "update":
+        return not set(arguments) - _TARGET_FIELDS <= _DESCRIBING_UPDATE_FIELDS
+    if action not in {"settings_update", "tools_set", "tools_add", "tools_remove"}:
+        return True
+    agent_id = str(arguments.get("agent_id") or "").strip()
+    async with session_factory() as session:
+        row = await get_agent(session, agent_id) if agent_id else None
+    if row is None or row.owner_email != actor_email:
+        # Nothing to prove a tightening against.
+        return True
+    if action == "settings_update":
+        settings = arguments.get("settings")
+        if (
+            not isinstance(settings, dict)
+            or set(arguments) - _TARGET_FIELDS != {"settings"}
+            or not set(settings) <= set(GUARDRAIL_SETTING_FIELDS)
+        ):
+            return True
+        capabilities = row.capabilities if isinstance(row.capabilities, dict) else {}
+        current = {**AgentCapabilities().model_dump(mode="json"), **capabilities}
+        return _guardrails_weakened(current, settings)
+    if not set(arguments) - _TARGET_FIELDS <= {*TOOL_ASSIGNMENT_FIELDS, "tools"}:
+        return True
+    current = _configured_tool_assignment(row)
+    try:
+        if action == "tools_set":
+            proposed = _tool_assignment_from_arguments(arguments, row)
+        else:
+            delta = _tool_assignment_from_arguments(arguments, row, default_empty=True)
+            proposed = {
+                key: _apply_assignment_delta(
+                    current.get(key, []), delta.get(key, []), remove=action == "tools_remove"
+                )
+                for key in TOOL_ASSIGNMENT_FIELDS
+            }
+    except AgentManagementError:
+        return True
+    return _tools_widened(current, proposed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +378,6 @@ def slugify_agent_id(text: str) -> str:
     return slug.strip("-")[:64] or "unnamed"
 
 
-def sync_metadata(synced: bool, error_detail: str | None = None) -> dict[str, object]:
-    return {
-        "personality_synced": synced,
-        "personality_sync_error": error_detail,
-        "personality_sync_checked_at": datetime.now(UTC).isoformat(),
-    }
-
-
 async def handle_agent_management_action(
     *,
     deps: AgentManagementDependencies,
@@ -277,6 +395,10 @@ async def handle_agent_management_action(
 
         if is_plan_mutating_tool_call(MANAGE_AGENTS_TOOL, arguments) and not self_mutation_approved:
             raise AgentManagementError("Self mutation requires explicit user approval.")
+    if not self_mutation_approved and await agent_change_needs_person(
+        deps.session_factory, actor_email, arguments
+    ):
+        raise AgentManagementError("This change to an agent requires explicit user approval.")
     if not action:
         raise AgentManagementError("action is required")
 
@@ -412,6 +534,11 @@ async def handle_agent_management_action(
     except CredentialGrantError as exc:
         await _audit(deps, actor_email, current_agent_id, action, "denied", arguments)
         raise AgentManagementError(str(exc)) from exc
+    except AgentWriteConflict as exc:
+        await _audit(deps, actor_email, current_agent_id, action, "denied", arguments)
+        raise AgentManagementError(
+            "The agent changed meanwhile; nothing was written. Read it again and retry."
+        ) from exc
 
     raise AgentManagementError(f"Unknown action: {action}")
 
@@ -499,9 +626,15 @@ async def _get_agent(
     current_agent_id: str,
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
+    from cognis.core.packages.agent_template import agent_template
+
     row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
     agent = await _agent_payload(deps, actor_email, row)
     agent["settings"] = await _agent_settings_with_rule_states(row, deps)
+    async with deps.session_factory() as db:
+        # Read-only: the app setup that made the agent. Change it through the app
+        # (package tools), or the agent's own settings for what the person keeps.
+        agent["template"] = await agent_template(db, row.owner_email, row.agent_id)
     return {"status": "ok", "agent": agent}
 
 
@@ -534,9 +667,7 @@ async def _settings_update(
         raise AgentManagementError("No settings update fields provided")
 
     async with deps.session_factory() as session:
-        ok = await update_agent(session, row.agent_id, updates=updates)
-        if not ok:
-            raise AgentManagementError("Agent settings update failed")
+        await _write_agent_update(deps, session, row.agent_id, updates, "settings update")
         await session.commit()
         row = await get_agent(session, row.agent_id)
         assert row is not None
@@ -1350,17 +1481,11 @@ async def _create_agent(
             raise AgentManagementError(
                 "Invalid assigned_knowledgebases: " + ", ".join(invalid_knowledgebases)
             )
-        row = await create_agent(
-            session,
-            agent_id=agent_id,
-            owner_email=actor_email,
-            name=name,
-            display_name=_optional_string(arguments.get("display_name")) or name,
-            description=_optional_string(arguments.get("description")),
-            system_prompt=_optional_string(arguments.get("system_prompt")),
-            personality=_optional_dict(arguments.get("personality")),
-            skills=None,
-            tools={
+        fields: dict[str, Any] = {
+            "description": _optional_string(arguments.get("description")),
+            "system_prompt": _optional_string(arguments.get("system_prompt")),
+            "personality": _optional_dict(arguments.get("personality")),
+            "tools": {
                 "tool_groups": [],
                 "builtin_tools": sorted(
                     stable_tool_id(tool) for tool in default_tools if tool.source.type == "builtin"
@@ -1368,10 +1493,13 @@ async def _create_agent(
                 "allow_tools": sorted(stable_tool_id(tool) for tool in default_tools),
                 "deny_tools": denied_static_ids,
             },
-            permissions=permissions or None,
-            capabilities=_validated_guardrail_settings(NEW_AGENT_CAPABILITIES, arguments),
-            llm_config=None,
-            execution=(
+            "permissions": permissions or None,
+            # Validation fills every unset capability with the model default, so it
+            # starts from what the writer gives a new agent.
+            "capabilities": _validated_guardrail_settings(
+                new_agent_capabilities(None, deps.memory), arguments
+            ),
+            "execution": (
                 {
                     "auto_profile_selection": auto_profile_selection_settings(
                         {"auto_profile_selection": arguments["auto_profile_selection"]}
@@ -1380,10 +1508,24 @@ async def _create_agent(
                 if "auto_profile_selection" in arguments
                 else None
             ),
-            avatar_image_id=_optional_string(avatar_image_id),
-            agent_type=agent_type,
-            status=str(arguments.get("status") or "draft"),
-        )
+            "avatar_image_id": _optional_string(avatar_image_id),
+            "agent_type": agent_type,
+            "status": str(arguments.get("status") or "draft"),
+        }
+        try:
+            definition = new_agent_definition(
+                agent_id=agent_id,
+                owner_email=actor_email,
+                name=name,
+                fields=fields,
+                memory=deps.memory,
+            )
+            row = await insert_agent(session, definition, fields)
+        except AgentWriteError as exc:
+            raise AgentManagementError(exc.message) from exc
+        display_name = _optional_string(arguments.get("display_name"))
+        if display_name:
+            row.display_name = display_name
         await session.commit()
         await session.refresh(row)
 
@@ -1399,7 +1541,6 @@ async def _update_agent(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     row = await _require_owned_target(deps, actor_email, current_agent_id, arguments)
-    previous_definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
     updates = _agent_updates(arguments)
     if "auto_profile_selection" in arguments:
         execution = dict(row.execution or {})
@@ -1407,13 +1548,6 @@ async def _update_agent(
             execution, "auto_profile_selection", arguments["auto_profile_selection"], set()
         )
         updates["execution"] = execution
-    if row.agent_type == "primary" and updates.get("status") == "active":
-        from cognis.core.runtime import ExecutorConfigurationError, require_explicit_executor
-
-        try:
-            require_explicit_executor(updates.get("execution", row.execution))
-        except ExecutorConfigurationError as exc:
-            raise AgentManagementError(str(exc)) from exc
     if "delegation" in arguments:
         permissions = dict(row.permissions) if isinstance(row.permissions, dict) else {}
         permissions["delegation"] = AgentDelegationPolicy.model_validate(
@@ -1426,20 +1560,16 @@ async def _update_agent(
         raise AgentManagementError("No update fields provided")
 
     profile_changed = bool({"name", "display_name", "avatar_image_id"} & updates.keys())
-    identity_changed = any(
-        field in updates and getattr(row, field) != updates[field]
-        for field in ("system_prompt", "personality")
-    )
 
     async with deps.session_factory() as session:
-        ok = await update_agent(session, row.agent_id, updates=updates)
-        if not ok:
-            raise AgentManagementError("Agent update failed")
+        previous_definition, sync_identity = await _write_agent_update(
+            deps, session, row.agent_id, updates, "update"
+        )
         await session.commit()
         row = await get_agent(session, row.agent_id)
         assert row is not None
 
-    if identity_changed:
+    if sync_identity:
         previous_content = (
             previous_definition.compose_personality() or previous_definition.system_prompt
         )
@@ -1448,6 +1578,34 @@ async def _update_agent(
         await _publish_profile_updated(deps, row.agent_id)
     await _audit(deps, actor_email, row.agent_id, "update", "success", arguments)
     return {"status": "updated", "agent": await _agent_payload(deps, actor_email, row)}
+
+
+async def _write_agent_update(
+    deps: AgentManagementDependencies,
+    session: Any,
+    agent_id: str,
+    updates: dict[str, Any],
+    what: str,
+) -> tuple[AgentDefinition, bool]:
+    """Write ``updates`` through the shared agent writer without committing.
+
+    The tool builds ``tools``, ``execution`` and ``capabilities`` from the stored row,
+    so the writer's merge of keys a client may not know changes nothing it stores.
+    Returns the previous definition and whether the memory identity changed.
+    """
+    row = await get_agent(session, agent_id)
+    if row is None:
+        raise AgentManagementError(f"Agent {what} failed")
+    try:
+        updates, previous_definition = await prepare_agent_update(
+            session, row, updates, memory=deps.memory
+        )
+    except AgentWriteError as exc:
+        raise AgentManagementError(exc.message) from exc
+    changed = identity_changed(row, updates)
+    if not await update_agent(session, agent_id, updates=updates):
+        raise AgentManagementError(f"Agent {what} failed")
+    return previous_definition, changed
 
 
 async def _activate_agent(
@@ -1629,8 +1787,13 @@ async def _access_keys(
         raise AgentManagementError("Access keys are not available")
     try:
         if action == "access_keys_list":
-            found = await keys.list_keys(actor_email, row.agent_id)
-            return {"status": "ok", "access_keys": [key.model_dump(mode="json") for key in found]}
+            found, refusal = await keys.list_keys(actor_email, row.agent_id)
+            return {
+                "status": "ok",
+                "access_keys": [key.model_dump(mode="json") for key in found],
+                # Why no key works here at the moment: access_keys_disabled or no_public_address.
+                "unavailable_reason": None if refusal is None else refusal.value,
+            }
         if action == "access_key_revoke":
             await keys.revoke(actor_email, row.agent_id, str(arguments["access_key_id"]))
             result: dict[str, Any] = {"status": "revoked"}
@@ -2388,9 +2551,12 @@ async def _validated_executor_rules(
     return dump_executor_rules(rules)
 
 
-def _agent_settings_payload(
-    row: Any, deps: AgentManagementDependencies | None = None
-) -> dict[str, Any]:
+def _installed_memory_backends(deps: AgentManagementDependencies) -> frozenset[str]:
+    """The memory backends this controller installed (``MemoryBackends.installed``)."""
+    return installed_memory_backends(deps.memory)
+
+
+def _agent_settings_payload(row: Any, deps: AgentManagementDependencies) -> dict[str, Any]:
     tools = row.tools if isinstance(row.tools, dict) else None
     skills = row.skills if isinstance(row.skills, dict) else None
     permissions = row.permissions if isinstance(row.permissions, dict) else None
@@ -2412,11 +2578,11 @@ def _agent_settings_payload(
         "capabilities": capabilities,
         **{field: capabilities[field] for field in GUARDRAIL_SETTING_FIELDS},
         "escalation_timeout_seconds": capabilities.get("escalation_timeout_seconds"),
-        "analytics_enabled": capabilities.get("analytics_enabled", True),
+        "analytics_enabled": capabilities.get("analytics_enabled", False),
         "memory": {
             "backend": capabilities.get("memory_backend", "mnemory"),
             "options": capabilities.get("memory_backend_options", {}),
-            "backends": memory_backend_descriptors(),
+            "backends": memory_backend_descriptors(_installed_memory_backends(deps)),
         },
         "workflow": {
             "step_agent_overrides": execution.get("step_agent_overrides", {}) if execution else {},
@@ -2467,6 +2633,7 @@ def _tools_state(tools: dict[str, Any] | None, *, raw_value: Any) -> dict[str, A
 def _validated_memory_capabilities(
     capabilities: dict[str, Any],
     settings: dict[str, Any],
+    installed: frozenset[str],
 ) -> dict[str, Any]:
     """Apply backend/options atomically and return normalized capabilities."""
 
@@ -2477,18 +2644,28 @@ def _validated_memory_capabilities(
         candidate["memory_backend_options"] = settings["memory_backend_options"]
     elif candidate.get("memory_backend") == "none":
         candidate["memory_backend_options"] = {}
+    stored_backend = capabilities.get(
+        "memory_backend", AgentCapabilities.model_fields["memory_backend"].default
+    )
+    if candidate.get("memory_backend") != stored_backend and (
+        "memory_backend_options" not in settings
+    ):
+        # The old backend's options do not apply to the new one; the writer
+        # (``prepare_agent_update``) gives a switched agent its new-agent options.
+        candidate["memory_backend_options"] = {}
     try:
         validated = AgentCapabilities.model_validate(candidate).model_dump(mode="json")
     except ValueError as exc:
         raise AgentManagementError(str(exc)) from exc
     backend_id = validated["memory_backend"]
-    try:
-        get_backend("memory", backend_id)
-    except ValueError:
+    if backend_id not in installed:
+        # Only the agent's stored, unchanged configuration may name one.
         current_backend = capabilities.get("memory_backend")
         current_options = capabilities.get("memory_backend_options", {})
         if backend_id != current_backend or validated["memory_backend_options"] != current_options:
-            raise AgentManagementError(f"Unknown memory_backend {backend_id!r}") from None
+            raise AgentManagementError(
+                f"Unknown memory_backend {backend_id!r}: not installed on this controller"
+            )
     return validated
 
 
@@ -2554,7 +2731,9 @@ async def _settings_updates(
     raw_updates: dict[str, Any] = {}
     memory_fields = {"memory_backend", "memory_backend_options"}
     if memory_fields.intersection(settings):
-        capabilities = _validated_memory_capabilities(capabilities, settings)
+        capabilities = _validated_memory_capabilities(
+            capabilities, settings, _installed_memory_backends(deps)
+        )
         updates["capabilities"] = capabilities
     if set(GUARDRAIL_SETTING_FIELDS).intersection(settings):
         capabilities = _validated_guardrail_settings(capabilities, settings)
@@ -2579,9 +2758,8 @@ async def _settings_updates(
     for field, value in ordered_settings:
         if field == EXECUTOR_RULES_KEY:
             rules = await _validated_executor_rules(deps, actor_email, value, list(executors))
-            execution.pop(field, None)
-            if rules:
-                execution[field] = rules
+            # Named explicitly: an empty list removes the rules in the shared writer.
+            execution[field] = rules
             updates["execution"] = execution
         elif field in {"tools", "skills", "permissions", "llm_config", "execution"}:
             raw_updates[field] = _nullable_object(value, field)
@@ -3167,42 +3345,9 @@ def _nullable_object(value: Any, field: str) -> dict[str, Any] | None:
 async def _sync_identity(
     deps: AgentManagementDependencies, row: Any, *, previous_content: str | None
 ) -> None:
-    if deps.memory is None:
-        return
-    definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
-    try:
-        replace_identity = getattr(deps.memory, "replace_bootstrap_identity", None)
-        if callable(replace_identity):
-            await asyncio.wait_for(
-                replace_identity(
-                    definition,
-                    previous_content=previous_content,
-                    allow_legacy_cleanup=True,
-                ),
-                timeout=60.0,
-            )
-        else:
-            await asyncio.wait_for(deps.memory.bootstrap_agent(definition), timeout=60.0)
-        await _persist_sync_metadata(deps, row.agent_id, True)
-    except Exception as exc:
-        safe_detail = sanitize_client_error_detail(exc, fallback="Mnemory bootstrap failed")
-        logger.warning(
-            "Mnemory personality sync failed during agent management",
-            extra={"extra_data": {"agent_id": row.agent_id}},
-            exc_info=True,
-        )
-        await _persist_sync_metadata(deps, row.agent_id, False, safe_detail)
-
-
-async def _persist_sync_metadata(
-    deps: AgentManagementDependencies, agent_id: str, synced: bool, error_detail: str | None = None
-) -> None:
-    async with deps.session_factory() as session:
-        row = await get_agent(session, agent_id)
-        if row is None:
-            return
-        row.sync_metadata = sync_metadata(synced, error_detail)
-        await session.commit()
+    await sync_agent_identity(
+        deps.session_factory, deps.memory, row, previous_content=previous_content
+    )
 
 
 async def _publish_profile_updated(deps: AgentManagementDependencies, agent_id: str) -> None:

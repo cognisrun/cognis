@@ -23,7 +23,9 @@
   const contentRef = $derived(sharing?.contentRef ?? (feedbackSource?.source.kind === 'document' ? feedbackSource.source.content_ref : null));
   const canSharePeople = $derived(!!contentRef && !!sharing?.loadPeople && sharing.canManage);
   const canManageLinks = $derived(!!sharing?.canManage && feedbackSource?.source.kind === 'document' && feedbackSource.capabilities.disclose);
-  const canCreatePublic = $derived(!!createLink && (!feedbackSource || feedbackSource.capabilities.disclose));
+  // Project members disclose to their own agent; public links stay with an owner, who also moderates.
+  const canCreatePublic = $derived(!!createLink && (!feedbackSource
+    || feedbackSource.capabilities.disclose && feedbackSource.capabilities.moderate));
   let custom = $state('');
   let busy = $state(false);
   let url = $state('');
@@ -143,7 +145,7 @@
   <label class="block space-y-2 text-sm text-secondary">Expires in
     <select aria-label="Link access and expiration" class="min-h-11 w-full rounded-xl border border-control-border bg-surface px-3 text-foreground focus:border-accent focus:outline-none" bind:value={expiration} disabled={busy}>
        {#if internalUrl && !canSharePeople}<option value="private">Private · internal access only</option>{/if}
-       {#if createLink && (!feedbackSource || feedbackSource.capabilities.disclose)}<option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="custom">Custom date and time</option>{/if}
+       {#if canCreatePublic}<option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="custom">Custom date and time</option>{/if}
     </select>
   </label>
   {:else}<p class="text-sm text-muted">Public link creation is unavailable here.</p>{/if}

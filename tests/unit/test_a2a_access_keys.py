@@ -18,8 +18,13 @@ import pytest
 from a2a.types import a2a_pb2
 from sqlalchemy import update
 
+import cognis.core.federation.service as federation_service
 from cognis.core.a2a.access_keys import KeyCaller
 from cognis.core.a2a.key_gate import WRONG_PER_ADDRESS, WRONG_PER_KEY
+from cognis.core.federation.local import (
+    FederationUnavailableError,
+    FederationUnavailableReason,
+)
 from cognis.store.federation_models import A2ATaskRow, AgentAccessKeyRow
 from cognis.store.models import Conversation, DirectTurnRequestRow, Setting, SkillShareRow
 from cognis.store.project_queries import upsert_project_agent
@@ -75,6 +80,14 @@ async def set_policy(setup: Setup, **values: Any) -> None:
             await session.merge(
                 Setting(key=f"federation.{key}", category="federation", value=value)
             )
+        await session.commit()
+
+
+async def set_keys_enabled(setup: Setup, enabled: bool) -> None:
+    async with setup.app.app.state.session_factory() as session:
+        await session.merge(
+            Setting(key="a2a.access_keys_enabled", category="federation", value=enabled)
+        )
         await session.commit()
 
 
@@ -297,11 +310,11 @@ async def test_everything_that_is_wrong_with_a_key_looks_the_same(
         row.secret_hash for row in await rows(setup.app, AgentAccessKeyRow, agent_id="closed")
     ] == [None]
 
-    # While federation is off nobody can tell that there is anything.
-    await set_policy(setup, mode="off")
+    # While access keys are off nobody can tell that there is anything.
+    await set_keys_enabled(setup, False)
     assert {
         (await good.ask()).status_code,
-        (await Program(setup.app, "x", None).ask()).status_code,
+        (await Program(setup.app, "x", secret).ask()).status_code,
     } == {404}
 
 
@@ -438,7 +451,7 @@ async def test_a_program_is_alone_with_its_agent(setup: Setup) -> None:
 
 
 @sqlite
-@pytest.mark.parametrize("way", ["revoke", "off", "block", "allowlist", "disabled", "expired"])
+@pytest.mark.parametrize("way", ["revoke", "keys_off", "block", "disabled", "expired"])
 async def test_the_end_of_the_access_ends_what_runs(setup: Setup, way: str) -> None:
     origin = "https://planner.example.net"
     key_id, secret = await issue(setup, origin=origin)
@@ -472,8 +485,8 @@ async def test_the_end_of_the_access_ends_what_runs(setup: Setup, way: str) -> N
         await api(setup.app, "DELETE", f"{KEYS}/{key_id}")
     elif way == "block":
         await set_policy(setup, blocked_instances=[origin])
-    elif way in {"off", "allowlist"}:
-        await set_policy(setup, mode=way)
+    elif way == "keys_off":
+        await set_keys_enabled(setup, False)
 
     async with asyncio.timeout(20):
         events = await listening
@@ -490,29 +503,80 @@ async def test_the_end_of_the_access_ends_what_runs(setup: Setup, way: str) -> N
     assert "Too late." not in json.dumps(setup.world.intaris.events, default=str)
 
 
-@sqlite
-async def test_the_lists_of_the_administrator_hold_for_programs(setup: Setup) -> None:
+@both_databases
+async def test_keys_do_not_depend_on_federation(setup: Setup) -> None:
+    """Only the administrator's switch for keys and the blocked instances hold for programs."""
     named = await program(setup, origin="https://planner.example.net")
     nowhere = await program(setup)
 
     async def works() -> tuple[bool, bool]:
         return (await named.ask()).status_code == 200, (await nowhere.ask()).status_code == 200
 
-    async def shown() -> list[str]:
-        keys = (await api(setup.app, "GET", KEYS))["keys"]
-        return [key["status"] for key in sorted(keys, key=lambda key: key["origin"] or "~")]
+    async def shown() -> tuple[list[tuple[str, str | None]], str | None]:
+        page = await api(setup.app, "GET", KEYS)
+        keys = sorted(page["keys"], key=lambda key: key["origin"] or "~")
+        return [(key["status"], key["unavailable_reason"]) for key in keys], page[
+            "unavailable_reason"
+        ]
 
     assert await works() == (True, True)
+    # Federation that trusts nobody, or no federation at all, changes nothing for keys.
+    await set_policy(setup, mode="allowlist", trusted_instances=[])
+    assert await works() == (True, True)
+    assert await shown() == ([("active", None), ("active", None)], None)
+    await set_policy(setup, mode="off")
+    assert await works() == (True, True)
+    # Also new keys can be issued and shown.
+    assert (await program(setup)).http is not None
+    # A blocked origin stays refused, and the owner learns why.
     await set_policy(setup, blocked_instances=["https://planner.example.net"])
-    assert await works() == (False, True) and await shown() == ["unavailable", "active"]
-    # Nobody trusts a program that is nowhere.
-    await set_policy(
-        setup,
-        blocked_instances=[],
-        mode="allowlist",
-        trusted_instances=["https://planner.example.net"],
+    assert await works() == (False, True)
+    assert (await shown())[0][:2] == [("unavailable", "origin_blocked"), ("active", None)]
+    # The administrator's switch ends every key.
+    await set_policy(setup, blocked_instances=[])
+    await set_keys_enabled(setup, False)
+    assert await works() == (False, False)
+    statuses, reason = await shown()
+    assert reason == "access_keys_disabled"
+    assert set(statuses) == {("unavailable", "access_keys_disabled")}
+    refused = await raw_api(setup.app, "POST", KEYS, json={"name": "Late"})
+    assert (refused.status_code, refused.json()["error"]["code"]) == (
+        409,
+        "access_keys_disabled",
     )
-    assert await works() == (True, False) and await shown() == ["active", "unavailable"]
+    await set_keys_enabled(setup, True)
+    assert await works() == (True, True)
+
+
+def without_signing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the instance that starts next one that has never had a federation key."""
+
+    def missing(_: Any) -> Any:
+        raise FederationUnavailableError(FederationUnavailableReason.KEY_MISSING)
+
+    monkeypatch.setattr(federation_service, "load_local_instance", missing)
+
+
+@pytest.fixture
+def no_signing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An instance that has never had a federation key."""
+    without_signing_key(monkeypatch)
+
+
+@both_databases
+async def test_a_key_works_without_a_federation_key(no_signing_key: None, setup: Setup) -> None:
+    assert setup.app.app.state.federation.runtime is None
+    issued = await api(setup.app, "POST", KEYS, json={"name": "Planner"})
+    shown = await api(setup.app, "POST", f"{KEYS}/{issued['access_key_id']}/secret")
+    planner = Program(setup.app, "gardener", shown["secret"])
+    assert shown["card_url"] == f"{planner.url}/agent-card.json"
+    card = (await planner.ask(path="/agent-card.json")).json()
+    assert card["name"] == "Gardener"
+    setup.world.model.answer = lambda request: [say("Ferns.")]
+    [answer] = await planner.say("What grows?")
+    assert (answer.task.status.state, said(answer.task)) == (DONE, "Ferns.")
+    [listed] = (await api(setup.app, "GET", KEYS))["keys"]
+    assert (listed["status"], listed["unavailable_reason"]) == ("active", None)
 
 
 @sqlite
@@ -527,6 +591,7 @@ async def test_what_an_owner_can_issue(setup: Setup) -> None:
         {"expires_at": past},
         {"expires_at": "2099-01-01T00:00:00"},
         {"step_profile_id": "system:default"},
+        {"step_profile_id": "system:document-chat"},
         {"step_profile_id": "nothing"},
         {"origin": "http://planner.example.net"},
         {"origin": "https://planner.example.net/path"},
@@ -536,6 +601,20 @@ async def test_what_an_owner_can_issue(setup: Setup) -> None:
         assert await refused(**wrong) == (400, "validation_error"), wrong
     assert await refused("/agents/nobody/access-keys") == (404, "not_found")
     assert await rows(setup.app, AgentAccessKeyRow) == []
+
+    # A system profile made for another surface bounds neither a key nor the agent, and the
+    # refusal says what to choose.
+    for path in (KEYS, "/agents/gardener/federation"):
+        answer = await raw_api(
+            setup.app,
+            "PATCH" if path.endswith("federation") else "POST",
+            path,
+            json={"name": "Planner", "step_profile_id": "system:document-chat"},
+        )
+        assert (answer.status_code, answer.json()["error"]["code"]) == (400, "validation_error")
+        assert "Choose system:federation or a hard profile that a user" in str(answer.json())
+    federation = await api(setup.app, "GET", "/agents/gardener/federation")
+    assert federation["step_profile_id"] == "system:federation"
 
     # Without a choice a key gets what the agent gives to people on other instances.
     await api(setup.app, "PATCH", "/agents/gardener/federation", json={"returns_documents": True})
@@ -551,10 +630,10 @@ async def test_what_an_owner_can_issue(setup: Setup) -> None:
     script = Program(setup.app, "gardener", None).http
     answer = await script.post(f"{setup.app.origin}/api/v1{path}", headers={"X-API-Key": token})
     assert answer.status_code in {401, 403}
-    await set_policy(setup, mode="off")
-    assert await refused() == (404, "federation_inactive")
+    await set_keys_enabled(setup, False)
+    assert await refused() == (409, "access_keys_disabled")
     answer = await raw_api(setup.app, "POST", path)
-    assert answer.json()["error"]["code"] == "federation_inactive"
+    assert answer.json()["error"]["code"] == "access_keys_disabled"
     # What exists can still be seen and revoked.
     assert len((await api(setup.app, "GET", KEYS))["keys"]) == 2
     await api(setup.app, "DELETE", f"{KEYS}/{first['access_key_id']}")

@@ -19,6 +19,8 @@ from cognis.core.mcp_values import (
     unsettled_servers,
     with_unsettled,
 )
+from cognis.core.runtime import REPORTED_ENVIRONMENT_KEYS
+from cognis.json_stream import TOOL_ARGUMENT_STREAM_PROTOCOL
 from cognis.logging import get_logger
 from cognis.login_binding import CREDENTIAL_SITE_BINDING_PROTOCOL
 from cognis.models.agent import AgentDefinition
@@ -34,8 +36,11 @@ from cognis.models.runtime_capabilities import normalize_runtime_capability_repo
 from cognis.models.tool import (
     BACKGROUND_SHELL_STOP_PROTOCOL,
     CREDENTIAL_MASKING_PROTOCOL,
+    INFERENCE_EXECUTOR_MODE,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
+    MCP_SERVER_IDS_KEY,
     MCP_SERVER_REPLACE_PROTOCOL,
+    SELF_TEST_PROTOCOL,
     ExecutorCapabilities,
     ToolDefinition,
 )
@@ -84,13 +89,21 @@ _READY_NEGOTIATION: dict[str, tuple[str, object]] = {
     "background_shell_stop": ("background_shell_stop_protocol", BACKGROUND_SHELL_STOP_PROTOCOL),
     "mcp_server_replace": ("mcp_server_replace_protocol", MCP_SERVER_REPLACE_PROTOCOL),
     "credential_masking": ("credential_masking_protocol", CREDENTIAL_MASKING_PROTOCOL),
+    "self_test": ("self_test_protocol", SELF_TEST_PROTOCOL),
     "credential_sites": ("credential_site_binding_protocol", CREDENTIAL_SITE_BINDING_PROTOCOL),
     "stt_segments_v1": ("stt_protocol", STT_SEGMENTS_PROTOCOL),
     "harness_v1": ("harness_protocol", HARNESS_PROTOCOL),
     "harness_without_local_inference": ("harness_without_local_inference", True),
+    "harness_prompt_cache_ttl": ("harness_prompt_cache_ttl", True),
+    # Set on the executor's host (COGNIS_EXECUTOR_MODE=inference), never by the controller.
+    "inference_only": ("executor_mode", INFERENCE_EXECUTOR_MODE),
     "environment_references": (
         "environment_reference_protocol",
         ENVIRONMENT_REFERENCES_PROTOCOL,
+    ),
+    "tool_argument_replace_marker": (
+        "tool_argument_stream_protocol",
+        TOOL_ARGUMENT_STREAM_PROTOCOL,
     ),
 }
 READY_NEGOTIATED_CAPABILITIES = tuple(_READY_NEGOTIATION)
@@ -165,7 +178,7 @@ def schedule_executor_mcp_retries(
                     if not failed_ids:
                         return
                     payload, metadata, mcp_runtime = await _build_configure_payload(
-                        app, row, version
+                        app, row, version, connection=connection
                     )
                     servers = [
                         server
@@ -494,6 +507,9 @@ async def reload_mcp_server_credentials_locked(app: Any, executor_id: str, serve
     connection = websocket_provider.get_connection(executor_id)
     if connection is None:
         return "executor_unavailable"
+    if ready_negotiated_capabilities(connection)["inference_only"]:
+        # It runs no MCP servers; no credential is resolved or sent to it.
+        return "server_unavailable"
     async with app.state.session_factory() as session:
         row = await get_executor_row(session, executor_id)
     if row is None:
@@ -643,14 +659,15 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     row,
                     runtime_metadata,
                 )
+                negotiated = ready_negotiated_capabilities(current_conn)
                 capabilities = ExecutorCapabilities(
-                    **ready_negotiated_capabilities(current_conn),
+                    **negotiated,
                     tools=observed_tool_names,
                     inference=local_inference_enabled,
                     local_inference=local_inference_enabled,
                     inference_models=[],
                     inference_type="litellm_proxy",
-                    channels=True,
+                    channels=not negotiated["inference_only"],
                     local_model_runtime=(
                         _ollama_runtime_capability(runtime_metadata.get("ollama_runtime"))
                         if local_inference_enabled
@@ -724,7 +741,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     target_version,
                 )
                 payload, configure_metadata, mcp_runtime = await _build_configure_payload(
-                    app, row, target_version
+                    app, row, target_version, connection=current_conn
                 )
                 _logger.info(
                     "executor_runtime: sending executor.configure RPC to %s (timeout=%ds, %d MCP server(s))",
@@ -829,7 +846,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 local_inference=caps_raw.get("local_inference") is True,
                 inference_models=list(caps_raw.get("inference_models") or []),
                 inference_type=caps_raw.get("inference_type"),
-                channels=bool(caps_raw.get("channels", False)),
+                channels=bool(caps_raw.get("channels", False)) and not negotiated["inference_only"],
                 local_model_runtime=_ollama_runtime_capability(caps_raw.get("local_model_runtime")),
             )
             if not _live_local_inference_capability_matches(row, capabilities):
@@ -1399,16 +1416,34 @@ async def _build_configure_payload(
     app: Any,
     row: Any,
     desired_version: int,
+    *,
+    connection: Any,
 ) -> tuple[dict[str, Any], dict[str, Any], ExecutorMCPRuntime]:
     from cognis.api.executor_ws import _resolve_executor_mcp_payload
     from cognis.api.runtime_support import _resolve_web_config
     from cognis.tools.skills import _qualified_skill_tool_name
 
-    mcp_runtime = await _resolve_executor_mcp_payload(row, app.state.providers)
+    # An executor whose host serves inference only gets no tools, MCP servers, skills,
+    # secrets or web settings. It would drop them itself; not sending them keeps them
+    # off a host that never uses them.
+    inference_only = ready_negotiated_capabilities(connection)["inference_only"]
+    mcp_runtime = (
+        ExecutorMCPRuntime()
+        if inference_only
+        else await _resolve_executor_mcp_payload(row, app.state.providers)
+    )
     mcp_metadata = mcp_runtime.metadata
     scoped_secrets = dict(mcp_runtime.secrets)
-    web_config = await _resolve_web_config(app.state.providers, row.owner_email)
+    web_config = (
+        {} if inference_only else await _resolve_web_config(app.state.providers, row.owner_email)
+    )
     executor_config = row.config if isinstance(row.config, dict) else {}
+    if inference_only:
+        executor_config = {
+            key: value
+            for key, value in executor_config.items()
+            if key not in {MCP_SERVER_IDS_KEY, "browser"}
+        } | {"browser": {"enabled": False}}
     inference_config = resolve_executor_local_inference_config(executor_config)
     ollama_runtime = inference_config.ollama_runtime.model_copy(
         update={"management_enabled": inference_config.ollama_management_enabled}
@@ -1421,11 +1456,14 @@ async def _build_configure_payload(
             owner_email=row.owner_email,
             name="executor_configure",
         )
-        async with app.state.session_factory() as db_session:
-            resolved = await resolve_skills_for_agent(
-                db_session, dummy_agent, owner_email=row.owner_email
-            )
-        for skill in resolved.skills:
+        skills = []
+        if not inference_only:
+            async with app.state.session_factory() as db_session:
+                resolved = await resolve_skills_for_agent(
+                    db_session, dummy_agent, owner_email=row.owner_email
+                )
+            skills = resolved.skills
+        for skill in skills:
             if skill.tools or skill.asset_manifest:
                 manifest: dict[str, Any] = {
                     "owner_email": row.owner_email,
@@ -1505,8 +1543,8 @@ async def _build_configure_payload(
         metadata["warnings"] = list(mcp_metadata.get("warnings") or [])
     payload = {
         "config_version": desired_version,
-        "enabled_tools": row.enabled_tools or [],
-        "enabled_tool_groups": row.enabled_tool_groups or [],
+        "enabled_tools": [] if inference_only else row.enabled_tools or [],
+        "enabled_tool_groups": [] if inference_only else row.enabled_tool_groups or [],
         "config": {
             **executor_config,
             "local_inference_enabled": inference_config.local_inference_enabled,
@@ -1518,7 +1556,9 @@ async def _build_configure_payload(
         "mcp_servers": [server.model_dump(mode="json") for server in mcp_runtime.servers],
         MCP_REVISIONS_KEY: dict(mcp_metadata.get(MCP_REVISIONS_KEY) or {}),
         "secrets": scoped_secrets,
-        "web_config": {
+        "web_config": {}
+        if inference_only
+        else {
             "web_search_backends": web_config.get("web_search_backends", ["direct"]),
             "web_fetch_backends": web_config.get("web_fetch_backends", ["direct"]),
             "web_backend": web_config.get("web_backend", "direct"),
@@ -1617,7 +1657,9 @@ def _sanitize_reported_runtime_metadata(value: Any) -> dict[str, Any]:
     if isinstance(environment, dict):
         sanitized_environment = _string_mapping(
             environment,
-            allowed={"user", "home", "cwd", "hostname", "source", "observed_at"},
+            # ``isolation`` is the executor's own report, kept for telemetry
+            # (reported_isolation); policy reads only the admin's record.
+            allowed=set(REPORTED_ENVIRONMENT_KEYS),
             max_value_length=1024,
         )
         if sanitized_environment:

@@ -1,5 +1,8 @@
 import { appLaunchHref } from '$lib/packages';
-import type { PackageConfigurationSummary, StoreCatalog, StoreCategory, StoreInstallBlocked, StoreListing } from '$lib/types/api';
+import type { PackageConfigurationSummary, PackageKind, StoreCatalog, StoreCategory, StoreInstallBlocked, StoreListing } from '$lib/types/api';
+
+/** Apps and integrations are set up (configured) by the person; a skill is simply there once got. */
+export const setsUp = (kind: PackageKind): boolean => kind !== 'skill';
 
 /** An app needs attention when its last change failed or its health is not ok. */
 export const needsAttention = (item: Pick<PackageConfigurationSummary, 'status' | 'health_status'>): boolean =>
@@ -67,9 +70,13 @@ export function discoverRows(catalog: StoreCatalog): StoreRow[] {
   ].filter((row) => row.listings.length > 0);
 }
 
-/** The packages that come with Cognis, for the quiet strip at the end of Discover. */
+/** The packages that come with Cognis, for the quiet strip at the end of Discover; integrations have their own section. */
 export const comesWithCognis = (catalog: StoreCatalog): StoreListing[] =>
-  catalog.listings.filter((item) => item.source === 'bundled');
+  catalog.listings.filter((item) => item.source === 'bundled' && item.kind !== 'integration');
+
+/** Connections to the person's services (Google, GitHub, Telegram…) that apps and agents then use. */
+export const integrationListings = (catalog: StoreCatalog): StoreListing[] =>
+  catalog.listings.filter((item) => item.kind === 'integration' && (item.source !== 'federated' || item.remote?.offered === true));
 
 /** The hero advances every this many milliseconds while nobody points at it or is inside it. */
 export const HERO_INTERVAL_MS = 7000;
@@ -114,7 +121,7 @@ export function listingAction(
   if (own.length) return { kind: 'open', label: 'Open', href: own.length === 1 ? appLaunchHref(own[0]) : '/apps' };
   if (viewer) return null;
   if (listing.installed_version !== null) {
-    return listing.kind === 'app' ? { kind: 'set-up', label: 'Set up', href: product } : null;
+    return setsUp(listing.kind) ? { kind: 'set-up', label: 'Set up', href: product } : null;
   }
   return { kind: 'get', label: 'Get', href: product };
 }

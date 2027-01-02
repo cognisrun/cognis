@@ -1,5 +1,6 @@
-import type { AgentFormState } from '$lib/agents';
-import type { Skill } from '$lib/types/api';
+import { agentToFormState, formStateToPayload, type AgentFormState } from '$lib/agents';
+import { api } from '$lib/api/client';
+import type { Agent, Skill } from '$lib/types/api';
 
 export const INSTANCE_MANAGEMENT_TOOLS = [
   { id: 'manage_agents', label: 'Manage agents', description: 'Create, configure, and share your agents.' },
@@ -29,4 +30,14 @@ export function configureInstanceManagement(form: AgentFormState, skills: Skill[
     form[key] = form[key].filter((id) => !INSTANCE_MANAGEMENT_SKILLS.includes(id));
     if (enabled) form[key] = [...new Set([...form[key], ...managementSkills])];
   }
+}
+
+export const managesCognis = (agent: Agent): boolean => agentToFormState(agent).optInBuiltinTools.includes('manage_agents');
+
+/** Only the person turns this on; templates never grant it. */
+export async function setInstanceManagement(agent: Agent, skills: Skill[], enabled: boolean): Promise<void> {
+  const form = agentToFormState(agent);
+  configureInstanceManagement(form, skills, enabled);
+  const payload = formStateToPayload(form);
+  await api.agents.update(agent.agent_id, { tools: payload.tools, skills: payload.skills });
 }

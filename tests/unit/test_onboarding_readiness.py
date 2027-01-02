@@ -82,7 +82,7 @@ def configured(monkeypatch):
 
 async def test_readiness_uses_companion_scope_and_accepts_jev_only_for_evaluation(configured):
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert ready["companion_routes_configured"]
     assert ready["executor_tools_configured"]
@@ -93,7 +93,7 @@ async def test_readiness_uses_companion_scope_and_accepts_jev_only_for_evaluatio
         model_id="typesafe/jev-1.13", model_mode="systemone"
     )
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert not ready["companion_routes_configured"]
 
@@ -109,7 +109,7 @@ async def test_records_alone_never_make_agent_ready(configured, broken):
     else:
         configured.agent.status = "draft"
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert not ready["agent_ready"]
 
@@ -118,7 +118,7 @@ async def test_optional_images_do_not_block_and_dismissal_survives_degradation(c
     configured.state.return_value = {"status": "dismissed"}
     configured.unavailable.add("image_generation")
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert ready["agent_ready"]
     assert ready["companion_routes_configured"]
@@ -126,7 +126,7 @@ async def test_optional_images_do_not_block_and_dismissal_survives_degradation(c
     configured.unavailable.add("default")
     configured.unavailable.add("mnemory_embedding")
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert not ready["agent_ready"]
     assert not ready["companion_routes_configured"]
@@ -136,9 +136,27 @@ async def test_optional_images_do_not_block_and_dismissal_survives_degradation(c
 async def test_chat_model_does_not_satisfy_embedding_route(configured):
     configured.incorrect["mnemory_embedding"] = ModelInfo(model_id="openai/gpt-oss-20b")
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost"
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
     )
     assert not ready["companion_routes_configured"]
+
+
+async def test_without_mnemory_only_intaris_companion_routes_are_required(configured):
+    for role in ("mnemory_extraction", "mnemory_embedding"):
+        configured.unavailable.add(role)
+    with_mnemory = await onboarding.configuration_readiness(
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=True
+    )
+    without_mnemory = await onboarding.configuration_readiness(
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=False
+    )
+    assert not with_mnemory["companion_routes_configured"]
+    assert without_mnemory["companion_routes_configured"]
+    configured.unavailable.add("intaris_judge")
+    without_mnemory = await onboarding.configuration_readiness(
+        configured.sessions, configured.llm, "owner@localhost", mnemory_installed=False
+    )
+    assert not without_mnemory["companion_routes_configured"]
 
 
 async def test_readiness_reuses_only_the_current_owners_request_snapshot(configured, monkeypatch):
@@ -146,13 +164,21 @@ async def test_readiness_reuses_only_the_current_owners_request_snapshot(configu
     monkeypatch.setattr(onboarding, "list_agent_readiness_snapshots", snapshots)
     configured.agent.owner_email = "owner@localhost"
     ready = await onboarding.configuration_readiness(
-        configured.sessions, configured.llm, "owner@localhost", agents=[configured.agent]
+        configured.sessions,
+        configured.llm,
+        "owner@localhost",
+        mnemory_installed=True,
+        agents=[configured.agent],
     )
     assert ready["agent_ready"]
     snapshots.assert_not_awaited()
     with pytest.raises(ValueError, match="owner"):
         await onboarding.configuration_readiness(
-            configured.sessions, configured.llm, "other@localhost", agents=[configured.agent]
+            configured.sessions,
+            configured.llm,
+            "other@localhost",
+            mnemory_installed=True,
+            agents=[configured.agent],
         )
 
 

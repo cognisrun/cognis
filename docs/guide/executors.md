@@ -177,6 +177,8 @@ result for normal processing.
 ## What executors control
 
 Executors define the effective tool pool available to agents. Agents inherit tools from their executor and can then further limit categories, individual tools, and permission policy.
+Web tools (`web_fetch`, `web_search`, `web_crawl`, `web_map`) follow the same list: enable
+them by name, with the `web` group, or with `*`. An executor with an empty list has none.
 
 Executors can also be used to:
 
@@ -472,6 +474,66 @@ version. A closed session continues from its stored transcript with the next mes
 a low `max_sessions` costs a short delay, not the conversation. When all sessions are
 answering, a new request waits up to 30 seconds for one to finish. Then Cognis uses another
 matching executor or a fallback model.
+
+## Inference-only executors
+
+An executor that only hosts Claude Code and Codex sessions (and, later, local models)
+should not be able to run anything else, even when an agent is assigned to it by mistake
+or the controller has a bug. Set the mode on the executor's host:
+
+```bash
+COGNIS_EXECUTOR_MODE=inference
+```
+
+The host is the only place that sets it. No controller setting, API call or agent can
+turn it off; remove the variable and restart the executor to change it. Any other value
+than `inference` or `standard` (the default) stops the executor at startup.
+
+In this mode the executor itself:
+
+- registers no tools, whatever the controller sends: no shell, files, web, browser,
+  documents, LSP or program runtime;
+- starts no browser, MCP server, language server or channel adapter, and installs no
+  OfficeCLI;
+- runs only its own pinned Claude Code and Codex installs: the Claude Code and Codex
+  paths in the executor's settings are ignored;
+- answers every tool call with an error (`executor_inference_only`) without running it,
+  and refuses every other request except configuration and inference (`harness.*`,
+  `llm.*`, `local_model.*`).
+
+It announces the mode when it connects. The controller then shows **Inference only** on
+the executor (`inference_only: true` in the executors API and `manage_executors`) and
+refuses tool work on it with a clear message:
+
+- it sends the executor no tools, MCP servers, skills, secrets or web settings, and no
+  request other than configuration and inference;
+- it does not route tool calls there, and never picks it for an agent, also not through a
+  label selector that matches other executors too;
+- it rejects an agent, executor rule or additional executor that names it (also in a
+  copy of an agent), a label selector that matches only inference-only executors, and a
+  channel account placed on it;
+- it rejects enabling tools, tool groups or MCP servers on it. Clearing them is allowed.
+
+Claude Code and Codex providers still select it by ID or labels. An executor that does not
+announce the mode (an older version, or one without the variable) works as before. An
+inference-only executor refuses tools on its own, so an older controller is safe too.
+
+### Kubernetes
+
+Run one inference-only executor per machine, with its own executor record and token:
+
+```yaml
+containers:
+  - name: executor
+    env:
+      - name: COGNIS_EXECUTOR_MODE
+        value: inference
+```
+
+Give the record labels that the providers select, for example `role=inference` and
+`node=<machine>`, and leave its tools, tool groups and MCP servers empty. Limit its network
+with a NetworkPolicy: egress to cluster DNS, to the controller, and to public HTTPS for the
+model providers, and no ingress.
 
 ## LSP diagnostics
 
@@ -935,7 +997,9 @@ The recommended human-like setup for a sticky local executor is:
 - `profile_mode_default = "persistent_local"`
 - `persistent_profiles_enabled = true`
 - `realistic_launch = true`
-- `stealth_enabled = false` for Patchright, which already includes evasions
+- `stealth_enabled = true` (the default); with Patchright it keeps humanized
+  input and fingerprint hardening on without stacking `playwright-stealth`
+  evasions on Patchright's own
 - `xvfb_auto = true` for headed Linux executors without a real display
 
 This recommended setup keeps cookies, local storage, and other profile state in a local browser
@@ -1198,7 +1262,7 @@ Cognis ships two browser runtimes side by side. Pick one per executor:
 | Runtime | When to use | Notes |
 | --- | --- | --- |
 | `playwright` | Most sites. Combined with stealth, handles low- and mid-tier WAFs. | Bundled Chromium just works; set `channel = "chrome"` to use installed Chrome stable. |
-| `patchright` (default) | Sites that detect CDP `Runtime.enable` (Cloudflare bot fight, Datadome lite, Brotector). | Set `channel = "chrome"` (auto-set when you pick `patchright`). Stealth defaults to *off* because Patchright already covers the same evasions. |
+| `patchright` (default) | Sites that detect CDP `Runtime.enable` (Cloudflare bot fight, Datadome lite, Brotector). | The default channel is `chrome`. Stealth stays on by default: humanized input and fingerprint hardening apply, and `playwright-stealth` evasions are not stacked on Patchright's own. |
 
 Patchright is most effective with `runtime = "patchright"` + `channel =
 "chrome"` + `profile_mode_default = "persistent_local"` + headed mode (with
@@ -1225,9 +1289,21 @@ cognis-executor browser-install --all-defaults
 cognis-controller executor browser-install --all-defaults
 ```
 
-This pre-installs Playwright's Chromium, Playwright's Chrome stable, and
-Patchright's Chrome stable so first-session latency is instant. Add
-`--runtime patchright --channel chrome` for a single combination.
+This downloads Playwright's Chromium and checks that Google Chrome is
+installed for the `chrome` channel of both runtimes. Add
+`--runtime patchright --channel chromium` for a single combination.
+Downloads go to `PLAYWRIGHT_BROWSERS_PATH` when it is set, otherwise to
+`~/.cognis/cache/browser`; browsers installed earlier in Playwright's default
+location (`~/.cache/ms-playwright`, `~/Library/Caches/ms-playwright` on macOS)
+are still found and used.
+
+Google Chrome, the default `chrome` channel, is a system package that the
+executor never installs by itself, because that needs root. Install it once on
+the host, for example with `sudo "$(command -v uvx)" patchright install
+--with-deps chrome` on Debian or Ubuntu, or from Google on macOS. The browser check of the executor
+self-test reports `browser_not_installed` until the browser is where Patchright
+launches it from (`/opt/google/chrome/chrome` on Linux,
+`/Applications/Google Chrome.app` on macOS).
 
 Saved browser auth state can still be stored in Cognis as an encrypted
 credential record. Use that when you need controller-owned, portable auth state

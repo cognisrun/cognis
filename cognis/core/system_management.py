@@ -19,12 +19,19 @@ from cognis.api.models import (
     LLMProviderOAuthStatusResponse,
     LLMProviderRequest,
     LLMProviderUpdateRequest,
+    ModelModeRequest,
     ModelRoutingUpdateRequest,
     StepProfileCreateRequest,
     StepProfileUpdateRequest,
 )
 from cognis.api.serializers import llm_provider_to_response, setting_to_response
-from cognis.core import executor_management, route_management, routing_management
+from cognis.core import (
+    executor_management,
+    model_offers,
+    model_plan_management,
+    route_management,
+    routing_management,
+)
 from cognis.core.credential_management import (
     CredentialManagement,
     CredentialManagementError,
@@ -35,6 +42,8 @@ from cognis.core.federation.management import FederationManagement, rotate_key
 from cognis.core.federation.service import FederationService
 from cognis.core.harness_preparation import HarnessPreparation
 from cognis.core.management_access import ManagementActor
+from cognis.core.model_discovery import model_listing
+from cognis.core.model_setup import ModelSetup
 from cognis.core.provider_management import ProviderManagement, credential_refusal
 from cognis.core.settings_management import SettingsManagement
 from cognis.core.step_profile_management import StepProfileManagement
@@ -76,6 +85,7 @@ class SystemManagementDependencies:
     step_profiles: StepProfileManagement | None = None
     usage_price_publisher: Any | None = None
     harness_preparation: HarnessPreparation | None = None
+    model_setup: ModelSetup | None = None
     federation: FederationService | None = None
     stored_values: CredentialManagement | None = None
 
@@ -360,11 +370,18 @@ async def _providers(
                 session, acting_user_email=actor.email, include_inactive=True
             )
         return _StoredValueResponse([_provider_output(row, reader=actor).payload for row in rows])
+    if action == "capabilities_get":
+        return await model_plan_management.capabilities(_model_setup(deps))
+    if action == "discovery_refresh":
+        return await model_plan_management.refresh_discovery(
+            _model_setup(deps), actor, args.get("provider_id")
+        )
     service = ProviderManagement(
         deps.session_factory,
         deps.llm,
         usage_price_publisher=deps.usage_price_publisher,
         harness_preparation=deps.harness_preparation,
+        model_setup=deps.model_setup,
     )
     preview = args.get("preview", False)
     if action == "create":
@@ -406,7 +423,7 @@ async def _providers(
         )
     if action == "discover_models":
         try:
-            return {"models": await deps.llm.discover_models(provider_id)}
+            return await model_listing(deps.llm, provider_id)
         except ProviderCredentialError as exc:
             raise credential_refusal(exc) from exc
     if action == "enrich_models":
@@ -458,6 +475,67 @@ async def _providers(
     raise ValueError("Unknown provider operation")
 
 
+_MODEL_ROUTE_ACTIONS = frozenset(
+    {
+        "grades_get",
+        "plans_list",
+        "plan_apply",
+        "mode_set",
+        "reconcile",
+        "offers_list",
+        "offer_accept",
+        "offer_dismiss",
+    }
+)
+
+
+def _model_setup(deps: SystemManagementDependencies) -> ModelSetup:
+    if deps.model_setup is None:
+        raise ValueError("Model setup is not running on this controller")
+    return deps.model_setup
+
+
+async def _model_routes(
+    action: str, args: dict[str, Any], deps: SystemManagementDependencies, actor: ManagementActor
+) -> Any:
+    setup = _model_setup(deps)
+    preview = args.get("preview", False)
+    if action == "grades_get":
+        return await model_plan_management.grades(setup, actor)
+    if action == "plans_list":
+        return await model_plan_management.list_plans(setup, actor)
+    if action == "plan_apply":
+        return await model_plan_management.apply_plan(
+            setup, actor, args["plan_id"], scope=args.get("scope", "global"), dry_run=preview
+        )
+    if action == "reconcile":
+        return await model_plan_management.reconcile(setup, actor)
+    if action == "mode_set":
+        request = ModelModeRequest.model_validate(
+            {key: args[key] for key in ("mode", "version_policy") if key in args}
+        )
+        return await model_plan_management.set_mode(
+            setup,
+            actor,
+            role=args.get("task_type"),
+            grade=args.get("grade"),
+            mode=request.mode,
+            version_policy=request.version_policy,
+            scope=args.get("scope", "global"),
+            preview=preview,
+        )
+    if action == "offers_list":
+        status = args.get("status", "open")
+        return await model_offers.list_offers(
+            setup.planner.sessions, actor, status=None if status == "all" else status
+        )
+    if action == "offer_accept":
+        return await model_offers.accept_offer(
+            setup.planner, actor, args["offer_id"], preview=preview
+        )
+    return await model_offers.dismiss_offer(setup.planner, actor, args["offer_id"], preview=preview)
+
+
 async def _routes(
     action: str, args: dict[str, Any], deps: SystemManagementDependencies, actor: ManagementActor
 ) -> Any:
@@ -500,6 +578,8 @@ async def _routes(
             args["expected_revision"],
             preview=preview,
         )
+    if action in _MODEL_ROUTE_ACTIONS:
+        return await _model_routes(action, args, deps, actor)
     if action == "resolve":
         plan = await deps.llm.inference_plan(
             model=args["model"],

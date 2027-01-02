@@ -248,7 +248,7 @@ async def _precheck(engine, task, workflow, *, before_write=None, attempt=1):
 
 @pytest.mark.asyncio
 async def test_nothing_due_is_idle_without_task_records(journal) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     events: list[object] = []
 
@@ -289,7 +289,7 @@ async def test_nothing_due_is_idle_without_task_records(journal) -> None:
     ],
 )
 async def test_a_precheck_step_can_set_the_next_wake_time(journal, value, expected) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     due = workflow.steps[0].model_dump(exclude_none=True)
     due["tool_call"]["outputs"]["next_wake_at"] = value
     workflow.steps[0] = StepDefinition.model_validate(due)
@@ -311,7 +311,7 @@ async def test_due_items_seed_the_task_at_the_agent_step_like_the_task_path(
     journal, monkeypatch
 ) -> None:
     workflow = _journal_workflow(
-        await journal.write_journal("rem:1,laforge,open\nrem:2,laforge,done\nrem:3,lumi,open\n")
+        await journal.write_journal("rem:1,laforge,open\nrem:2,laforge,done\nrem:3,mara,open\n")
     )
     await _persist_schedule(journal.factory, journal.task, workflow)
     task = _fire_task(journal.task)
@@ -348,7 +348,7 @@ async def test_due_items_seed_the_task_at_the_agent_step_like_the_task_path(
 
 @pytest.mark.asyncio
 async def test_a_precheck_step_input_does_not_regenerate_the_session_intention(journal) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     recorder = journal.engine._providers.guardrails.record_events
 
@@ -430,7 +430,7 @@ async def test_schedule_vars_and_the_task_agent_reach_the_precheck_and_the_task(
 
 @pytest.mark.asyncio
 async def test_prechecks_share_one_hidden_session_per_day(journal) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     task = _fire_task(journal.task)
 
@@ -467,7 +467,7 @@ async def test_prechecks_share_one_hidden_session_per_day(journal) -> None:
 
 @pytest.mark.asyncio
 async def test_a_session_taken_meanwhile_is_left_to_its_new_owner(journal, monkeypatch) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     await _precheck(journal.engine, _fire_task(journal.task), workflow)
     async with journal.factory() as db:
@@ -494,7 +494,7 @@ async def test_a_session_taken_meanwhile_is_left_to_its_new_owner(journal, monke
 
 @pytest.mark.asyncio
 async def test_a_schedule_moved_to_another_project_gets_its_own_session(journal) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     await _precheck(journal.engine, _fire_task(journal.task), workflow)
     async with journal.factory() as db:
@@ -526,7 +526,7 @@ async def test_a_schedule_moved_to_another_project_gets_its_own_session(journal)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["origin", "definition"])
 async def test_a_precheck_runs_under_the_schedules_current_authority(journal, change) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     if change == "origin":
         # An agent acting outside the owner's authority reconfigured the schedule.
         await _persist_schedule(journal.factory, journal.task, workflow, origin="agent_composed")
@@ -543,7 +543,7 @@ async def test_a_precheck_runs_under_the_schedules_current_authority(journal, ch
 
 @pytest.mark.asyncio
 async def test_a_denied_check_is_a_precheck_error(journal) -> None:
-    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    workflow = _journal_workflow(await journal.write_journal("rem:1,mara,open\n"))
     await _persist_schedule(journal.factory, journal.task, workflow)
     journal.guardrails.evaluate.return_value = EvaluationResult(
         decision="deny", reasoning="not now", call_id="eval_sql"

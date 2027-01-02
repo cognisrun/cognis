@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import __version__
 from cognis.config import CognisConfig
+from cognis.core.federation.destinations import usable_federation_origin
 from cognis.core.federation.discovery import build_discovery_document
 from cognis.core.federation.events import FederationEvent, ResourceMetadata, ResourceType
 from cognis.core.federation.gate import FederationGate
@@ -74,6 +75,8 @@ class FederationStatus(BaseModel):
     key_rotation: KeyRotationStatus | None
     trusted_instances: list[str]
     blocked_instances: list[str]
+    # Whether programs may use agents with an access key, independent of the mode.
+    access_keys_enabled: bool
     known_instances: int
     outbox_backlog: int
     intake_backlog: int
@@ -170,10 +173,17 @@ class FederationService:
         *,
         controller_id: str,
         deployment_problem: FederationUnavailableReason | None,
+        public_origin: InstanceOrigin | None = None,
     ) -> None:
         """Use :meth:`start`."""
         self._session_factory = session_factory
         self.policy = FederationPolicy(session_factory, deployment_problem)
+        # Where others reach this instance. Programs with an access key need it also when this
+        # instance cannot federate (spec section 11.6).
+        self.public_origin = public_origin
+        # Sends the push notifications of such programs, over the same pinned transport. Unsigned:
+        # a program gets no request token. None when no HTTPS context could be loaded.
+        self.program_client: FederationHttpClient | None = None
         self.instances = InstanceStore(session_factory)
         self.intake = IntakeStore(session_factory)
         self.wakeup = FederationWakeup(controller_id)
@@ -196,12 +206,36 @@ class FederationService:
 
         Starts nothing in the background; the composition root runs the workers.
         """
+        origin = usable_federation_origin(
+            config.public_base_url, config.federation_private_destinations
+        )
+        problem: FederationUnavailableReason | None = None
         try:
             local = await asyncio.to_thread(load_local_instance, config)
+        except FederationUnavailableError as exc:
+            problem = exc.reason
+        try:
             tls = await asyncio.to_thread(load_tls_context, config.federation_ca_file)
         except FederationUnavailableError as exc:
-            return cls(session_factory, controller_id=controller_id, deployment_problem=exc.reason)
-        service = cls(session_factory, controller_id=controller_id, deployment_problem=None)
+            tls, problem = None, problem or exc.reason
+        if problem is not None:
+            service = cls(
+                session_factory,
+                controller_id=controller_id,
+                deployment_problem=problem,
+                public_origin=origin,
+            )
+            if tls is not None and origin is not None:
+                service.program_client = FederationHttpClient(
+                    private_destinations=config.federation_private_destinations, ssl_context=tls
+                )
+            return service
+        service = cls(
+            session_factory,
+            controller_id=controller_id,
+            deployment_problem=None,
+            public_origin=origin,
+        )
         signer = RequestSigner(local)
         runtime = service.runtime = FederationRuntime(
             local,
@@ -219,6 +253,7 @@ class FederationService:
             service._handlers,
             **worker_options,
         )
+        service.program_client = runtime.client
         for worker in (runtime.outbox_worker, *runtime.intake.workers):
             service.wakeup.add(worker)
         return service
@@ -306,6 +341,7 @@ class FederationService:
             key_rotation=key_rotation,
             trusted_instances=sorted(state.trusted),
             blocked_instances=sorted(state.blocked),
+            access_keys_enabled=state.access_keys_enabled,
             known_instances=known,
             outbox_backlog=outbox,
             intake_backlog=intake,
@@ -320,3 +356,5 @@ class FederationService:
         await asyncio.gather(*activities, return_exceptions=True)
         if self.runtime is not None:
             await self.runtime.aclose()
+        elif self.program_client is not None:
+            await self.program_client.aclose()

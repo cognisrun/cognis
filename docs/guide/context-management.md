@@ -16,7 +16,9 @@ quarter of the way from the trigger down to that target, the session is
 context, cache and compaction, and Cognis neither projects nor compacts because of
 size. When the program compacts, the chat shows the usual compaction card, and
 `/compact` and the daily renewal ask the program for the summary. A fallback model of
-another provider in the same chat follows the rules on this page.
+another provider in the same chat follows the rules on this page. The program compacts
+within the window of step 1 below, so a context window limit applies to it too (see
+[Claude Code and Codex](configuring-providers.md#claude-code-and-codex)).
 
 ## The prompt budget
 
@@ -871,7 +873,7 @@ little.
 Compaction alone prices similarly but loses verbatim evidence on every
 rotation and costs summarization calls (~35 per chain per two weeks); projections keep
 everything recoverable. Recovery after the old within-turn projections was low
-(laforge 40 recovery calls after 340 projections, lumi 29 after 144), which
+(about one recovery call for every five or more projections), which
 supports deep projections; the within-turn target stays at 35% until the
 `context projection evidence reused` rate confirms it.
 

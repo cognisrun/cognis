@@ -309,7 +309,10 @@ class JoinedDirectTurnFence:
 
     parent: DirectTurnExecutionFence
     background: BackgroundDirectTurnFence | None = None
-    journaled_call_ids: set[str] = field(default_factory=set)
+    # The calls each (session, turn) batch has on the parent's record. Like the
+    # store, recording a batch replaces its group and settling it removes the
+    # group, so a call journaled earlier may no longer be on the record.
+    journaled: dict[tuple[str, str | None], set[str]] = field(default_factory=dict)
 
     def detach(self) -> None:
         """Continue as background work; the parent turn no longer waits."""
@@ -362,7 +365,9 @@ class JoinedDirectTurnFence:
             await self.parent.record_tool_dispatch(
                 session_id=session_id, turn_id=turn_id, descriptors=descriptors
             )
-            self.journaled_call_ids.update(str(descriptor["call_id"]) for descriptor in descriptors)
+            self.journaled[(session_id, turn_id)] = {
+                str(descriptor["call_id"]) for descriptor in descriptors
+            }
 
         await self._on_parent(journal)
 
@@ -373,12 +378,13 @@ class JoinedDirectTurnFence:
         turn_id: str | None,
         call_ids: list[str],
     ) -> None:
-        await self._on_parent(
-            lambda: self.parent.complete_tool_dispatch(
+        async def release() -> None:
+            await self.parent.complete_tool_dispatch(
                 session_id=session_id, turn_id=turn_id, call_ids=call_ids
             )
-        )
-        self.journaled_call_ids.difference_update(call_ids)
+            self.journaled.pop((session_id, turn_id), None)
+
+        await self._on_parent(release)
 
     async def bind_tool_dispatch(
         self,
@@ -391,7 +397,9 @@ class JoinedDirectTurnFence:
         dispatch_state: Literal["dispatching", "sent"],
         executor_retry_attempt: int = 0,
     ) -> None:
-        if self.background is not None and call_id not in self.journaled_call_ids:
+        if self.background is not None and call_id not in self.journaled.get(
+            (session_id, turn_id), ()
+        ):
             # A background dispatch has no parent journal entry to bind.
             if dispatch_state == "dispatching":
                 await self.background.assert_current()

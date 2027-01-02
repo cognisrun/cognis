@@ -1608,6 +1608,10 @@ async def chat_v2_retry_turn(
             admission_origin=None,
             attachments=retry_source["attachments"],
             client_message_id=retry_source["client_message_id"],
+            # One admission per failed turn: clicks on the same turn meet one retry, and
+            # a retry of that retry is a turn of its own. The source's message ID would
+            # name the first retry's row for both.
+            idempotency_key=f"retry:{turn_id}",
             is_retry=True,
             retry_source_turn_id=turn_id,
             retry_reason=RetryReason.MANUAL_RETRY,

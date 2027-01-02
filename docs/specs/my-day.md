@@ -75,6 +75,16 @@ is left out. When the editor chose stories and none remain, the edition is
 published with `news_missing:<receipt>` in `meta`, which the overview, the News
 tab and the short message report. An edition with no other evidence still fails.
 
+## Calendar and mail through integrations (0.5.0)
+
+The manifest `requires` `calendar.list_events` (enabled by `sources.calendar`)
+and `email.search_messages` (enabled by `sources.mail`). A bound requirement
+puts the integration's tool (`integrations.<capability>.tools.<operation>`) in
+the `edit` and `recap` tool overrides and its plain name in the schedules'
+`vars.tools`, which the prompts name. An unbound requirement keeps the 0.4.x
+readers, `mcp-server:*googleworkspace*:get_events` and
+`…:search_gmail_messages`, so setups that use a self-hosted server keep working.
+
 ## Shared counts and channel message (0.3.8)
 
 Overdue, due today, on you and waiting for others are defined once in the

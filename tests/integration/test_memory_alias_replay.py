@@ -11,6 +11,7 @@ from cognis.core.tool_result_settlement import append_tool_result_once
 from cognis.core.tool_router import ToolRouter
 from cognis.models.session import EventAppendResult, EventReadResult, SessionEvent
 from cognis.models.tool import ToolCall
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.builtin.memory import MEMORY_UPDATE_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_context_assembler import (
@@ -82,7 +83,7 @@ class _MemoryWithRecord(_Memory):
 async def test_context_tool_settlement_and_fresh_cache_replay_preserve_aliases() -> None:
     context_cache = _SessionCache()
     assembled = await ContextAssembler(
-        memory=_MemoryWithRecord(),
+        memory=MemoryBackends({"mnemory": _MemoryWithRecord()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=context_cache,
@@ -139,7 +140,7 @@ async def test_context_tool_settlement_and_fresh_cache_replay_preserve_aliases()
     memory.update_memory_tool.return_value = {"memory_id": MEMORY_ID}
     router = ToolRouter(
         guardrails=SimpleNamespace(),
-        memory=memory,
+        memory=MemoryBackends({"mnemory": memory}),
         session_cache=replay_cache,
     )
     registry = ToolRegistry()

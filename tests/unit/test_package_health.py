@@ -77,7 +77,12 @@ async def disable(env: PackageEnv, schedule_id: str) -> None:
 async def test_agent_setup_needs_owner_approval(tmp_path: Path, backend: str) -> None:
     from tests.unit.test_app_notifications import dashboard_client
     from tests.unit.test_app_notifications import issues as notifications
-    from tests.unit.test_package_tools import TASK_STEP, schedules, tools_for
+    from tests.unit.test_package_tools import (
+        APPROVED_TASK_STEP,
+        TASK_STEP,
+        schedules,
+        tools_for,
+    )
 
     async with package_env(tmp_path, backend) as env:
         service = await make_service(env)
@@ -87,7 +92,7 @@ async def test_agent_setup_needs_owner_approval(tmp_path: Path, backend: str) ->
             TASK_STEP,
         )
         result = await tools["package_apply"](
-            {"plan_id": setup["plan_id"], "plan_hash": setup["plan_hash"]}, TASK_STEP
+            {"plan_id": setup["plan_id"], "plan_hash": setup["plan_hash"]}, APPROVED_TASK_STEP
         )
         assert result["status"] == "applied", result
         configuration = result["configuration_id"]

@@ -74,6 +74,143 @@ class MemoryProvider(Protocol):
         ttl: int | None = None,
     ) -> dict[str, Any]: ...
 
+    async def bootstrap_agent(self, agent: AgentDefinition) -> None: ...
+
+    async def replace_bootstrap_identity(
+        self,
+        agent: AgentDefinition,
+        previous_content: str | None = None,
+        *,
+        allow_legacy_cleanup: bool = False,
+    ) -> None: ...
+
+    async def health(self) -> ProviderHealth: ...
+
+    async def aclose(self) -> None: ...
+
+    # The memory_* tools. ``cognis.tools.builtin.memory`` dispatches every tool to
+    # one of these; a backend that declines a tool's capability never receives it.
+    async def search_memories_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def find_memories_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def add_memory_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def add_memory_batch_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def update_memory_tool(
+        self,
+        memory_id: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any: ...
+
+    async def delete_memory_tool(
+        self,
+        memory_id: str,
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any: ...
+
+    async def list_memories_tool(
+        self, *, params: dict[str, Any], agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def recent_memories_tool(
+        self, *, params: dict[str, Any], agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def get_memories_by_ids_tool(
+        self, memory_ids: list[str], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+
+class AskingMemoryProvider(MemoryProvider, Protocol):
+    """A backend with the ``ask`` capability (``memory_ask``)."""
+
+    async def ask_memories_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+
+class CategorizingMemoryProvider(MemoryProvider, Protocol):
+    """A backend with the ``categories`` capability (``memory_categories``)."""
+
+    async def memory_categories_tool(
+        self, *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+
+class MemoryArtifactProvider(MemoryProvider, Protocol):
+    """A backend with the ``artifacts`` capability (``memory_*_artifact`` tools)."""
+
+    async def save_memory_artifact_tool(
+        self,
+        memory_id: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any: ...
+
+    async def get_memory_artifact_tool(
+        self,
+        memory_id: str,
+        artifact_id: str,
+        *,
+        params: dict[str, Any],
+        agent_id: str | None,
+        user_email: str | None,
+    ) -> Any: ...
+
+    async def list_memory_artifacts_tool(
+        self, memory_id: str, *, agent_id: str | None, user_email: str | None
+    ) -> Any: ...
+
+    async def get_memory_artifact_url_tool(
+        self,
+        memory_id: str,
+        artifact_id: str,
+        *,
+        payload: dict[str, Any],
+        agent_id: str | None,
+        user_email: str | None,
+    ) -> Any: ...
+
+    async def delete_memory_artifact_tool(
+        self,
+        memory_id: str,
+        artifact_id: str,
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any: ...
+
+
+class RememberingMemoryProvider(MemoryProvider, Protocol):
+    """A backend with the ``remember`` capability: the remember queue writes to it.
+
+    Remembering is signed with the backend's own service tokens, so the provider
+    exposes the auth provider that signs evidence and user events.
+    """
+
+    auth_provider: Any
+
     async def remember(
         self,
         session_id: str,
@@ -83,49 +220,12 @@ class MemoryProvider(Protocol):
         context: str | None = None,
         user_email: str | None = None,
         agent_id: str | None = None,
+        agent_owner_email: str | None = None,
     ) -> None: ...
 
-    async def add_memory(
-        self,
-        content: str,
-        memory_type: str | None = None,
-        categories: list[str] | None = None,
-        importance: str | None = None,
-        role: str = "user",
-        pinned: bool = False,
-        labels: dict[str, Any] | None = None,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> str: ...
+    async def remember_evidence(self, body: Any, evidence_jwt: str) -> Any: ...
 
-    async def search(
-        self,
-        query: str,
-        labels: dict[str, Any] | None = None,
-        categories: list[str] | None = None,
-        limit: int = 10,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> list[dict[str, Any]]: ...
-
-    async def delete_memory(
-        self,
-        memory_id: str,
-        *,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> None: ...
-
-    async def delete_memory_tool(
-        self,
-        memory_id: str,
-        *,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> None: ...
-
-    async def bootstrap_agent(self, agent: AgentDefinition) -> None: ...
-    async def health(self) -> ProviderHealth: ...
+    async def remember_user_event(self, body: Any, user_event_jwt: str) -> dict[str, Any]: ...
 
 
 class GuardrailsProvider(Protocol):
@@ -569,6 +669,15 @@ class AuthProvider(Protocol):
         governing_execution_id: str,
         governing_snapshot_id: str,
         declaration_digest: str,
+        call_facts_digest: str | None = None,
+    ) -> str: ...
+    def sign_call_facts_jwt(
+        self,
+        subject: str,
+        agent_id: str,
+        *,
+        session_id: str,
+        call_facts_digest: str,
     ) -> str: ...
     def verify_controller_jwt(self, token: str) -> dict[str, Any]: ...
     def sign_exchange_token(self, subject: str, target: str) -> str: ...

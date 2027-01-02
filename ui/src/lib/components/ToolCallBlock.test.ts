@@ -413,6 +413,70 @@ describe('ToolCallBlock delegation lineage rendering', () => {
     expect(screen.getByText('Re-review the implementation after the fix.')).toBeTruthy();
     expect(screen.queryByText('Delegated sub-session')).toBeNull();
   });
+
+  function delegateItem(result: Record<string, unknown>): ToolCallTimelineItem {
+    return {
+      id: 'tool-call:delegate',
+      kind: 'tool_call',
+      callId: 'call_delegate',
+      toolName: 'delegate',
+      status: 'completed',
+      timestamp: '2026-01-01T00:00:10Z',
+      arguments: { task: 'Read-only fact finding', agent_id: 'system:explore' },
+      result: JSON.stringify(result),
+      delegation: {
+        childSessionId: 'sess_child',
+        status: 'started',
+        startedAt: '2026-01-01T00:00:00Z',
+        toolCallCount: 0,
+      },
+    };
+  }
+
+  it('shows a delegate that stopped waiting as running in the background until its child ends', async () => {
+    // The parent stopped waiting for a new message: the tool call has a result,
+    // but the child is still working and has reported no progress yet.
+    const item = delegateItem({ status: 'running', session_id: 'sess_child', wait_yield_reason: 'queued_user_input' });
+    const header = () => screen.getByRole('button', { name: /Read-only fact finding/ });
+    const view = render(ToolCallBlock, { item });
+
+    expect(header()).toHaveTextContent('In background');
+    expect(header()).not.toHaveTextContent('completed');
+    expect(screen.getByTestId('tool-execution-status')).toHaveTextContent('In background');
+    expect(screen.getByText('Running')).toBeTruthy();
+    expect(screen.queryByText(/tool calls/)).toBeNull();
+
+    await view.rerender({ item: { ...item, delegation: { ...item.delegation, status: 'running', toolCallCount: 12 } } });
+    expect(screen.getByText('12 tool calls')).toBeTruthy();
+
+    await view.rerender({ item: { ...item, delegation: { ...item.delegation, status: 'failed', error: 'Model limit' } } });
+    expect(header()).toHaveTextContent('failed');
+    if (header().getAttribute('aria-expanded') !== 'true') await fireEvent.click(header());
+    expect(screen.getByTestId('tool-execution-status')).toHaveTextContent('Failure');
+
+    await view.rerender({ item: { ...item, delegation: { ...item.delegation, status: 'cancelled' } } });
+    expect(header()).toHaveTextContent('cancelled');
+    expect(screen.getByTestId('tool-execution-status')).toHaveTextContent('Cancelled');
+
+    await view.rerender({ item: { ...item, delegation: { ...item.delegation, status: 'completed', toolCallCount: 40 } } });
+    expect(header()).toHaveTextContent('completed');
+  });
+
+  it('shows a delegate that never waited as running in the background', () => {
+    render(ToolCallBlock, { item: delegateItem({ status: 'started', session_id: 'sess_child' }) });
+
+    const header = screen.getByRole('button', { name: /Read-only fact finding/ });
+    expect(header).toHaveTextContent('In background');
+    expect(header).not.toHaveTextContent('completed');
+  });
+
+  it('trusts a delegate result that reports the child finished over a stale started record', () => {
+    render(ToolCallBlock, { item: delegateItem({ status: 'completed', session_id: 'sess_child', result: 'Found it.' }) });
+
+    const header = screen.getByRole('button', { name: /Read-only fact finding/ });
+    expect(header).toHaveTextContent('completed');
+    expect(header).not.toHaveTextContent('In background');
+  });
 });
 
 describe('ToolCallBlock Python kernel lifecycle', () => {

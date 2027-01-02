@@ -13,6 +13,7 @@
   import { withKnownRead } from '$lib/dashboard/conversation-read';
   import { dockChangeSaved } from '$lib/dashboard/dock-entries';
   import { recentItems } from '$lib/dashboard/recent-items';
+  import { loadMainAssistant, mainAssistantId } from '$lib/stores/main-assistant';
   import {
     appsLauncher, openPageItem, phoneDock, phoneDockPage, phoneDockScope, phonePageDocument, phoneProjectDock, phoneWindowHref,
   } from '$lib/dashboard/phone-dock';
@@ -57,6 +58,7 @@
   $effect(() => {
     if (!narrow || !email || model || coldApps || coldLoading) return;
     coldLoading = true;
+    void loadMainAssistant();
     // The apps and agents the dashboard would have loaded: the bar draws avatars and icons only once it has both.
     Promise.all([
       api.packages.configurations().catch(() => []),
@@ -104,11 +106,14 @@
   });
   const identityReady = $derived(model !== null || (coldApps !== null && coldAgents !== null && coldPending === 0));
   const reportPinError = (caught: unknown) => addToast(asApiError(caught).message || 'Could not update the Dock.', 'error');
+  const reportOpenError = (caught: unknown) => addToast(asApiError(caught).message || 'Could not open this agent.', 'error');
   const launcher = $derived(model?.launcher ?? (coldApps && !scope ? appsLauncher(coldApps, $recentItems, $userPreferences.display.dock_pins, {
     navigate: (href) => void goto(href),
     setPinned: (key, pinned) => dockChangeSaved(setDockPinned(key, pinned), reportPinError),
     movePin: (key, position) => dockChangeSaved(moveDockPin(key, position), reportPinError),
-  }) : null));
+    openAgent: (agent) => void api.conversations.resolve({ agent_id: agent.agent_id, scope: 'agent_direct' })
+      .then((conversation) => goto(`/chat/${encodeURIComponent(conversation.conversation_id)}`), reportOpenError),
+  }, coldAgents?.find((agent) => agent.agent_id === $mainAssistantId) ?? null) : null));
   // The open items are the workspace's windows. The dashboard runs its own manager while it is on screen; on
   // every other page, and on a cold load, the bar runs one of its own over the same saved workspace (the project's
   // inside a project).
@@ -473,7 +478,7 @@
             variant="rows"
             {windows}
             {manager}
-            agents={model?.agents ?? []}
+            agents={model?.agents ?? coldAgents ?? []}
             {conversations}
             tasks={model?.tasks ?? []}
             {launcher}

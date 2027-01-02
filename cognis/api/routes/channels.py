@@ -23,6 +23,21 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/v1/channels", tags=["channels"])
 
 
+async def _validate_channel_executor(request: Request, executor_id: object) -> Any | None:
+    """Refuse a channel pinned to an executor whose host serves inference only."""
+
+    if not isinstance(executor_id, str) or not executor_id:
+        return None
+    from cognis.core.executor_policy import executor_is_inference_only, inference_only_refusal
+    from cognis.store.queries import get_executor_row
+
+    async with request.app.state.session_factory() as session:
+        row = await get_executor_row(session, executor_id, defer_observed_tools=True)
+    if row is not None and executor_is_inference_only(row):
+        return error_response(400, "executor_inference_only", inference_only_refusal(executor_id))
+    return None
+
+
 async def _validate_signal_account(request: Request, body: dict[str, Any]) -> Any | None:
     """Validate Signal-specific account configuration.
 
@@ -154,14 +169,6 @@ async def _pairing_response(
         created_at=row.created_at,
         completed_at=row.completed_at,
     )
-
-
-def _settings_with_defaults(meta: Any, settings: dict[str, Any] | None) -> dict[str, Any]:
-    resolved = {
-        field.name: field.default for field in meta.setting_fields if field.default is not None
-    }
-    resolved.update(settings or {})
-    return resolved
 
 
 def _validate_group_context_settings(settings: Any) -> Any | None:
@@ -354,7 +361,7 @@ async def create_account(request: Request) -> Any:
     if not channel_type:
         return error_response(400, "validation_error", "channel_type is required")
 
-    from cognis.channels.registry import get_channel_meta
+    from cognis.channels.registry import get_channel_meta, settings_with_defaults
 
     meta = get_channel_meta(channel_type)
     if meta is None:
@@ -393,6 +400,10 @@ async def create_account(request: Request) -> Any:
     if err is not None:
         return err
 
+    err = await _validate_channel_executor(request, body.get("executor_id"))
+    if err is not None:
+        return err
+
     # --- Channel-specific validation ---
     if channel_type == "signal":
         err = await _validate_signal_account(request, body)
@@ -422,7 +433,7 @@ async def create_account(request: Request) -> Any:
             display_name=display_name,
             agent_id=agent_id,
             user_email=user_email,
-            config=_settings_with_defaults(meta, body.get("settings")),
+            config=settings_with_defaults(meta, body.get("settings")),
             credential_refs=body.get("credential_refs", {}),
             default_conversation_id=default_conversation_id,
             default_agent_profile_id=default_agent_profile_id,
@@ -566,6 +577,15 @@ async def update_account(request: Request, account_id: str) -> Any:
             user_email=existing_row.user_email,
             agent_id=effective_agent_id,
             account_id=account_id,
+        )
+        if err is not None:
+            return err
+
+    # The placement the account ends up with, unless it ends up disabled: disabling or
+    # unpinning an account on an inference-only executor stays possible.
+    if bool(body.get("enabled", existing_row.enabled)):
+        err = await _validate_channel_executor(
+            request, body.get("executor_id", getattr(existing_row, "executor_id", None))
         )
         if err is not None:
             return err
@@ -833,19 +853,15 @@ async def handle_webhook_verification(
     account_id: str,
 ) -> Response:
     """Handle webhook verification challenges (WhatsApp, Slack, etc.)."""
-    # WhatsApp verification
+    # Meta's subscription challenge carries the verify token typed into the Meta dashboard.
     mode = request.query_params.get("hub.mode")
     if mode == "subscribe":
+        channel_manager = getattr(request.app.state, "channel_manager", None)
         verify_token = request.query_params.get("hub.verify_token", "")
         challenge = request.query_params.get("hub.challenge", "")
-
-        session_factory = request.app.state.session_factory
-        from cognis.store.queries import get_channel_account
-
-        async with session_factory() as session:
-            row = await get_channel_account(session, account_id)
-
-        if row and row.webhook_secret == verify_token:
+        if channel_manager is not None and await channel_manager.verify_subscription_token(
+            channel_type=channel_type, account_id=account_id, token=verify_token
+        ):
             return Response(content=challenge, media_type="text/plain")
         return Response(content="Verification failed", status_code=403)
 

@@ -54,25 +54,25 @@ def test_handler_due_query_renders_and_runs(tmp_path: Path, state: str) -> None:
     store = create_journal(tmp_path / "journal.duckdb")
     store.sql(
         [
-            "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call the bank', 'lumi', "
+            "INSERT INTO j.items VALUES ('rem:1', 'reminder', 'Call the bank', 'mara', "
             f"'{OWNER_ACTOR}', 'chat', '{CONVERSATION}', NULL, '{state}', 'digest', NULL, "
             "now() - INTERVAL 1 HOUR, NULL, NULL, NULL, now(), current_actor(), now(), "
             "current_actor(), NULL)",
             "INSERT INTO j.events VALUES (now(), 'rem:1', current_actor(), 'add', NULL)",
         ],
-        actor="lumi",
+        actor="mara",
         commit="add",
     )
     context = {
         "vars": {"journal": JOURNAL, "active_days": [1, 2, 3, 4, 5, 6, 7]},
-        "task": {"agent_id": "lumi"},
+        "task": {"agent_id": "mara"},
     }
     tool_call = step(template("journal-handler"), "due")["tool_call"]
 
     args = WorkflowRenderer().render_native(tool_call["args"], context)
 
     assert args["sources"] == {"j": JOURNAL}
-    assert args["params"] == {"agent": "lumi", "active_days": [1, 2, 3, 4, 5, 6, 7]}
+    assert args["params"] == {"agent": "mara", "active_days": [1, 2, 3, 4, 5, 6, 7]}
     row = due(store, args)
     hour = store.query("SELECT hour(timezone('Europe/Prague', now())) AS h")[0]["h"]
     quiet = hour >= 22 or hour < 7
@@ -83,7 +83,7 @@ def test_handler_due_query_renders_and_runs(tmp_path: Path, state: str) -> None:
 
 
 def due(store: JournalStore, args: dict[str, Any]) -> dict[str, Any]:
-    return store.sql(args["sql"], args["params"], actor="lumi")["rows"][0]
+    return store.sql(args["sql"], args["params"], actor="mara")["rows"][0]
 
 
 def test_handler_condition_routes_on_due_count() -> None:
@@ -103,12 +103,12 @@ def test_handler_prompt_names_the_handler_and_journal() -> None:
         prompt,
         {
             "vars": {"journal": JOURNAL},
-            "task": {"agent_id": "lumi"},
+            "task": {"agent_id": "mara"},
             "steps": {"due": {"outputs": {"due": 1, "decisions_only": False, "triage_rules": ""}}},
         },
     )
 
-    assert f"`{JOURNAL}`" in text and "agent_id = 'lumi'" in text
+    assert f"`{JOURNAL}`" in text and "agent_id = 'mara'" in text
     assert "triage rules" not in text
     assert (
         "For an item with `source = 'chat'`, before acting read the end of its source "
@@ -127,7 +127,7 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
     store.sql(
         [
             "INSERT INTO j.items VALUES ('chat:!bob:20261207T100000', 'triage', 'Chat: Bob', "
-            "'lumi', 'agent:lumi', 'check:matrix-chats', '!bob:example.org', "
+            "'mara', 'agent:mara', 'check:matrix-chats', '!bob:example.org', "
             "'2026-12-07T10:00:00Z', 'open', 'silent', NULL, now(), NULL, NULL, NULL, now(), "
             "current_actor(), now(), current_actor(), NULL)",
             # The collector records a triage item it adds as a check, which does not
@@ -135,7 +135,7 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
             "INSERT INTO j.events VALUES (now(), 'chat:!bob:20261207T100000', current_actor(), "
             "'check', 'matrix-chats: add')",
         ],
-        actor="lumi",
+        actor="mara",
         commit="add",
     )
     store.sql(
@@ -147,11 +147,11 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
     handler = template("journal-handler")
     context = {
         "vars": {"journal": JOURNAL, "active_days": [1, 2, 3, 4, 5, 6, 7]},
-        "task": {"agent_id": "lumi"},
+        "task": {"agent_id": "mara"},
     }
     args = WorkflowRenderer().render_native(step(handler, "due")["tool_call"]["args"], context)
 
-    value = store.sql(args["sql"], args["params"], actor="lumi")
+    value = store.sql(args["sql"], args["params"], actor="mara")
 
     hour = store.query("SELECT hour(timezone('Europe/Prague', now())) AS h")[0]["h"]
     outputs = WorkflowRenderer().render_native(
@@ -167,26 +167,26 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
 
 HANDLER_CONTEXT = {
     "vars": {"journal": JOURNAL, "active_days": [1, 2, 3, 4, 5, 6, 7]},
-    "task": {"agent_id": "lumi"},
+    "task": {"agent_id": "mara"},
 }
 
 
 def item_row(item_id: str, kind: str, urgency: str = "silent") -> str:
-    """An open item of lumi that is due now."""
+    """An open item of mara that is due now."""
     return (
-        f"('{item_id}', '{kind}', '{item_id}', 'lumi', 'agent:lumi', 'check:sweep', NULL, NULL, "
+        f"('{item_id}', '{kind}', '{item_id}', 'mara', 'agent:mara', 'check:sweep', NULL, NULL, "
         f"'open', '{urgency}', NULL, now() - INTERVAL 1 MINUTE, NULL, NULL, NULL, now(), "
         "current_actor(), now(), current_actor(), NULL)"
     )
 
 
 def awake_journal(path: Path, *rows: str, handled_minutes_ago: int | None = None, **meta: str):
-    """A journal without quiet hours holding lumi's due items.
+    """A journal without quiet hours holding mara's due items.
 
-    With handled_minutes_ago, lumi handled a triage item that long ago and the
-    collector (also lumi) has since written check rows on it.
+    With handled_minutes_ago, mara handled a triage item that long ago and the
+    collector (also mara) has since written check rows on it.
     """
-    store = create_journal(path, collector="lumi", meta={"quiet_hours": "0-0", **meta})
+    store = create_journal(path, collector="mara", meta={"quiet_hours": "0-0", **meta})
     batch = [
         "INSERT INTO j.items VALUES " + ", ".join(rows),
         "INSERT INTO j.events SELECT now(), id, current_actor(), 'check', NULL FROM j.items",
@@ -194,9 +194,9 @@ def awake_journal(path: Path, *rows: str, handled_minutes_ago: int | None = None
     if handled_minutes_ago is not None:
         batch.append(
             "INSERT INTO j.events VALUES (now() - INTERVAL "
-            f"{handled_minutes_ago} MINUTE, 'mail:old', 'lumi', 'close', NULL)"
+            f"{handled_minutes_ago} MINUTE, 'mail:old', 'mara', 'close', NULL)"
         )
-    store.sql(batch, actor="lumi", commit="seed")
+    store.sql(batch, actor="mara", commit="seed")
     return store
 
 
@@ -241,9 +241,9 @@ def test_triage_and_events_wait_for_the_batch_interval(tmp_path: Path) -> None:
 
 def test_a_stale_event_without_next_at_wakes_when_the_batch_opens(tmp_path: Path) -> None:
     stale = (
-        "('cal:old', 'event', 'cal:old', 'lumi', 'agent:lumi', 'check:sweep', NULL, NULL, "
-        "'open', 'silent', NULL, NULL, NULL, NULL, NULL, now() - INTERVAL 40 DAY, 'lumi', "
-        "now() - INTERVAL 40 DAY, 'lumi', NULL)"
+        "('cal:old', 'event', 'cal:old', 'mara', 'agent:mara', 'check:sweep', NULL, NULL, "
+        "'open', 'silent', NULL, NULL, NULL, NULL, NULL, now() - INTERVAL 40 DAY, 'mara', "
+        "now() - INTERVAL 40 DAY, 'mara', NULL)"
     )
     store = awake_journal(
         tmp_path / "journal.duckdb",
@@ -253,11 +253,11 @@ def test_a_stale_event_without_next_at_wakes_when_the_batch_opens(tmp_path: Path
     store.sql(
         [
             f"INSERT INTO j.items VALUES {stale}",
-            "INSERT INTO j.events VALUES (now(), 'cal:old', 'lumi', 'check', NULL)",
+            "INSERT INTO j.events VALUES (now(), 'cal:old', 'mara', 'check', NULL)",
             "UPDATE j.items SET next_at = NULL, updated_at = now() WHERE id = 'mail:old'",
-            "INSERT INTO j.events VALUES (now(), 'mail:old', 'lumi', 'check', NULL)",
+            "INSERT INTO j.events VALUES (now(), 'mail:old', 'mara', 'check', NULL)",
         ],
-        actor="lumi",
+        actor="mara",
         commit="stale",
     )
 

@@ -1919,11 +1919,20 @@ def test_controller_jwt_exact_contract(tmp_path: Any, monkeypatch: pytest.Monkey
 
 
 class _FakeClientBridge:
-    def __init__(self, *, old_controller: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        old_controller: bool = False,
+        protocol_version: int = 1,
+        owner_capabilities: tuple[str, ...] = (),
+    ) -> None:
         self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
         self.sent: list[dict[str, Any]] = []
         self.closed = False
         self.old_controller = old_controller
+        self.protocol_version = protocol_version
+        # Capabilities the owner negotiates besides result chunks.
+        self.owner_capabilities = owner_capabilities
 
     async def send(self, raw: str) -> None:
         frame = json.loads(raw)
@@ -1935,12 +1944,13 @@ class _FakeClientBridge:
                 "epoch": frame["target_epoch"],
             }
             if not self.old_controller:
+                capabilities = ["result_chunks_v1", *self.owner_capabilities]
                 opened.update(
                     {
                         "executor_instance_id": "executor-instance-a",
-                        "protocol_version": 1,
-                        "capabilities": ["result_chunks_v1"],
-                        "negotiated_capabilities": ["result_chunks_v1"],
+                        "protocol_version": self.protocol_version,
+                        "capabilities": capabilities,
+                        "negotiated_capabilities": capabilities,
                     }
                 )
             self.incoming.put_nowait(json.dumps(opened))
@@ -2378,6 +2388,51 @@ async def test_forwarded_new_requester_old_controller_preserves_small_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["old", "protocol_1", "protocol_2", "with_filter"])
+async def test_forwarded_inference_keeps_the_harness_cache_lifetime_only_for_an_owner_that_filters(
+    monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    # An owner from before the filter passes the field on, also to an executor that
+    # refuses it; only an owner that filters on its physical connection may get it.
+    bridge = _FakeClientBridge(
+        old_controller=owner == "old",
+        protocol_version=1 if owner == "protocol_1" else 2,
+        owner_capabilities=("harness_cache_ttl_v1",) if owner == "with_filter" else (),
+    )
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeClientBridge:
+        return bridge
+
+    monkeypatch.setattr("cognis.providers.executor.forwarding.connect", fake_connect)
+    connection = ForwardedExecutorConnection(
+        executor_id="exec-1",
+        capabilities=ExecutorCapabilities(harness_prompt_cache_ttl=True),
+        owner_id="controller-b:boot-b",
+        epoch=7,
+        owner_internal_url="http://controller-b:8000",
+        requester_owner_id="controller-a:boot-a",
+        auth_provider=SimpleNamespace(sign_controller_jwt=lambda *_args: "jwt"),
+    )
+    harness = {"epoch": 3, "config": {"model": "model", "prompt_cache_ttl": "1h"}}
+
+    chunks = [
+        chunk
+        async for chunk in connection.llm_complete_stream(
+            "request-1", [], "model", request_kwargs={"harness": harness}
+        )
+    ]
+
+    assert chunks == [{"content": "partial"}]
+    (call,) = [frame for frame in bridge.sent if frame["type"] == "call"]
+    sent = call["payload"]["kwargs"]["request_kwargs"]["harness"]
+    expected = {"model": "model", "prompt_cache_ttl": "1h"}
+    if owner != "with_filter":
+        expected = {"model": "model"}
+    assert sent == {"epoch": 3, "config": expected}
+    await connection.close()
+
+
+@pytest.mark.asyncio
 async def test_forwarded_old_controller_unnegotiated_oversized_chunks_are_call_local() -> None:
     bridge = _FakeClientBridge(old_controller=True)
 
@@ -2416,6 +2471,7 @@ async def test_forwarded_old_controller_unnegotiated_oversized_chunks_are_call_l
         (None, None, []),
         (2, ["request_chunks_v1"], ["request_chunks_v1"]),
         (1, ["request_chunks_v1"], []),
+        (2, ["harness_cache_ttl_v1"], ["harness_cache_ttl_v1"]),
     ],
 )
 def test_bridge_negotiation_matrix(

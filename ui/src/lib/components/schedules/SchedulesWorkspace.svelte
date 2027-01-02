@@ -30,7 +30,7 @@
   import { confirmScheduleRunNow, matchesScheduleFilters, type ScheduleVisibilityFilter } from '$lib/schedules';
   import { confirmAction } from '$lib/stores/confirm';
   import { addToast } from '$lib/stores/toasts';
-  import type { Agent, Conversation, Project, Schedule, Skill, Workflow } from '$lib/types/api';
+  import type { Agent, Conversation, IntarisEvaluation, Project, Schedule, Skill, Workflow } from '$lib/types/api';
   import AlertTriangle from 'lucide-svelte/icons/alert-triangle';
 import Calendar from 'lucide-svelte/icons/calendar';
 import Clock from 'lucide-svelte/icons/clock';
@@ -111,7 +111,7 @@ import Zap from 'lucide-svelte/icons/zap';
     on_finish_instructions: '',
     interaction_mode_override: 'none' as 'none' | 'explicit_gates' | 'step_requests',
     allow_policy_text: '',
-    intaris_evaluation: '' as '' | 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy',
+    intaris_evaluation: '' as '' | IntarisEvaluation,
     deny_policy_text: ''
   });
 

@@ -131,6 +131,10 @@ workflow contract.
 _TOOL_GUIDANCE_TEMPLATE = """\
 ## Tools
 
+- Make independent tool calls in parallel. When calls do not depend on each \
+other's results, make all of them in the same response, as many as the work \
+allows. Make a call that needs an earlier result only after that result \
+arrives.
 - Call a tool directly only when its schema is visible. Otherwise discover it \
 with `search_tools` when available; never guess a hidden tool. This also \
 applies to tools named in these instructions and in skills.
@@ -147,8 +151,7 @@ content.
 `description`, which names the job in reminders. Read it with `bash_output` \
 only when you need output, stop abandoned jobs with `bash_kill`, and route both \
 to the job's executor.
-- Make independent calls in parallel. After a failure, read the error before \
-retrying.
+- After a failure, read the error before retrying.
 - When `python_execute` is in your inventory, use it with nested tool calls \
 for bulk reads: many similar calls, joins across tools, or large outputs you \
 only need to filter or aggregate. Only its emitted result enters your context. \

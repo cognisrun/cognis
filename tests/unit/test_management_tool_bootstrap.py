@@ -60,7 +60,7 @@ def _access(**updates: object) -> RuntimeAccessContext:
 
 def _registry(agent: AgentDefinition, access: RuntimeAccessContext) -> ToolRegistry:
     registry = ToolRegistry()
-    for tool in select_static_tools(agent, access_context=access):
+    for tool in select_static_tools(agent, memory_installed=frozenset(), access_context=access):
         registry.register(RegisteredTool(definition=tool))
     return registry
 
@@ -275,12 +275,17 @@ async def test_management_assignment_crud_and_raw_opt_in(tmp_path: Path) -> None
             row = await get_agent(db, agent.agent_id)
             enabled_agent = _agent(tools=row.tools)
         assert "manage_settings" in {
-            tool.name for tool in select_static_tools(enabled_agent, access_context=access)
+            tool.name
+            for tool in select_static_tools(
+                enabled_agent, memory_installed=frozenset(), access_context=access
+            )
         }
         assert "manage_settings" not in {
             tool.name
             for tool in select_static_tools(
-                enabled_agent, access_context=_access(parent_session_id="child-parent")
+                enabled_agent,
+                memory_installed=frozenset(),
+                access_context=_access(parent_session_id="child-parent"),
             )
         }
         assert (await action({**grant, "action": "tools_remove"}, approved=True))[
@@ -290,18 +295,22 @@ async def test_management_assignment_crud_and_raw_opt_in(tmp_path: Path) -> None
             row = await get_agent(db, agent.agent_id)
             assert "manage_settings" not in {
                 tool.name
-                for tool in select_static_tools(_agent(tools=row.tools), access_context=access)
+                for tool in select_static_tools(
+                    _agent(tools=row.tools), memory_installed=frozenset(), access_context=access
+                )
             }
         assert (await action({**grant, "action": "tools_set"}, approved=True))[
             "status"
         ] == "updated"
-        invalid = await action({**grant, "agent_id": "managed-secondary"})
+        invalid = await action({**grant, "agent_id": "managed-secondary"}, approved=True)
         assert invalid["status"] == "invalid"
         with pytest.raises(AgentManagementError):
-            await action({**grant, "agent_id": "other-owned"})
+            await action({**grant, "agent_id": "other-owned"}, approved=True)
         conflict = await action({**grant, "deny_tools": ["builtin:manage_settings"]}, approved=True)
         assert conflict["status"] == "invalid"
-        created = await action({"action": "create", "name": "Default-off management"})
+        created = await action(
+            {"action": "create", "name": "Default-off management"}, approved=True
+        )
         assert not created["agent"]["tools"]["allow_tools"]
 
         # Generic settings deliberately excludes tool configuration. Keep that
@@ -312,7 +321,7 @@ async def test_management_assignment_crud_and_raw_opt_in(tmp_path: Path) -> None
             "settings": {"opt_in_builtin_tools": ["builtin:manage_settings"]},
         }
         with pytest.raises(AgentManagementError, match="Unsupported settings field"):
-            await action(raw)
+            await action(raw, approved=True)
         raw_tools: dict = {}
         _apply_tools_setting(
             raw_tools,

@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from cognis.core.artifact_revisions import ContentActor
+from cognis.core.project_access import runtime_allows_membership
 from cognis.knowledgebase.access import KnowledgebaseAccessContext
 from cognis.models.knowledgebase import (
     KnowledgebaseAttachRequest,
@@ -354,12 +355,15 @@ def build_knowledgebase_tool_handlers(service: Any | None) -> dict[str, Any]:
         if not isinstance(agent_owner_email, str):
             agent_owner_email = None
         project_id = runtime_access.get("project_id")
+        conversation_id = runtime_access.get("conversation_id")
         return KnowledgebaseAccessContext(
             actor_email=actor,
             agent_id=agent_id,
             agent_owner_email=agent_owner_email,
             project_id=project_id if isinstance(project_id, str) and project_id else None,
             project_only=runtime_access.get("project_only") is True,
+            membership=runtime_allows_membership(runtime_access),
+            work_conversation_id=conversation_id if isinstance(conversation_id, str) else None,
         )
 
     def _unavailable(knowledgebase_id: str, operation: str) -> dict[str, Any]:

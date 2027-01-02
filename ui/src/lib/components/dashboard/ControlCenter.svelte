@@ -45,7 +45,8 @@
   import { addToast } from '$lib/stores/toasts';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import { auth } from '$lib/stores/auth';
-  import { shouldOfferOnboarding } from '$lib/getting-started';
+  import { shouldOfferOnboarding } from '$lib/setup';
+   import { loadMainAssistant, mainAssistantId } from '$lib/stores/main-assistant';
   import {
     gettingStartedIssue,
     mergeDashboardIssues,
@@ -369,6 +370,7 @@
       }, now);
     });
   });
+  onMount(() => void loadMainAssistant());
   const dockApps = $derived.by((): DockAppEntry[] => dockAppEntries(apps, $recentItems, Date.now()));
   const dockLauncher = $derived<DockLauncher>({
     agents: dockAgents,
@@ -379,6 +381,7 @@
       openConversationIds: openWorkspaceConversationIds,
     }),
     pins: $userPreferences.display.dock_pins,
+    lead: dockAgents.find((entry) => entry.agent.agent_id === $mainAssistantId)?.key,
     caps: workspaceDevice === 'tablet' ? DOCK_CAPS.tablet : DOCK_CAPS.desktop,
     openAgent: (agent) => void selectAgent(agent),
     newTopicChat: (agent) => openNewChat(agent.agent_id),

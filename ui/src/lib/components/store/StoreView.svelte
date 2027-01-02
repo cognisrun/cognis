@@ -12,7 +12,7 @@
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import { planFailure } from '$lib/packages';
   import {
-    categoryLabel, comesWithCognis, comesWithText, discoverRows, heroListings, instanceListings, launcherOrder, listingAction, productHref,
+    categoryLabel, comesWithCognis, comesWithText, discoverRows, heroListings, instanceListings, integrationListings, launcherOrder, listingAction, productHref,
     searchListings, silentInstances, sourceLabels,
   } from '$lib/store';
   import { appUpdateVersion, lifecycleFailure } from '$lib/store-lifecycle';
@@ -116,6 +116,7 @@
   const actionOf = (listing: StoreListing) => listingAction(listing, { configurations: apps, projectId, viewer });
   const heroes = $derived(catalog ? heroListings(catalog) : []);
   const bundled = $derived(catalog ? comesWithCognis(catalog) : []);
+  const integrations = $derived(catalog ? integrationListings(catalog) : []);
   const remote = $derived(catalog ? instanceListings(catalog) : []);
   const silent = $derived(catalog ? silentInstances(catalog) : null);
   const yourApps = $derived(launcherOrder(apps));
@@ -188,6 +189,27 @@
 
         {#if heroes.length}
           <StoreHero slides={heroes} {projectId} {actionOf} />
+        {/if}
+
+        {#if integrations.length}
+          <section aria-labelledby="store-integrations" data-testid="store-integrations">
+            <h2 id="store-integrations" class="mb-1 text-lg font-semibold text-foreground">Integrations</h2>
+            <p class="m-0 mb-3 text-sm text-muted">Connect your accounts once. Your agents and apps then use them.</p>
+            <ul class="grid gap-x-6 gap-y-1 sm:grid-cols-2 lg:grid-cols-3" aria-label="Integrations">
+              {#each integrations as listing (listing.package_id)}
+                {@const action = actionOf(listing)}
+                {@const connected = apps.some((app) => app.package_id === listing.package_id && app.status !== 'removed')}
+                <li class="flex min-w-0 items-center gap-3 border-b border-separator py-2.5" data-testid="integration-item">
+                  <AppIcon src={listing.icon_url} class="store-icon h-11 w-11" />
+                  <a href={productHref(listing.package_id, projectId)} class="min-w-0 flex-1 rounded-md focus-visible:outline focus-visible:outline-accent">
+                    <span class="block truncate text-sm font-semibold text-foreground">{listing.name}</span>
+                    <span class="block truncate text-xs text-muted">{connected ? 'Connected' : listing.tagline}</span>
+                  </a>
+                  {#if action?.href}<a href={action.href} class="store-pill shrink-0" aria-label={`${connected ? action.label : 'Connect'} ${listing.name}`}>{connected ? action.label : 'Connect'}</a>{/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
         {/if}
 
         {#each rows as row (row.id)}

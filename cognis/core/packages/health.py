@@ -27,16 +27,23 @@ from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.packages.adoption import IN_PLACE, in_place
 from cognis.core.packages.config_schema import chosen_profiles
 from cognis.core.packages.manifest import ArtifactGrantSpec, LoadedPackage
+from cognis.core.packages.ownership import LEDGER_KINDS
 from cognis.core.packages.planner import _PERMISSION_RANK
 from cognis.core.workflow_step_scope import GRANTING_ORIGINS
 from cognis.models.agent import AgentDefinition
 from cognis.models.task import task_input_result_data
+from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.content_liveness import artifact_live_clause, deliverable_live_clause
+from cognis.store.hook_opt_outs import hook_opt_outs
 from cognis.store.models import (
     Agent,
+    AgentHookAssignmentRow,
     ArtifactGrantRow,
     ArtifactRecordRow,
+    ChannelAccountRow,
     DeliverableRow,
+    InferenceRoute,
+    MCPServerRow,
     PackageConfigurationRow,
     PackageLedgerRow,
     PackagePlanRow,
@@ -57,7 +64,16 @@ MISSING = {
     "rich_document": "An app document is missing. Restore it from Trash or review the setup.",
     "artifact_grant": "An agent lost access to the app’s data. Review the setup to restore access.",
     "package_image": "A picture the app shows is missing. Restore it from Trash or review the setup.",
+    "agent": "The agent is gone or turned off. Review the setup to make it again.",
+    "hook_assignment": "A hook is no longer set for an agent. Review the setup to turn it on.",
+    "mcp_server": "The connection's MCP server is missing. Review the setup to add it again.",
+    "channel_account": "The channel account is missing. Review the setup to add it again.",
 }
+HOOK_OFF = "A hook the app turned on is off. Turn it on in the agent's settings."
+GRADE_UNAVAILABLE = (
+    "A profile of the agent uses a model grade this Cognis has no model for. "
+    "Set up the grade under Models or choose a model in the agent's settings."
+)
 SCHEDULE_DISABLED = "A schedule is off. Open it to turn it back on."
 TASK_FAILED = "The last scheduled run failed. Open it to see what happened."
 CHECK_FAILED = (
@@ -78,7 +94,44 @@ _ISSUE_TITLES: dict[PackageHealthCode, str] = {
     "task_waiting": "Scheduled run needs a reply",
     "data_stale": "Some data is out of date",
     "profile_missing": "A chosen profile is not available",
+    "hook_off": "A hook is turned off",
+    "grade_unavailable": "A model grade has no model",
+    "integration_check_failed": "The connection doesn't work",
+    "integration_needs_authorization": "The connection needs you to sign in",
+    "integration_unchecked": "The connection hasn't been checked yet",
+    "requirement_missing": "A connection the app uses is gone",
+    "requirement_unhealthy": "A connection the app uses doesn't work",
 }
+# By the check's error code; fixed text, never what a service answered.
+_CHECK_MESSAGES = {
+    "server_missing": "Its MCP server is gone. Review the setup to add it again.",
+    "server_unassigned": "No executor carries its MCP server. Review the setup.",
+    "executor_offline": "The executor that connects it is offline. Start it again.",
+    "server_not_loaded": "The executor hasn't loaded its MCP server yet. Check again shortly.",
+    "server_unavailable": "Its MCP server doesn't answer. Check that the service is reachable.",
+    "tools_missing": "Its MCP server doesn't offer the tools this connection needs.",
+    "channel_missing": "Its channel account is gone. Review the setup to add it again.",
+    "channel_disabled": "Its channel account is turned off.",
+    "channel_not_connected": "Its channel account isn't connected. Check its credentials.",
+    "server_unreachable": "Its MCP server can't be reached. Check the service's address.",
+    "destination_refused": (
+        "Its MCP server's address is private or not HTTPS, so the controller won't connect to it."
+    ),
+    "redirect_refused": (
+        "Its MCP server sends the controller to another address, which it doesn't follow. "
+        "Use the server's final address."
+    ),
+    "sign_in_refresh_failed": (
+        "The service's sign-in provider didn't renew the sign-in. Check again shortly."
+    ),
+}
+CHECK_NEEDS_AUTHORIZATION = "Sign in to the service again so your agents can use it."
+CHECK_PENDING = "Run its check to see whether it works."
+REQUIREMENT_MISSING = (
+    "The connection chosen for {capability} is gone or no longer does what the app needs. "
+    "Choose another one in the app's settings."
+)
+REQUIREMENT_UNHEALTHY = "{title}, which the app uses for {capability}, doesn't work. Open it."
 
 
 @dataclass(frozen=True)
@@ -155,6 +208,32 @@ def stale_data(resource_key: str, ages: Sequence[DataAge], now: datetime) -> lis
     if not late:
         return []
     return [Finding("warning", "data_stale", f"Not read: {', '.join(late)}.", resource_key)]
+
+
+def check_issue(status: str, error_code: str | None) -> tuple[PackageHealthCode, str, str]:
+    """A failed check's health code, title and message (fixed text, never a service answer)."""
+    if status == "needs_authorization":
+        code: PackageHealthCode = "integration_needs_authorization"
+        return code, _ISSUE_TITLES[code], CHECK_NEEDS_AUTHORIZATION
+    code = "integration_check_failed"
+    return code, _ISSUE_TITLES[code], _CHECK_MESSAGES.get(error_code or "", "Its check failed.")
+
+
+def check_findings(package: LoadedPackage | None, stored: Sequence[Any]) -> list[Finding]:
+    """The findings of an integration's checks from their stored latest results."""
+    integration = package.manifest.integration if package is not None else None
+    if integration is None:
+        return []
+    by_key = {item.check_key: item for item in stored}
+    found = []
+    for check in integration.checks:
+        result = by_key.get(check.key)
+        if result is None:
+            found.append(Finding("warning", "integration_unchecked", CHECK_PENDING, check.resource))
+        elif result.status != "ok":
+            code, _, message = check_issue(result.status, result.error_code)
+            found.append(Finding("error", code, message, check.resource))
+    return found
 
 
 def grant_permissions(package: LoadedPackage | None) -> dict[str, str]:
@@ -305,9 +384,75 @@ async def _check_owner_health(
             .distinct()
         ),
     )
+    servers = await _found(
+        db,
+        ids("mcp_server"),
+        lambda found: sa.select(MCPServerRow.server_id).where(
+            MCPServerRow.server_id.in_(found), MCPServerRow.owner_email == owner
+        ),
+    )
+    accounts = await _found(
+        db,
+        ids("channel_account"),
+        lambda found: sa.select(ChannelAccountRow.account_id).where(
+            ChannelAccountRow.account_id.in_(found), ChannelAccountRow.user_email == owner
+        ),
+    )
     access = await _access(db, owner, ids("artifact_grant"))
     wanted = await _wanted_enabled(
         db, owner, [row.configuration_id for row, _, _ in configurations]
+    )
+    agents = {
+        agent_id: profiles
+        for agent_id, profiles in await db.execute(
+            sa.select(Agent.agent_id, Agent.agent_profiles).where(
+                Agent.agent_id.in_(ids("agent")),
+                Agent.owner_email == owner,
+                Agent.status == "active",
+            )
+        )
+    }
+    hooks = {
+        f"{hook_id}@{agent_id}": enabled
+        for agent_id, hook_id, enabled in await db.execute(
+            sa.select(
+                AgentHookAssignmentRow.agent_id,
+                AgentHookAssignmentRow.hook_id,
+                AgentHookAssignmentRow.enabled,
+            ).where(
+                AgentHookAssignmentRow.agent_id.in_(
+                    {item.resource_id.rpartition("@")[2] for item in entries}
+                )
+            )
+        )
+    }
+    # Hooks the person turned off or removed on purpose (``hooks.HOOK_OPT_OUTS``).
+    opted_out = {
+        f"{hook_id}@{agent_id}"
+        for agent_id, tools in await db.execute(
+            sa.select(Agent.agent_id, Agent.tools).where(
+                Agent.agent_id.in_(
+                    {
+                        item.resource_id.rpartition("@")[2]
+                        for item in entries
+                        if item.kind == "hook_assignment"
+                    }
+                ),
+                Agent.owner_email == owner,
+            )
+        )
+        for hook_id in hook_opt_outs(tools)
+    }
+    routes = (
+        set(
+            await db.scalars(
+                sa.select(InferenceRoute.name).where(
+                    InferenceRoute.owner_email.in_({owner, SYSTEM_USER_EMAIL})
+                )
+            )
+        )
+        if agents
+        else set()
     )
     tasks = await _latest_tasks(db, owner, list(schedules))
     pending = await pending_updates(
@@ -323,6 +468,10 @@ async def _check_owner_health(
         "duckdb_rows": data_files,
         "rich_document": documents,
         "package_image": data_files,
+        "agent": set(agents),
+        "hook_assignment": set(hooks),
+        "mcp_server": servers,
+        "channel_account": accounts,
     }
 
     results: dict[str, list[Finding]] = {}
@@ -356,6 +505,10 @@ async def _check_owner_health(
             if item.kind == "duckdb_artifact" and item.resource_id not in data_files
         }
         for key, item in sorted(ledger.items()):
+            if item.kind not in LEDGER_KINDS:
+                continue
+            if item.kind == "hook_assignment" and item.resource_id in opted_out:
+                continue
             schedule_id = item.resource_id if item.kind == "schedule" else None
             if item.kind == "artifact_grant":
                 # The access the planner requires; a package no longer installed: any.
@@ -370,6 +523,10 @@ async def _check_owner_health(
                         Finding("error", "resource_missing", MISSING[item.kind], key, schedule_id)
                     )
                 continue
+            if item.kind == "hook_assignment" and not hooks[item.resource_id]:
+                found.append(Finding("warning", "hook_off", HOOK_OFF, key))
+            if item.kind == "agent" and _missing_grade(item, agents[item.resource_id], routes):
+                found.append(Finding("warning", "grade_unavailable", GRADE_UNAVAILABLE, key))
             if schedule_id is None:
                 continue
             enabled, origin, failing = schedules[schedule_id]
@@ -402,6 +559,18 @@ async def _check_owner_health(
                 )
         results[row.configuration_id] = sorted(found, key=lambda item: item.severity != "error")
     return results
+
+
+def _missing_grade(item: PackageLedgerRow, profiles: Any, routes: set[str]) -> bool:
+    """Whether a profile the app set runs on a ``cognis/<grade>`` route nobody defined."""
+    for group in (item.detail or {}).get("groups") or {}:
+        if not group.startswith("profile:"):
+            continue
+        profile = (profiles or {}).get(group.removeprefix("profile:")) or {}
+        model = profile.get("model") or ""
+        if model.startswith("cognis/") and model.removeprefix("cognis/") not in routes:
+            return True
+    return False
 
 
 def _data_file(item: PackageLedgerRow) -> str | None:

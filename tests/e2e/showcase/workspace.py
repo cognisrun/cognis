@@ -605,7 +605,7 @@ async def seed_workspace(
         if welcome.status_code == 200:
             await _json(await client.delete(f"/api/v1/conversations/{LOCAL_CONVERSATION}"))
         # The crew is configured, so first-run setup is done for this workspace.
-        await _json(await client.put("/api/v1/onboarding", json={"status": "completed"}))
+        await _json(await client.put("/api/v1/setup", json={"action": "complete"}))
 
         listed = await _json(await client.get("/api/v1/projects"))
         by_name = {item["name"]: item["project_id"] for item in listed}

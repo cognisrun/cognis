@@ -12,7 +12,7 @@
   import { normalizeSelectedAgentProfileId } from '$lib/agents';
   import { DEFAULT_INTARIS_EVALUATION, policyFromText } from '$lib/session-policy';
   import { buildWorkflowSourceOptions, decodeWorkflowSourceValue } from '$lib/workflow-sources';
-  import type { Agent, CompletionModeFamily, Conversation, Project, Skill, Workflow } from '$lib/types/api';
+  import type { Agent, CompletionModeFamily, Conversation, IntarisEvaluation, Project, Skill, Workflow } from '$lib/types/api';
 
   let {
     agents,
@@ -82,7 +82,7 @@
     interaction_mode_override: '' as '' | 'none' | 'explicit_gates' | 'step_requests',
     escalation_timeout_seconds: '',
     allow_policy_text: '',
-    intaris_evaluation: '' as '' | 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy',
+    intaris_evaluation: '' as '' | IntarisEvaluation,
     deny_policy_text: ''
   });
   let initialForm = $state(untrack(() => JSON.stringify(form)));

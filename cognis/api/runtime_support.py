@@ -83,6 +83,7 @@ from cognis.logging import get_logger
 from cognis.mcp_runtime import disambiguate_mcp_tool_name_collisions
 from cognis.models.agent import AgentDefinition
 from cognis.models.credential import CredentialAccessError
+from cognis.models.executor_isolation import configured_isolation
 from cognis.models.skill import ResolvedSkillSet
 from cognis.models.tool import (
     MCP_SERVER_IDS_KEY,
@@ -94,7 +95,7 @@ from cognis.models.tool import (
     effective_mcp_auth_config,
     tool_matches_identifier,
 )
-from cognis.ownership import SYSTEM_USER_EMAIL, normalize_executor_scope
+from cognis.ownership import SYSTEM_USER_EMAIL, acting_owner, normalize_executor_scope
 from cognis.providers.base import ImageGenerationProvider
 from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryError
 from cognis.runtime_context import (
@@ -130,7 +131,7 @@ from cognis.tools.builtin.knowledgebase import (
     knowledgebase_tools,
 )
 from cognis.tools.builtin.mcp_management import mcp_management_tools
-from cognis.tools.builtin.memory import memory_tools
+from cognis.tools.builtin.memory import memory_tool_for_backend, memory_tools
 from cognis.tools.builtin.orchestration import orchestration_tools
 from cognis.tools.builtin.personal import (
     FEDERATION_TOOLS,
@@ -182,6 +183,15 @@ def mcp_server_assignment_key(source: ToolSource) -> str | None:
     if not server_key:
         return None
     return f"{source.type}:{server_key}"
+
+
+def _mcp_oauth_service(providers: Any) -> Any:
+    """The controller's MCP OAuth service, when it has one."""
+    if providers is None:
+        return None
+    return getattr(providers, "mcp_oauth_service", None) or getattr(
+        providers, "_mcp_oauth_service", None
+    )
 
 
 def disabled_mcp_server_keys(agent_tools_config: dict[str, Any]) -> set[str]:
@@ -385,6 +395,8 @@ def _environment_payload(snapshot: Any | None) -> dict[str, Any] | None:
         "hostname": getattr(snapshot, "hostname", None),
         "platform_os": getattr(snapshot, "platform_os", None),
         "platform_arch": getattr(snapshot, "platform_arch", None),
+        "isolation": getattr(snapshot, "isolation", "unknown"),
+        "reported_isolation": getattr(snapshot, "reported_isolation", "unknown"),
         "source": getattr(snapshot, "source", None),
         "observed_at": getattr(snapshot, "observed_at", None),
     }
@@ -1144,6 +1156,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
     from cognis.tools.builtin.speech import speech_tools
     from cognis.tools.builtin.workflow import (
         PACKAGE_APPLY_TOOL,
+        PACKAGE_CHECK_TOOL,
         PACKAGE_DISCARD_TOOL,
         PACKAGE_EXPORT_TOOL,
         PACKAGE_GET_TOOL,
@@ -1157,6 +1170,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_UNINSTALL_TOOL,
         PACKAGE_UPDATE_TOOL,
         QUERY_USAGE_TOOL,
+        SETUP_TOOL,
         WORK_RESUME_TOOL,
         WORK_START_TOOL,
     )
@@ -1172,6 +1186,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_APPLY_TOOL,
         PACKAGE_DISCARD_TOOL,
         PACKAGE_STATUS_TOOL,
+        PACKAGE_CHECK_TOOL,
         PACKAGE_PUBLISH_TOOL,
         PACKAGE_EXPORT_TOOL,
         PACKAGE_INSTALL_TOOL,
@@ -1179,6 +1194,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_UNINSTALL_TOOL,
         PACKAGE_MAKE_APP_TOOL,
         PACKAGE_RELEASE_TOOL,
+        SETUP_TOOL,
         *system_tools(),
         *artifact_tools(),
         *datetime_tools(),
@@ -1253,6 +1269,7 @@ def can_federate(sharing: Any | None) -> bool:
 def select_static_tools(
     agent: Any | None = None,
     *,
+    memory_installed: frozenset[str],
     access_context: RuntimeAccessContext | None = None,
     knowledgebase_enabled: bool = False,
     federation_enabled: bool = True,
@@ -1264,6 +1281,9 @@ def select_static_tools(
     ``candidates`` restricts the input to a subset of the static definitions;
     each tool's selection depends only on that tool, the agent and the access
     context, so the subset receives exactly the full selection's decisions.
+    ``memory_installed`` is the application's installed memory backends
+    (``MemoryBackends.installed``): an agent whose backend is not among them
+    gets no memory tools, in previews and at runtime alike.
     """
     definitions = (
         candidates
@@ -1307,7 +1327,9 @@ def select_static_tools(
     allow_all_builtins = allowlist is None or "*" in allowlist
     delegation_enabled = bool(agent_tools_config.get("delegation_tools", True))
     capabilities = getattr(agent, "capabilities", None)
-    memory_disabled = capabilities is not None and not capabilities.memory_enabled
+    memory_disabled = capabilities is not None and (
+        not capabilities.memory_enabled or capabilities.memory_backend not in memory_installed
+    )
 
     disabled_categories = set(agent_tools_config.get("disabled_categories") or [])
     disabled_tools = set(agent_tools_config.get("disabled_tools") or [])
@@ -1324,9 +1346,15 @@ def select_static_tools(
     allow_skill_mutations = getattr(agent, "agent_type", "primary") != "secondary"
 
     selected: list[ToolDefinition] = []
-    for tool in definitions:
-        if memory_disabled and tool.category == "memory":
-            continue
+    for candidate in definitions:
+        tool = candidate
+        if tool.category == "memory" and capabilities is not None:
+            if memory_disabled:
+                continue
+            backend_tool = memory_tool_for_backend(tool.name, capabilities.memory_backend)
+            if backend_tool is None:
+                continue
+            tool = backend_tool
         if (
             tool.name in PERSONAL_ACCOUNT_TOOLS
             and access_context is not None
@@ -1552,6 +1580,7 @@ def _build_handler_map(
     dock_open_items_service: Any | None = None,
     federation_sharing: Any | None = None,
     external_agents: Any | None = None,
+    doctor: Any | None = None,
 ) -> dict[str, Any]:
     """Build a combined handler map for all tool sources."""
     handlers: dict[str, Any] = {}
@@ -1604,6 +1633,10 @@ def _build_handler_map(
         build_task_continuation_tool_handlers(session_factory, artifact_store=artifact_store)
     )
     handlers.update(build_datetime_tool_handlers())
+    if doctor is not None:
+        from cognis.core.setup_tool import build_setup_tool_handlers
+
+        handlers.update(build_setup_tool_handlers(session_factory, doctor, usage_access_context))
     if user_preferences_service is not None and dock_open_items_service is not None:
         handlers.update(
             build_dashboard_dock_tool_handlers(
@@ -1687,12 +1720,11 @@ def _build_remote_runtime_registry(
 
 
 def build_static_registry(
-    agent: AgentDefinition | None = None,
     *,
     knowledgebase_enabled: bool = False,
     federation_enabled: bool = True,
 ) -> ToolRegistry:
-    """Build a static ToolRegistry for one agent's builtin tools.
+    """Build the agent-independent static ToolRegistry of builtin tools.
 
     NOTE: This registry has handler=None for all tools. It is used only for
     tool listing/discovery, NOT for execution. For execution, use
@@ -1700,7 +1732,9 @@ def build_static_registry(
     """
     registry = ToolRegistry()
     for tool in select_static_tools(
-        agent, knowledgebase_enabled=knowledgebase_enabled, federation_enabled=federation_enabled
+        memory_installed=frozenset(),
+        knowledgebase_enabled=knowledgebase_enabled,
+        federation_enabled=federation_enabled,
     ):
         registry.register(RegisteredTool(definition=tool))
     return registry
@@ -1804,6 +1838,7 @@ async def _controller_tools(
     tool_agent: AgentDefinition,
     access_context: RuntimeAccessContext | None,
     knowledgebase_enabled: bool,
+    memory_installed: frozenset[str],
     image_generation: Any,
     user_email: str,
 ) -> list[ToolDefinition]:
@@ -1813,6 +1848,7 @@ async def _controller_tools(
     candidates = [tool for tool in found[1]() if tool.name == tool_name]
     tools = select_static_tools(
         tool_agent,
+        memory_installed=memory_installed,
         access_context=access_context,
         knowledgebase_enabled=knowledgebase_enabled,
         candidates=candidates,
@@ -2006,6 +2042,8 @@ def build_step_runtime_factory(
     ) -> ResolvedStepRuntime:
         tool_agent = agent
         executor_agent = executor_agent or agent
+        # Whose models the run's tools describe and use (StepContext.acting_owner).
+        models_owner = acting_owner(user_email, executor_agent.owner_email)
         # Tool and skill selection may follow another run's access context (a
         # forked child shows its source chat's tools). Ownership, executor
         # admission, handlers and cleanup always use the run's own context.
@@ -2034,8 +2072,9 @@ def build_step_runtime_factory(
                     tool_agent=tool_agent,
                     access_context=selection_context,
                     knowledgebase_enabled=knowledgebase_enabled,
+                    memory_installed=providers.memory.installed,
                     image_generation=getattr(providers, "image_generation", None),
-                    user_email=user_email,
+                    user_email=models_owner,
                 ),
                 tool_agent=tool_agent,
                 executor_agent=executor_agent,
@@ -2257,6 +2296,7 @@ def build_step_runtime_factory(
                 only_tool,
                 tool_agent=tool_agent,
                 access_context=selection_context,
+                memory_installed=providers.memory.installed,
                 knowledgebase_enabled=knowledgebase_enabled,
                 image_generation=getattr(providers, "image_generation", None),
                 user_email=user_email,
@@ -2274,6 +2314,7 @@ def build_step_runtime_factory(
                 t
                 for t in select_static_tools(
                     tool_agent,
+                    memory_installed=providers.memory.installed,
                     access_context=selection_context,
                     knowledgebase_enabled=knowledgebase_enabled,
                     federation_enabled=can_federate(getattr(providers, "federation_sharing", None)),
@@ -2284,7 +2325,7 @@ def build_step_runtime_factory(
                 agent_tools = await enrich_image_tool_model_descriptions(
                     agent_tools,
                     getattr(providers, "image_generation", None),
-                    acting_user_email=user_email,
+                    acting_user_email=models_owner,
                 )
 
             # Add dynamic web tool definitions based on available backends
@@ -2296,7 +2337,11 @@ def build_step_runtime_factory(
             )
             allowed_web_tool_names = {
                 tool.name
-                for tool in select_static_tools(tool_agent, access_context=selection_context)
+                for tool in select_static_tools(
+                    tool_agent,
+                    memory_installed=providers.memory.installed,
+                    access_context=selection_context,
+                )
                 if tool.category == "web"
             }
             agent_tools.extend(
@@ -2409,6 +2454,36 @@ def build_step_runtime_factory(
                 hard_bound=hard_bound_executor,
             )
 
+        # The owner's controller-hosted MCP servers join every executor's inventory.
+        from cognis.core.controller_mcp import inventory_tools as controller_inventory_tools
+
+        controller_mcp_tools = await controller_inventory_tools(
+            session_factory,
+            _mcp_oauth_service(providers),
+            owner_email=tool_agent.owner_email,
+            acting_user_email=user_email,
+            disabled_mcp_servers=sorted(disabled_mcp_servers),
+            conversation_id=conversation_id,
+            task_id=task_id,
+        )
+        # The same effective filters as every other tool of this plan, before any path
+        # (in-process registry, remote merge, preview) sees them.
+        controller_mcp_tools = [
+            tool
+            for tool in controller_mcp_tools
+            if program_tool_allowed(tool, program_runtime_executor_enabled(executor_config))
+            and not tool_disabled_by_agent_config(
+                tool,
+                disabled_categories=disabled_categories,
+                disabled_tools=disabled_tools,
+                disabled_mcp_servers=disabled_mcp_servers,
+            )
+            and (
+                getattr(selection_context, "control_surface", None) != "task_control"
+                or task_control_tool_allowed(tool)
+            )
+        ]
+
         if prepare_only:
             # Use the same inventory merger, but never construct handlers, spawn
             # executors, drain notices, or recover/mutate the source executor pin.
@@ -2423,6 +2498,7 @@ def build_step_runtime_factory(
                 disabled_categories=disabled_categories,
                 disabled_tools=disabled_tools,
                 disabled_mcp_servers=disabled_mcp_servers,
+                controller_mcp_tools=controller_mcp_tools,
             )
             prepared_registry = ToolRegistry()
             for definition in merged.tools:
@@ -2505,6 +2581,7 @@ def build_step_runtime_factory(
                 dock_open_items_service=getattr(providers, "dock_open_items", None),
                 federation_sharing=getattr(providers, "federation_sharing", None),
                 external_agents=getattr(providers, "external_agents", None),
+                doctor=getattr(providers, "doctor", None),
             )
             handle = await providers.executor.spawn(
                 ExecutorConfig(
@@ -2533,6 +2610,17 @@ def build_step_runtime_factory(
             registry = getattr(connection, "registry", None)
             if registry is None:
                 raise RuntimeError("Selected in-process executor did not expose a registry")
+            # No handler: the tool router calls controller-hosted servers itself. A name a
+            # controller tool owns stays the controller's, as in the remote merge.
+            from cognis.core.tool_router import controller_tool_route
+
+            for definition in controller_mcp_tools:
+                if (
+                    registry.get(definition.name) is None
+                    and definition.name not in {*DEFAULT_OFF_BUILTIN_TOOLS, CHANGE_CREDENTIAL}
+                    and controller_tool_route(definition.name) is None
+                ):
+                    registry.register(RegisteredTool(definition=definition))
 
             async def cleanup() -> None:
                 await providers.executor.cancel(handle)
@@ -2667,6 +2755,7 @@ def build_step_runtime_factory(
                                 disabled_tools=disabled_tools,
                                 disabled_mcp_servers=disabled_mcp_servers,
                                 only_tool=only_tool,
+                                controller_mcp_tools=controller_mcp_tools,
                             )
                     if getattr(selection_context, "control_surface", None) == "task_control":
                         merge_result.tools = [
@@ -2696,6 +2785,7 @@ def build_step_runtime_factory(
                             dock_open_items_service=getattr(providers, "dock_open_items", None),
                             federation_sharing=getattr(providers, "federation_sharing", None),
                             external_agents=getattr(providers, "external_agents", None),
+                            doctor=getattr(providers, "doctor", None),
                         )
                     )
                     with turn_stage("runtime.registry_build"):
@@ -2726,6 +2816,7 @@ def build_step_runtime_factory(
                             disabled_tools=disabled_tools,
                             disabled_mcp_servers=disabled_mcp_servers,
                             only_tool=only_tool,
+                            controller_mcp_tools=controller_mcp_tools,
                         )
                         if getattr(selection_context, "control_surface", None) == "task_control":
                             replacement.tools = [
@@ -2785,6 +2876,7 @@ def build_step_runtime_factory(
                         executor_id=executor_id,
                         executor_type=resolved_type,
                         fallback_source="remote_executor_metadata",
+                        isolation=configured_isolation((executor_config or {}).get("config")),
                     )
 
                     def browser_cleanup_connections() -> list[Any]:
@@ -3514,12 +3606,15 @@ async def _merge_remote_runtime_inventory(
     intaris_result: IntarisMCPResolutionResult | None = None,
     program_enabled: bool = False,
     only_tool: str | None = None,
+    controller_mcp_tools: Sequence[ToolDefinition] = (),
 ) -> RemoteInventoryMergeResult:
     """Build merged runtime-visible inventory for remote executors.
 
     With ``only_tool`` the result holds only that name's definition, which is
     the one the full merge gives it: names never interact in the merge. Intaris
     MCP tools are resolved only when no earlier source already defines the name.
+    ``controller_mcp_tools`` (controller-hosted MCP servers) merge like the
+    executor's MCP tools.
     """
     warnings: list[str] = []
     merged: list[ToolDefinition] = []
@@ -3546,7 +3641,10 @@ async def _merge_remote_runtime_inventory(
     }
     remote_defs: list[ToolDefinition] = []
     binding_access: dict[str, bool] = {}
-    for tool_data in remote_tools_data:
+    for tool_data in [
+        *remote_tools_data,
+        *(tool.model_dump(mode="json") for tool in controller_mcp_tools),
+    ]:
         tool_def = ToolDefinition.model_validate(tool_data)
         if only_tool is not None and tool_def.name != only_tool:
             continue

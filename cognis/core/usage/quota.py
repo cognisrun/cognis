@@ -12,6 +12,10 @@ from decimal import Decimal, InvalidOperation
 from cognis.api.models import CodexUsageWindowResponse, ProviderUsageResponse
 from cognis.core.usage.capture_models import UsageProviderSample
 from cognis.core.usage.projector import as_utc
+from cognis.providers.llm.anthropic_usage import (
+    CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE,
+    HARNESS_RATE_LIMITS_SOURCE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +73,12 @@ class UsageQuotaRecorder:
         """Never retain headers, URLs, plan text, limit names or response bodies."""
         if not report.ok:
             return
-        header = report.source == "anthropic_rate_limit_headers"
+        # Claude Code reads its windows from response headers too: one report, one observation.
+        header = report.source in {"anthropic_rate_limit_headers", HARNESS_RATE_LIMITS_SOURCE}
         if not header and report.source not in {
             "chatgpt_codex_usage",
             "anthropic_subscription_usage",
+            CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE,
             "elevenlabs_subscription_usage",
         }:
             return

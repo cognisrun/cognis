@@ -370,6 +370,12 @@ class InboundPipeline:
             return
         message = _effective_thread_message(message, config)
 
+        # An open managed channel binds one participant on one direct chat. Creating it was
+        # the owner's consent for exactly that sender there, so the sender allowlist and
+        # pairing do not apply while it is open, and the message goes only to that channel.
+        if await self._admit_bound_participant(message, config, executor_connection_owner):
+            return
+
         # 1. Access control
         turn_allowed = self._check_access(message, config)
         try:
@@ -787,6 +793,63 @@ class InboundPipeline:
 
         if self._observed_target_recorder is not None:
             await self._observed_target_recorder.record(message, config)
+
+    async def _admit_bound_participant(
+        self,
+        message: InboundMessage,
+        config: ChannelAccountConfig,
+        executor_connection_owner: Any | None,
+    ) -> bool:
+        """Route a managed channel participant's direct message into its channel.
+
+        Returns True when the message is handled here (including a stale executor), and
+        False when no open managed channel takes it or it ended before admission; the
+        account's own policy then decides as usual. A disabled DM policy stops the
+        participant too.
+        """
+        managed = self._managed_channel_service
+        if (
+            managed is None
+            or message.chat_type != "direct"
+            or config.dm_policy == "disabled"
+            or not await managed.binds_participant(message, user_email=config.user_email)
+        ):
+            return False
+        attachments: list[AttachmentRef] | None = None
+        if message.media:
+            attachments, _failures = await self._normalize_media_attachments(
+                message=message,
+                conversation_id=None,
+                user_email=config.user_email,
+                executor_connection_owner=executor_connection_owner,
+            )
+        if not await self._admit_executor_inbound(executor_connection_owner):
+            return True
+        admission = await managed.admit_inbound(
+            message,
+            user_email=config.user_email,
+            attachments=attachments,
+        )
+        if admission is None:
+            return False
+        try:
+            await self._record_observed_target(message, config)
+        except Exception:
+            logger.warning(
+                "channel inbound: failed to record observed target",
+                exc_info=True,
+                extra={
+                    "extra_data": {
+                        "channel_type": message.channel_type,
+                        "account_id": message.account_id,
+                    }
+                },
+            )
+        if admission is not True:
+            await managed.submit_participant_admission(
+                message, admission, sender_label=_sender_label(message)
+            )
+        return True
 
     async def _admit_executor_inbound(self, owner: Any | None) -> bool:
         """Transactionally revalidate the originating executor before persistence."""

@@ -16,6 +16,12 @@ class IntarisDependencyError(Exception):
     admission_failure: bool = False
 
 
+class IntarisAcknowledgementError(ValueError):
+    """Intaris answered, but its acknowledgement is not what Cognis asked for (session
+    flags, evaluation policy, Rules settings, delegated parent), so Cognis refuses to
+    use the session."""
+
+
 class IntarisHTTPError(httpx.HTTPStatusError, IntarisDependencyError):
     """An exhausted Intaris request, retaining its response and original cause."""
 

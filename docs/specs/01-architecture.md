@@ -112,6 +112,26 @@ executor-hosted channel adapter -> external platform/service
 The executor reuses the exact same adapter implementation as the controller.
 There is no separate thin proxy channel runtime.
 
+#### Follow-up: durable inbound webhooks across replicas
+
+Outbound messages are durable (`channel_delivery_outbox` plus the
+`CHANNEL_OUTBOX_CHANGED` cluster signal; only the lease owner delivers).
+Inbound webhooks are not: a webhook request is handled only by the replica that
+holds the account's lease. Another replica that receives it cannot hand the
+body to the owner, because cluster signals carry at most 2 KB of non-durable
+metadata and there is no controller-to-controller inbound path. Behind a load
+balancer with several replicas, a platform that pushes webhooks (the WhatsApp
+Cloud API, BlueBubbles, Google Chat) therefore loses or rejects events that
+land on a non-owner.
+
+Planned fix (option A): an inbound webhook table on the outbox model. Any
+replica verifies the signature against the stored account and its
+credentials, writes the raw body durably, answers the platform with 2xx and
+wakes the owner with a cluster signal; the owner processes rows under its
+lease with the outbox's retry loop, so nothing is lost when the lease moves.
+This is a schema change (migration, bootstrap, SQLite and PostgreSQL tests).
+Until it lands, Cognis does not ship a bundled WhatsApp Cloud API integration.
+
 ### Agent Loop Engine
 
 Runs agent conversation loops. Can run N loops concurrently (main chat +

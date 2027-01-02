@@ -40,6 +40,7 @@ from cognis.core.content_projects import (
     resolve_new_content_project_id,
 )
 from cognis.core.rich_composition import CompositionHint
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 from cognis.models.deliverable import ArtifactRevisionError
 from cognis.store.document_locks import lock_document_lineages
 from cognis.store.models import ArtifactRecordRow, BinaryTransferRow, BinaryTransferScopeRow
@@ -138,6 +139,25 @@ class ContentActor:
     conversation_id: str | None
     session_id: str | None
     human: bool = False
+    # The notes memory backend's own storage authority: it reaches only the memory
+    # store of (user_email, agent_id), and nothing else ever reaches a memory store
+    # through this module or ``data_sql`` (``memory_store_row``).
+    memory_store: bool = False
+
+
+def memory_store_row(actor: ContentActor, row: ArtifactRecordRow) -> bool:
+    """Whether ``actor`` may use ``row`` as far as memory stores are concerned.
+
+    The backend's authority admits exactly its own store; every other actor is
+    refused every memory store, whatever its grants, project or ownership.
+    """
+    if row.purpose not in MEMORY_STORE_PURPOSES:
+        return not actor.memory_store
+    return (
+        actor.memory_store
+        and row.owner_email == actor.user_email
+        and row.owner_agent_id == actor.agent_id
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +258,14 @@ async def authorize_artifact_revision_target(
     )
     if target is None or target.purpose == "conversation_deliverable":
         raise not_found
+    if not memory_store_row(actor, target):
+        raise not_found
+    if actor.memory_store:
+        from cognis.core.artifact_access import artifact_row_unavailable
+
+        if artifact_row_unavailable(target):
+            raise not_found
+        return target
     if actor.human:
         if target.owner_email != actor.user_email:
             raise not_found
@@ -296,6 +324,9 @@ async def _write_project(
         # Target authorization already admitted project access or an explicit
         # lineage grant. A grant must not require project assignment a second time.
         return target.project_id
+    if actor.memory_store:
+        # A memory store is the person's own file, in no project.
+        return None
     if not actor.human:
         return await resolve_new_content_project_id(
             session,
@@ -452,6 +483,10 @@ async def write_artifact_document(
 
     from cognis.core.document_drafts import reject_draft_references
 
+    if actor.memory_store or purpose in MEMORY_STORE_PURPOSES:
+        raise ArtifactRevisionError(
+            "invalid_purpose", "Memory stores change only through the memory tools."
+        )
     if supersedes and supersedes.startswith("art_"):
         async with session_factory() as session:
             filename, mime_type, kind = await inherit_artifact_revision_metadata(
@@ -847,6 +882,10 @@ async def write_artifact_batch(
 
     from cognis.core.binary_transfers import lock_transfer_publication
 
+    if "$save_as" in outputs and (save_purpose in MEMORY_STORE_PURPOSES) != actor.memory_store:
+        raise ArtifactRevisionError(
+            "invalid_purpose", "Memory stores change only through the memory tools."
+        )
     inline: dict[str, tuple[str, int, str, int | None]] = {}
     commit_started = False
     try:

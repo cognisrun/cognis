@@ -11,7 +11,6 @@ from cognis.core.project_access import agent_works_with_project, resolve_agent_u
 from cognis.models.agent import AgentPermissions
 from cognis.store.models import Agent, KnowledgebaseRow
 from cognis.store.project_knowledge import list_project_knowledgebases
-from cognis.store.project_queries import get_project_agent_member_assignment
 from cognis.store.queries import (
     get_active_knowledgebase_grant,
     get_agent,
@@ -30,6 +29,11 @@ class KnowledgebaseAccessContext:
     project_id: str | None = None
     # Only what the project has, and nothing else of the agent's owner.
     project_only: bool = False
+    # The turn may reach the project through the person's membership (own agent, not a
+    # specialist, not federated work); see runtime_allows_membership.
+    membership: bool = False
+    # The acting conversation: work for outside people gets nothing by membership.
+    work_conversation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +87,8 @@ async def resolve_knowledgebase_access(
             agent=agent,
             user_email=context.actor_email,
             project_id=context.project_id,
+            membership=context.membership,
+            conversation_id=context.work_conversation_id,
         ):
             rows = await list_project_knowledgebases(
                 session, user_email=context.actor_email, project_id=context.project_id
@@ -189,11 +195,13 @@ async def list_available_knowledgebases(
         knowledgebase_ids=ids,
     )
     # The caller's right to run the agent was checked above.
-    if context.project_id and await get_project_agent_member_assignment(
+    if context.project_id and await agent_works_with_project(
         session,
-        agent_id=agent.agent_id,
+        agent=agent,
         user_email=context.actor_email,
         project_id=context.project_id,
+        membership=context.membership,
+        conversation_id=context.work_conversation_id,
     ):
         rows += await list_project_knowledgebases(
             session, user_email=context.actor_email, project_id=context.project_id

@@ -882,38 +882,38 @@ def test_channel_chart_uses_concise_trend_instead_of_full_table() -> None:
 def test_channel_media_manifest_does_not_render_attachment_status_text() -> None:
     payload = {
         "media_manifest": {
-            "station": {
-                "artifact_ref": "att_station",
-                "filename": "station.png",
+            "harbor": {
+                "artifact_ref": "att_harbor",
+                "filename": "harbor.png",
                 "mime_type": "image/png",
             }
         },
         "assets": [
             {
-                "id": "station",
-                "artifact_id": "att_station",
+                "id": "harbor",
+                "artifact_id": "att_harbor",
                 "mime_type": "image/png",
-                "filename": "station.png",
+                "filename": "harbor.png",
             }
         ],
         "blocks": [
             {
                 "type": "figure",
-                "asset_id": "station",
-                "alt": "Station overview",
-                "caption": "Latest station view.",
+                "asset_id": "harbor",
+                "alt": "Harbor overview",
+                "caption": "Latest harbor view.",
             }
         ],
     }
 
     assert rich_media_manifest(payload) == [
         {
-            "artifact_id": "att_station",
-            "media_key": "station",
-            "filename": "station.png",
+            "artifact_id": "att_harbor",
+            "media_key": "harbor",
+            "filename": "harbor.png",
             "mime_type": "image/png",
-            "alt": "Station overview",
-            "media_ref": "station",
+            "alt": "Harbor overview",
+            "media_ref": "harbor",
             "safe_image_only": True,
         }
     ]
@@ -926,9 +926,9 @@ def test_channel_media_manifest_does_not_render_attachment_status_text() -> None
         fallback_text="fallback",
     )
 
-    assert "<!--cognis-rich-media:station:Station overview-->" in unmaterialized
-    assert "<!--cognis-rich-media:station:Station overview-->" in materialized
-    assert "Image: Station overview" not in materialized
+    assert "<!--cognis-rich-media:harbor:Harbor overview-->" in unmaterialized
+    assert "<!--cognis-rich-media:harbor:Harbor overview-->" in materialized
+    assert "Image: Harbor overview" not in materialized
     assert "Attached image" not in materialized
     assert "Artifact ref" not in materialized
 
@@ -937,22 +937,22 @@ def test_rich_media_manifest_normalizes_persisted_asset_only_payloads() -> None:
     payload = {
         "assets": [
             {
-                "id": "station",
-                "artifact_id": "att_station",
+                "id": "harbor",
+                "artifact_id": "att_harbor",
                 "mime_type": "image/png",
-                "filename": "station.png",
+                "filename": "harbor.png",
             }
         ],
-        "blocks": [{"type": "figure", "asset_id": "station", "alt": "Station overview"}],
+        "blocks": [{"type": "figure", "asset_id": "harbor", "alt": "Harbor overview"}],
     }
 
     assert rich_media_manifest(payload) == [
         {
-            "artifact_id": "att_station",
-            "filename": "station.png",
+            "artifact_id": "att_harbor",
+            "filename": "harbor.png",
             "mime_type": "image/png",
-            "alt": "Station overview",
-            "media_ref": "station",
+            "alt": "Harbor overview",
+            "media_ref": "harbor",
             "safe_image_only": True,
         }
     ]

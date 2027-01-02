@@ -1268,7 +1268,7 @@ async def _handle_skill_load(
     the version the turn's skill plan pinned (the reader's release).
     """
     from cognis import json_codec as json
-    from cognis.core.skill_access import list_readable_skills
+    from cognis.core.skill_access import a2a_skill_limit, list_readable_skills
 
     skill_id = str(arguments.get("skill_id") or arguments.get("skill") or "").strip()
     if not skill_id:
@@ -1278,7 +1278,11 @@ async def _handle_skill_load(
     async with session_factory() as session:
         from cognis.store.models import SkillRow
 
+        # The readers below apply it too; the planned package skill skips them.
+        limit = await a2a_skill_limit(session, actor_email=user_email)
         pinned_row = await session.get(SkillRow, skill_id) if skill_id in planned else None
+        if pinned_row is not None and limit is not None and not limit.admits(pinned_row):
+            pinned_row = None
         if pinned_row is not None and pinned_row.package_id is not None:
             # The turn's plan already resolved the reader's release of this app skill.
             rows = [pinned_row]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -2050,3 +2051,200 @@ async def test_a_journal_whose_first_revision_is_gone_can_still_be_connected(
 
         assert await LiveReader(env.factory, env.store, OWNER).agent_reads(lineage, ATLAS)
         assert not await LiveReader(env.factory, env.store, OWNER).agent_reads(lineage, DUNE)
+
+
+def _release_0_4_9(tmp_path: Path) -> Path:
+    """My Day 0.4.9: the calendar and mail readers are fixed googleworkspace tools."""
+    root = tmp_path / "my-day-0.4.9"
+    shutil.copytree(Path(__file__).resolve().parents[2] / "cognis/system_skills/my-day", root)
+    manifest = json.loads((root / "cognis-package.json").read_text())
+    manifest["version"] = "0.4.9"
+    del manifest["requires"]
+    overrides = next(r for r in manifest["resources"] if r["key"] == "publish")["overrides"]
+    calendar = (
+        "['mcp-server:*googleworkspace*:get_events'] "
+        "if config.sources.calendar | default(false) else []"
+    )
+    mail = (
+        "['mcp-server:*googleworkspace*:search_gmail_messages'] "
+        "if config.sources.mail | default(false) else []"
+    )
+    overrides["/steps/5/step_profile/tool_overrides/include"] = {
+        "$eval": f"({calendar}) + ({mail}) + (['builtin:web_search'] if config.sources.news "
+        "| default(false) and config.sources.interests | default('') else [])"
+    }
+    overrides["/steps/7/step_profile/tool_overrides/include"] = {
+        "$eval": f"({calendar}) + ({mail})"
+    }
+    for resource in manifest["resources"]:
+        if resource["kind"] == "schedule":
+            del resource["vars"]["tools"]
+    (root / "cognis-package.json").write_text(json.dumps(manifest))
+    return root
+
+
+def _calendar_integration(tmp_path: Path) -> Path:
+    """A synthetic integration that provides calendar and email through one MCP server."""
+    root = tmp_path / "example-calendar"
+    root.mkdir()
+    manifest = {
+        "schema_version": 1,
+        "id": "test.example-calendar",
+        "name": "Example Calendar",
+        "publisher": "test",
+        "version": "1.0.0",
+        "license": "MIT",
+        "summary": "Synthetic calendar and mail",
+        "config_schema": {
+            "type": "object",
+            "required": ["token"],
+            "properties": {"token": {"type": "string", "x-cognis": "credential"}},
+        },
+        "integration": {
+            "provides": {
+                "calendar": {"resource": "mcp", "operations": {"list_events": "events_in_range"}},
+                "email": {"resource": "mcp", "operations": {"search_messages": "find_threads"}},
+            }
+        },
+        "resources": [
+            {
+                "key": "mcp",
+                "kind": "mcp_server",
+                "name": "example-calendar",
+                "transport": "streamable_http",
+                "url": "https://mcp.example.org/mcp",
+                "headers": {
+                    "Authorization": {"$text": "Bearer $credential:{{ config.token }}.token"}
+                },
+            }
+        ],
+    }
+    (root / "cognis-package.json").write_text(json.dumps(manifest))
+    return root
+
+
+async def _ledger(env: Any, configuration_id: str) -> dict[str, str]:
+    async with env.factory() as db:
+        return {
+            row.resource_key: row.resource_id
+            for row in await db.scalars(
+                sa.select(PackageLedgerRow).where(
+                    PackageLedgerRow.configuration_id == configuration_id
+                )
+            )
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("connected", [True, False])
+async def test_a_0_4_9_setup_keeps_its_data_and_reads_through_the_persons_connection(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch, connected: bool
+) -> None:
+    """A persisted 0.4.9 setup updates with its data; with a connection it reads through
+    it, without one it keeps its googleworkspace tools."""
+    from cognis.api.package_models import PackagePlanRequest
+    from cognis.core.packages import manifest as manifest_module
+    from cognis.core.packages import service as service_module
+    from cognis.core.packages.manifest import load_package_dir
+    from cognis.core.workflow_registry import WorkflowRegistry
+    from tests.unit.test_package_integration_apply import _seed
+
+    shipped = manifest_module.bundled_packages()
+    calendar = load_package_dir(_calendar_integration(tmp_path))
+
+    def bundle(**packages: Any) -> None:
+        found = {**shipped, calendar.manifest.id: calendar, **packages}
+        for module in (manifest_module, service_module):
+            monkeypatch.setattr(module, "bundled_packages", lambda: found)
+
+    bundle(**{"cognis.my-day": load_package_dir(_release_0_4_9(tmp_path))})
+    config = {
+        "agent": ATLAS,
+        "timezone": "Europe/Prague",
+        "morning": True,
+        "evening": True,
+        "sources": {"calendar": True, "mail": True},
+    }
+    async with package_env(tmp_path, backend) as env:
+        await _seed(env)
+        service = await make_service(env)
+        old = await plan(service, package_id="cognis.my-day", action="configure", config=config)
+        assert old.package_version == "0.4.9"
+        setup = await service.apply_plan(OWNER, old.plan_id, old.plan_hash)
+        assert setup.status == "applied", setup
+        before = await _ledger(env, str(setup.configuration_id))
+        kept = await controller_sql(
+            {
+                "sources": {"b": before["ledger"]},
+                "sql": ["INSERT INTO b.meta VALUES ('kept', 'yes')"],
+                "commit": "existing data",
+            },
+            factory=env.factory,
+            store=env.store,
+            actor=owner_actor(OWNER),
+            call_id="existing-data",
+        )
+        assert not kept.is_error, kept.output
+        provider = None
+        if connected:
+            connection = await service.create_plan(
+                OWNER,
+                PackagePlanRequest.model_validate(
+                    {
+                        "package_id": "test.example-calendar",
+                        "action": "configure",
+                        "config": {"token": "tok"},
+                    }
+                ),
+            )
+            applied_connection = await service.apply_plan(
+                OWNER, connection.plan_id, connection.plan_hash
+            )
+            assert applied_connection.status == "applied", applied_connection
+            provider = applied_connection.configuration_id
+
+        bundle()
+        service = await make_service(env)
+        update = await plan(
+            service,
+            package_id="cognis.my-day",
+            action="configure",
+            configuration_id=setup.configuration_id,
+        )
+        assert update.package_version == "0.5.0"
+        assert update.config.get("integrations", {}) == (
+            {"calendar": provider, "email": provider} if connected else {}
+        )
+        applied = await service.apply_plan(OWNER, update.plan_id, update.plan_hash)
+        assert applied.status == "applied", applied
+
+        after = await _ledger(env, str(setup.configuration_id))
+        assert after["ledger"] == before["ledger"] and after["today"] == before["today"]
+        meta = await LiveReader(env.factory, env.store, OWNER).table(
+            after["ledger"], "b", "meta", "key", "value"
+        )
+        assert meta.values["kept"] == "yes"
+        async with env.factory() as db:
+            for phase in ("morning", "evening"):
+                schedule = await db.get(Schedule, after[phase])
+                assert schedule is not None
+                assert schedule.task_template["vars"]["tools"] == (
+                    {"calendar": "events_in_range", "mail": "find_threads"}
+                    if connected
+                    else {"calendar": "get_events", "mail": "search_gmail_messages"}
+                )
+        workflow = await WorkflowRegistry(env.factory).get(after["publish"], owner_email=OWNER)
+        assert workflow
+        editor = next(step for step in workflow.steps if step.name == "edit")
+        assert editor.step_profile.tool_overrides.include == (
+            [
+                "mcp-server:example-calendar:events_in_range",
+                "mcp-server:example-calendar:find_threads",
+            ]
+            if connected
+            else [
+                "mcp-server:*googleworkspace*:get_events",
+                "mcp-server:*googleworkspace*:search_gmail_messages",
+            ]
+        )

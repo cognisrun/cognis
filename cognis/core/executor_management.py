@@ -26,6 +26,8 @@ from cognis.core.executor_availability import (
 )
 from cognis.core.executor_policy import (
     ensure_executor_type_allowed,
+    executor_is_inference_only,
+    inference_only_refusal,
     load_executor_policy,
     validate_executor_mcp_scope,
 )
@@ -43,6 +45,11 @@ from cognis.models.credential import EXECUTOR_TOKEN_PURPOSE
 from cognis.models.executor_inference import (
     executor_local_inference_config_status,
     resolve_executor_local_inference_config,
+)
+from cognis.models.executor_isolation import (
+    ISOLATION_CONFIG_KEY,
+    ISOLATION_VALUES,
+    configured_isolation,
 )
 from cognis.models.executor_resources import normalize_executor_resource_snapshot
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
@@ -145,6 +152,7 @@ def _executor_to_response(row: Any) -> ExecutorConfigResponse:
         ollama_port=inference_config.ollama_runtime.port,
         ollama_endpoint=inference_config.ollama_runtime.endpoint,
         local_inference_config_status=executor_local_inference_config_status(row),
+        inference_only=executor_is_inference_only(row),
         # As for the providers of the executor's own owner.
         harnesses=[
             harness_host_report(row, harness, provider_owner=row.owner_email)
@@ -194,7 +202,30 @@ async def _clear_executor_defaults(session: Any, owner_email: str) -> None:
     await session.execute(update(ExecutorRow).where(owner_filter).values(is_default=False))
 
 
+def _require_isolation_authority(
+    actor: ManagementActor, config: dict[str, Any] | None, current: dict[str, Any] | None
+) -> None:
+    """Only an administrator sets or changes an executor's policy isolation.
+
+    Intaris's rules profile allows more on an isolated executor, so an owner
+    must not be able to declare their own machine isolated.
+    """
+    if config is None or actor.role == "admin":
+        return
+    if configured_isolation(config) != configured_isolation(current):
+        raise api_exception(403, "forbidden", "Only admins can set the isolation of an executor")
+
+
 def _validate_runtime_config(config: dict[str, Any]) -> None:
+    isolation = config.get(ISOLATION_CONFIG_KEY)
+    if isolation is not None and (
+        not isinstance(isolation, str) or isolation not in ISOLATION_VALUES
+    ):
+        raise api_exception(
+            400,
+            "validation_error",
+            f"{ISOLATION_CONFIG_KEY}: expected one of {', '.join(sorted(ISOLATION_VALUES))}",
+        )
     try:
         resolve_executor_local_inference_config(config)
     except ValueError as exc:
@@ -209,6 +240,23 @@ def _validate_runtime_config(config: dict[str, Any]) -> None:
         raise api_exception(
             400, "validation_error", f"{HARNESS_RUNTIME_CONFIG_KEY}: {problems}"
         ) from exc
+
+
+def _refuse_tool_work_on_inference_only(row: Any, updates: dict[str, Any]) -> None:
+    """Refuse tools, tool groups or MCP servers on an executor whose host serves inference only.
+
+    Clearing them stays allowed, so such an executor's record can be cleaned up.
+    """
+
+    if not executor_is_inference_only(row):
+        return
+    config = updates.get("config")
+    if (
+        updates.get("enabled_tools")
+        or updates.get("enabled_tool_groups")
+        or (isinstance(config, dict) and config.get(MCP_SERVER_IDS_KEY))
+    ):
+        raise api_exception(400, "executor_inference_only", inference_only_refusal(row.executor_id))
 
 
 async def list_executors_route(
@@ -277,6 +325,7 @@ async def create_executor_route(
 ) -> ExecutorConfigResponse:
     actor.require_mutation()
     _validate_runtime_config(body.config)
+    _require_isolation_authority(actor, body.config, None)
     _enforce_executor_creation_rules(actor, executor_type=body.executor_type, shared=body.shared)
     policy = await load_executor_policy(deps.session_factory)
     try:
@@ -554,8 +603,10 @@ async def update_executor_route(
                 "executor_config_conflict",
                 "Executor configuration changed; reload it before saving",
             )
+        _refuse_tool_work_on_inference_only(existing, updates)
         previous_inference = resolve_executor_local_inference_config(existing.config or {})
         _validate_runtime_config(updates.get("config", existing.config or {}))
+        _require_isolation_authority(actor, updates.get("config"), existing.config)
         executor_type = str(updates.get("executor_type", existing.executor_type))
         next_shared = bool(updates.get("shared", _executor_is_shared(existing)))
         executor_owner = _resolve_executor_owner(actor, next_shared)

@@ -44,6 +44,7 @@ For speech-provider setup, the optional listening preference, the
 
 Depending on your role, the settings workspace can include:
 
+- setup, Doctor and the main assistant
 - providers
 - routing
 - web search
@@ -57,6 +58,7 @@ Depending on your role, the settings workspace can include:
 Each section is also reachable by a clean URL so you can bookmark or link to
 a specific tab:
 
+- `/settings/setup`
 - `/settings/providers`
 - `/settings/routing`
 - `/settings/secrets`
@@ -73,11 +75,26 @@ Only the selected section's data is loaded; unrelated diagnostics and registries
 do not delay it. Navigation warnings apply to unsaved edits in that section,
 not to values initialized when its form opens.
 
+## Setup
+
+**Settings → Setup** (`/settings/setup`) holds three things:
+
+- **Main assistant**: your own agent that leads the dock and gets every "Ask … to
+  fix it" request.
+- **Run setup again**: the [five steps of Setup](getting-started.md#2-run-setup).
+  Nothing you have is replaced.
+- **Doctor**: one real call per model grade, a tool run and the browser check of
+  each executor, your apps and the services. A failed check is also a
+  notification that your assistant can fix.
+
+An agent does the same through the `cognis_setup` tool: progress and choices,
+the main assistant, Doctor and open system notices. It changes them only in your
+own chat with it.
+
 ## Agent-operated instance management
 
-QuickStart enables full instance-management tool access for the first agent by
-default, independent of the selected agent template. Its available management
-skills are attached and auto-loaded. Advanced options allow explicit opt-out.
+No agent manages the instance until you turn it on, for example with **Let my
+assistant manage Cognis** in Setup. That attaches the tools and skills below.
 Existing agents are not silently upgraded: enable individual tools in the agent
 editor and attach the corresponding skills.
 An owner can also use `manage_agents` with `tools_add` to assign an individual
@@ -281,6 +298,7 @@ at once; apps that people already have keep working.
 | `federation.principal_requests_per_minute` | `120` | Requests that one person on another instance, or one access key, may send |
 | `federation.a2a_max_concurrent_tasks_per_agent` | `2` | Messages from other instances and from programs with an access key that one agent works on at the same time. More are rejected |
 | `federation.a2a_tasks_per_principal_per_hour` | `30` | Messages that one person on another instance, or one access key, may send to agents here in an hour |
+| `a2a.access_keys_enabled` | `true` | Whether programs outside Cognis can use agents with an access key. Independent of the federation mode and the trusted instances. Off refuses every request with a key and issuing new ones |
 
 Every controller replica counts requests on its own, so the effective limit is the
 setting times the number of replicas. The two limits for agents count in the database,
@@ -319,6 +337,13 @@ browser/PWA Web Push subscription when enabled for the recipient's device. Push
 and realtime hints are best effort. The inbox survives restarts and refreshes on
 reconnect, focus, and periodically while visible. Existing history is not replayed
 as push after a restart. There is no email delivery in this feature.
+
+### System notices
+
+Problems Cognis finds on its own, such as a failed Doctor check, a missing
+capability or a new model, appear once per problem with a severity mark. **Ask ‹your
+assistant› to fix it** sends the notice to your main assistant's chat; **Discuss**
+opens that chat. A notice shows **Resolved** when the problem is gone.
 
 ## Chat loops
 

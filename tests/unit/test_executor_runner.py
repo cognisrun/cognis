@@ -831,8 +831,7 @@ async def test_handle_configure_filters_tools() -> None:
     )
 
     assert runner._configured is True
-    # Native tools filtered to read + glob; web tools (web_fetch, web_search)
-    # are always added from the default "direct" backend.
+    # Native tools filtered to read + glob.
     assert {"read", "glob"}.issubset(set(runner._tool_handlers))
     assert "bash" not in runner._tool_handlers  # not in enabled_tools
     caps_tools = ws.sent[-1]["result"]["capabilities"]["tools"]
@@ -1797,16 +1796,16 @@ async def test_prepare_mcp_runtime_reports_authorization_required_warning(
     class _UnauthorizedClient:
         async def connect(self) -> None:
             raise MCPClientError(
-                "mfg-portal",
+                "demo-portal",
                 "initialize",
                 "HTTP 401 Unauthorized",
                 error_class="httpstatuserror",
                 status_code=401,
                 auth_error="authorization_required",
-                www_authenticate='Bearer resource_metadata="https://mfg.example/.well-known/oauth-protected-resource/mcp"',
+                www_authenticate='Bearer resource_metadata="https://portal.example/.well-known/oauth-protected-resource/mcp"',
                 authorization_challenge={
                     "resource_metadata": (
-                        "https://mfg.example/.well-known/oauth-protected-resource/mcp"
+                        "https://portal.example/.well-known/oauth-protected-resource/mcp"
                     ),
                     "scope": "tools.read",
                 },
@@ -1828,9 +1827,9 @@ async def test_prepare_mcp_runtime_reports_authorization_required_warning(
     clients, discovered, statuses, warnings = await runner._prepare_mcp_runtime(
         [
             MCPServerConfig(
-                name="mfg-portal",
+                name="demo-portal",
                 transport="streamable_http",
-                url="https://mfg.example/mcp",
+                url="https://portal.example/mcp",
             )
         ],
         {},
@@ -1838,12 +1837,12 @@ async def test_prepare_mcp_runtime_reports_authorization_required_warning(
 
     assert clients == {}
     assert discovered == []
-    assert warnings == ["MCP server mfg-portal requires authorization during initialize."]
+    assert warnings == ["MCP server demo-portal requires authorization during initialize."]
     assert statuses[0]["authorization_required"] is True
     assert statuses[0]["status_code"] == 401
     assert statuses[0]["auth_error"] == "authorization_required"
     assert statuses[0]["authorization_challenge"] == {
-        "resource_metadata": "https://mfg.example/.well-known/oauth-protected-resource/mcp",
+        "resource_metadata": "https://portal.example/.well-known/oauth-protected-resource/mcp",
         "scope": "tools.read",
     }
 
@@ -2259,6 +2258,26 @@ async def test_handle_lsp_status_returns_disabled_when_manager_missing() -> None
 
     assert ws.sent[-1]["result"]["state"] == "disabled"
     assert ws.sent[-1]["result"]["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_self_test_runs_a_command_in_the_workspace(tmp_path: Path) -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    await runner._handle_configure(
+        ws, "cfg-1", {"enabled_tools": [], "config": {"browser": {"enabled": False}}}
+    )
+    runner._runtime_metadata["workspace_root"] = str(tmp_path)
+
+    await runner._handle_self_test(ws, "st-1")
+    runner._runtime_metadata["workspace_root"] = str(tmp_path / "missing")
+    await runner._handle_self_test(ws, "st-2")
+
+    healthy, missing = ws.sent[-2], ws.sent[-1]
+    assert healthy["id"] == "st-1"
+    assert healthy["result"]["command"]["status"] == "passed"
+    assert healthy["result"]["browser"] == {"status": "skipped", "code": "browser_disabled"}
+    assert missing["result"]["command"] == {"status": "failed", "code": "workspace_missing"}
 
 
 @pytest.mark.asyncio

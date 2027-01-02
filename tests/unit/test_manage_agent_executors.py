@@ -99,6 +99,8 @@ async def update(
             agent_type="primary",
         ),
         arguments={"action": "settings_update", "agent_id": "target", "settings": settings},
+        # A person approved it: an agent's change to an agent needs that.
+        self_mutation_approved=True,
     )
 
 

@@ -97,7 +97,7 @@ async def test_scheduler_successor_uses_real_admission_at_capacity(
                     conversation_id="conv-a", user_email="user@example.com", status="active"
                 ),
                 SimpleNamespace(session_id=None, status=SessionStatus.ACTIVE),
-                SimpleNamespace(agent_id="agent-1"),
+                SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
                 False,
             )
         )

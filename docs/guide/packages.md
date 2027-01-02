@@ -12,6 +12,10 @@ Three apps come with Cognis:
 | [Journal](journal.md) | Promises, reminders, decisions and things you wait for, handled when they are due |
 | [My Day](my-day.md) | A morning edition and an evening recap about your own day |
 
+Cognis also comes with [integrations](integrations.md): Google Workspace,
+GitHub, Notion, Linear, Todoist and Telegram. You connect
+them once, and apps that need a calendar, mail or tasks use them.
+
 When Cognis includes a newer version than your saved setup, choose **Update**
 in Apps or the Store. Your settings carry over. If the plan has warnings,
 review them before confirming.
@@ -55,7 +59,13 @@ app data (moved to Trash)**: then the app's documents, data files and pictures,
 made or adopted, move to Trash, where you can restore them until the Trash
 period ends. Anything something else still uses (another app, a document or a
 workflow outside the app) or that you share with other people stays, and the
-plan's details say why.
+plan's details say why. An agent an app made always stays yours; hooks the app
+turned on go off or stay on as the app says in the plan.
+
+An app can also make an agent (an agent template, offered under **New agent**) and
+turn hooks on for your agents. Unlike documents and schedules, you may change such
+an agent and its hooks directly: the app's updates then leave the parts you changed
+alone, and the plan marks them **changed locally**.
 
 While an app is installed, its documents, data, workflows and schedules belong
 to it. You cannot move them to Trash, revise its documents, change the tables

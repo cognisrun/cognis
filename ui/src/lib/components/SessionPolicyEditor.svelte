@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { IntarisEvaluation } from '$lib/types/api';
-  import { DEFAULT_INTARIS_EVALUATION } from '$lib/session-policy';
+  import { DEFAULT_INTARIS_EVALUATION, RULES_ADVISORY_POLICY_NOTE } from '$lib/session-policy';
   let {
     evaluation = $bindable<IntarisEvaluation | ''>(''),
     showEvaluation = false,
@@ -36,6 +36,7 @@
         <option value="strict">Strict</option>
         <option value="balanced">Balanced</option>
         <option value="bounded_autonomy">Bounded autonomy</option>
+        <option value="rules">Rules</option>
       </select>
       <span class="block text-xs text-muted">Effective evaluation: {(evaluation || inheritedEvaluation).replaceAll('_', ' ')}. Existing restrictions and approval controls still apply.</span>
     </label>
@@ -57,9 +58,12 @@
         bind:value={denyText}
         disabled={disabled}
         class="min-h-[96px] w-full rounded-2xl border border-danger-border bg-surface px-4 py-3 text-sm text-foreground placeholder:text-quiet focus:border-accent disabled:opacity-50"
-        placeholder="Session must not make write operations on environments reached through AWS SSM"
+        placeholder="Session must not make write operations on production environments"
       ></textarea>
       <span class="block text-xs text-quiet">Hard restrictions. Deny policies win over allow policies.</span>
     </label>
   </div>
+  {#if showEvaluation && (evaluation || inheritedEvaluation) === 'rules'}
+    <p class="mt-3 text-xs text-muted">{RULES_ADVISORY_POLICY_NOTE}</p>
+  {/if}
 </div>

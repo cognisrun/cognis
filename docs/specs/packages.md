@@ -124,10 +124,11 @@ An app hook must be a prompt (`action: prompt`); its templates are validated wit
 manifest. It exists as `app:<package id>:<name>` for the owner of a setup of the app
 that is not removed, read from that owner's newest set-up release
 (`PackageVersionRow.manifest`, so resolving it reads no package files), read-only like
-a bundled hook. Setup creates no assignment: the setup guide asks the agent to enable
-the hook for the person's agents (`manage_agents` `hook_assignments_put`), or the person
-turns it on in the agent's settings. Removing the setup stops its hooks; their
-assignments stay until removed. The Journal brings `capture` ("Capture open loops").
+a bundled hook. A `hook_assignment` resource (below) turns a hook on for an agent;
+without one, the person or their agent turns it on in the agent's settings
+(`manage_agents` `hook_assignments_put`). Removing the setup stops its own hooks. The
+Journal brings `capture` ("Capture open loops") and, from 1.6.0, turns it on for its
+handler agents and the agents in `capture_agents`.
 
 ### Expressions
 
@@ -189,6 +190,82 @@ a `$eval` given in `for_each_key`). Kinds:
 | `workflow` | `workflow_id`, `definition` (`$asset` json), `overrides` (JSON pointer → value), `derived` (JSON pointer → a named derivation evaluated at plan time and again at mutation time from current state, e.g. Journal's `check_tools`), `shared: true` when several configurations of one owner use it | `workflow_id` | `create_user_workflow` / `update_user_workflow` with a definition-digest CAS (new `expected_digest` parameter, also accepted by the `update_workflow` tool) |
 | `schedule` | `name`, `workflow_id`, `agent_id`, `agent_profile_id` (optional; a package that leaves it out keeps the live schedule's profile while its agent stays), `cron_expr`, `timezone`, `vars` (stored as `task_template.vars`), `task_title`, `task_description`, `trigger_lineages`, `precheck`, `allow_silent_completion`, `enabled` | `match` over the owner's live schedules (Journal: `workflow_id`, `agent_id`, `task_template.vars.journal`) | schedule service functions; extract update/delete from `api/routes/schedules.py` into `core/schedule_management.py`. Unrelated `task_template` fields are preserved on update |
 | `rich_document` | `template` asset, `bindings` (`${name}` placeholders), `patches` (JSON Patch after filling), `execution_agent` | adopt by `match` expression (Journal: `meta.dashboard`) or ledger | a canonical Rich publication for a human author with an explicit, validated execution agent (see below) |
+| `agent` | `name`, `description`, `personality`, `instructions` (`$asset`), `model` (`grade`), `profiles` (id → grade, description, thinking), `skills` (id, `auto_load`), `executor`, `memory`, `guardrails`, `directed_by` | ledger; a new agent gets the slug of its name, with a short hash suffix when the slug is taken | `cognis/core/agent_writes.py`, the same create/update path as `manage_agents` and the agent API; agent identity is synced after commit |
+| `hook_assignment` | `hook` (the app's own `app:<id>:<name>` or a bundled `system:` hook), `agent_id`, `enabled`, `run_separately`, `on_remove` (`off` or `keep`) | (hook, agent) | `cognis/core/hooks.py::write_hook_assignment`; the ledger records `created`, `enabled` or `observed` (already on) |
+
+**Agents.** The package owns named groups of an agent's settings: `identity`
+(name, description, personality), `instructions`, `model`, each `profile:<id>`,
+`skills`, `executor`, `memory`, `guardrails`, `delegation`. The ledger records the
+digest of every group it wrote (`detail.groups`); a group's digest covers every
+field it writes or clears (`identity` includes `display_name`, the memory backend
+its options). A later plan writes a group only while its live digest is still the
+recorded one. A group the person changed is theirs for good: the ledger lists it in
+`detail.kept_groups`, and every later plan checks that list before comparing
+values, so the group stays the person's even when a later release asks for the
+value they chose, and a release that stops declaring it never takes it back. A plan
+checks every group the ledger recorded for drift first, also the ones its release
+leaves out, so a change made while a release omitted a group stays recorded (the
+operation's detail `changed_locally` and `payload.kept`). The ledger also records a
+baseline of every setting a template may choose (`BASELINE_GROUPS`: the
+`TEMPLATE_CAPABILITIES` keys), declared or not, at creation (as the new agent stores
+it) and on every apply; nothing is written for an undeclared one. A release that
+starts to set such a setting writes it when the agent still has its baseline and
+keeps it when the person changed it. Models are grades: `model: "cognis/<grade>"` with `provider_id`
+null, through `agent_resources.grade_model_reference`, so the instance's routes
+decide the real model. Settings the platform may lack fall back through the
+`platform` expression context (`platform.memory_backends`,
+`platform.intaris_evaluations`, `platform.agent_capabilities`). An agent is never
+deleted: a remove plan detaches it (`kept`) and it stays the person's agent.
+
+Apps and people write hook assignments through one function,
+`hooks.write_hook_assignment`: it checks the digest the caller expects (also
+"absent"), then writes the agent row and the assignment only while they still
+store what it read (`store/compare_and_set.py`: `UPDATE … WHERE` the stored text
+matches, an insert that does nothing when the row exists); no affected row is a
+stale plan. SQLite runs reads outside the write transaction and ignores FOR UPDATE,
+so this, not the lock, keeps a person's concurrent change; PostgreSQL also orders
+the writers with FOR UPDATE. An app's write of an agent is conditional the same
+way on the fields its groups live in (`update_agent(unchanged_since=…)`). The app
+writes its ledger row in the same transaction. A hook assignment the
+person changed is never written (`noop`, `changed_locally`). A person who turns off
+or deletes an assignment one of their setups manages opts out of it: the hook joins
+the agent's `tools.hook_opt_outs` in the same transaction. No plan of any setup sets
+it again (`noop`, `opted_out`), also after the agent left the setup and came back,
+every app write checks the list again, and health does not report it. Only the
+person turning the hook on again takes it off the list; every other agent write
+(API, `manage_agents`, apps) keeps the list as stored: `update_agent` re-reads the
+stored `tools` in its own transaction, re-applies their opt-outs, and writes only
+while they are unchanged (`AgentWriteConflict`, 409 / a retryable tool error,
+otherwise). An assignment that was already as the app needs it before the app
+(`observed`) is never turned off or deleted by the app. The ledger keeps what was
+there before the app first changed an assignment (`prior`, `null` when there was
+none); removing a setup (or dropping the assignment from a plan) restores exactly
+that, and only while the assignment is still as the app left it. `on_remove: keep`
+leaves it.
+
+**Agent templates.** A manifest with `template: true` has exactly one `agent`
+resource; the catalog shows the flag (`PackageSummary.template`) and `/agents/new`
+offers these packages first. `GET /api/v1/agents/{id}/template` and `manage_agents`
+`get` (`agent.template`) name the live setup that made an agent and its kept
+groups. An `agent` resource with `main_assistant: true` makes the agent it
+creates the owner's main assistant (`core/setup.set_main_assistant`) unless the
+owner chose one that still qualifies; the resolver's fallback is no choice.
+Bundled templates: `cognis.assistant` (directed by any of the owner's agents,
+`main_assistant: true`) and `cognis.coding-agent` (directed by the owner's main
+assistant). Agent settings are an allowlist for every package, bundled or
+published (`TEMPLATE_CAPABILITIES` in `agent_resources.py`, checked on the
+rendered values of every plan, error `template_not_allowed`, and on the literal
+values of a release in `validate`): `memory_backend`, `guardrails_backend`
+`intaris` only, `intaris_evaluation` one of `strict`, `balanced`,
+`bounded_autonomy`, `rules`, `approval_mode` `ask`, and
+`analytics_enabled`; nothing else (no outcome limits, no backend options). A
+release names `guardrails_backend` and `approval_mode` literally. An agent's
+skills come with the same release or with Cognis; a skill that defines tools
+(authored or `.cognis.py`) must come with the same release, whose tools the
+capability review lists. No package can let its agent manage Cognis: an agent
+resource has no field for the management tools, which only the person turns on in
+the agent's own settings. Such packages carry the store capability code
+`creates_agents`.
 
 Rich templates use the placeholder syntax Journal already uses:
 `${t:key}` text, `${q:key}` text escaped for a SQL string literal, `${name}`
@@ -327,7 +404,13 @@ New tables (Alembic migration + idempotent bootstrap, SQLite and PostgreSQL):
 - `package_ledger`: `configuration_id`, `resource_key`, `kind`, `resource_id`,
   `payload_digest`, `observed_revision`, `detail` (JSON, e.g. grant
   `created`/`upgraded` with prior permission), `applied_at`; unique
-  `(configuration_id, resource_key)`.
+  `(configuration_id, resource_key)`. A row whose `kind` this release does not
+  know (`LEDGER_KINDS` in `ownership.py`; a newer replica wrote it during a rolling
+  upgrade) is left alone: health skips it, the app page does not list it, and
+  update and remove plans neither detach nor change it. A plan with an operation
+  of an unknown kind is refused before its claim (`plan_needs_newer_cognis`, 409,
+  nothing committed), and recovery leaves such a plan to a replica that knows the
+  kind, since it could not record what the operation did.
 - `package_claims`: unique `(owner_email, package_id, primary_identity)` row that
   prevents two configurations or concurrent new/adopt plans for the same primary
   resource (the journal lineage).
@@ -504,6 +587,10 @@ upstream error.
 | `task_waiting` | warning | That newest task is paused (a question, approval or gate). |
 | `data_stale` | warning | The app's own data says it has not read something for too long: a data file's `health.sql` returns `label`, `since` and `stale_at` per source. The rows are kept per revision of the file and compared with the current time on read. The app page, the list and the tools show it; it makes no notice on the dashboard. |
 | `profile_missing` | warning | A profile the configuration names is no longer one the agent can run with. The app goes on: work of an installed app falls back to the agent's own setting. |
+| `hook_off` | warning | A hook assignment the package turned on is off now. The package does not turn it on again. |
+| `grade_unavailable` | warning | A model grade an agent of the setup uses (`cognis/<grade>`) has no inference route for the owner or the instance. |
+
+An agent or hook assignment that is gone is `resource_missing`.
 
 Issues are ordered errors first, then by resource key. The list computes all
 its configurations' health with a fixed number of queries (one ledger query,
@@ -655,9 +742,120 @@ retry once on conflict by recomputing from current enabled checks. If
 setup and reconfiguration; `journal_migrate`, `journal_add_check` and
 `journal_export` remain.
 
+## Integrations
+
+An integration package connects one person to one outside service. Its manifest
+has an `integration` block and its resources are `mcp_server` and
+`channel_account` entries; the package kind is then `integration` (Store
+listings and `PackageSummary.kind` carry it).
+
+- **`mcp_server`** creates a private MCP server owned by the person
+  (`cognis/core/packages/integrations.py`). A remote HTTP server is hosted by
+  the controller (`host=controller`, spec 06): no executor is involved, so it
+  works with pod, Docker and desktop executors and for non-admin users. `headers`
+  may carry `$credential:<id>.token` references; `auth` (type `oauth2`) carries
+  issuer, authorization server, resource, scopes, the person's own `client_id`
+  and `client_secret_ref`, `authorization_params`, `send_resource_indicator`
+  and `callback_mode`.
+- **One sign-in for several servers:** servers with the same
+  `authorization_group` in one setup share one authorization holder (same
+  client, issuer, union of scopes, one refresh token). Signing in to any of them
+  signs in all. The group is the setup's: apply records membership in the
+  setup's ledger, and a server added any other way signs in alone whatever group
+  it names. Each member declares `member_origins` (`https://host`, `*` only
+  within the first label, e.g. `https://*mcp.googleapis.com`); the plan refuses a
+  member outside them, and while one is outside no member gets a token. Apply
+  records each member's origins and the group's reviewed scope union in its
+  ledger entry; the sign-in checks addresses and asks for scopes from there,
+  never from the server row. The consent asks for those scopes only (a member's
+  challenge never widens them) and is bound to the group's members, addresses,
+  client, issuer and scopes: any change invalidates the token and needs a new
+  sign-in. While the setup is installed, `manage_mcp` and the MCP server API
+  refuse changes of the `url`, `auth_config` and `host` of any server its ledger
+  records
+  (`resource_owned_by_app`); the app's next plan changes them.
+- **Callback mode:** the plan context gives `sign_in` with `mode`
+  (`controller_public` when `COGNIS_PUBLIC_BASE_URL` is HTTPS or localhost, else
+  `loopback_manual`), `client_type` (`web` or `desktop`) and `redirect_uri`.
+  A manifest may switch to `executor_loopback` with the person's own desktop
+  executor; the plan checks that the executor belongs to the owner.
+- **`channel_account`** creates a channel account bound to the person's agent,
+  credentials as `$credential` references, DM policy from the manifest. Apply
+  and remove restart the channel.
+- **Remove** deletes the servers and the channel accounts the setup made;
+  adopted (observed) servers stay. A server's sign-in state goes in the same
+  transaction (`MCPOAuthService.forget_server`: tokens and sign-in attempts);
+  afterwards a waiting attempt's executor listener is stopped and its sign-in
+  notice resolved. Deleting an MCP server through the API or `manage_mcp` does
+  the same.
+- **Credentials the setup created:** a credential saved by the setup form
+  carries `metadata.created_for = "app_setup"` (an agent may pass the same with
+  `request_credential`). The plan records such a credential in the ledger entry
+  of each resource that uses it (`detail.created_credentials`) unless another
+  setup already claims it. Remove deletes it with the resource, in the same
+  transaction, unless another MCP server, channel account or setup form of the
+  person still names it. A credential the person had before, or reused from
+  another setup, always stays.
+
+`integration.provides` maps a core capability (`cognis/core/packages/capabilities.py`:
+calendar, email, drive, docs, tasks, contacts, issues, code_hosting,
+smart_home, messaging) to a resource and the real tool names of its operations.
+
+### Checks and health
+
+`integration.checks` lists per-resource checks: `tools_present` refreshes an
+OAuth server's token at the issuer (proof of the sign-in) and runs an
+authenticated `tools/list` that must name every tool the integration's
+operations use. A check never calls a service tool. Results are stored in
+`package_checks` (migration `259_package_checks`) and shown by health as
+`integration_unchecked` (warning), `integration_needs_authorization` (no or
+expired token, also a revoked refresh token) and `integration_check_failed`
+(errors, with a missing tool as the message). The
+`package_check` tool and `POST /api/v1/package-configurations/{id}/checks` run
+them; **Check again** on the app page does the same.
+
+A changed result publishes `PACKAGE_CHECK_CHANGED` (content-free: owner,
+configuration, check key, status, previous status, error code). In the
+transaction that stores a result, a failed check or one that needs a sign-in
+opens an `app.needs_attention` system notice for the owner (dedupe key
+`package-check:<configuration_id>:<check_key>`; the health title and fixed
+message; subject package, configuration, check and error code; link to the app
+page). It carries **Fix it**, which sends the notice to the person's main
+assistant. Repeating the failure changes nothing visible; a passing check
+resolves it, a later failure reopens it as a new occurrence, and removing the
+setup resolves its notices.
+
+### Requirements
+
+An app declares `requires: {<capability>: {operations, enabled_by, title}}`.
+The configure form gets a platform field `integrations.<capability>` (widget
+`integration`) listing the person's integrations that provide all operations
+(`PackageDetail.integration_choices`). One match is used automatically.
+Templates read `integrations.<cap>.tools.<op>` (qualified tool name) and
+`integrations.<cap>.names.<op>` (plain name); with nothing bound they are
+undefined and the app falls back to its agent's own tools. Health reports
+`requirement_missing` when a chosen integration is gone and
+`requirement_unhealthy` when it fails its checks.
+
+An app whose agent reads the tool output (My Day) can require a capability
+right away. An app that parses it deterministically cannot until the format of
+every provider it accepts is known. Journal's Google recipes parse the
+`googleworkspace` server's text listings in SQL, so they stay bound to that
+server. **Follow-up:** add Journal recipes that require `calendar.list_events`
+and `email.search_messages`, with transforms written and tested against one
+recorded real response of Google's official MCP servers (reduced to a
+synthetic fixture), and keep the current recipes for existing checks.
+
+### Skill program tools
+
+`.cognis.py` skill tools stay the way for services without an official MCP
+server and with simple tokens. A Google helper may only call the Google MCP
+tools through nested calls, never Google's REST APIs: Google's Workspace AI
+Tools Addendum requires agents to reach Workspace data through Google's MCP
+servers or CLI.
+
 ## Not in v1
 
 Upload or import of packages, instance catalog sharing, store.cognis.run,
-federation, MCP server contributions (HTTP and stdio), credentials in config,
-package-shipped planner code, `requires_cognis` enforcement, Family tree and
-Pulse packages.
+federation, stdio MCP server contributions, package-shipped planner code,
+`requires_cognis` enforcement, Family tree and Pulse packages.

@@ -30,6 +30,22 @@ RESOURCE_OWNED_BY_APP = "resource_owned_by_app"
 # Ledger kinds whose resource is a document or file lineage Trash could take.
 CONTENT_KINDS = ("rich_document", "duckdb_artifact", "data_artifact", "package_image")
 DATA_KINDS = ("duckdb_artifact", "data_artifact")
+# Every ledger kind this release writes. A newer replica can record other kinds during
+# a rolling upgrade; readers, health and plans leave those rows alone for the release
+# that knows them.
+LEDGER_KINDS = frozenset(
+    {
+        *CONTENT_KINDS,
+        "workflow",
+        "schedule",
+        "duckdb_rows",
+        "artifact_grant",
+        "agent",
+        "hook_assignment",
+        "mcp_server",
+        "channel_account",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

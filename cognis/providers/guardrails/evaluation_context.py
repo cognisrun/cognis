@@ -11,6 +11,10 @@ from typing import Any
 CONTEXT_LIMIT = 8192
 ARGS_LIMIT = 65536
 _MARKER = "[TRUNCATED]"
+# Controller-asserted facts about one call (Intaris ``controller_context``).
+# The router puts them under this context key; the Intaris provider moves them
+# out of the ordinary context and signs them for the exact wire call.
+CALL_FACTS_KEY = "call_facts"
 
 
 def serialized_size(value: Any) -> int:

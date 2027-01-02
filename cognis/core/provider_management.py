@@ -14,6 +14,7 @@ from cognis.core.configuration_dependencies import assert_provider_unreferenced
 from cognis.core.executor_resolution import labels_match
 from cognis.core.harness_executors import harness_needs_local_inference
 from cognis.core.management_access import ManagementActor, check_updated_at
+from cognis.core.model_planner import StagedNotices
 from cognis.models.executor_inference import executor_local_inference_configured
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm.config_masking import keep_masked_values, mask_provider_config
@@ -43,6 +44,7 @@ from cognis.store.queries import (
 
 if TYPE_CHECKING:
     from cognis.core.harness_preparation import HarnessPreparation
+    from cognis.core.model_setup import ModelSetup
     from cognis.core.usage.price_publisher import UsagePricePublisher
 
 
@@ -359,6 +361,7 @@ class ProviderManagement:
     llm: Any
     usage_price_publisher: UsagePricePublisher | None = None
     harness_preparation: HarnessPreparation | None = None
+    model_setup: ModelSetup | None = None
 
     async def create(
         self, actor: ManagementActor, payload: LLMProviderRequest, *, preview: bool = False
@@ -418,6 +421,8 @@ class ProviderManagement:
             self.usage_price_publisher.wake()
         if self.harness_preparation is not None:
             self.harness_preparation.provider_saved(provider_id)
+        if self.model_setup is not None:
+            self.model_setup.provider_changed(provider_id)
         return row
 
     async def update(
@@ -522,6 +527,8 @@ class ProviderManagement:
             invalidate(provider_id)
         if self.harness_preparation is not None:
             self.harness_preparation.provider_saved(provider_id)
+        if self.model_setup is not None:
+            self.model_setup.provider_changed(provider_id)
         return row
 
     async def delete(
@@ -540,6 +547,13 @@ class ProviderManagement:
                 raise api_exception(404, "not_found", "LLM provider not found")
             actor.require_owner(row.owner_email)
             check_updated_at(row, expected_updated_at)
+            # Lock order: the provider row, then (through the delete's cascade) its
+            # discovery state, the order model discovery uses too.
+            await session.execute(
+                select(LLMProvider.provider_id)
+                .where(LLMProvider.provider_id == provider_id)
+                .with_for_update()
+            )
             ids = await deployment_ids(session, provider_id)
             if ids:
                 raise api_exception(
@@ -548,8 +562,16 @@ class ProviderManagement:
                     "cannot delete a provider referenced by local-model deployments",
                     details={"deployment_ids": ids},
                 )
+            notices = StagedNotices()
+            if self.model_setup is not None:
+                # Grades and automatic roles move off the provider in the same
+                # transaction; what a person pinned to it still blocks the delete.
+                _, notices = await self.model_setup.planner.reconcile_in(
+                    session, exclude_provider=provider_id
+                )
             await assert_provider_unreferenced(session, provider_id)
             if preview:
+                await session.rollback()
                 return {"preview": True, "provider_id": provider_id, "deleted": False}
             ok = await delete_llm_provider(session, provider_id)
             if self.usage_price_publisher is not None:
@@ -557,6 +579,8 @@ class ProviderManagement:
             await session.commit()
         if self.usage_price_publisher is not None:
             self.usage_price_publisher.wake()
+        if self.model_setup is not None:
+            await self.model_setup.planner.publish(notices)
         return {"ok": ok}
 
     async def set_default(

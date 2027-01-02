@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "id": "cognis.todoist",
+  "publisher": "cognis",
+  "name": "Todoist",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Your Todoist tasks for your agents, through Todoist's own MCP server and one sign-in.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your tasks and projects",
+    "category": "productivity",
+    "keywords": ["todoist", "tasks", "to-do"],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {"type": "object", "additionalProperties": false, "properties": {}},
+  "integration": {
+    "provides": {
+      "tasks": {
+        "resource": "todoist",
+        "operations": {
+          "list_tasks": "find-tasks",
+          "create_task": "add-tasks",
+          "update_task": "update-tasks",
+          "complete_task": "complete-tasks"
+        }
+      }
+    },
+    "checks": [
+      {"key": "todoist", "kind": "tools_present", "resource": "todoist"}
+    ]
+  },
+  "resources": [
+    {
+      "key": "todoist",
+      "kind": "mcp_server",
+      "name": "todoist",
+      "description": "Todoist through Todoist's MCP server",
+      "transport": "streamable_http",
+      "url": "https://ai.todoist.net/mcp",
+      "auth": {
+        "type": "oauth2",
+        "resource": "https://ai.todoist.net/mcp",
+        "callback_mode": {"$eval": "sign_in.mode"}
+      }
+    }
+  ]
+}

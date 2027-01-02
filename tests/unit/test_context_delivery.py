@@ -35,6 +35,7 @@ from cognis.models.session import (
     SessionModel,
 )
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import upsert_setting
 
@@ -323,7 +324,7 @@ async def test_routing_notice_survives_real_assembly_and_repeated_cold_replay(
             cache = SessionCache(store)
             caches.append(cache)
             assembler = ContextAssembler(
-                memory=_Memory(),
+                memory=MemoryBackends({"mnemory": _Memory()}),
                 guardrails=store,
                 llm=_LLM(),
                 session_cache=cache,
@@ -494,7 +495,7 @@ class _Turns:
         replica = SessionCache(self.store)
         self.caches.append(replica)
         return await ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=self.store,
             llm=_LLM(),
             session_cache=replica,
@@ -1237,7 +1238,7 @@ async def test_real_loop_preserves_provider_prefix_and_canonical_history(
     assembler = Assembler(max_context_tokens=1_000_000 if fallback else 0)
     assembler.persist_projection_decisions = projection_assembler.persist_projection_decisions
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=store),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=store),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=assembler,

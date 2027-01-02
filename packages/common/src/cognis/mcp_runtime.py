@@ -11,7 +11,7 @@ import re
 import ssl
 import threading
 from builtins import BaseExceptionGroup
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
 from functools import partial
@@ -617,12 +617,27 @@ class StdioMCPClient(_SessionMCPClient):
             self._stderr_logger = None
 
 
+# Builds the HTTP transport of one client; a caller that must check every destination
+# (the controller) passes one, everyone else gets httpx's default.
+HTTPTransportFactory = Callable[[], httpx.AsyncBaseTransport]
+
+
+def _transport_option(factory: HTTPTransportFactory | None) -> dict[str, Any]:
+    return {} if factory is None else {"transport": factory()}
+
+
 class SSEMCPClient(_SessionMCPClient):
     """MCP client for an HTTP SSE transport."""
 
-    def __init__(self, config: MCPServerConfig, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        config: MCPServerConfig,
+        headers: dict[str, str] | None = None,
+        http_transport: HTTPTransportFactory | None = None,
+    ) -> None:
         super().__init__(config)
         self.headers = _with_default_http_headers(headers)
+        self.http_transport = http_transport
 
     async def _enter_transport(self, exit_stack: AsyncExitStack) -> tuple[Any, Any]:
         if self.config.url is None:
@@ -632,7 +647,8 @@ class SSEMCPClient(_SessionMCPClient):
                 "MCP SSE url is required",
                 error_class="missing_url",
             )
-        logger.info("MCP sse: connecting %s (%s)", self.config.name, self.config.url)
+        # Never the URL: it can carry a path or query that identifies the person.
+        logger.info("MCP sse: connecting server_id=%s", _log_id(self.config))
         tls_context = await _http_tls_context()
 
         def client_factory(
@@ -647,6 +663,7 @@ class SSEMCPClient(_SessionMCPClient):
                 auth=auth,
                 follow_redirects=True,
                 verify=tls_context,
+                **_transport_option(self.http_transport),
             )
 
         return await exit_stack.enter_async_context(
@@ -667,15 +684,22 @@ class SSEMCPClient(_SessionMCPClient):
             url=self.config.url,
             headers=self.headers,
             timeout_seconds=self.config.connect_timeout_seconds,
+            http_transport=self.http_transport,
         )
 
 
 class StreamableHTTPMCPClient(_SessionMCPClient):
     """MCP client for the streamable HTTP transport."""
 
-    def __init__(self, config: MCPServerConfig, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        config: MCPServerConfig,
+        headers: dict[str, str] | None = None,
+        http_transport: HTTPTransportFactory | None = None,
+    ) -> None:
         super().__init__(config)
         self.headers = _with_default_http_headers(headers)
+        self.http_transport = http_transport
 
     async def _enter_transport(self, exit_stack: AsyncExitStack) -> tuple[Any, Any]:
         if self.config.url is None:
@@ -686,7 +710,7 @@ class StreamableHTTPMCPClient(_SessionMCPClient):
                 error_class="missing_url",
             )
         url = normalize_streamable_http_url(self.config.url)
-        logger.info("MCP streamable_http: connecting %s (%s)", self.config.name, url)
+        logger.info("MCP streamable_http: connecting server_id=%s", _log_id(self.config))
         client = await exit_stack.enter_async_context(
             httpx.AsyncClient(
                 headers=self.headers,
@@ -697,6 +721,7 @@ class StreamableHTTPMCPClient(_SessionMCPClient):
                     read=max(self.config.timeout_seconds, _HTTP_READ_TIMEOUT_SECONDS),
                 ),
                 verify=await _http_tls_context(),
+                **_transport_option(self.http_transport),
             )
         )
         read_stream, write_stream, *_ = await exit_stack.enter_async_context(
@@ -712,6 +737,7 @@ class StreamableHTTPMCPClient(_SessionMCPClient):
             url=normalize_streamable_http_url(self.config.url),
             headers=self.headers,
             timeout_seconds=self.config.connect_timeout_seconds,
+            http_transport=self.http_transport,
         )
 
 
@@ -721,6 +747,7 @@ async def _probe_http_authorization(
     url: str,
     headers: dict[str, str],
     timeout_seconds: int,
+    http_transport: HTTPTransportFactory | None = None,
 ) -> MCPClientError | None:
     """Best-effort HTTP auth probe after an MCP initialize timeout."""
 
@@ -731,6 +758,7 @@ async def _probe_http_authorization(
                 follow_redirects=True,
                 timeout=httpx.Timeout(max(timeout_seconds, 1), read=2),
                 verify=await _http_tls_context(),
+                **_transport_option(http_transport),
             ) as client,
             client.stream("GET", url) as response,
         ):
@@ -754,6 +782,10 @@ async def _http_tls_context() -> ssl.SSLContext:
     """
 
     return await asyncio.to_thread(httpx.create_ssl_context)
+
+
+def _log_id(config: MCPServerConfig) -> str:
+    return config.server_id or config.name
 
 
 def normalize_streamable_http_url(url: str) -> str:
@@ -945,23 +977,36 @@ def _redact_values(value: Any, texts: tuple[str, ...]) -> Any:
     return value
 
 
-def build_mcp_client(config: MCPServerConfig, secrets: dict[str, str]) -> MCPClient:
-    """Build a transport-specific MCP client from config."""
+def build_mcp_client(
+    config: MCPServerConfig,
+    secrets: dict[str, str],
+    *,
+    http_transport: HTTPTransportFactory | None = None,
+) -> MCPClient:
+    """Build a transport-specific MCP client from config.
 
-    client = _build_transport_client(config, secrets)
+    ``http_transport`` builds the transport of each HTTP client it opens (HTTP
+    transports only).
+    """
+
+    client = _build_transport_client(config, secrets, http_transport)
     client.credential_values = _credential_values({**config.env, **config.headers}, secrets)
     return client
 
 
-def _build_transport_client(config: MCPServerConfig, secrets: dict[str, str]) -> _SessionMCPClient:
+def _build_transport_client(
+    config: MCPServerConfig,
+    secrets: dict[str, str],
+    http_transport: HTTPTransportFactory | None = None,
+) -> _SessionMCPClient:
     if config.transport == "stdio":
         env = resolve_secret_refs(config.env, secrets, server_name=config.name)
         return StdioMCPClient(config, env=env)
     if config.transport in HTTP_MCP_TRANSPORTS:
         headers = resolve_secret_refs(config.headers, secrets, server_name=config.name)
         if config.transport == "sse":
-            return SSEMCPClient(config, headers=headers)
-        return StreamableHTTPMCPClient(config, headers=headers)
+            return SSEMCPClient(config, headers=headers, http_transport=http_transport)
+        return StreamableHTTPMCPClient(config, headers=headers, http_transport=http_transport)
     raise ValueError(f"Unsupported MCP transport: {config.transport}")
 
 

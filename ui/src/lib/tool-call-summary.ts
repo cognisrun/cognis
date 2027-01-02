@@ -51,6 +51,12 @@ function parsedToolResult(raw: string | null | undefined): Record<string, unknow
   }
 }
 
+/** Whether a delegation tool returned while its child kept working (it stopped waiting or never waited). */
+export function delegationResultLeftChildRunning(result: string | null | undefined): boolean {
+  const status = parsedToolResult(result)?.status;
+  return status === 'running' || status === 'started';
+}
+
 function parsedMemoryToolResult(raw: string | null | undefined): Record<string, unknown> | null {
   const cleaned = cleanToolResult(raw);
   if (!cleaned) return null;

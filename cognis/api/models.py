@@ -746,6 +746,9 @@ class FederationStatusResponse(BaseModel):
     origin: str | None
     trusted_instances: list[str]
     blocked_instances: list[str]
+    # Whether programs may use agents with an access key (``a2a.access_keys_enabled``),
+    # independent of the mode.
+    access_keys_enabled: bool
 
 
 class HealthResponse(BaseModel):
@@ -809,15 +812,6 @@ class ClientDiscoveryResponse(BaseModel):
     server: ClientDiscoveryServer
     paths: ClientDiscoveryPaths
     capabilities: ClientDiscoveryCapabilities
-
-
-class OnboardingStateRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-    status: Literal["completed", "dismissed"]
-
-
-class OnboardingStateResponse(BaseModel):
-    status: Literal["pending", "completed", "dismissed"] = "pending"
 
 
 class SystemDiagnosticsResponse(BaseModel):
@@ -1201,6 +1195,9 @@ class ConversationResponse(BaseModel):
     agent_avatar_url: str | None = None
     remote_agent: RemoteAgentIdentity | None = None
     can_continue: bool = False
+    # Agents the caller may continue a read-only conversation with: its own agent
+    # first when usable, then the caller's own agents when they are a member.
+    continue_agent_ids: list[str] = Field(default_factory=list)
     conversation_id: str
     user_email: str
     agent_id: str
@@ -1522,6 +1519,23 @@ class AgentSkillUsageResponse(BaseModel):
     search_load_count: int = 0
     last_loaded_at: datetime | None = None
     suggestion: Literal["consider_removing", "consider_attaching"] | None = None
+
+
+class AgentMemoryImportRequest(BaseModel):
+    """Copy the caller's memories with an agent from another backend into its current one."""
+
+    source: Literal["mnemory", "notes"]
+
+
+class AgentMemoryImportResponse(BaseModel):
+    """What an import did; counts only."""
+
+    source: Literal["mnemory", "notes"]
+    target: Literal["mnemory", "notes"]
+    copied: int
+    already_copied: int
+    # Reason -> count: over_budget, agent_notes, empty.
+    skipped: dict[str, int] = Field(default_factory=dict)
 
 
 class ProjectTaskSummaryResponse(BaseModel):
@@ -2015,6 +2029,19 @@ class AgentGrantUpdateRequest(BaseModel):
     note: str | None = None
 
 
+class AgentTemplateResponse(BaseModel):
+    """The app setup (agent template) that made an agent."""
+
+    configuration_id: str
+    package_id: str
+    package_version: str
+    title: str
+    # Parts of the agent the person changed; the setup never writes over them.
+    kept_groups: list[str] = Field(default_factory=list)
+    # The same parts as a review names them, in the same order.
+    kept_labels: list[str] = Field(default_factory=list)
+
+
 class AgentGrantResponse(BaseModel):
     grant_id: str
     agent_id: str
@@ -2177,6 +2204,7 @@ class ProviderUsageResponse(BaseModel):
 
     ``source`` identifies the upstream report (``chatgpt_codex_usage``,
     ``anthropic_subscription_usage``, ``anthropic_rate_limit_headers``,
+    ``claude_code_subscription_usage``, ``claude_code_rate_limit_events``,
     ``elevenlabs_subscription_usage``, or ``unsupported``). ``ok`` is false
     when the provider reports nothing.
     """
@@ -2222,6 +2250,9 @@ class ProviderMonitorResponse(BaseModel):
 class ModelRoutingEntry(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
+    # Read-only: ``auto`` when Cognis chooses the model (docs/specs/model-grades.md).
+    # Ignored in updates; changing a value pins it.
+    mode: Literal["auto", "pinned"] | None = None
 
 
 class CompanionRoutingEntries(BaseModel):
@@ -2274,6 +2305,178 @@ class ModelRoutingUpdateRequest(CompanionRoutingEntries):
     attachment_analysis: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     captcha_solving: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     embedding: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
+
+
+ModelGrade = Literal["fast", "standard", "smart", "frontier"]
+
+
+class ModelTarget(BaseModel):
+    """One provider and model of a grade."""
+
+    provider_id: str
+    model: str
+
+
+class ModelGradeView(BaseModel):
+    """A grade, ``cognis/<grade>``: the instance's or the person's own.
+
+    docs/specs/model-grades.md. ``owner_scope`` ``user`` is the person's own grade,
+    which their agents use instead of the instance's.
+    """
+
+    grade: ModelGrade
+    route_id: str | None = None
+    mode: Literal["auto", "pinned"] | None = None
+    # Provider-neutral family and version, e.g. ``anthropic/claude-opus@5.6``.
+    identity: str | None = None
+    version_policy: Literal["latest", "pinned"] | None = None
+    plan: str | None = None
+    targets: list[ModelTarget] = Field(default_factory=list)
+    owner_scope: Literal["global", "user"] = "global"
+
+
+class ModelPlanGrade(BaseModel):
+    grade: ModelGrade
+    identity: str | None = None
+    targets: list[ModelTarget] = Field(default_factory=list)
+
+
+class ModelPlanView(BaseModel):
+    """A plan and what it would choose from the providers of one scope."""
+
+    plan_id: str
+    label: str
+    description: str
+    presets: list[str]
+    available: bool
+    grades: list[ModelPlanGrade]
+
+
+class ModelPlansResponse(BaseModel):
+    """Plans for the instance's grades and for the caller's own.
+
+    ``plans``, ``recommended``, ``current`` and ``provider_presets`` describe the
+    instance (shared providers); ``system_grades`` names the grades the instance
+    has, empty when it has none. ``personal_*`` describe what the caller's own
+    providers would fill, and the caller's own grades.
+    """
+
+    plans: list[ModelPlanView]
+    recommended: str | None = None
+    current: list[ModelGradeView]
+    provider_presets: list[str]
+    system_grades: list[ModelGrade]
+    personal_plans: list[ModelPlanView]
+    personal_recommended: str | None = None
+    personal_provider_presets: list[str]
+    personal_current: list[ModelGradeView]
+
+
+class ModelPlanApplyRequest(BaseModel):
+    """Apply a plan: ``user`` fills the caller's own grades, ``global`` the instance's."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    plan_id: str = Field(min_length=1, max_length=64)
+    # ``global`` (administrators) writes the instance's grades, from the shared
+    # providers. ``user`` writes only the caller's own grade routes, from their own.
+    scope: Literal["global", "user"] = "global"
+    dry_run: bool = False
+
+
+class ModelChange(BaseModel):
+    kind: Literal[
+        "grade_set",
+        "grade_switched",
+        "role_set",
+        "role_cleared",
+        "retired_migrated",
+        "capability_added",
+        "offer",
+    ]
+    subject: str
+    before: str | None = None
+    after: str | None = None
+
+
+class ModelReconcileResponse(BaseModel):
+    plan: str | None = None
+    dry_run: bool
+    companions_required: bool
+    changes: list[ModelChange]
+    grades: list[ModelGradeView]
+    capabilities: dict[str, bool]
+
+
+class ModelGradesResponse(BaseModel):
+    grades: list[ModelGradeView]
+
+
+class ModelCapabilitiesResponse(BaseModel):
+    """Which features have a model; a feature without one is hidden or explained."""
+
+    capabilities: dict[
+        Literal[
+            "chat",
+            "image_generation",
+            "text_to_speech",
+            "speech_to_text",
+            "video_generation",
+            "embedding",
+            "attachment_analysis",
+        ],
+        bool,
+    ]
+    roles: dict[str, bool]
+    companions_required: bool
+
+
+class ModelModeRequest(BaseModel):
+    mode: Literal["auto", "pinned"]
+    version_policy: Literal["latest", "pinned"] | None = None
+
+
+class ModelGradeModeRequest(ModelModeRequest):
+    """``user`` sets the caller's own grade, ``global`` the instance's (administrators)."""
+
+    scope: Literal["global", "user"] = "global"
+
+
+class ModelDiscoveryResult(BaseModel):
+    provider_id: str
+    ok: bool
+    added: list[str]
+    retired: list[str]
+    error: str | None = None
+
+
+class ModelDiscoveryResponse(BaseModel):
+    results: list[ModelDiscoveryResult]
+
+
+class ModelOfferView(BaseModel):
+    """A proposed model change: a newer version (``update``) or a retired model."""
+
+    offer_id: str
+    kind: Literal["update", "retired"]
+    status: Literal["open", "accepted", "dismissed", "superseded", "applied_auto", "unresolved"]
+    subject_type: Literal["named_route", "role", "agent", "agent_profile", "system_agent_override"]
+    subject_ref: str
+    subject_label: str
+    from_model: str
+    to_model: str | None = None
+    owner_scope: Literal["global", "user"]
+    created_at: str | None = None
+
+
+class ModelOffersResponse(BaseModel):
+    offers: list[ModelOfferView]
+
+
+class ModelOfferAcceptResponse(BaseModel):
+    offer: ModelOfferView
+    changes: dict[str, Any]
+    preview: bool = False
 
 
 class EnrichModelsRequest(BaseModel):
@@ -3757,6 +3960,9 @@ class ExecutorConfigResponse(BaseModel):
     ollama_port: int = 11434
     ollama_endpoint: str = "http://127.0.0.1:11434"
     local_inference_config_status: Literal["applying", "confirmed", "unconfirmed"] = "unconfirmed"
+    # Read-only: the executor's host set COGNIS_EXECUTOR_MODE=inference and the executor
+    # announced it. Such an executor runs no tools and is never assigned to agents.
+    inference_only: bool = False
     status: str = "active"
     runtime_state: str = "offline"
     desired_config_version: int = 0
@@ -3840,6 +4046,8 @@ class MCPServerConfigResponse(BaseModel):
     shared: bool = False
     owner_email: str
     status: str = "active"
+    # "controller": the controller lists and calls it for its owner, with no executor.
+    host: Literal["executor", "controller"] = "executor"
     invalid_reason: str | None = None
     value_issues: list[MCPValueIssueResponse] = Field(default_factory=list)
     created_at: str | None = None
@@ -3859,6 +4067,7 @@ class MCPServerCreateRequest(BaseModel):
     timeout_seconds: int = 30
     description: str | None = None
     shared: bool = False
+    host: Literal["executor", "controller"] = "executor"
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> MCPServerCreateRequest:
@@ -3891,6 +4100,7 @@ class MCPServerUpdateRequest(BaseModel):
     description: str | None = None
     status: str | None = None
     shared: bool | None = None
+    host: Literal["executor", "controller"] | None = None
 
 
 class QueuedMessageResponse(BaseModel):

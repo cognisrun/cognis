@@ -543,12 +543,13 @@ def _system_agent(
     tools: dict[str, Any] | None = None,
     hidden: bool = False,
     reasoning_effort: str | None = None,
+    grade: str | None = None,
     allow_user_override: bool = False,
     allow_user_disable: bool = False,
     skills: dict[str, Any] | None = None,
     capabilities: AgentCapabilities | None = None,
 ) -> AgentDefinition:
-    """Create a system agent definition."""
+    """Create a system agent definition; ``grade`` names its ``cognis/<grade>`` model."""
     return AgentDefinition(
         **({} if capabilities is None else {"capabilities": capabilities}),
         agent_id=agent_id,
@@ -558,7 +559,9 @@ def _system_agent(
         system_prompt=system_prompt,
         skills=skills,
         tools=tools,
-        llm_config=AgentLLMConfig(reasoning_effort=reasoning_effort),
+        llm_config=AgentLLMConfig(
+            model=f"cognis/{grade}" if grade else None, reasoning_effort=reasoning_effort
+        ),
         agent_type="secondary",
         is_system=True,
         hidden=hidden,
@@ -613,7 +616,8 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
                     "knowledgebase_read_source_context",
                 ],
             },
-            reasoning_effort="low",
+            grade="fast",
+            reasoning_effort="high",
             allow_user_override=True,
             allow_user_disable=True,
         ),
@@ -647,7 +651,8 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
                     "knowledgebase_read_source_context",
                 ],
             },
-            reasoning_effort="medium",
+            grade="fast",
+            reasoning_effort="high",
             allow_user_override=True,
             allow_user_disable=True,
         ),
@@ -666,6 +671,7 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
                 ]
             },
             tools={"builtin_tools": ["read", "grep", "glob", "lsp", "bash", "artifact_read"]},
+            grade="smart",
             reasoning_effort="medium",
             allow_user_override=True,
             allow_user_disable=True,
@@ -685,7 +691,8 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
                 ]
             },
             tools={"builtin_tools": ["read", "grep", "glob", "lsp", "bash"]},
-            reasoning_effort="medium",
+            grade="smart",
+            reasoning_effort="high",
             allow_user_override=True,
             allow_user_disable=True,
         ),
@@ -717,7 +724,8 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
                     "bash",
                 ]
             },
-            reasoning_effort="medium",
+            grade="standard",
+            reasoning_effort="high",
             allow_user_override=True,
             allow_user_disable=True,
         ),
@@ -727,7 +735,8 @@ SYSTEM_AGENTS: dict[str, AgentDefinition] = {
             "Git commit message generation and commit creation",
             _COMMITTER_PROMPT,
             tools={"builtin_tools": ["read", "bash"]},
-            reasoning_effort="low",
+            grade="fast",
+            reasoning_effort="high",
             allow_user_override=True,
             allow_user_disable=True,
         ),
@@ -985,6 +994,9 @@ class AgentRegistry:
             current_llm = (
                 effective.llm_config.model_dump(exclude_none=True) if effective.llm_config else {}
             )
+            if llm_override.get("provider_id") and not llm_override.get("model"):
+                # A provider alone means that provider's default model, not the grade.
+                current_llm.pop("model", None)
             effective.llm_config = AgentLLMConfig.model_validate({**current_llm, **llm_override})
         execution_override = (
             row.execution_override if isinstance(row.execution_override, dict) else {}

@@ -8,7 +8,7 @@ def test_migration_graph_has_one_head() -> None:
     script = ScriptDirectory(str(migrations))
     heads = script.get_heads()
     assert len(heads) == 1, f"Deployment requires exactly one Alembic head: {heads}"
-    assert heads == ["256_hook_assignment_run_separately"]
+    assert heads == ["260_controller_mcp"]
     ancestors = {item.revision for item in script.walk_revisions()}
     assert {
         "197_recordings",

@@ -868,8 +868,11 @@ def test_shared_chat_discovery_identity_and_revocation(
         assert private_agent_chat["project_name"] == "Home"
         assert private_agent_chat["project_color"] == "#fbbf24"
         assert private_agent_chat["is_readonly_for_caller"]
-        assert not private_agent_chat["can_continue"]
+        # The member continues a chat of the owner's unshared agent with her own agent.
+        assert private_agent_chat["can_continue"]
+        assert private_agent_chat["continue_agent_ids"] == ["wife-agent"]
         assert items["conv_shared"]["can_continue"]
+        assert items["conv_shared"]["continue_agent_ids"] == ["butler", "wife-agent"]
         assert not private_agent_chat["has_active_turn"]
         assert private_agent_chat["active_session_id"] is None
         assert private_agent_chat["active_executor_id"] is None
@@ -891,7 +894,8 @@ def test_shared_chat_discovery_identity_and_revocation(
             == 404
         )
         detail = client.get("/api/v1/conversations/conv_unassigned_agent", headers=headers).json()
-        assert detail["agent_avatar_url"] == avatar and not detail["can_continue"]
+        assert detail["agent_avatar_url"] == avatar
+        assert detail["continue_agent_ids"] == ["wife-agent"]
         assert detail["active_session_id"] is None
         assert detail["context"]["platform_data"] == {}
         assert detail["context"]["memory_labels"] == {}
@@ -941,6 +945,42 @@ def test_shared_chat_discovery_identity_and_revocation(
         )
         assert resumed.status_code == 200, resumed.text
         assert resumed.json()["items"] == []
+
+
+def test_a2a_chat_offers_no_continuation_when_its_author_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A chat with a person elsewhere is theirs, whether or not their profile is known."""
+    from cognis.core.a2a_policy import a2a_context_data
+
+    with _client(monkeypatch, tmp_path) as client:
+
+        async def seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await _seed_home(session)
+                chat = await create_conversation(
+                    session,
+                    user_email=OWNER,
+                    agent_id="butler",
+                    conversation_id="conv_a2a_shared",
+                    context_type="a2a",
+                    context_data=a2a_context_data(f"fpr_{'0' * 32}", "guest@example.org"),
+                    project_id="proj_home",
+                    visibility="project",
+                )
+                assert chat is not None
+                await session.commit()
+
+        client.portal.call(seed)
+        response = client.get(
+            "/api/v1/conversations/conv_a2a_shared?include_state=false",
+            headers=_headers(client.app, WIFE),
+        )
+        assert response.status_code == 200, response.text
+        detail = response.json()
+        assert detail["is_readonly_for_caller"]
+        assert not detail["can_continue"]
+        assert detail["continue_agent_ids"] == []
 
 
 def test_project_activity_order_respects_visible_conversations_tasks_and_deliverables(
@@ -1306,7 +1346,9 @@ def test_native_task_project_clear_and_omission_through_controller(tmp_path: Pat
         loop._event_bus = None
         context = StepContext(
             step_definition=StepDefinition(name="control", type="run", prompt=""),
-            session=SimpleNamespace(user_email=OWNER, session_id="sess_project_task"),  # type: ignore[arg-type]
+            session=SimpleNamespace(
+                user_email=OWNER, session_id="sess_project_task", intaris_session_id=None
+            ),  # type: ignore[arg-type]
             conversation=ConversationModel(
                 conversation_id="conv_project_owner",
                 user_email=OWNER,
@@ -1405,7 +1447,9 @@ def test_native_conversation_assignment_runtime_changes_on_next_turn(tmp_path: P
                 row = await get_conversation(session, "conv_runtime_move")
             return StepContext(
                 step_definition=StepDefinition(name="control", type="run", prompt=""),
-                session=SimpleNamespace(user_email=OWNER, session_id="sess_runtime_move"),  # type: ignore[arg-type]
+                session=SimpleNamespace(
+                    user_email=OWNER, session_id="sess_runtime_move", intaris_session_id=None
+                ),  # type: ignore[arg-type]
                 conversation=ConversationModel(
                     conversation_id=row.conversation_id,
                     user_email=OWNER,

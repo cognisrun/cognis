@@ -50,6 +50,7 @@ from cognis.core.followups import (
 )
 from cognis.logging import get_logger
 from cognis.models.session import SessionEvent
+from cognis.ownership import acting_owner
 from cognis.store.models import (
     Conversation,
     ConversationDriverRow,
@@ -1897,13 +1898,19 @@ async def resolve_conversation_cache_ttl(
         agent, _to_session_model(session_row), _to_conversation_model(conversation_row)
     )
     model, provider_id = selection.model, selection.provider_id
+    # The loop's turns run for the owner of the conversation's agent.
+    owner = acting_owner(conversation_row.user_email, agent.owner_email)
     if not (model and provider_id):
         model, provider_id = await providers.llm.resolve_model_target(
             explicit_model=model,
             explicit_provider_id=provider_id,
-            acting_user_email=conversation_row.user_email,
+            acting_user_email=owner,
         )
-    info = await providers.llm.get_model_info(model, provider_id=provider_id) if model else None
+    info = (
+        await providers.llm.get_model_info(model, provider_id=provider_id, acting_user_email=owner)
+        if model
+        else None
+    )
     # Loop turns are primary-chat turns of the conversation, never task steps.
     ttl = effective_cache_ttl(info, primary_conversation=agent.agent_type == "primary")
     return ONE_HOUR_TTL_SECONDS if ttl == "1h" else FIVE_MINUTE_TTL_SECONDS

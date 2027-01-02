@@ -349,6 +349,13 @@ available. Knowledgebase access is intentionally separate:
 `allowed_knowledgebases` controls data scope, while knowledgebase tool groups
 control what operations the agent can perform.
 
+Every agent update (`store/queries.update_agent`) keeps the keys of the stored
+`permissions` and `tools` that this release does not know
+(`store/agent_unknown_settings.py`: fields outside `AgentPermissions` and its nested
+models, and `tools` keys outside `AGENT_TOOLS_KEYS`), so a write from an older replica
+during a rolling upgrade never drops a setting a newer one stored. Only a release that
+knows a key removes it; leaving a known `tools` key out still clears it.
+
 ### LLM Configuration
 
 ```python

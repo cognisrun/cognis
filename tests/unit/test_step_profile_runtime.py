@@ -31,6 +31,7 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationContext, ConversationModel
 from cognis.models.tool import ToolCapability, ToolDefinition, ToolSource, stable_tool_id
 from cognis.models.workflow import StepDefinition, StepProfileConfig, StepProfileMode
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.queries import create_user
 from cognis.store.step_profiles import seed_step_profiles
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -95,7 +96,7 @@ def _direct_chat(registry: ToolRegistry) -> StepContext:
 
 def _loop(llm: _CapturingLLM, registry: StepProfileRegistry | None) -> AgentLoop:
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         context_assembler=_FakeContextAssembler(),
         tool_router=SimpleNamespace(),
         session_manager=_NoopSessionManager(),

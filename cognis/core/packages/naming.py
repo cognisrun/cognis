@@ -25,6 +25,20 @@ def grant_title(agent_name: str | None) -> str:
     return f"Access for {agent_name}" if agent_name else "Agent access"
 
 
+def hook_title(manifest: Any, hook_id: str, agent_name: str) -> str:
+    """A hook assignment's title: the hook's name as agent settings show it, and the agent."""
+    from cognis.core.hooks import BUNDLED_HOOKS, app_hook_id
+
+    name = hook_id
+    if hook_id in BUNDLED_HOOKS:
+        name = BUNDLED_HOOKS[hook_id].name
+    elif manifest is not None:
+        for hook in manifest.hooks:
+            if app_hook_id(manifest.id, hook.name) == hook_id:
+                name = hook.definition.name
+    return f"{name} for {agent_name}"
+
+
 def schedule_title(name: str, agent_id: str | None, agent_name: str | None) -> str:
     """A schedule's title: its saved name without the agent ID it carries, then the agent.
 

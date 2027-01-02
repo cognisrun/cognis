@@ -26,7 +26,7 @@ from cognis.core.user_deletion import (
     user_columns,
 )
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Base
+from cognis.store.models import Base, ModelOffer
 from cognis.store.queries import create_user, disable_user
 
 VICTIM = "victim@example.com"
@@ -315,6 +315,41 @@ async def test_delete_user_data_removes_every_owned_row_postgres(
     postgres_migration_engine: AsyncEngine,
 ) -> None:
     await _assert_every_owned_row_is_removed(postgres_migration_engine)
+
+
+@pytest.mark.asyncio
+async def test_delete_user_data_removes_the_users_model_offers(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/offers.db")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = create_session_factory(engine)
+        async with factory() as session:
+            await _users(session, VICTIM, OTHER, ADMIN)
+            for owner in (VICTIM, OTHER):
+                session.add(
+                    ModelOffer(
+                        offer_id=f"moffer_{owner}",
+                        owner_email=owner,
+                        kind="retired",
+                        subject_type="route",
+                        subject_ref="chat",
+                        subject_label="Chat",
+                        from_model="example/old-model",
+                        status="open",
+                        dedupe_key=owner,
+                    )
+                )
+            await disable_user(session, VICTIM, disabled_by=ADMIN)
+            await session.commit()
+        async with factory() as session:
+            await delete_user_data(session, VICTIM, actor_email=ADMIN, artifact_store=MagicMock())
+            await session.commit()
+        async with factory() as session:
+            owners = list(await session.scalars(sa.select(ModelOffer.owner_email)))
+        assert owners == [OTHER]
+    finally:
+        await engine.dispose()
 
 
 def test_delete_user_data_refuses_while_others_depend(monkeypatch: Any, tmp_path: Path) -> None:

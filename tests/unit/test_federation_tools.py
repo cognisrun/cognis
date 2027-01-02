@@ -231,11 +231,14 @@ def test_other_agents_and_channels_are_not_offered_the_tools() -> None:
     )
 
     def offered(context: RuntimeAccessContext | None) -> set[str]:
-        return {tool.name for tool in select_static_tools(agent, access_context=context)} & set(
-            PERSONAL_ACCOUNT_TOOLS
-        )
+        return {
+            tool.name
+            for tool in select_static_tools(
+                agent, memory_installed=frozenset(), access_context=context
+            )
+        } & set(PERSONAL_ACCOUNT_TOOLS)
 
-    assert {tool.name for tool in personal_tools()} == PERSONAL_ACCOUNT_TOOLS
+    assert {tool.name for tool in personal_tools()} == PERSONAL_ACCOUNT_TOOLS - {"cognis_setup"}
     assert offered(access()) == PERSONAL_ACCOUNT_TOOLS
     assert offered(access(workflow_step=True, task_id="task_1")) == PERSONAL_ACCOUNT_TOOLS
     for context in (

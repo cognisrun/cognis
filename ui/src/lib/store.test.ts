@@ -3,7 +3,7 @@ import type { PackageConfigurationSummary } from '$lib/types/api';
 import { storeFixtures } from '$lib/store.fixtures';
 import { packagesSource } from '$lib/packages.fixtures';
 import {
-  comesWithCognis, discoverRows, heroListings, launcherOrder, listingAction, orderShots, readmeParts, searchListings, webUrl, withoutTitle,
+  comesWithCognis, discoverRows, heroListings, integrationListings, launcherOrder, listingAction, orderShots, readmeParts, searchListings, webUrl, withoutTitle,
 } from './store';
 
 const { household, reading, journal, categories, storeCatalog, followupSummary, officialCatalog, checklist } = storeFixtures(packagesSource());
@@ -45,6 +45,14 @@ describe('discover rows', () => {
     expect(rows.map((row) => row.title)).toEqual(['Shared in this Cognis']);
     expect(rows[0].listings.map((item) => item.name)).toEqual(['Household Budget']);
     expect(comesWithCognis(storeCatalog()).map((item) => item.name)).toEqual(['Journal', 'Reading Log']);
+  });
+
+  it('gives integrations their own section instead of the Comes with Cognis strip', () => {
+    const catalog = storeCatalog();
+    const journal = catalog.listings.find((item) => item.name === 'Journal')!;
+    catalog.listings = [...catalog.listings, { ...journal, package_id: 'cognis.github', name: 'GitHub', kind: 'integration' }];
+    expect(comesWithCognis(catalog).map((item) => item.name)).toEqual(['Journal', 'Reading Log']);
+    expect(integrationListings(catalog).map((item) => item.name)).toEqual(['GitHub']);
   });
 
   it('puts the store’s newest row first, in the server’s order, and only what it lists', () => {
@@ -98,6 +106,11 @@ describe('card action', () => {
     expect(listingAction({ ...notes(), kind: 'app', installed_version: '1.0.0' }, { configurations: [] }))
       .toEqual({ kind: 'set-up', label: 'Set up', href: '/store/acme.notes' });
     expect(listingAction({ ...checklist, kind: 'skill', installed_version: '1.0.0' }, { configurations: [] })).toBeNull();
+  });
+
+  it('offers Set up for an integration that comes with Cognis and is not connected yet', () => {
+    expect(listingAction({ ...notes(), kind: 'integration', installed_version: '1.0.0' }, { configurations: [] }))
+      .toEqual({ kind: 'set-up', label: 'Set up', href: '/store/acme.notes' });
   });
 });
 

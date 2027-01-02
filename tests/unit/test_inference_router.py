@@ -7,10 +7,18 @@ from typing import Any
 
 import pytest
 
+from cognis.api.executor_runtime import negotiate_ready_capabilities
+from cognis.core.agent_loop import (
+    _MAX_FAILED_TOOL_ARGUMENT_PREVIEW_CHARS,
+    _MAX_TOOL_CALL_ARGUMENT_CHARS,
+    StreamAccumulator,
+)
 from cognis.executor.backends.litellm import LiteLLMExecutorBackend
 from cognis.executor.inference_types import CognisInferenceRequest
+from cognis.executor.runner import ExecutorRunner
 from cognis.models.config import GeneratedImage, ImageGenerationResult
-from cognis.providers.llm.errors import LLMStreamProviderError
+from cognis.models.tool import ExecutorCapabilities, ExecutorConfig
+from cognis.providers.llm.errors import LLMStreamProviderError, ToolArgumentParseFailure
 from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
@@ -803,10 +811,26 @@ async def test_inference_router_generate_raises_structured_provider_error() -> N
     assert exc_info.value.to_payload()["retry_after_seconds"] == 23
 
 
+def _ready_capabilities(*, announced: bool) -> ExecutorCapabilities:
+    """What executor.ready negotiates for a current executor or one from before the protocol."""
+
+    report = SimpleNamespace(model_dump=lambda **_: {})
+    ready = ExecutorRunner(ExecutorConfig(executor_id="exec-1"))._build_ready_params(
+        None,
+        report,  # type: ignore[arg-type]
+    )
+    if not announced:
+        del ready["tool_argument_stream_protocol"]
+    return ExecutorCapabilities(**negotiate_ready_capabilities(ready))
+
+
 class _FragmentedToolConnection:
+    capabilities = ExecutorCapabilities(tool_argument_replace_marker=True)
+
     async def llm_complete_stream(self, **_: object):
         # A streamed tool call arrives as a name-only fragment plus N
-        # argument fragments, all sharing the same index.
+        # argument fragments, all sharing the same index. The fragments meet
+        # between two equal characters.
         yield {
             "content": None,
             "tool_calls": [{"index": 0, "id": "call_frag", "function": {"name": "write_file"}}],
@@ -815,13 +839,13 @@ class _FragmentedToolConnection:
         }
         yield {
             "content": None,
-            "tool_calls": [{"index": 0, "function": {"arguments": '{"path": "/tmp'}}],
+            "tool_calls": [{"index": 0, "function": {"arguments": '{"path": "/tmp/fo'}}],
             "reasoning_content": None,
             "index": 1,
         }
         yield {
             "content": None,
-            "tool_calls": [{"index": 0, "function": {"arguments": '/foo.txt"}'}}],
+            "tool_calls": [{"index": 0, "function": {"arguments": 'o.txt"}'}}],
             "reasoning_content": None,
             "index": 2,
         }
@@ -869,6 +893,109 @@ async def test_inference_router_route_generate_merges_fragmented_tool_calls() ->
     assert tool_calls[1]["id"] == "call_second"
     assert tool_calls[1]["function"]["arguments"] == '{"command": "ls"}'
     assert result["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def _tool_piece(index: int, arguments: str, **extra: Any) -> dict[str, Any]:
+    return {"tool_calls": [{"index": index, "function": {"arguments": arguments}, **extra}]}
+
+
+def _tool_start(index: int, name: str) -> dict[str, Any]:
+    return {"tool_calls": [{"index": index, "id": f"call_{index}", "function": {"name": name}}]}
+
+
+# A current executor streams pieces exactly and marks a replacement (a Responses call whose
+# final arguments differ from the streamed ones).
+CURRENT_EXECUTOR_STREAM = [
+    _tool_start(0, "bash"),
+    _tool_piece(0, '{"command": "printf a'),
+    _tool_piece(0, 'a"}'),
+    _tool_start(1, "read"),
+    _tool_piece(1, '{"path": "a.txt"}'),
+    _tool_piece(1, '{"path": "b.txt"}', replace_arguments=True),
+]
+# An executor from before the protocol sends the same replacement without the marker.
+OLDER_EXECUTOR_STREAM = [
+    _tool_start(0, "read"),
+    _tool_piece(0, '{"path": "a.txt"}'),
+    _tool_piece(0, '{"path": "b.txt"}'),
+]
+
+
+class _StreamingExecutor:
+    def __init__(self, chunks: list[dict[str, Any]], *, announced: bool) -> None:
+        self.capabilities = _ready_capabilities(announced=announced)
+        self._chunks = chunks
+
+    async def llm_complete_stream(self, **_: object):
+        for chunk in self._chunks:
+            yield chunk
+        yield {"done": True, "usage": {}, "finish_reason": "tool_calls"}
+
+    async def list_active(self):
+        return [_handle("exec-1", {"labels": {"location": "local"}})]
+
+    async def get_executor(self, handle: SimpleNamespace):
+        return self
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("announced", "chunks", "expected"),
+    [
+        (
+            True,
+            CURRENT_EXECUTOR_STREAM,
+            {"bash": {"command": "printf aa"}, "read": {"path": "b.txt"}},
+        ),
+        (False, OLDER_EXECUTOR_STREAM, {"read": {"path": "b.txt"}}),
+    ],
+    ids=["current-executor", "older-executor"],
+)
+async def test_tool_arguments_from_each_kind_of_executor(
+    announced: bool, chunks: list[dict[str, Any]], expected: dict[str, Any]
+) -> None:
+    executor = _StreamingExecutor(chunks, announced=announced)
+    request = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": "gpt-5.4",
+        "executor_labels": {"location": "local"},
+    }
+
+    response = await InferenceRouter(executor).route_generate(**request)
+    generated = {
+        call["function"]["name"]: json.loads(call["function"]["arguments"])
+        for call in response["choices"][0]["message"]["tool_calls"]
+    }
+    accumulator = StreamAccumulator()
+    async for chunk in InferenceRouter(executor).route_stream(**request):
+        accumulator.feed(chunk)
+    streamed = {call.name: call.arguments for call in accumulator.get_tool_calls()}
+
+    assert generated == expected
+    assert streamed == expected
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_call_from_an_older_executor_stays_rejected() -> None:
+    text = "a" * _MAX_TOOL_CALL_ARGUMENT_CHARS
+    chunks = [
+        _tool_start(0, "write"),
+        _tool_piece(0, '{"text": "' + text + '"}'),
+        # A different whole object, which the earlier join takes as a replacement.
+        _tool_piece(0, '{"text": "short"}'),
+    ]
+    accumulator = StreamAccumulator()
+    async for chunk in InferenceRouter(_StreamingExecutor(chunks, announced=False)).route_stream(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gpt-5.4",
+        executor_labels={"location": "local"},
+    ):
+        accumulator.feed(chunk)
+
+    (call,) = accumulator.get_tool_calls()
+    assert isinstance(call, ToolArgumentParseFailure)
+    assert call.recovery_attempts == ("tool_call_arguments_too_large",)
+    assert len(call.raw) <= _MAX_FAILED_TOOL_ARGUMENT_PREVIEW_CHARS
 
 
 @pytest.mark.asyncio

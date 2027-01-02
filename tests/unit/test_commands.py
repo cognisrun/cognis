@@ -211,6 +211,7 @@ def detached_compaction(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, objec
             model="session-model",
             provider_id="session-provider",
             request_kwargs={"cache_breakpoint_index": [0]},
+            acting_owner=kwargs["agent"].owner_email,
             prompt_budget_tokens=180_000,
         )
 
@@ -3571,6 +3572,60 @@ async def test_thinking_selection_is_explicit(command, expected) -> None:
             provider_id="anthropic-sub",
             acting_user_email="user@example.com",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    ["/model", "/model alices/gpt-x", "/thinking high", "/fast on", "?/model gp", "?/thinking h"],
+)
+async def test_a_guest_s_model_commands_resolve_the_agent_owner_s_models(command: str) -> None:
+    """Bob's /model, /thinking and /fast in Alice's shared agent see Alice's models."""
+    asked_for: list[str | None] = []
+
+    def answers(result: object) -> AsyncMock:
+        async def call(*args: object, acting_user_email: str | None = None, **kwargs: object):
+            asked_for.append(acting_user_email)
+            return result
+
+        return AsyncMock(side_effect=call)
+
+    llm = SimpleNamespace(
+        list_model_references=answers(
+            [{"value": "alices/gpt-x", "model_id": "gpt-x", "provider_id": "alices"}]
+        ),
+        resolve_model_reference=answers(("gpt-x", "alices")),
+        resolve_model_target=answers(("gpt-x", "alices")),
+        get_model_info=answers(
+            SimpleNamespace(model_id="gpt-x", reasoning_efforts=["high"], supports_fast_mode=True)
+        ),
+    )
+    dispatcher = CommandDispatcher(
+        session_factory=None,
+        session_manager=_SessionManager(),
+        session_cache=_SessionCache(),
+        compaction_strategy=_CompactionStrategy(),
+        providers=SimpleNamespace(llm=llm),
+        pause_waiter=PauseWaiter(),
+        notification_service=_NotificationService(),
+    )
+    bob = "bob@example.com"
+    call = {
+        "conversation": _conversation().model_copy(update={"user_email": bob}),
+        "session": _session().model_copy(update={"user_email": bob}),
+        "agent": AgentDefinition(
+            agent_id="agent-1", owner_email="alice@example.com", name="Alice's"
+        ),
+        "user_email": bob,
+    }
+
+    if command.startswith("?"):
+        await dispatcher.suggest(command[1:], **call)
+    else:
+        assert await dispatcher.dispatch(command, **call) is not None
+
+    assert asked_for
+    assert set(asked_for) == {"alice@example.com"}
 
 
 @pytest.mark.asyncio

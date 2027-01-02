@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, field_serializer
 
-from cognis.core.agent_loop import StreamAccumulator
+from cognis.core.agent_loop import _MAX_TOOL_CALL_ARGUMENT_CHARS, StreamAccumulator
 from cognis.executor.providers.llm.responses_bridge import (
     responses_request_kwargs as executor_responses_request_kwargs,
 )
@@ -18,6 +18,7 @@ from cognis.executor.providers.llm.responses_bridge import (
     responses_to_chat_response as executor_responses_to_chat_response,
 )
 from cognis.providers.llm.errors import ToolArgumentParseFailure
+from cognis.providers.llm.litellm import _responses_stream_to_chat_response
 from cognis.providers.llm.responses_bridge import (
     messages_to_responses_input,
     response_model_dump,
@@ -2843,6 +2844,91 @@ async def test_responses_stream_to_chat_chunks_dedupes_replayed_function_call_ev
     assert calls[0].arguments == {
         "todos": [{"content": "Load `daily-brief` skill", "status": "completed"}]
     }
+
+
+def _function_call_events(*steps: tuple[str, str]) -> Callable[[], Any]:
+    """Return a Responses stream of one ``lookup`` call: ("added"|"delta"|"done", text)."""
+
+    item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup"}
+
+    async def _stream():
+        for kind, text in steps:
+            if kind == "added":
+                yield {"type": "response.output_item.added", "item": dict(item)}
+            elif kind == "delta":
+                yield {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_1",
+                    "delta": text,
+                }
+            else:
+                yield {"type": "response.output_item.done", "item": {**item, "arguments": text}}
+        yield {"type": "response.completed", "response": {"status": "completed"}}
+
+    return _stream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bridge", [responses_stream_to_chat_chunks, executor_responses_stream_to_chat_chunks]
+)
+async def test_final_arguments_that_differ_replace_the_streamed_ones(
+    bridge: Callable[[Any], Any],
+) -> None:
+    stream = _function_call_events(
+        ("added", ""), ("delta", '{"filters":'), ("done", '{"query":"foo"}')
+    )
+
+    acc = StreamAccumulator()
+    async for chunk in bridge(stream()):
+        acc.feed(chunk)
+    (call,) = acc.get_tool_calls()
+    assert call.arguments == {"query": "foo"}
+
+    response = await _responses_stream_to_chat_response(stream())
+    (collected,) = response["choices"][0]["message"]["tool_calls"]
+    assert collected["function"]["arguments"] == '{"query":"foo"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bridge", [responses_stream_to_chat_chunks, executor_responses_stream_to_chat_chunks]
+)
+async def test_a_replayed_item_near_the_argument_limit_keeps_its_final_arguments(
+    bridge: Callable[[Any], Any],
+) -> None:
+    text = "a" * (_MAX_TOOL_CALL_ARGUMENT_CHARS - 100)
+    final = '{"text":"' + text + '"}'
+    stream = _function_call_events(
+        ("added", ""),
+        ("delta", '{"text":"' + text),
+        # The provider re-adds the item and replays the end of the arguments.
+        ("added", ""),
+        ("delta", text[-3000:] + '"}'),
+        ("done", final),
+    )
+
+    acc = StreamAccumulator()
+    async for chunk in bridge(stream()):
+        acc.feed(chunk)
+    (call,) = acc.get_tool_calls()
+    assert call.arguments == {"text": text}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bridge", [responses_stream_to_chat_chunks, executor_responses_stream_to_chat_chunks]
+)
+async def test_a_repeated_header_before_any_arguments_keeps_the_deltas(
+    bridge: Callable[[Any], Any],
+) -> None:
+    stream = _function_call_events(("added", ""), ("added", ""), ("delta", '{"query":"foo"}'))
+
+    acc = StreamAccumulator()
+    async for chunk in bridge(stream()):
+        acc.feed(chunk)
+    (call,) = acc.get_tool_calls()
+    assert call.arguments == {"query": "foo"}
 
 
 @pytest.mark.asyncio

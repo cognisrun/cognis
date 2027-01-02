@@ -44,6 +44,7 @@ services:
       # Default backends: no memory, no guardrails (for e2e agents)
       COGNIS_DEFAULT_MEMORY_BACKEND: none
       COGNIS_DEFAULT_GUARDRAILS_BACKEND: none
+      COGNIS_MNEMORY_URL: http://mnemory:8050
       # Mount authenticated test control-plane routes only in this E2E overlay.
       COGNIS_E2E_MODE: "true"
 
@@ -66,6 +67,8 @@ services:
       ANALYSIS_LLM_BASE_URL: http://mock-llm:8090/v1
 
   mnemory:
+    # The E2E stacks always run Mnemory, outside the optional memory profile.
+    profiles: !reset []
     environment:
       # Point at mock-llm (won't be called when memory_backend=none)
       LLM_API_KEY: mock-key

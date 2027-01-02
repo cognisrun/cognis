@@ -761,7 +761,9 @@ async def _route(
         session_factory=tools.vault.session_factory, stored_values=tools.service
     )
     registry = ToolRegistry()
-    for definition in select_static_tools(agent, access_context=_access()):
+    for definition in select_static_tools(
+        agent, memory_installed=frozenset(), access_context=_access()
+    ):
         registry.register(RegisteredTool(definition=definition))
     result = await router.execute(
         ToolCall(

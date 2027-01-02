@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from cognis.core.agent_registry import SYSTEM_AGENTS
+from types import SimpleNamespace
+
+from cognis.core.agent_registry import SYSTEM_AGENTS, AgentRegistry
 from cognis.core.orchestration_targets import OrchestrationTarget, OrchestrationTargetSnapshot
 from cognis.core.system_skills import get_system_skill_default
 from cognis.tools.builtin.orchestration import DELEGATE_TOOL, enrich_orchestration_target_catalog
@@ -189,14 +191,45 @@ def test_system_agents_seed_reasoning_and_override_capabilities() -> None:
     explore = SYSTEM_AGENTS["system:explore"]
 
     assert implement.llm_config is not None
-    assert implement.llm_config.reasoning_effort == "medium"
+    assert implement.llm_config.reasoning_effort == "high"
     assert implement.allow_user_override is True
     assert implement.allow_user_disable is True
     assert "llm_config.reasoning_effort" in implement.editable_fields
     assert "skills" in implement.editable_fields
 
     assert explore.llm_config is not None
-    assert explore.llm_config.reasoning_effort == "low"
+    assert explore.llm_config.reasoning_effort == "high"
+
+
+def test_system_agents_use_grades_unless_overridden() -> None:
+    expected = {
+        "system:explore": ("cognis/fast", "high"),
+        "system:research": ("cognis/fast", "high"),
+        "system:committer": ("cognis/fast", "high"),
+        "system:implement": ("cognis/standard", "high"),
+        "system:architect": ("cognis/smart", "high"),
+        "system:code-review": ("cognis/smart", "medium"),
+    }
+    for agent_id, values in expected.items():
+        config = SYSTEM_AGENTS[agent_id].llm_config
+        assert config is not None
+        assert (config.model, config.reasoning_effort) == values
+    override = SimpleNamespace(
+        disabled=False,
+        llm_config_override={"provider_id": "my-provider"},
+        execution_override=None,
+        skills_override=None,
+        tools_override=None,
+        permissions_override=None,
+        agent_profiles_override=None,
+        default_agent_profile_id_override=None,
+    )
+    effective = AgentRegistry._apply_system_agent_override(
+        SYSTEM_AGENTS["system:implement"], override, include_disabled=False
+    )
+    assert effective is not None and effective.llm_config is not None
+    # A provider alone means that provider's default model, not the grade.
+    assert (effective.llm_config.provider_id, effective.llm_config.model) == ("my-provider", None)
 
 
 def test_agent_manager_system_skill_is_seeded_as_guidance_only() -> None:

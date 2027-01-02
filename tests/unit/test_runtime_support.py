@@ -25,7 +25,7 @@ from cognis.core.executor_pool import ExecutorPool
 from cognis.core.runtime import TransientExecutorUnavailable
 from cognis.core.tool_router import ToolRoute, ToolRouter
 from cognis.core.turn_timing import isolate_turn_timing
-from cognis.models.agent import AgentDefinition
+from cognis.models.agent import AgentCapabilities, AgentDefinition
 from cognis.models.knowledgebase import KnowledgebaseModel
 from cognis.models.session import SessionModel
 from cognis.models.skill import ResolvedSkill, SkillToolSpec
@@ -38,7 +38,9 @@ from cognis.models.tool import (
 from cognis.models.tool import (
     NativeToolDefinition as ToolDefinition,
 )
+from cognis.providers.backends.memory.null import NullMemoryProvider
 from cognis.providers.executor.in_process import InProcessExecutorConnection
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import (
@@ -400,8 +402,8 @@ def test_mcp_degraded_notice_exposes_only_authorization_failures() -> None:
         {
             "mcp_servers": [
                 {
-                    "name": "mfg-portal",
-                    "server_id": "mcp_mfg_portal",
+                    "name": "demo-portal",
+                    "server_id": "mcp_demo_portal",
                     "status": "failed",
                     "authorization_required": True,
                 },
@@ -413,8 +415,8 @@ def test_mcp_degraded_notice_exposes_only_authorization_failures() -> None:
     )
 
     assert notice is not None
-    assert "mfg-portal" in notice
-    assert "mcp_mfg_portal" in notice
+    assert "demo-portal" in notice
+    assert "mcp_demo_portal" in notice
     assert "unrelated" not in notice
     assert "authorization required" in notice
     assert "manage_mcp" in notice
@@ -424,7 +426,7 @@ def test_mcp_degraded_notice_ignores_missing_or_non_authorization_metadata() -> 
     assert _mcp_degraded_notice({}, can_authorize=True) is None
     assert (
         _mcp_degraded_notice(
-            {"mcp_servers": [{"name": "mfg-portal", "status": "failed"}]},
+            {"mcp_servers": [{"name": "demo-portal", "status": "failed"}]},
             can_authorize=True,
         )
         is None
@@ -436,8 +438,8 @@ def test_mcp_degraded_notice_directs_user_when_management_tool_is_unavailable() 
         {
             "mcp_servers": [
                 {
-                    "name": "mfg-portal",
-                    "server_id": "mcp_mfg_portal",
+                    "name": "demo-portal",
+                    "server_id": "mcp_demo_portal",
                     "status": "failed",
                     "authorization_required": True,
                 }
@@ -518,7 +520,7 @@ def test_mcp_server_disable_still_disables_mcp_tools() -> None:
 def test_manage_agents_is_default_off_without_opt_in() -> None:
     agent = AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent")
 
-    selected = {tool.name for tool in select_static_tools(agent)}
+    selected = {tool.name for tool in select_static_tools(agent, memory_installed=frozenset())}
 
     assert "manage_agents" not in selected
 
@@ -531,7 +533,7 @@ def test_manage_agents_requires_opt_in_even_with_wildcard_builtin_tools() -> Non
         tools={"builtin_tools": ["*"]},
     )
 
-    selected = {tool.name for tool in select_static_tools(agent)}
+    selected = {tool.name for tool in select_static_tools(agent, memory_installed=frozenset())}
 
     assert "manage_agents" not in selected
 
@@ -544,13 +546,13 @@ def test_manage_agents_requires_explicit_runtime_context() -> None:
         tools={"opt_in_builtin_tools": ["manage_agents"]},
     )
 
-    selected = {tool.name for tool in select_static_tools(agent)}
+    selected = {tool.name for tool in select_static_tools(agent, memory_installed=frozenset())}
 
     assert "manage_agents" not in selected
 
 
 def test_manage_agents_hidden_from_global_static_selection() -> None:
-    selected = {tool.name for tool in select_static_tools()}
+    selected = {tool.name for tool in select_static_tools(memory_installed=frozenset())}
 
     assert "manage_agents" not in selected
 
@@ -568,7 +570,12 @@ def test_manage_agents_exposed_for_root_owner_primary_context() -> None:
         agent_owner_email="user@example.com",
     )
 
-    selected = {tool.name for tool in select_static_tools(agent, access_context=access_context)}
+    selected = {
+        tool.name
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), access_context=access_context
+        )
+    }
 
     assert "manage_agents" in selected
 
@@ -586,7 +593,12 @@ def test_manage_agents_opt_in_bypasses_narrow_builtin_allowlist() -> None:
         agent_owner_email="user@example.com",
     )
 
-    selected = {tool.name for tool in select_static_tools(agent, access_context=access_context)}
+    selected = {
+        tool.name
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), access_context=access_context
+        )
+    }
 
     assert "manage_agents" in selected
 
@@ -606,7 +618,9 @@ def test_agent_tool_group_allows_knowledgebase_read_tools(agent_id: str | None) 
 
     selected = {
         tool.name
-        for tool in select_static_tools(agent, knowledgebase_enabled=True)
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), knowledgebase_enabled=True
+        )
         if tool.category == "knowledgebase"
     }
 
@@ -640,7 +654,9 @@ def test_agent_tool_deny_overrides_tool_group() -> None:
 
     selected = {
         tool.name
-        for tool in select_static_tools(agent, knowledgebase_enabled=True)
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), knowledgebase_enabled=True
+        )
         if tool.category == "knowledgebase"
     }
 
@@ -661,7 +677,12 @@ def test_manage_agents_hidden_for_shared_grantee_context() -> None:
         agent_owner_email="owner@example.com",
     )
 
-    selected = {tool.name for tool in select_static_tools(agent, access_context=access_context)}
+    selected = {
+        tool.name
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), access_context=access_context
+        )
+    }
 
     assert "manage_agents" not in selected
 
@@ -681,7 +702,12 @@ def test_manage_agents_hidden_for_delegated_context() -> None:
         delegation_mode="worker",
     )
 
-    selected = {tool.name for tool in select_static_tools(agent, access_context=access_context)}
+    selected = {
+        tool.name
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), access_context=access_context
+        )
+    }
 
     assert "manage_agents" not in selected
 
@@ -700,7 +726,12 @@ def test_manage_agents_hidden_for_unknown_agent_type() -> None:
         agent_type="custom",
     )
 
-    selected = {tool.name for tool in select_static_tools(agent, access_context=access_context)}
+    selected = {
+        tool.name
+        for tool in select_static_tools(
+            agent, memory_installed=frozenset(), access_context=access_context
+        )
+    }
 
     assert "manage_agents" not in selected
 
@@ -1586,8 +1617,11 @@ async def test_single_controller_tool_plan_matches_the_full_plan(
         update={"name": tool_name, "description": "Remote impostor"}
     ).model_dump(mode="json")
     ws.connection.list_tools = AsyncMock(return_value=[impostor] if narrowed != "full" else [])
+    providers = _runtime_providers_with_ws(ws)
+    # The agent's default memory backend is installed, so both plans offer memory tools.
+    providers.memory = MemoryBackends({"mnemory": NullMemoryProvider()})
     factory = runtime_support.build_step_runtime_factory(
-        providers=_runtime_providers_with_ws(ws),
+        providers=providers,
         shared_registry=ToolRegistry(),
         shared_connection=None,
         session_factory=task_continuation_db,
@@ -2201,6 +2235,7 @@ async def test_inventory_recovery_preserves_durable_deadline_until_admission(
         providers = SimpleNamespace(
             _session_factory=sessions,
             executor=SimpleNamespace(websocket=ws, status_provider=None),
+            memory=MemoryBackends({}),
         )
 
         def factory():
@@ -2286,6 +2321,14 @@ class _InProcessExecutorProvider:
 class _RuntimeSession:
     async def scalar(self, _statement: object) -> None:
         """No agent row: these agents have no executor rules."""
+
+    async def scalars(self, _statement: object) -> list[object]:
+        """No controller-hosted MCP servers."""
+        return []
+
+    async def execute(self, _statement: object) -> SimpleNamespace:
+        """No conversation or task rows."""
+        return SimpleNamespace(one_or_none=lambda: None)
 
 
 class _RuntimeSessionFactory:
@@ -2499,6 +2542,7 @@ def _runtime_providers() -> SimpleNamespace:
     return SimpleNamespace(
         _session_factory=_runtime_session_factory,
         executor=SimpleNamespace(websocket=_MissingWebSocketProvider(), status_provider=None),
+        memory=MemoryBackends({}),
     )
 
 
@@ -2506,6 +2550,7 @@ def _runtime_providers_with_ws(ws_provider: object) -> SimpleNamespace:
     return SimpleNamespace(
         _session_factory=_runtime_session_factory,
         executor=SimpleNamespace(websocket=ws_provider, status_provider=None),
+        memory=MemoryBackends({}),
     )
 
 
@@ -2514,6 +2559,7 @@ def _runtime_providers_with_executor(executor_provider: object) -> SimpleNamespa
         _session_factory=_runtime_session_factory,
         executor=executor_provider,
         secrets=_SecretsProvider(),
+        memory=MemoryBackends({}),
     )
 
 
@@ -3230,6 +3276,69 @@ async def test_runtime_factory_uses_unique_in_process_handle_per_run(
         await second.cleanup()
 
     assert executor.cancelled_ids == executor.spawned_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("installed", "offered"), [((), False), (("mnemory",), True)])
+async def test_runtime_offers_memory_tools_only_for_an_installed_backend(
+    monkeypatch: pytest.MonkeyPatch, installed: tuple[str, ...], offered: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_eligible_executor_config",
+        AsyncMock(
+            return_value={
+                "executor_id": "alice_exec",
+                "executor_type": "websocket",
+                "config": {},
+                "executor_owner_email": "alice@example.com",
+                "owner_email": "alice@example.com",
+                "selection_source": "explicit",
+                "runtime_state": "active",
+            }
+        ),
+    )
+    monkeypatch.setattr(runtime_support, "_executor_observed_tools", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        runtime_support, "load_executor_policy", AsyncMock(return_value=ExecutorPolicy())
+    )
+    monkeypatch.setattr(
+        runtime_support,
+        "_resolve_web_config",
+        AsyncMock(return_value={"web_available_backends": ["direct"], "web_backend": "direct"}),
+    )
+    monkeypatch.setattr(
+        runtime_support, "resolve_skills_for_agent", AsyncMock(return_value=ResolvedSkillSet())
+    )
+    monkeypatch.setattr(
+        "cognis.core.executor_pool.resolve_executor_pool",
+        AsyncMock(return_value=ExecutorPool()),
+    )
+    executor = SimpleNamespace(
+        spawn=AsyncMock(),
+        websocket=SimpleNamespace(get_connection=AsyncMock(), list_tools=AsyncMock()),
+    )
+    providers = _runtime_providers_with_executor(executor)
+    providers.executor_pin_notice_dispatcher = SimpleNamespace(dispatch_pending=AsyncMock())
+    providers.memory = MemoryBackends({backend: NullMemoryProvider() for backend in installed})
+    factory = runtime_support.build_step_runtime_factory(
+        providers=providers,
+        shared_registry=ToolRegistry(),
+        shared_connection=None,
+        session_factory=_runtime_session_factory,
+    )
+    agent = AgentDefinition(
+        agent_id="agent-1",
+        owner_email="alice@example.com",
+        name="Agent",
+        capabilities=AgentCapabilities(memory_backend="mnemory"),
+    )
+
+    runtime = await factory(agent, agent.owner_email, prepare_only=True)
+
+    assert (runtime.tool_registry.get("memory_search") is not None) is offered
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from cognis.guardrails_redaction import redact_runtime_evidence
+from cognis.models.intaris_policy import acknowledged_evaluation
 from cognis.models.session import IntarisSession, SessionModel
 
 _HEADING = "CURRENT POLICY SNAPSHOT\n"
@@ -47,16 +48,25 @@ async def current_policy_message(guardrails: Any, session: SessionModel) -> dict
         if not isinstance(active, dict):
             active = {}
         values["availability"] = "acknowledged"
+        effective = acknowledged_evaluation(
+            {
+                **policy,
+                **{
+                    key: active[key]
+                    for key in ("evaluation_policy_version", "profile")
+                    if isinstance(active.get(key), str)
+                },
+            }
+        )
+        if effective is not None and effective.evaluation != "legacy":
+            values["profile"] = effective.evaluation
+        if effective is not None and effective.preset is not None:
+            values["preset"] = effective.preset
         for label, candidates, allowed in (
             (
                 "evaluation_mode",
                 [active.get("evaluation_policy_version"), policy.get("evaluation_policy_version")],
                 {"legacy", "hybrid_v1"},
-            ),
-            (
-                "profile",
-                [active.get("profile"), policy.get("profile")],
-                {"strict", "balanced", "bounded_autonomy"},
             ),
             ("maximum_outcome", [policy.get("maximum_outcome")], {"approve", "escalate", "deny"}),
             ("minimum_outcome", [policy.get("minimum_outcome")], {"approve", "escalate", "deny"}),

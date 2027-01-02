@@ -601,15 +601,24 @@ class FeedbackAgents:
                 "not_found",
                 "Only comments sent to this chat or task can be answered; use their fbt_ id",
             )
+        resolve = request.resolve
         async with self.factory() as db:
             agent = await db.get(Agent, scope.agent_id)
+            thread = await db.get(rows.FeedbackThreadRow, request.comment_id)
+            # The agent acts for its sender, who closes another person's thread only
+            # when they moderate the document.
+            if resolve and thread is not None and thread.author_id != scope.user_email:
+                _, caps = await self.sources.authorize(
+                    db, Actor.user(scope.user_email), thread.subject_id
+                )
+                resolve = caps.moderate
         label = (agent.display_name or agent.name if agent else None) or scope.agent_id
         state, replied = await self._threads.agent_answer(
             thread_id=request.comment_id,
             agent_id=scope.agent_id,
             agent_label=label,
             reply=request.reply,
-            resolve=request.resolve,
+            resolve=resolve,
             creation_key=creation_key,
         )
         remaining = len(await self.open_comments(scope))

@@ -36,6 +36,7 @@ from cognis.core.tool_arguments import validate_tool_arguments
 from cognis.store.models import User
 from cognis.tools.builtin.workflow import (
     PACKAGE_APPLY_TOOL,
+    PACKAGE_CHECK_TOOL,
     PACKAGE_DISCARD_TOOL,
     PACKAGE_EXPORT_TOOL,
     PACKAGE_GET_TOOL,
@@ -215,6 +216,16 @@ def build_package_tool_handlers(
         origin = metadata.get("agent_creation_origin")
         return origin if isinstance(origin, str) else None
 
+    def person_approved(context: Any) -> bool:
+        """Whether a person approved this very call for the agent these handlers act
+        as: the router names the agent it judged the call for (``PERSON_APPROVED``),
+        and another agent, or none, is no approval."""
+        from cognis.core.tool_router import PERSON_APPROVED
+
+        metadata = getattr(context, "runtime_metadata", None) or {}
+        approved_for = metadata.get(PERSON_APPROVED)
+        return bool(runtime_access.agent_id) and approved_for == runtime_access.agent_id
+
     async def package_list(arguments: dict[str, Any], context: Any) -> Any:
         problem = invalid("package_list", arguments, PACKAGE_LIST_TOOL.parameters)
         if problem:
@@ -344,6 +355,7 @@ def build_package_tool_handlers(
                 arguments["plan_hash"],
                 agent_id=runtime_access.agent_id,
                 creation_origin=turn_origin(context),
+                person_approved=person_approved(context),
             )
             plan = await service.get_plan(owner, arguments["plan_id"])
         except PackageError as exc:
@@ -392,6 +404,32 @@ def build_package_tool_handlers(
         except PackageError as exc:
             return failed(exc)
         return {"configuration_id": arguments["configuration_id"], **line.model_dump(mode="json")}
+
+    async def package_check(arguments: dict[str, Any], context: Any) -> Any:
+        problem = invalid("package_check", arguments, PACKAGE_CHECK_TOOL.parameters)
+        if problem:
+            return problem
+        service, problem = await changing()
+        if service is None:
+            return problem
+        try:
+            results = await service.run_checks(
+                runtime_access.user_email, arguments["configuration_id"]
+            )
+        except PackageError as exc:
+            return failed(exc)
+        return {
+            "configuration_id": arguments["configuration_id"],
+            "checks": [
+                {
+                    "key": item.key,
+                    # None: the account runs on another controller, which checks it.
+                    "status": item.status or "not_checked_here",
+                    "error_code": item.error_code,
+                }
+                for item in results
+            ],
+        }
 
     async def package_publish(arguments: dict[str, Any], context: Any) -> Any:
         problem = invalid("package_publish", arguments, PACKAGE_PUBLISH_TOOL.parameters)
@@ -672,6 +710,7 @@ def build_package_tool_handlers(
         "package_apply": package_apply,
         "package_discard": package_discard,
         "package_status": package_status,
+        "package_check": package_check,
         "package_publish": package_publish,
         "package_export": package_export,
         "package_install": package_install,

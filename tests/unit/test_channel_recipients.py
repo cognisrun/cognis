@@ -373,6 +373,9 @@ class _ResolutionManager:
         assert account_id == "telegram-account"
         return self.adapter
 
+    def owned_account_ids(self) -> list[str]:
+        return ["telegram-account"]
+
 
 @pytest.mark.asyncio
 async def test_adapter_resolution_creation_capability_and_restart_recovery(tmp_path) -> None:

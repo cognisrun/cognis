@@ -15,7 +15,7 @@ import threading
 import uuid
 from collections import Counter as CollectionsCounter
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -33,7 +33,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis import json_codec as json
-from cognis.core.harness_context import HARNESS_AFTER_COMPACTION_KWARG, HARNESS_COMPACT_KWARG
+from cognis.core.context_budget import effective_context_window
+from cognis.core.harness_context import (
+    HARNESS_AFTER_COMPACTION_KWARG,
+    HARNESS_CACHE_TTL_KWARG,
+    HARNESS_COMPACT_KWARG,
+)
 from cognis.core.json_utils import extract_json_object, extract_text_from_response
 from cognis.core.observability import record_attributed_llm_request
 from cognis.core.prompt_cache_keepalive import (
@@ -41,7 +46,7 @@ from cognis.core.prompt_cache_keepalive import (
     PROMPT_CACHE_KEEPALIVE_PURPOSE,
 )
 from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
-from cognis.json_stream import merge_incremental_json_fragment
+from cognis.json_stream import join_tool_call_arguments
 from cognis.logging import get_logger
 from cognis.models.config import (
     DEFAULT_MODEL_INFO,
@@ -114,11 +119,11 @@ from cognis.providers.llm.anthropic_subscription import (
     refresh_authorized_record as _refresh_anthropic_authorized_record,
 )
 from cognis.providers.llm.anthropic_usage import (
-    fetch_subscription_usage as _fetch_anthropic_subscription_usage,
+    CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE,
+    harness_rate_limit_usage,
 )
 from cognis.providers.llm.anthropic_usage import (
-    harness_rate_limit_usage,
-    rate_limit_snapshot_from_harness,
+    fetch_subscription_usage as _fetch_anthropic_subscription_usage,
 )
 from cognis.providers.llm.anthropic_usage import (
     rate_limit_snapshot_from_headers as _anthropic_rate_limit_snapshot_from_headers,
@@ -188,6 +193,8 @@ from cognis.providers.llm.credential_policy import (
     sign_in_only,
     sign_in_request_kwargs,
 )
+from cognis.providers.llm.discovered_models import current_observations
+from cognis.providers.llm.discovery_errors import LiveModelListUnavailable
 from cognis.providers.llm.errors import (
     FastModeFallbackRequired,
     LLMStreamProviderError,
@@ -214,11 +221,8 @@ from cognis.providers.llm.harness.sessions import (
     HarnessSessionStore,
 )
 from cognis.providers.llm.harness_check import harness_connection_test
-from cognis.providers.llm.harness_contracts import (
-    HarnessCredential,
-    HarnessKind,
-    HarnessRateLimitEvent,
-)
+from cognis.providers.llm.harness_contracts import HarnessCredential, HarnessKind
+from cognis.providers.llm.harness_limits import HarnessRateLimits
 from cognis.providers.llm.harness_presets import (
     catalog_preset,
     harness_kind_for_preset,
@@ -299,6 +303,7 @@ from cognis.providers.llm.responses_bridge import (
     split_messages_for_responses,
     split_system_messages_for_responses,
 )
+from cognis.providers.llm.routing import CAPABILITY_ROUTING_TASK_TYPES, CapabilityNotConfigured
 from cognis.providers.llm.systemone import (
     SystemOneRequest,
     request_systemone,
@@ -2098,12 +2103,7 @@ async def _responses_stream_to_chat_response(stream: AsyncIterator[Any]) -> dict
             function = entry["function"]
             if function_delta.get("name"):
                 function["name"] = str(function_delta["name"])
-            if function_delta.get("arguments"):
-                merged = merge_incremental_json_fragment(
-                    str(function["arguments"]),
-                    str(function_delta["arguments"]),
-                )
-                function["arguments"] = merged.merged
+            function["arguments"] = join_tool_call_arguments(str(function["arguments"]), tool_delta)
 
     content = "".join(content_parts)
     reasoning_content = "".join(reasoning_content_parts)
@@ -2595,6 +2595,8 @@ class LiteLLMProvider:
         # Latest anthropic-ratelimit-* headers per provider. Replica-local by
         # design: it is a live capacity hint, not durable state.
         self._anthropic_rate_limit_snapshots: dict[str, dict[str, Any]] = {}
+        # What harnesses reported about their limits; ``LLMService`` shares it through Redis.
+        self._harness_rate_limits = HarnessRateLimits()
         # Turn-owned keepalive templates, released by the caller; the bound
         # only protects memory if a caller never releases.
         self._prompt_cache_templates: OrderedDict[str, _PromptCacheTemplate] = OrderedDict()
@@ -2653,6 +2655,8 @@ class LiteLLMProvider:
         self._anthropic_defer_loading_broken_keys: CapabilityMarkers = _CapabilityMarkers()
         self._fast_mode_broken_keys: CapabilityMarkers = _CapabilityMarkers()
         self._reauthorization_observer: Callable[[str], None] | None = None
+        self._executor_recovery_notices: Any = None
+        self._notice_flushes: set[asyncio.Task[None]] = set()
 
     def resource_owner_counts(self) -> dict[str, int]:
         """Observe cache cardinalities without resolving models or retaining data."""
@@ -2681,6 +2685,41 @@ class LiteLLMProvider:
         """Set the controller artifact store used for native image normalization."""
 
         self._artifact_store = artifact_store
+
+    def set_executor_recovery_notices(self, dispatcher: Any) -> None:
+        """Set the outbox that tells a chat its harness waits for an executor to return."""
+
+        self._executor_recovery_notices = dispatcher
+
+    async def _harness_executor_wait(
+        self, conversation_id: str, executor_id: str, since: datetime, recovered: bool
+    ) -> None:
+        """Show the chat the notice that executor recovery waits show for tools."""
+
+        dispatcher = self._executor_recovery_notices
+        try:
+            async with dispatcher.session_factory() as session:
+                await dispatcher.queue_recovery_notice(
+                    session,
+                    conversation_id=conversation_id,
+                    executor_id=executor_id,
+                    unavailable_since=since,
+                    recovered=recovered,
+                )
+                await session.commit()
+        except Exception:
+            # The notice only informs; the wait itself must not fail because of it.
+            logger.warning(
+                "harness executor wait notice failed",
+                extra={"extra_data": {"executor_id": executor_id, "recovered": recovered}},
+                exc_info=True,
+            )
+            return
+        # Delivery runs beside the wait, which it must not delay; the outbox worker
+        # delivers what this attempt does not.
+        flush = asyncio.create_task(dispatcher.flush_recovery_notices())
+        self._notice_flushes.add(flush)
+        flush.add_done_callback(self._notice_flushes.discard)
 
     def set_reauthorization_observer(self, observer: Callable[[str], None] | None) -> None:
         """Notify ``observer(provider_id)`` whenever provider OAuth needs the user."""
@@ -3218,18 +3257,6 @@ class LiteLLMProvider:
         if snapshot is not None:
             self._anthropic_rate_limit_snapshots[provider_id] = snapshot
 
-    def _record_harness_rate_limit(
-        self, provider_id: str, account: str, event: HarnessRateLimitEvent
-    ) -> None:
-        """Add a reported window to those of the same account; another account starts anew."""
-        previous = self._anthropic_rate_limit_snapshots.get(provider_id)
-        if previous is not None and previous.get("account") != account:
-            previous = None
-        self._anthropic_rate_limit_snapshots[provider_id] = {
-            **rate_limit_snapshot_from_harness(previous, event),
-            "account": account,
-        }
-
     async def _native_anthropic_generate(
         self,
         *,
@@ -3689,7 +3716,8 @@ class LiteLLMProvider:
     async def start_anthropic_oauth(self, provider_id: str) -> dict[str, Any]:
         """Start Claude subscription OAuth and persist encrypted pending PKCE state.
 
-        A Claude Code provider gets the inference-only sign-in of `claude setup-token`.
+        A Claude Code provider gets the one-year sign-in of `claude setup-token`, which also
+        asks to read the account's usage.
         """
 
         provider = await self._get_anthropic_subscription_provider(provider_id)
@@ -3971,6 +3999,20 @@ class LiteLLMProvider:
         status = claude_code_sign_in.signed_in_status(record, token_secret, token, now=now)
         return (status, record) if status is not None else None
 
+    async def _claude_code_token_reads_usage(self, provider: LLMProviderRow, token: str) -> bool:
+        """Whether ``token`` is the provider's signed-in token and was granted usage access."""
+
+        if self._secrets is None:
+            return False
+        signed_in = await self._claude_code_signed_in(provider, now=datetime.now(UTC).timestamp())
+        if signed_in is None or signed_in[0] != "authorized":
+            return False
+        record = signed_in[1]
+        # The token the harness resolves, not only the one in the sign-in's secret.
+        return record["token_sha256"] == claude_code_sign_in.token_digest(
+            token
+        ) and claude_code_sign_in.can_read_usage(record)
+
     async def _read_sign_in_secret(self, name: str, owner_email: str) -> str | None:
         """Read a secret a sign-in writes, only from the scope it writes to."""
 
@@ -4200,6 +4242,8 @@ class LiteLLMProvider:
                 f"LLM provider {explicit_provider_id!r} does not define a default_model"
             )
         if explicit_model is not None:
+            # A model without its provider (a legacy binding, a bare name) resolves
+            # against saved models only, as before discovery existed.
             async with self.session_factory() as session:
                 rows = await self._visible_active_providers(session, acting_user_email)
             return self._resolve_model_reference_from_providers(explicit_model, rows)
@@ -4266,6 +4310,9 @@ class LiteLLMProvider:
                     provider.provider_id if provider is not None else None,
                 )
                 return resolved, provider
+            if task_type in CAPABILITY_ROUTING_TASK_TYPES:
+                # The default provider's chat model cannot generate images or speech.
+                raise CapabilityNotConfigured(task_type)
             # Try provider marked as default (is_default=True)
             default_provider = (
                 await session.execute(
@@ -4337,16 +4384,6 @@ class LiteLLMProvider:
         # keys fence late results and work across controllers without cache broadcasts.
         # Release the database session before credentials or remote metadata I/O.
         config = dict(provider.config)
-        revision = hashlib.sha256(
-            json.dumps(config, sort_keys=True, default=str).encode()
-        ).hexdigest()
-        cache_key = self._model_info_cache_key(
-            model_id,
-            f"{provider.provider_id}:{_owner_scope_cache_key(acting_user_email)}:{revision}",
-        )
-        cached_model_info = await self._get_cached_model_info(cache_key)
-        if cached_model_info is not None:
-            return cached_model_info
         row_models = config.get("models", [])
         configured = (
             next(
@@ -4360,6 +4397,23 @@ class LiteLLMProvider:
             if isinstance(row_models, list)
             else {}
         )
+        if not configured:
+            # A model discovery offers without saving it: its discovered metadata,
+            # which the planner chose it by, while the provider still has the
+            # configuration it was observed under (docs/specs/model-grades.md).
+            async with self.session_factory() as session:
+                observed = await current_observations(session, [provider], model_id=model_id)
+            configured = observed.get((provider.provider_id, model_id), {})
+        revision = hashlib.sha256(
+            json.dumps([config, configured], sort_keys=True, default=str).encode()
+        ).hexdigest()
+        cache_key = self._model_info_cache_key(
+            model_id,
+            f"{provider.provider_id}:{_owner_scope_cache_key(acting_user_email)}:{revision}",
+        )
+        cached_model_info = await self._get_cached_model_info(cache_key)
+        if cached_model_info is not None:
+            return cached_model_info
         model_info = await self._merge_litellm_model_info(model_id, provider, configured)
         await self._set_cached_model_info(cache_key, model_info)
         return model_info
@@ -4962,25 +5016,65 @@ class LiteLLMProvider:
 
         async with self.session_factory() as session:
             rows = await self._visible_active_providers(session, acting_user_email)
-        model_id, provider = self._resolve_model_reference_from_providers(reference, rows)
+            observed = await self._observed_for_reference(session, reference, rows)
+        model_id, provider = self._resolve_model_reference_from_providers(
+            reference, rows, observed=observed
+        )
         if provider is None:
             raise ValueError(f"Model {reference.strip()!r} is not present in configured providers")
         return model_id, provider.provider_id
 
     @classmethod
+    async def _provider_offers_model(cls, session: Any, row: LLMProviderRow, model_id: str) -> bool:
+        """A saved model of ``row``, or one it lists under its current configuration."""
+        if cls._provider_matches_model(row, model_id):
+            return True
+        return bool(await current_observations(session, [row], model_id=model_id))
+
+    @classmethod
+    async def _observed_for_reference(
+        cls, session: Any, reference: str, rows: list[LLMProviderRow]
+    ) -> set[tuple[str, str]]:
+        """Current discoveries that can make a ``provider/model`` reference valid."""
+        explicit = cls._split_provider_model_reference(reference.strip())
+        if explicit is None:
+            return set()
+        provider_id, model_id = explicit
+        provider = next((row for row in rows if row.provider_id == provider_id), None)
+        if provider is None or cls._provider_matches_model(provider, model_id):
+            return set()
+        return set(await current_observations(session, [provider], model_id=model_id))
+
+    @classmethod
     def _resolve_model_reference_from_providers(
-        cls, reference: str, rows: list[LLMProviderRow]
+        cls,
+        reference: str,
+        rows: list[LLMProviderRow],
+        *,
+        observed: Collection[tuple[str, str]] = (),
     ) -> tuple[str, LLMProviderRow | None]:
-        """Resolve references and literal wire IDs against an authorized catalog."""
+        """Resolve references and literal wire IDs against an authorized catalog.
+
+        Saved catalogs decide first: the ``provider/model`` reading, then the whole
+        string as a literal wire ID. Only when no saved model matches may a
+        ``provider/model`` reference name a model the provider lists under its current
+        configuration (``observed``, from discovery), so a discovery never repoints a
+        string that already resolves (docs/specs/model-grades.md).
+        """
         value = reference.strip()
         if not value:
             raise ValueError("Model reference is empty")
         explicit = cls._split_provider_model_reference(value)
+        explicit_provider = None
         if explicit is not None:
             explicit_provider_id, model_id = explicit
-            provider = next((row for row in rows if row.provider_id == explicit_provider_id), None)
-            if provider is not None and cls._provider_matches_model(provider, model_id):
-                return model_id, provider
+            explicit_provider = next(
+                (row for row in rows if row.provider_id == explicit_provider_id), None
+            )
+            if explicit_provider is not None and cls._provider_matches_model(
+                explicit_provider, model_id
+            ):
+                return model_id, explicit_provider
 
         # A slash may belong to a literal wire ID (e.g. openai/gpt-oss on Groq),
         # even when its publisher name is also a configured provider ID.
@@ -4995,6 +5089,12 @@ class LiteLLMProvider:
                 f"Model {value!r} is ambiguous across multiple providers; use one of: "
                 f"{refs}{suffix}"
             )
+        if (
+            explicit is not None
+            and explicit_provider is not None
+            and (explicit_provider.provider_id, explicit[1]) in observed
+        ):
+            return explicit[1], explicit_provider
         return value, None
 
     async def _get_route_reasoning_effort(
@@ -6276,6 +6376,11 @@ class LiteLLMProvider:
         api_scope = cast(HarnessApiScope | None, kwargs.pop(HARNESS_API_SCOPE_KWARG, None))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
         acting_user_email = cast(str | None, kwargs.pop("acting_user_email", None))
+        # Whose artifacts the messages reference (the conversation's user); a guest's
+        # request runs on the agent owner's models (acting_user_email) with them.
+        content_owner = (
+            cast(str | None, kwargs.pop("cognis_content_owner_email", None)) or acting_user_email
+        )
         resolved_model, provider = await self._resolve_model_target(
             model,
             task_type=task_type,
@@ -6321,6 +6426,7 @@ class LiteLLMProvider:
                     kwargs,
                     task_type=task_type,
                     acting_user_email=acting_user_email,
+                    content_owner=content_owner,
                     session_id=cognis_session_id,
                     fork_source_id=cache_session_id,
                     conversation_id=cognis_conversation_id,
@@ -6448,7 +6554,7 @@ class LiteLLMProvider:
                 )
         prepared_messages = await self._inline_attachments(
             prepared_messages,
-            owner_email=acting_user_email,
+            owner_email=content_owner,
             conversation_id=cognis_conversation_id,
             agent_id=cognis_agent_id,
             session_id=cognis_session_id,
@@ -6877,6 +6983,7 @@ class LiteLLMProvider:
         *,
         task_type: str,
         acting_user_email: str | None,
+        content_owner: str | None,
         session_id: str | None,
         fork_source_id: str | None,
         conversation_id: str | None,
@@ -6893,6 +7000,12 @@ class LiteLLMProvider:
         if api_scope is not None:
             messages = leading_system_prompt(messages)
         config = dict(provider.config)
+        # The harness compacts by its own rule within the window the agent or profile
+        # limit leaves, as the Cognis budget treats the limit as the window.
+        context_window = effective_context_window(
+            model_info.context_window,
+            _coerce_positive_int(options.get("_cognis_context_window_limit")),
+        )
         options = await self._inference_kwargs(
             provider,
             model_info.model_id,
@@ -6921,6 +7034,13 @@ class LiteLLMProvider:
         )
         # Only the agent loop's own requests continue the session of the chat.
         belongs_to_session = session_id is not None and HARNESS_AFTER_COMPACTION_KWARG in options
+        cache_ttl = None
+        if harness is HarnessKind.CLAUDE_CODE:
+            # Codex sets no lifetime; the field would only reopen its live thread.
+            cache_ttl = options.get(HARNESS_CACHE_TTL_KWARG)
+            if cache_ttl is None and not belongs_to_session and api_scope is None:
+                # A one-shot request (title, evaluator) is never continued.
+                cache_ttl = "5m"
         dialect = ToolDialect.of(harness)
         fingerprint = self._harness_fingerprint(
             provider.provider_id, config["credential_kind"], identity
@@ -6934,15 +7054,16 @@ class LiteLLMProvider:
                 options,
                 model=model_info.model_id,
                 effort=None if effort in {"default", "none"} else effort,
-                context_window=model_info.context_window,
+                context_window=context_window or None,
                 dialect=dialect,
+                prompt_cache_ttl=cache_ttl,
             ),
             credential=HarnessCredential(kind=config["credential_kind"], api_key=secret),
             credential_fingerprint=fingerprint,
             messages=messages,
             inline=functools.partial(
                 self._inline_attachments,
-                owner_email=acting_user_email,
+                owner_email=content_owner,
                 conversation_id=conversation_id,
                 agent_id=agent_id,
                 session_id=session_id,
@@ -6962,7 +7083,12 @@ class LiteLLMProvider:
             compact=bool(options.get(HARNESS_COMPACT_KWARG)),
             usage_binding=options.get(USAGE_BINDING_KEY),
             on_rate_limit=functools.partial(
-                self._record_harness_rate_limit, provider.provider_id, fingerprint
+                self._harness_rate_limits.record, provider.provider_id, fingerprint
+            ),
+            on_executor_wait=(
+                functools.partial(self._harness_executor_wait, conversation_id)
+                if conversation_id and self._executor_recovery_notices is not None
+                else None
             ),
         )
         async with aclosing(self._harness_service().stream(call)) as chunks:
@@ -6985,6 +7111,13 @@ class LiteLLMProvider:
     async def rebind_harness_session(self, old_session_id: str, new_session_id: str) -> None:
         """Move a harness session to the Cognis session that replaced its own."""
         await self._harness_service().rebind(old_session_id, new_session_id)
+
+    async def close_harness_session(self, session_id: str, epoch: int) -> None:
+        """End the live harness session a turn's last exchange left at ``epoch``."""
+        if self._artifact_store is None:
+            # Without it no harness session can exist (see ``_harness_service``).
+            return
+        await self._harness_service().close(session_id, epoch)
 
     async def stream_generate(
         self,
@@ -7012,6 +7145,10 @@ class LiteLLMProvider:
         retain_for_keepalive = bool(kwargs.pop(PROMPT_CACHE_KEEPALIVE_KWARG, False))
         explicit_provider_id = cast(str | None, kwargs.pop("provider_id", None))
         acting_user_email = cast(str | None, kwargs.pop("acting_user_email", None))
+        # Whose artifacts the messages reference (see ``generate``).
+        content_owner = (
+            cast(str | None, kwargs.pop("cognis_content_owner_email", None)) or acting_user_email
+        )
         resolved_model, provider = await self._resolve_model_target(
             model,
             task_type=task_type,
@@ -7053,6 +7190,7 @@ class LiteLLMProvider:
                 {
                     "provider_id": provider_id,
                     "acting_user_email": acting_user_email,
+                    "cognis_content_owner_email": content_owner,
                     "cognis_llm_request_id": llm_request_id,
                     "cognis_session_id": cognis_session_id,
                     "cognis_affinity_session_id": cache_session_id,
@@ -7127,6 +7265,7 @@ class LiteLLMProvider:
                 kwargs,
                 task_type=task_type,
                 acting_user_email=acting_user_email,
+                content_owner=content_owner,
                 session_id=cognis_session_id,
                 fork_source_id=cache_session_id,
                 conversation_id=cognis_conversation_id,
@@ -7265,7 +7404,7 @@ class LiteLLMProvider:
         phase_started_at = monotonic()
         prepared_messages = await self._inline_attachments(
             prepared_messages,
-            owner_email=acting_user_email,
+            owner_email=content_owner,
             conversation_id=cognis_conversation_id,
             agent_id=cognis_agent_id,
             session_id=cognis_session_id,
@@ -8589,13 +8728,13 @@ class LiteLLMProvider:
         try:
             auth = await self._chatgpt_codex_auth(provider)
             remote_entries = await fetch_codex_models(auth)
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Codex model discovery failed, using bundled catalog",
+                "Codex model discovery failed",
                 extra={"extra_data": {"provider_id": provider.provider_id}},
                 exc_info=True,
             )
-            return fallback_entries
+            raise LiveModelListUnavailable(provider.provider_id, fallback_entries) from exc
         merged = {entry["model_id"]: entry for entry in fallback_entries if entry.get("model_id")}
         for entry in remote_entries:
             model_id = entry.get("model_id")
@@ -8621,18 +8760,21 @@ class LiteLLMProvider:
         try:
             auth = await self._anthropic_subscription_auth(provider)
             remote_entries = await fetch_subscription_models(auth)
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Claude subscription model discovery failed, using bundled catalog",
+                "Claude subscription model discovery failed",
                 extra={"extra_data": {"provider_id": provider.provider_id}},
                 exc_info=True,
             )
-            return [
-                enrich_fast_mode(
-                    enrich_model_entry(entry, provider_preset="anthropic"), "anthropic", config
-                )
-                for entry in self._merge_model_discovery_entries(fallback_entries, [])
-            ]
+            raise LiveModelListUnavailable(
+                provider.provider_id,
+                [
+                    enrich_fast_mode(
+                        enrich_model_entry(entry, provider_preset="anthropic"), "anthropic", config
+                    )
+                    for entry in self._merge_model_discovery_entries(fallback_entries, [])
+                ],
+            ) from exc
         entries = [
             enrich_fast_mode(
                 enrich_model_entry(entry, provider_preset="anthropic"), "anthropic", config
@@ -8673,7 +8815,10 @@ class LiteLLMProvider:
         ChatGPT OAuth providers read the Codex usage endpoint. Claude
         subscription providers read the OAuth usage endpoint and attach the
         latest rate-limit headers. API-key Anthropic providers only have the
-        header snapshot. ElevenLabs reads subscription credit metadata. Other
+        header snapshot. A Claude Code provider reads the OAuth usage endpoint
+        with its signed-in token when the sign-in was granted ``user:profile``,
+        and otherwise what Claude Code reported. ElevenLabs reads subscription
+        credit metadata. Other
         providers report ``ok: False`` so callers can hide unsupported panels.
         """
 
@@ -8696,15 +8841,47 @@ class LiteLLMProvider:
                 )
             return await fetch_subscription_usage(await self._resolve_provider_kwargs(provider))
         if harness_kind_for_preset(_provider_preset(provider)) is HarnessKind.CLAUDE_CODE:
-            snapshot = self._anthropic_rate_limit_snapshots.get(provider_id)
             secret = (await self._resolve_provider_kwargs(provider)).get("api_key")
+            if secret and await self._claude_code_token_reads_usage(provider, str(secret)):
+                try:
+                    usage = await _fetch_anthropic_subscription_usage(
+                        AnthropicSubscriptionAuth(access_token=str(secret))
+                    )
+                except httpx.HTTPError as exc:
+                    # The harness reports are a second source, so a refused grant (401/403)
+                    # or an unreachable endpoint is no failed check of the provider, whose
+                    # health is the executor's.
+                    logger.info(
+                        "Claude Code usage endpoint unavailable; using reported windows",
+                        extra={
+                            "extra_data": {
+                                "provider_id": provider_id,
+                                "status_code": exc.response.status_code
+                                if isinstance(exc, httpx.HTTPStatusError)
+                                else None,
+                                "error_type": type(exc).__name__,
+                            }
+                        },
+                    )
+                else:
+                    # A report without any window is no evidence that capacity is back.
+                    if (
+                        usage.get("primary")
+                        or usage.get("secondary")
+                        or usage.get("additional_rate_limits")
+                    ):
+                        return {**usage, "source": CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE}
+            # Without user:profile the OAuth usage endpoint refuses the token (a pasted
+            # setup-token, an older sign-in); what Claude Code reported is the source then.
+            # Windows are kept per credential: an earlier one's belong to another account.
             kind = str(dict(provider.config).get("credential_kind"))
-            # Windows of an earlier credential belong to another account.
-            if not secret or (
-                snapshot is not None
-                and snapshot.get("account") != self._harness_fingerprint(provider_id, kind, secret)
-            ):
-                snapshot = None
+            snapshot = (
+                await self._harness_rate_limits.read(
+                    provider_id, self._harness_fingerprint(provider_id, kind, str(secret))
+                )
+                if secret
+                else None
+            )
             return harness_rate_limit_usage(snapshot)
         if not is_anthropic_native_provider(provider):
             return _unsupported_provider_usage()

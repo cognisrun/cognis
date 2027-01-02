@@ -7,7 +7,10 @@ binary takes over in ``test_harness_chat.py``.
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +30,18 @@ from cognis.providers.llm.harness_contracts import (
     HarnessUsageEvent,
 )
 from cognis.providers.llm.recovery import InferenceUnavailable
+from cognis.store.models import ExecutorRow, User
 from tests.support.harness_stack import MODEL, SESSION, Answer, Executor, Stack, collect
+from tests.unit.harness_env import add_executor
 from tests.unit.test_agent_hooks import factory  # noqa: F401
 from tests.unit.test_harness_host import FakeAdapter, FakeSession
 
 pytestmark = pytest.mark.asyncio
 
 SYSTEM = {"role": "system", "content": "prompt"}
+# Where the replicas of ``shared_env`` keep the limits of the provider, removed around each test.
+HARNESS_LIMITS_KEYS = "cognis:inference:harness-limits:claude:*"
+_DELETE_KEYS = "for _, key in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('DEL', key) end"
 
 
 def user(text: str) -> dict[str, Any]:
@@ -97,6 +105,25 @@ class Env:
         return await collect(self.stream(*messages, **options))
 
 
+async def _env(
+    session_factory: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    usage_capture: Any,
+    **stack: Any,
+) -> AsyncIterator[Env]:
+    installed = tmp_path / "installed"
+    (installed / "fake").mkdir(parents=True)
+    (installed / "fake/run").touch(mode=0o755)
+    (installed / "fake/_cli_version.py").write_text('__cli_version__ = "2.4.0"\n')
+    built = Stack(session_factory, tmp_path, usage_capture, **stack)
+    await built.provider()
+    env = Env(built, installed, monkeypatch)
+    yield env
+    await built.close()
+    assert all(adapter.running == set() for adapter in env.adapters)
+
+
 @pytest.fixture
 async def env(
     factory: Any,  # noqa: F811
@@ -104,16 +131,24 @@ async def env(
     monkeypatch: pytest.MonkeyPatch,
     usage_capture: Any,
 ) -> AsyncIterator[Env]:
-    installed = tmp_path / "installed"
-    (installed / "fake").mkdir(parents=True)
-    (installed / "fake/run").touch(mode=0o755)
-    (installed / "fake/_cli_version.py").write_text('__cli_version__ = "2.4.0"\n')
-    stack = Stack(factory, tmp_path, usage_capture)
-    await stack.provider()
-    env = Env(stack, installed, monkeypatch)
-    yield env
-    await stack.close()
-    assert all(adapter.running == set() for adapter in env.adapters)
+    async for built in _env(factory, tmp_path, monkeypatch, usage_capture):
+        yield built
+
+
+@pytest.fixture
+async def shared_env(
+    factory: Any,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    usage_capture: Any,
+) -> AsyncIterator[Env]:
+    """Replicas that share an isolated Redis, as production replicas do."""
+    if not (url := os.environ.get("COGNIS_TEST_REDIS_URL")):
+        pytest.skip("COGNIS_TEST_REDIS_URL is not configured")
+    async for built in _env(factory, tmp_path, monkeypatch, usage_capture, redis_url=url):
+        await built.stack.redis[0].eval(_DELETE_KEYS, args=[HARNESS_LIMITS_KEYS])
+        yield built
+        await built.stack.redis[0].eval(_DELETE_KEYS, args=[HARNESS_LIMITS_KEYS])
 
 
 def sent(exchange: dict[str, Any]) -> list[tuple[str, str]]:
@@ -224,6 +259,122 @@ async def test_a_lost_executor_is_replaced(env: Env, known_part: bool) -> None:
         assert session.spec.native_session_id is None
     row = await env.stack.row()
     assert row is not None and (row.executor_id, row.anchor) == ("exec-2", two.response_id)
+
+
+class _Notices:
+    """The chat's executor recovery notices, as the outbox would queue them."""
+
+    def __init__(self, session_factory: Any, *, delivery_seconds: float = 0) -> None:
+        self.session_factory = session_factory
+        self.delivery_seconds = delivery_seconds
+        self.queued: list[tuple[str | None, str, bool]] = []
+
+    async def queue_recovery_notice(self, _session: Any, **notice: Any) -> None:
+        self.queued.append((notice["conversation_id"], notice["executor_id"], notice["recovered"]))
+
+    async def flush_recovery_notices(self) -> None:
+        await asyncio.sleep(self.delivery_seconds)
+
+
+async def test_the_exchange_waits_for_a_restarting_executor(env: Env) -> None:
+    first = await env.executor("exec-1")
+    one = await env.send(user("one"))
+    notices = _Notices(env.stack.factory)
+    env.a.llm.set_executor_recovery_notices(notices)
+    await first.stop()
+    await env.a.websocket.refresh_cluster_directory()
+
+    async def restart() -> None:
+        await asyncio.sleep(1)
+        await env.executor("exec-1", add=False)
+
+    restarting = asyncio.create_task(restart())
+    two = await asyncio.wait_for(
+        env.send(user("one"), said(one), user("two"), cognis_conversation_id="conv-1"), 60
+    )
+    await restarting
+
+    assert two.text == "partial"
+    # The restarted process got the stored transcript and answered the new message.
+    session = env.adapters[1].sessions[-1]
+    assert session.spec.native_session_id == "native-new"
+    row = await env.stack.row()
+    assert row is not None and (row.executor_id, row.anchor) == ("exec-1", two.response_id)
+    assert notices.queued == [("conv-1", "exec-1", False), ("conv-1", "exec-1", True)]
+
+
+async def test_an_executor_that_stays_away_ends_the_wait(env: Env) -> None:
+    first = await env.executor("exec-1")
+    one = await env.send(user("one"))
+    await first.stop()
+    await env.a.websocket.refresh_cluster_directory()
+    route = await env.stack.route(("claude", MODEL), name="short", request_timeout_seconds=3)
+
+    started = time.monotonic()
+    with pytest.raises(InferenceUnavailable) as error:
+        await asyncio.wait_for(
+            env.send(user("one"), said(one), user("two"), model=route, provider_id=None), 30
+        )
+    assert time.monotonic() - started >= 1
+    assert str(error.value) == "The executor for Claude Code did not come back within 2 seconds."
+
+
+async def test_a_restarting_executor_does_not_hold_up_the_next_route_target(env: Env) -> None:
+    first = await env.executor("exec-1")
+    second = await env.executor("exec-2")
+    await env.stack.provider("on-one", executor_id="exec-1")
+    await env.stack.provider("on-two", secret="synthetic-key-000002", executor_id="exec-2")
+    # Slow delivery of the chat notice must not hold up the failover either.
+    env.a.llm.set_executor_recovery_notices(_Notices(env.stack.factory, delivery_seconds=10))
+    await first.stop()
+    await env.a.websocket.refresh_cluster_directory()
+    route = await env.stack.route(
+        ("on-one", MODEL), ("on-two", MODEL), target_recovery_window_seconds=1
+    )
+
+    started = time.monotonic()
+    answer = await asyncio.wait_for(
+        env.send(user("one"), model=route, provider_id=None, cognis_conversation_id="conv-1"), 30
+    )
+
+    assert answer.text == "partial"
+    assert len(second.exchanges()) == 1
+    assert time.monotonic() - started < 8
+
+
+async def test_the_wait_ends_when_the_awaited_executor_may_no_longer_host(env: Env) -> None:
+    first = await env.executor("exec-1")
+    one = await env.send(user("one"))
+    await first.stop()
+    await env.a.websocket.refresh_cluster_directory()
+
+    async def disable() -> None:
+        await asyncio.sleep(1)
+        async with env.stack.factory() as db:
+            row = await db.get(ExecutorRow, "exec-1")
+            assert row is not None
+            row.status = "disabled"
+            await db.commit()
+
+    disabling = asyncio.create_task(disable())
+    started = time.monotonic()
+    with pytest.raises(InferenceUnavailable, match="No connected executor can run Claude Code"):
+        await asyncio.wait_for(env.send(user("one"), said(one), user("two")), 60)
+    await disabling
+    # Not the reconnect budget (15 minutes): the next read of who may host ends it.
+    assert time.monotonic() - started < 15
+
+
+async def test_an_executor_that_may_not_host_is_not_awaited(env: Env) -> None:
+    async with env.stack.factory() as db:
+        db.add(User(email="alice@example.com", name="Alice", password_hash="h"))
+        await db.commit()
+    # Private to somebody else: it would never host this shared provider.
+    await add_executor(env.stack.factory, "exec-private", owner_email="alice@example.com")
+    started = time.monotonic()
+    with pytest.raises(InferenceUnavailable, match="No connected executor can run Claude Code"):
+        await env.send(user("one"))
+    assert time.monotonic() - started < 5
 
 
 async def test_a_restarted_executor_gets_the_transcript(env: Env) -> None:
@@ -587,6 +738,47 @@ async def test_rebind_moves_the_live_session(env: Env) -> None:
     await env.a.llm.rebind_harness_session(SESSION, "session-next")
 
 
+async def test_a_close_by_an_earlier_owner_leaves_the_current_answer_alone(env: Env) -> None:
+    await env.executor("exec-1")
+    adapter = env.adapters[0]
+    one = await env.send(user("one"))
+    assert one.chunks[-1]["harness"]["epoch"] == 1
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def held() -> None:
+        started.set()
+        await release.wait()
+
+    adapter.answer = held
+    current = asyncio.create_task(env.send(user("one"), said(one), user("two"), controller=env.b))
+    await asyncio.wait_for(started.wait(), 10)
+    # The runner whose last exchange held epoch 1 ends its turn now.
+    await env.a.llm.close_harness_session(SESSION, 1)
+    release.set()
+    two = await asyncio.wait_for(current, 10)
+    assert two.text == "partial"
+    assert [session.alive for session in adapter.sessions] == [True]
+
+    # The owner of the current epoch ends the session.
+    await env.b.llm.close_harness_session(SESSION, two.chunks[-1]["harness"]["epoch"])
+    assert [session.alive for session in adapter.sessions] == [False]
+
+
+@pytest.mark.parametrize("announced", [True, False])
+async def test_the_cache_lifetime_reaches_only_an_executor_that_takes_it(
+    env: Env, announced: bool
+) -> None:
+    # An executor from before the field refuses a request that carries it.
+    executor = await env.executor("exec-1", prompt_cache_ttl=announced)
+
+    answer = await env.send(user("one"), cognis_harness_cache_ttl="1h")
+
+    assert answer.text == "partial"
+    sent = executor.exchanges()[-1]["config"]
+    assert sent.get("prompt_cache_ttl", "absent") == ("1h" if announced else "absent")
+    assert env.adapters[0].sessions[0].spec.config.prompt_cache_ttl == ("1h" if announced else None)
+
+
 async def test_rate_limits_reach_the_account_quota(env: Env) -> None:
     await env.executor("exec-1")
     env.on_exchange(
@@ -628,3 +820,71 @@ async def test_quota_windows_belong_to_one_account(env: Env) -> None:
     usage = await env.a.llm.get_provider_usage("claude")
     assert usage["primary"] is None
     assert usage["secondary"]["used_percent"] == pytest.approx(30)
+
+
+async def test_a_limit_that_has_reset_is_no_longer_reported(env: Env) -> None:
+    await env.executor("exec-1")
+    reports = [
+        HarnessRateLimitEvent(
+            status="allowed", window="seven_day", utilization=0.4, resets_at=1_900_000_000
+        ),
+        HarnessRateLimitEvent(
+            status="rejected", window="five_hour", resets_at=int(time.time()) + 3600
+        ),
+    ]
+    env.on_exchange(before=lambda sink: sink.event(reports.pop(0)))
+    await env.send(user("one"))
+    await env.send(user("two"))
+    reached = await env.a.llm.get_provider_usage("claude")
+    assert reached["limit_reached"] is True
+    assert reached["primary"]["used_percent"] == 100
+
+    # Claude Code does not report the reset; the clock passes it.
+    later = time.time() + 7200
+    env.monkeypatch.setattr(
+        "cognis.providers.llm.anthropic_usage.datetime",
+        type(
+            "Clock",
+            (datetime,),
+            {"now": staticmethod(lambda tz=None: datetime.fromtimestamp(later, tz))},
+        ),
+    )
+    usage = await env.a.llm.get_provider_usage("claude")
+    # A current answer, so that it replaces the monitor's observation of the limit.
+    assert usage["ok"] is True
+    assert usage["limit_reached"] is False
+    assert usage["allowed"] is True
+    assert usage["primary"] is None
+    assert usage["secondary"]["used_percent"] == pytest.approx(40)
+
+
+async def test_every_replica_reports_the_windows_after_a_restart(shared_env: Env) -> None:
+    env = shared_env
+    await env.executor("exec-1")
+    reports = [("five_hour", 0.25), ("seven_day", 0.6), ("five_hour", 0.1)]
+    env.on_exchange(
+        before=lambda sink: sink.event(
+            HarnessRateLimitEvent(
+                status="allowed",
+                window=(report := reports.pop(0))[0],
+                utilization=report[1],
+                resets_at=1_900_000_000,
+            )
+        )
+    )
+    # Each window reaches a different replica.
+    await env.send(user("one"))
+    await env.send(user("two"), controller=env.b)
+    restarted = env.stack.controller("controller-c")
+    for controller in (env.a, env.b, restarted):
+        usage = await controller.llm.get_provider_usage("claude")
+        assert usage["ok"] is True
+        assert usage["primary"]["used_percent"] == pytest.approx(25)
+        assert usage["secondary"]["used_percent"] == pytest.approx(60)
+    env.stack.secrets["claude"] = "synthetic-key-000002"
+    # The windows of the earlier account are nobody's now.
+    assert (await restarted.llm.get_provider_usage("claude"))["ok"] is False
+    await env.send(user("three"), controller=restarted)
+    usage = await env.b.llm.get_provider_usage("claude")
+    assert usage["primary"]["used_percent"] == pytest.approx(10)
+    assert usage["secondary"] is None

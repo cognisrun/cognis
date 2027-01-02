@@ -23,6 +23,7 @@ from cognis.core.workflow_step_scope import (
 from cognis.http_keepalive import service_limits
 from cognis.logging import get_logger
 from cognis.models.config import ProviderHealth
+from cognis.models.intaris_policy import acknowledged_evaluation
 from cognis.models.search import (
     SearchHealth,
     SearchRequest,
@@ -43,6 +44,7 @@ from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.circuit_breaker import CircuitBreaker, CircuitBreakerError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
 from cognis.providers.guardrails.errors import (
+    IntarisAcknowledgementError,
     IntarisCircuitBreakerError,
     IntarisDependencyError,
     IntarisHTTPError,
@@ -166,6 +168,46 @@ def _safe_evaluation_error_detail(response: httpx.Response) -> dict[str, Any]:
         }
         return {"code": "context_insufficient", "model_view": counts}
     return {}
+
+
+# How much each Rules setting lets pass without a person, narrowest first.
+_PRESET_WIDTH = {"cautious": 0, "balanced": 1, "autonomous": 2}
+_JUDGE_WIDTH = {"off": 0, "advisory": 1, "auto": 2}
+
+
+def _verify_rules_settings(
+    requested: dict[str, Any], acknowledged: dict[str, Any], stored: dict[str, Any]
+) -> None:
+    """Refuse an acknowledged Rules preset or Judge mode wider than requested.
+
+    The activated snapshot names the settings in effect after inheritance;
+    without them, the stored policy. A missing Judge mode is Intaris's default
+    (``auto``). A delegated child's request names the chain's settings;
+    Intaris may only narrow them.
+    """
+    settings = acknowledged if "preset" in acknowledged else stored
+    expected = acknowledged_evaluation(requested)
+    actual = acknowledged_evaluation(
+        {**settings, "evaluation_policy_version": "hybrid_v1", "profile": "rules"}
+    )
+    if (
+        expected is None
+        or actual is None
+        or expected.preset is None
+        or actual.preset is None
+        or expected.judge_mode is None
+        or actual.judge_mode is None
+    ):
+        raise IntarisAcknowledgementError(
+            "Intaris did not acknowledge the rules preset and Judge mode."
+        )
+    if (
+        _PRESET_WIDTH[actual.preset] > _PRESET_WIDTH[expected.preset]
+        or _JUDGE_WIDTH[actual.judge_mode] > _JUDGE_WIDTH[expected.judge_mode]
+    ):
+        raise IntarisAcknowledgementError(
+            "Intaris did not acknowledge the rules preset and Judge mode."
+        )
 
 
 class IntarisProvider:
@@ -488,7 +530,9 @@ class IntarisProvider:
             stored = response.json()
             self._verify_session_flags(flags, stored)
             if parent_session_id and stored.get("parent_session_id") != parent_session_id:
-                raise ValueError("Intaris did not acknowledge the delegated parent.")
+                raise IntarisAcknowledgementError(
+                    "Intaris did not acknowledge the delegated parent."
+                )
             self._verify_policy_ack(policy or {}, stored)
 
         async def _do() -> None:
@@ -552,7 +596,7 @@ class IntarisProvider:
             elif (policy or {}).get("evaluation_policy_version") == "hybrid_v1" and not (
                 isinstance(created.get("active_policy"), dict)
             ):
-                raise ValueError("Intaris did not acknowledge active_policy.")
+                raise IntarisAcknowledgementError("Intaris did not acknowledge active_policy.")
             elif (policy or {}).get("maximum_outcome") is not None:
                 # Intaris responds to intention declaration with {"ok": true};
                 # check the persisted session before accepting a permissive policy.
@@ -642,7 +686,7 @@ class IntarisProvider:
         for name, expected in flags.items():
             actual = response.get(name)
             if type(actual) is not bool or actual is not expected:
-                raise ValueError(f"Intaris did not acknowledge {name}.")
+                raise IntarisAcknowledgementError(f"Intaris did not acknowledge {name}.")
 
     @staticmethod
     def _verify_policy_ack(
@@ -661,11 +705,11 @@ class IntarisProvider:
             and policy.get("evaluation_policy_version") == "hybrid_v1"
             and not isinstance(acknowledged, dict)
         ):
-            raise ValueError("Intaris did not acknowledge active_policy.")
+            raise IntarisAcknowledgementError("Intaris did not acknowledge active_policy.")
         if not isinstance(acknowledged, dict):
             acknowledged = stored or {}
         if not isinstance(acknowledged, dict):
-            raise ValueError("Intaris did not acknowledge policy.")
+            raise IntarisAcknowledgementError("Intaris did not acknowledge policy.")
         if not isinstance(stored, dict):
             stored = acknowledged
         version = policy.get("evaluation_policy_version")
@@ -673,23 +717,32 @@ class IntarisProvider:
             # Activation, not an earlier potentially stale parent GET, owns
             # inherited mode. This also handles nested parent-mode changes.
             version = acknowledged.get("evaluation_policy_version", "legacy")
-            if version not in {"legacy", "hybrid_v1"} or (
-                version == "hybrid_v1"
-                and acknowledged.get("profile") not in {"strict", "balanced", "bounded_autonomy"}
-            ):
-                raise ValueError("Intaris did not acknowledge a valid inherited policy.")
+            inherited = acknowledged_evaluation(
+                {
+                    # The activated snapshot names the rules settings in effect.
+                    **(acknowledged if "preset" in acknowledged else stored),
+                    "evaluation_policy_version": version,
+                    "profile": acknowledged.get("profile"),
+                }
+            )
+            if inherited is None:
+                raise IntarisAcknowledgementError(
+                    "Intaris did not acknowledge a valid inherited policy."
+                )
             policy = {**policy, "evaluation_policy_version": version}
             if version == "hybrid_v1":
                 policy["profile"] = acknowledged["profile"]
         if version == "hybrid_v1":
             for field in ("evaluation_policy_version", "profile"):
                 if acknowledged.get(field) != policy.get(field):
-                    raise ValueError(f"Intaris did not acknowledge {field}.")
+                    raise IntarisAcknowledgementError(f"Intaris did not acknowledge {field}.")
+            if policy.get("profile") == "rules":
+                _verify_rules_settings(policy, acknowledged, stored)
         elif version == "legacy" and acknowledged.get("evaluation_policy_version") not in (
             None,
             "legacy",
         ):
-            raise ValueError("Intaris did not acknowledge legacy evaluation.")
+            raise IntarisAcknowledgementError("Intaris did not acknowledge legacy evaluation.")
         actual_cap, requested_cap = stored.get("maximum_outcome"), policy.get("maximum_outcome")
         caps = {None: 0, "deny": 0, "escalate": 1, "approve": 2}
         valid_cap = actual_cap == requested_cap
@@ -698,7 +751,7 @@ class IntarisProvider:
                 caps[actual_cap] <= caps[requested_cap] if requested_cap is not None else True
             )
         if not valid_cap:
-            raise ValueError("Intaris did not acknowledge maximum_outcome.")
+            raise IntarisAcknowledgementError("Intaris did not acknowledge maximum_outcome.")
         actual_floor, requested_floor = stored.get("minimum_outcome"), policy.get("minimum_outcome")
         floors = {None: 0, "approve": 0, "escalate": 1, "deny": 2}
         if (
@@ -706,7 +759,7 @@ class IntarisProvider:
             or requested_floor not in floors
             or floors[actual_floor] < floors[requested_floor]
         ):
-            raise ValueError("Intaris did not acknowledge minimum_outcome.")
+            raise IntarisAcknowledgementError("Intaris did not acknowledge minimum_outcome.")
 
     async def evaluate(
         self,
@@ -725,13 +778,19 @@ class IntarisProvider:
             extra={"extra_data": {"session_id": session_id, "tool_name": tool_name}},
         )
         from cognis.providers.guardrails.evaluation_context import (
+            CALL_FACTS_KEY,
             fit_artifact_write,
             fit_evaluation_context,
         )
 
+        call_facts: dict[str, Any] | None = None
+        if context and CALL_FACTS_KEY in context:
+            context = dict(context)
+            call_facts = context.pop(CALL_FACTS_KEY)
         # Signed declarations bind exact arguments. Never change those on the wire.
         context = fit_evaluation_context(context)
         tool = (context or {}).get("tool")
+        dispatched = arguments
         if (
             workflow_binding is None
             and process_binding is None
@@ -740,6 +799,28 @@ class IntarisProvider:
             and tool.get("id") == "builtin:artifact_write"
         ):
             arguments = fit_artifact_write(arguments)
+        # A projection is evaluated; the router dispatches only the arguments
+        # this digest names (PermissionDecision.dispatch_args_digest).
+        dispatch_digest = canonical_digest(dispatched) if arguments is not dispatched else None
+        facts_digest: str | None = None
+        if call_facts is not None:
+            # Bound to the exact wire call, after any projection above, and to
+            # its admission identity and executor.
+            admission = (
+                workflow_binding.declaration.logical_call_id
+                if workflow_binding is not None
+                else logical_call_id
+            )
+            call_facts = {
+                **call_facts,
+                "tool": tool_name,
+                "args_digest": canonical_digest(arguments),
+                **({"logical_call_id": admission} if admission is not None else {}),
+                **({"dispatch_args_digest": dispatch_digest} if dispatch_digest else {}),
+            }
+            if workflow_binding is not None:
+                call_facts["executor_id"] = workflow_binding.declaration.executor_id
+            facts_digest = canonical_digest(call_facts)
 
         async def _do() -> EvaluationResult:
             extensions: dict[str, Any] = {}
@@ -748,6 +829,17 @@ class IntarisProvider:
                 if logical_call_id is not None:
                     # Intaris admits each logical call once.
                     extensions["logical_call_id"] = logical_call_id
+                if facts_digest is not None:
+                    subject = current_user_email.get() or self.user_email
+                    agent_id = headers["X-Agent-Id"]
+                    token = self.auth_provider.sign_call_facts_jwt(
+                        subject,
+                        agent_id,
+                        session_id=session_id,
+                        call_facts_digest=facts_digest,
+                    )
+                    headers = {"Authorization": f"Bearer {token}", "X-Agent-Id": agent_id}
+                    extensions["controller_context"] = {CALL_FACTS_KEY: call_facts}
             else:
                 declaration = workflow_binding.declaration
                 if (
@@ -758,7 +850,10 @@ class IntarisProvider:
                     raise WorkflowStepDeclarationError("workflow_step.declaration_mismatch")
                 extensions = {
                     "logical_call_id": declaration.logical_call_id,
-                    "controller_context": workflow_binding.controller_context,
+                    "controller_context": {
+                        **workflow_binding.controller_context,
+                        **({CALL_FACTS_KEY: call_facts} if call_facts is not None else {}),
+                    },
                 }
                 token = self.auth_provider.sign_workflow_step_jwt(
                     workflow_binding.user_email,
@@ -767,6 +862,7 @@ class IntarisProvider:
                     governing_execution_id=declaration.step_run_id,
                     governing_snapshot_id=declaration.workflow_definition_digest,
                     declaration_digest=declaration.declaration_digest,
+                    **({"call_facts_digest": facts_digest} if facts_digest else {}),
                 )
                 headers = {
                     "Authorization": f"Bearer {token}",
@@ -804,6 +900,7 @@ class IntarisProvider:
                         session_id=session_id,
                         process_scope_digest=process_binding.digest,
                         workflow_claims=workflow_claims,
+                        **({"call_facts_digest": facts_digest} if facts_digest else {}),
                     )
                     headers = {
                         "Authorization": f"Bearer {token}",
@@ -908,7 +1005,22 @@ class IntarisProvider:
                 and context.get("minimum_outcome") is not None
                 and data.get("minimum_outcome") != context["minimum_outcome"]
             ):
-                raise ValueError("Intaris did not acknowledge minimum_outcome.")
+                raise IntarisAcknowledgementError("Intaris did not acknowledge minimum_outcome.")
+            rules = (data.get("evaluation_metadata") or {}).get("rules")
+            data["rules"] = (
+                {
+                    "rule_id": rules.get("rule_id")
+                    if isinstance(rules.get("rule_id"), str)
+                    else None,
+                    "reason_code": rules.get("reason_code")
+                    if isinstance(rules.get("reason_code"), str)
+                    else None,
+                    "unattended": rules.get("unattended") is True,
+                }
+                if isinstance(rules, dict)
+                else None
+            )
+            data["dispatch_args_digest"] = dispatch_digest
             return EvaluationResult.model_validate(data)
 
         return await self._call_with_retry(

@@ -49,9 +49,9 @@ export const guides: Record<string, SetupGuide> = {
     publicUrlNeeded: true,
     steps: [
       'Create a Meta developer app and add the WhatsApp product.',
-      'Provision a business phone number and permanent access token.',
+      'Provision a business phone number and permanent access token, and copy the app secret from App settings > Basic.',
       'After saving this account, copy the webhook URL shown by Cognis into the Meta webhook settings.',
-      'Use the generated webhook secret as the verify token in Meta.',
+      'Type the verify token you entered here as the verify token in Meta, then subscribe to the messages field.',
     ],
   },
   telegram: {

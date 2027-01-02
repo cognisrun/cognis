@@ -292,15 +292,20 @@ class WhatsAppAdapter(BaseChannelAdapter):
         body: bytes,
         secret: str,
     ) -> bool:
-        """Verify WhatsApp webhook signature (X-Hub-Signature-256)."""
+        """Verify Meta's ``X-Hub-Signature-256``: HMAC-SHA256 of the body with the App Secret.
+
+        Meta does not know the webhook secret Cognis generates, so ``secret`` is not used.
+        """
+        del secret
+        app_secret = self._credentials.get("app_secret", "")
         signature = headers.get("x-hub-signature-256", "")
-        if not signature or not secret:
+        if not signature or not app_secret:
             return False
 
         expected = (
             "sha256="
             + hmac.new(
-                secret.encode(),
+                app_secret.encode(),
                 body,
                 hashlib.sha256,
             ).hexdigest()

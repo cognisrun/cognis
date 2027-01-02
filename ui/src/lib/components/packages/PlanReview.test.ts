@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PackagePlan } from '$lib/types/api';
+import type { PackageOperationAction, PackagePlan, PackagePlanOperation } from '$lib/types/api';
 import PlanReview from './PlanReview.svelte';
 import PackagePlanCard from './PackagePlanCard.svelte';
 import { adoptCandidates, groupOperations, kindLabel, readablePayload, resourceHref, resourceTitle } from '$lib/packages';
@@ -108,6 +108,19 @@ describe('plan review', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Plan again' }));
     await waitFor(() => expect(createPlan).toHaveBeenCalledOnce());
     expect(createPlan.mock.calls[0][0]).toMatchObject({ action: 'remove', trash_data: true });
+  });
+
+  it('says what happens to a hook, not to access', () => {
+    const base = newPlan();
+    const next = base.operations.length;
+    const hook = (agent: string, index: number, action: PackageOperationAction, detail: string): PackagePlanOperation => ({
+      ...base.operations[0], index, resource_key: `hook.learning[${agent}]`, kind: 'hook_assignment', action,
+      resource_id: `system:self-improvement@${agent}`, title: `Learn reusable skills for ${agent}`, risk: null, detail,
+    });
+    const plan: PackagePlan = { ...base, operations: [...base.operations, hook('Penny', next, 'create', 'created'), hook('Forge', next + 1, 'adopt', 'observed')] };
+    render(PlanReview, { plan });
+    expect(within(rowOf(plan, 'hook.learning[Penny]')).getByTestId('operation-reason')).toHaveTextContent('Turned on by the app');
+    expect(within(rowOf(plan, 'hook.learning[Forge]')).getByTestId('operation-reason')).toHaveTextContent('Already on');
   });
 
   it('names a schedule that is left alone because another one was selected', () => {

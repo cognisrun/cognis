@@ -2,11 +2,13 @@ import { libraryHref } from '$lib/library';
 import { APP_LAUNCH_MARKER, documentLink } from '$lib/share-links';
 import type {
   Agent,
+  PackageConfigurationDetail,
   CredentialMetadata,
   ExecutorConfig,
   PackageAdoptCandidate,
   PackageConfigSchema,
   PackageConfigurationSummary,
+  PackageIntegrationChoice,
   PackageHealthIssue,
   PackageConfigurationStatus,
   PackageLedgerResource,
@@ -123,7 +125,13 @@ const kindLabels: Record<string, [string, string]> = {
   artifact_grant: ['Agent access', 'Agent access'],
   workflow: ['Workflow', 'Workflows'], schedule: ['Schedule', 'Schedules'], rich_document: ['Dashboard', 'Dashboards'],
   package_image: ['Picture', 'Pictures'],
+  agent: ['Agent', 'Agents'], hook_assignment: ['Hook', 'Hooks'],
 };
+
+/** The agent a template's setup made: its ledger's one agent resource. */
+export function templateAgentId(configuration: Pick<PackageConfigurationDetail, 'resources'>): string | null {
+  return configuration.resources.find((resource) => resource.kind === 'agent')?.resource_id ?? null;
+}
 export function kindLabel(kind: string, count = 1): string { return kindLabels[kind]?.[count === 1 ? 0 : 1] ?? kind; }
 
 /** The title of a plan: what it does, from its own action. */
@@ -198,7 +206,17 @@ const detailLabels: Record<string, string> = {
   upgraded: 'Access raised by the app',
   observed: 'Access was already there',
 };
-export const operationDetailLabel = (detail: string | null | undefined): string | null => (detail ? detailLabels[detail] ?? null : null);
+/** Hook assignments share codes with grants, but say what happens to the hook. */
+const hookDetailLabels: Record<string, string> = {
+  created: 'Turned on by the app',
+  enabled: 'Turned on again by the app',
+  observed: 'Already on',
+  changed_locally: 'You changed it; the app leaves it',
+};
+export const operationDetailLabel = (detail: string | null | undefined, kind?: string): string | null => {
+  if (!detail) return null;
+  return (kind === 'hook_assignment' ? hookDetailLabels[detail] : undefined) ?? detailLabels[detail] ?? null;
+};
 
 export const operationStatusLabels: Record<string, string> = { running: 'Running', done: 'Done', failed: 'Failed' };
 
@@ -403,12 +421,14 @@ export function adoptCandidates(error: unknown): Record<string, PackageAdoptCand
   return candidates as Record<string, PackageAdoptCandidate[]>;
 }
 
-/** Lists behind the agent, executor, project and credential widgets. */
+/** Lists behind the agent, executor, project, credential and integration widgets. */
 export interface SchemaChoices {
   agents: Agent[];
   executors: ExecutorConfig[];
   projects: Project[];
   credentials: CredentialMetadata[];
+  /** The person's integrations that can fill each requirement of the app, by capability. */
+  integrations?: Record<string, PackageIntegrationChoice[]>;
 }
 
 // --- Config schema -----------------------------------------------------------

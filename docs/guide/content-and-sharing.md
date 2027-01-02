@@ -367,7 +367,9 @@ send** reconciles the same creation key. A new review requires a known accepted
 or rejected delivery.
 
 In **Access**, feedback read, comment, moderation, dispatch and disclosure are
-independent permissions. Viewing content alone does not grant these powers.
+independent permissions. Viewing content alone does not grant these powers, and
+a grant never lets somebody other than the owner send without member access to
+the document's project.
 Revocable commenting links are separate from ordinary stateless public links.
 They pin one document revision and enable comments explicitly. **Own comments
 only** is the default; shared discussion is an explicit alternative. Owners can

@@ -38,7 +38,8 @@ export function providerNotices(health: HealthResponse | null): ProviderNotice[]
   if (!health) return [];
   const notices: ProviderNotice[] = [];
   const memory = health.providers?.memory;
-  if (unavailable(memory)) {
+  // `disabled`: no external memory service is installed, and the built-in backends need none.
+  if (unavailable(memory) && memory?.status !== 'disabled') {
     notices.push({
       id: 'memory',
       service: 'Mnemory',
@@ -118,7 +119,7 @@ export function gettingStartedIssue(visible: boolean): DashboardIssue[] {
       label: 'Getting started',
     },
     observed_at: null,
-    action_url: '/getting-started',
+    action_url: '/setup',
     action_label: 'Open guide',
     dismiss_token: null,
   }];

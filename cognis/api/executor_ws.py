@@ -47,6 +47,7 @@ from cognis.core.mcp_values import (
     value_failure_warning,
     values_fingerprint,
 )
+from cognis.core.runtime import REPORTED_ENVIRONMENT_KEYS
 from cognis.core.value_references import ResolvedValue, ValueReferenceResolver
 from cognis.logging import get_logger
 from cognis.models.credential import (
@@ -61,6 +62,7 @@ from cognis.models.executor_resources import (
 )
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import (
+    INFERENCE_EXECUTOR_MODE,
     MCP_SERVER_IDS_KEY,
     ExecutorCapabilities,
     MCPAuthConfig,
@@ -223,6 +225,7 @@ async def handle_executor_websocket(
             mcp_credential_revisions=params.get("mcp_credential_revisions"),
             observed_capabilities=params.get("observed_capabilities"),
             harness_runtimes=params.get(HARNESS_RUNTIMES_KEY),
+            executor_mode=params.get("executor_mode"),
             received_at=ready_received_at,
         )
         conn = ws_provider.register_connection(
@@ -1022,6 +1025,7 @@ def _ready_runtime_metadata(
     mcp_credential_revisions: Any = None,
     observed_capabilities: Any = None,
     harness_runtimes: Any = None,
+    executor_mode: Any = None,
     received_at: datetime,
 ) -> dict[str, Any]:
     """Merge authenticated ready metadata without losing prior runtime state."""
@@ -1029,12 +1033,20 @@ def _ready_runtime_metadata(
     metadata = dict(getattr(row, "runtime_metadata", None) or {})
     # Not merged: an executor that reports nothing hosts nothing.
     metadata[HARNESS_RUNTIMES_KEY] = normalize_harness_runtimes(harness_runtimes)
+    # The host's mode, recorded as soon as it is announced, so a failed configure cannot
+    # leave an inference-only executor looking like one that runs tools.
+    capabilities = metadata.get("capabilities")
+    metadata["capabilities"] = {
+        **(capabilities if isinstance(capabilities, dict) else {}),
+        "inference_only": executor_mode == INFERENCE_EXECUTOR_MODE,
+    }
     if isinstance(environment, dict):
+        # ``isolation`` is the executor's own report, kept for telemetry
+        # (reported_isolation); policy reads only the admin's record.
         metadata["environment"] = {
             key: value[:1024]
             for key, value in environment.items()
-            if key in {"user", "home", "cwd", "hostname", "source", "observed_at"}
-            and isinstance(value, str)
+            if key in REPORTED_ENVIRONMENT_KEYS and isinstance(value, str)
         }
     if isinstance(platform, dict):
         metadata["platform"] = {

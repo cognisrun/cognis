@@ -1,10 +1,20 @@
-import type { IntarisEvaluation, SessionPolicy } from '$lib/types/api';
+import type { GuardrailsPreset, IntarisEvaluation, SessionPolicy } from '$lib/types/api';
 
 export const DEFAULT_INTARIS_EVALUATION: IntarisEvaluation = 'balanced';
 
+export const GUARDRAILS_PRESET_HINTS: Record<GuardrailsPreset, string> = {
+  cautious: 'Reads and edits in the workspace run; commands, installs and the network ask first.',
+  balanced: 'Workspace work, builds and web reads run; sends and changes outside the workspace ask first.',
+  autonomous: 'Almost everything runs on an isolated executor; on a personal machine, changes outside the workspace ask first.'
+};
+
+/** Shown where prose allow/deny policies are edited for a rules evaluation. */
+export const RULES_ADVISORY_POLICY_NOTE =
+  'With Rules, fixed rules decide each call; these policies guide the Judge.';
+
 export function policyEvaluation(policy: SessionPolicy | Record<string, unknown> | null | undefined): IntarisEvaluation | '' {
   const value = policy?.intaris_evaluation;
-  return value === 'legacy' || value === 'strict' || value === 'balanced' || value === 'bounded_autonomy'
+  return value === 'legacy' || value === 'strict' || value === 'balanced' || value === 'bounded_autonomy' || value === 'rules'
     ? value : '';
 }
 

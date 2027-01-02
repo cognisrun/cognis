@@ -94,6 +94,19 @@ async def test_routes_only_eligible_profiles_through_typed_classifier() -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_classifier_of_a_shared_agent_runs_for_its_owner() -> None:
+    llm = SimpleNamespace(classify=AsyncMock(return_value=_answer()))
+    await classify_initial_profile(
+        llm,
+        _agent(),
+        "Diagnose a persistence race and verify cancellation-safe recovery.",
+        user_email="guest@test.local",
+        session_id="session-routing",
+    )
+    assert llm.classify.call_args.kwargs["acting_user_email"] == "owner@test.local"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confidence", [0.5, 0.54, 0.549999])
 async def test_low_confidence_keeps_default(confidence: float) -> None:
     decision = await _select(

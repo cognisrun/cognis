@@ -44,6 +44,31 @@ TEXT_ROUTING_TASK_TYPES = frozenset(
     {"default", "classifier", "auxiliary_generation", "evaluator", "audio_narrative"}
     | ((set(COMPANION_DEFAULTS) | set(COMPANION_ROUTES)) - EMBEDDING_ROUTES)
 )
+# Roles that need a model with a media capability: a chat model never serves them.
+CAPABILITY_ROUTING_TASK_TYPES = frozenset(
+    {
+        "image_generation",
+        "text_to_speech",
+        "speech_to_text",
+        "recording_transcription",
+        "video_generation",
+        "video_editing",
+    }
+    | EMBEDDING_ROUTES
+)
+
+
+class CapabilityNotConfigured(ValueError):  # noqa: N818 - named after its error code
+    """No provider offers a model for a capability role (``capability_not_configured``)."""
+
+    code = "capability_not_configured"
+
+    def __init__(self, role: str) -> None:
+        super().__init__(
+            f"capability_not_configured: no model is configured for {role}. "
+            "Add a provider that offers it in Settings → Providers."
+        )
+        self.role = role
 
 
 def route_chain(role: str) -> tuple[str, ...]:

@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "id": "cognis.linear",
+  "publisher": "cognis",
+  "name": "Linear",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Your Linear issues for your agents, through Linear's own MCP server and one sign-in.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your issues and projects",
+    "category": "work",
+    "keywords": ["linear", "issues", "projects"],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {"type": "object", "additionalProperties": false, "properties": {}},
+  "integration": {
+    "provides": {
+      "issues": {
+        "resource": "linear",
+        "operations": {
+          "search_issues": "list_issues",
+          "read_issue": "get_issue",
+          "create_issue": "save_issue",
+          "update_issue": "save_issue"
+        }
+      }
+    },
+    "checks": [{"key": "linear", "kind": "tools_present", "resource": "linear"}]
+  },
+  "resources": [
+    {
+      "key": "linear",
+      "kind": "mcp_server",
+      "name": "linear",
+      "description": "Linear through Linear's MCP server",
+      "transport": "streamable_http",
+      "url": "https://mcp.linear.app/mcp",
+      "auth": {
+        "type": "oauth2",
+        "resource": "https://mcp.linear.app/mcp",
+        "callback_mode": {"$eval": "sign_in.mode"}
+      }
+    }
+  ]
+}

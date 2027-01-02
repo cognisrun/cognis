@@ -1,30 +1,30 @@
-/** Rich payloads with top-level pages: a report shaped like Lumi's Testar proposal and a dashboard shaped like Lumen Coffee Lab. */
+/** Rich payloads with top-level pages: a report about an orchard harvest and a dashboard shaped like Lumen Coffee Lab. */
 
 const wideFlow = (name: string) => `flowchart LR
-  stations["Stations Testar"] -->|"mongodb://VIP directConnection=true"| vip["keepalived VIP shared with Samba etc."]
-  vip -->|node failover| haproxy1["HAProxy tcp (${name} A)"]
-  vip --> haproxy2["HAProxy tcp (${name} B)"]
-  haproxy1 --> mirrorA["mirror sender A"]
-  haproxy2 --> mirrorB["mirror sender B"]
-  mirrorA -->|reads and writes| mongoA[("MongoDB edge-a")]
-  mirrorB -->|reads and writes| mongoB[("MongoDB edge-b")]
-  mongoA -.->|change stream copy| mongoB
-  mongoA --> atlas["MongoDB Atlas (batched, when online)"]`;
+  rows["Apple and pear rows"] -->|"picked crates, tagged by row"| shed["Sorting shed beside the beekeepers"]
+  shed -->|sound fruit| crates["Crates for the ${name} plan"]
+  shed -->|bruised fruit| press["Juice press"]
+  shed -->|windfalls| compost["Compost bay"]
+  press -->|filled and labelled| cellar[("Cool cellar")]
+  crates -->|by cargo bike| kitchen["Community kitchen"]
+  cellar -->|weekly collection| kitchen
+  kitchen -->|jars and cake| neighbours["Neighbourhood table"]
+  compost -.->|spring mulch| rows`;
 
 const option = (id: string, title: string, summary: string) => ({
   id,
   title,
   blocks: [
     { type: 'markdown', content: `## ${title}\n\n${summary}` },
-    { type: 'mermaid', title: 'Data path', source: wideFlow(id) },
-    { type: 'markdown', content: 'Failover is automatic. Recovery after a failure is a manual runbook step.' },
+    { type: 'mermaid', title: 'Fruit path', source: wideFlow(id) },
+    { type: 'markdown', content: 'Picking days are fixed. A rainy day moves the whole plan to the following weekend.' },
   ],
 });
 
-export const testarReport = {
+export const orchardReport = {
   type: 'report',
-  title: 'Testar Edge Architecture: Offline Options',
-  metadata: { subtitle: 'Three feasible options for stations without internet access.', badges: ['Draft for discussion', '2 edge servers', '~600 stations'] },
+  title: 'Community Orchard Harvest: Autumn Options',
+  metadata: { subtitle: 'Three ways to use the apples and pears before they spoil.', badges: ['Draft for discussion', '2 picking days', '~140 trees'] },
   pages: [
     {
       id: 'overview',
@@ -32,24 +32,24 @@ export const testarReport = {
       blocks: [
         {
           type: 'hero',
-          eyebrow: 'Testar edge',
-          title: 'Testar data path without internet access from stations',
-          dek: 'Three feasible options for replacing direct MongoDB Atlas access from about 600 stations, using the two edge servers.',
-          badges: ['Draft for discussion', '2 edge servers', '~600 stations'],
+          eyebrow: 'Autumn harvest',
+          title: 'Getting the autumn fruit from the orchard to the table',
+          dek: 'Three ways to share the crop of about 140 trees between the press, the community kitchen and the market.',
+          badges: ['Draft for discussion', '2 picking days', '~140 trees'],
         },
-        { type: 'markdown', content: '## Current state\n\nEvery station needs internet access, MongoDB credentials and a schema-aware client. Goal: no internet and no external database access from stations, and no lost results when an edge server fails.' },
+        { type: 'markdown', content: '## Where we are\n\nVolunteers pick whenever they can and much of the fruit bruises in open crates. Goal: every sound apple reaches a kitchen or a cellar within two days, and nothing is left lying under the trees.' },
       ],
     },
-    option('mongodb-on-edge', '1. MongoDB on edge', 'Testar keeps talking MongoDB. Each edge server runs MongoDB and an in-house mirror copies changes between the two servers.'),
-    option('edge-api', '2. Edge API + Atlas', 'Stations call an edge API that stores results locally and forwards them to Atlas when the link is up.'),
-    option('edge-queue', '3. Edge queue', 'Stations publish results to a replicated queue on the edge servers; a worker drains it into Atlas.'),
+    option('shared-press', '1. Shared press day', 'Volunteers bring the fruit to one pressing day. The juice goes to the cellar and the kitchen collects it every week.'),
+    option('kitchen-pickup', '2. Kitchen pickup', 'The community kitchen collects sorted crates after each picking day and preserves the fruit.'),
+    option('market-stall', '3. Market stall', 'Sound fruit is sold on Saturdays and the income pays for bottles, jars and new trees.'),
     {
       id: 'comparison',
       title: 'Comparison',
       blocks: [
-        { type: 'markdown', content: '## Comparison\n\nThe options differ in how much of the station client changes.' },
-        { type: 'table', columns: ['Option', 'Station change', 'Failover'], rows: [['1. MongoDB on edge', 'Connection string', 'Automatic'], ['2. Edge API + Atlas', 'New client', 'Automatic'], ['3. Edge queue', 'New client', 'Automatic']] },
-        { type: 'callout', tone: 'info', title: 'Recommendation', content: 'Start with option 1: it changes the least on the stations.' },
+        { type: 'markdown', content: '## Comparison\n\nThe options differ in how much work falls on the volunteers.' },
+        { type: 'table', columns: ['Option', 'Volunteer work', 'Keeps for'], rows: [['1. Shared press day', 'One weekend', 'A year'], ['2. Kitchen pickup', 'Picking only', 'Six months'], ['3. Market stall', 'Every Saturday', 'Two weeks']] },
+        { type: 'callout', tone: 'info', title: 'Recommendation', content: 'Start with option 1: it asks for the fewest extra hours.' },
       ],
     },
   ],
@@ -207,19 +207,19 @@ export const kavaLinked = {
 /** Links in the blocks that render inline Markdown outside a `markdown` block. */
 export const linksReport = {
   type: 'report',
-  title: 'Your workbench',
+  title: 'Your reading list',
   blocks: [
     {
       type: 'table',
-      title: 'Your [workbench](https://example.com/workbench)',
+      title: 'Your [reading list](https://example.com/reading-list)',
       columns: ['State', 'Item', 'Purpose', 'Idle'],
       rows: [
-        ['In progress', '[#510 Mando](https://example.com/510)', 'SRE assistant in Teams', '1 d'],
-        ['In progress', '[#1031](https://example.com/1031)', 'Slack notifications to Teams', '4 d'],
-        ['Ready', '[tf #290](https://example.com/290) \u2192 [#7467](https://example.com/7467)', 'Transforms read stations', '11 d'],
+        ['In progress', '[#12 Atlas](https://example.com/12)', 'Recipe assistant in chat', '1 d'],
+        ['In progress', '[#34](https://example.com/34)', 'Calendar reminders by email', '4 d'],
+        ['Ready', '[web #56](https://example.com/56) \u2192 [#78](https://example.com/78)', 'Photo uploads resize images', '11 d'],
       ],
     },
-    { type: 'key_value', title: 'Facts', items: [{ label: 'Tracker', value: '[#1031](https://example.com/1031)' }] },
+    { type: 'key_value', title: 'Facts', items: [{ label: 'Tracker', value: '[#34](https://example.com/34)' }] },
     { type: 'card', title: 'Card', summary: 'See [the summary link](https://example.com/summary).', content: 'Body with [a body link](https://example.com/body).' },
   ],
 };
@@ -264,7 +264,7 @@ export const pagesFixtures = {
       outlet: 'Harbour Gazette', source_id: 'pier', href: 'https://example.org/pier',
     }, { type: 'source_list' }],
   },
-  links: linksReport, testar: testarReport, coffee: coffeeLab, long: longReport, longNoToc: longReportNoToc,
+  links: linksReport, orchard: orchardReport, coffee: coffeeLab, long: longReport, longNoToc: longReportNoToc,
   kava: kavaDashboard, kavaImage: kavaImageIcon, kavaPlain: kavaNoAccent,
   kavaLong: kavaLongTitle, kavaUnpaged, kavaHero, kavaLinked,
 } as const;

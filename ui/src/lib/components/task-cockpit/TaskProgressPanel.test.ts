@@ -18,7 +18,7 @@ describe('TaskProgressPanel', () => {
           step_name: 'investigate',
           step_run_id: 'run-39',
           title: 'Independent verification',
-          agent_id: 'lumi',
+          agent_id: 'mara',
           status: 'running',
           result_summary: null,
           error: null,

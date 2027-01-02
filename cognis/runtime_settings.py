@@ -33,6 +33,7 @@ HOT_APPLIED_SETTING_KEYS: Final[frozenset[str]] = frozenset(
         "federation.principal_requests_per_minute",
         "federation.a2a_max_concurrent_tasks_per_agent",
         "federation.a2a_tasks_per_principal_per_hour",
+        "a2a.access_keys_enabled",
     }
 )
 
@@ -86,8 +87,9 @@ async def apply_runtime_setting(app: Any, key: str, value: object) -> None:
         state.auth_provider.token_ttl_seconds = max(1, int(raw))
     elif key == "security.ws_auth_timeout_seconds":
         state.ws_auth_timeout_seconds = max(1, int(raw))
-    elif key.startswith("federation."):
-        # Every federation request reads the committed values.
+    elif key.startswith("federation.") or key == "a2a.access_keys_enabled":
+        # Every federation request and every request with an access key reads the
+        # committed values.
         pass
     else:
         raise ValueError(f"Setting {key} has no live application handler")

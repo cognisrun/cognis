@@ -6,7 +6,7 @@
 
   import { api, asApiError } from '$lib/api/client';
   import { THEME_FAMILIES, type ThemeFamily } from '$lib/theme/catalog';
-  import { deriveGettingStartedSteps } from '$lib/getting-started';
+  import SetupSettings from '$lib/components/setup/SetupSettings.svelte';
   import McpOAuthPanel from '$lib/components/settings/McpOAuthPanel.svelte';
   import McpExecutorChecklist from '$lib/components/settings/McpExecutorChecklist.svelte';
   import StepProfilesSettings from '$lib/components/settings/StepProfilesSettings.svelte';
@@ -68,6 +68,7 @@
   import Card from '$lib/components/ui/Card.svelte';
   import DeleteUserDataDialog from '$lib/components/settings/DeleteUserDataDialog.svelte';
   import InferenceRoutes from '$lib/components/settings/InferenceRoutes.svelte';
+  import ModelGrades from '$lib/components/settings/ModelGrades.svelte';
   import VideoSettings from '$lib/components/settings/VideoSettings.svelte';
   import FederationSettings from '$lib/components/settings/FederationSettings.svelte';
   import { unknownRoutingModels, type InferenceRoute } from '$lib/inference-routes';
@@ -222,6 +223,7 @@
   };
 
   const TAB_LABELS: Record<SettingsTab, string> = {
+    setup: 'setup',
     providers: 'providers',
     routing: 'routing',
     secrets: 'secrets',
@@ -323,6 +325,20 @@
   let localModelTargets = $state<Record<string, LocalModelTargetStatus[]>>({});
   let localModelsUnavailable = $state(false);
   let modelRouting = $state<ModelRouting>(emptyModelRouting());
+  /** Roles Cognis can choose a model for; the others inherit. */
+  let autoRoles = $state<string[]>([]);
+
+  async function useAutomaticModel(role: string): Promise<void> {
+    busy = true;
+    try {
+      await api.modelRouting.setMode(role, 'auto');
+      await refreshPageState();
+    } catch (caught) {
+      addToast(asApiError(caught).message, 'error');
+    } finally {
+      busy = false;
+    }
+  }
   let secrets = $state<SecretMetadata[]>([]);
   let credentials = $state<CredentialMetadata[]>([]);
   let health = $state<HealthResponse | null>(null);
@@ -1759,7 +1775,9 @@
     }
 
     if (activeTab === 'routing' && isAdmin) {
-    modelRouting = await api.modelRouting.get();
+    const [routing, capabilities] = await Promise.all([api.modelRouting.get(), api.modelPlans.capabilities()]);
+    modelRouting = routing;
+    autoRoles = Object.keys(capabilities.roles);
     routingForm = {
       default: {
         model: modelRouting.default.model ?? '',
@@ -3300,7 +3318,9 @@
       <p class="rounded-2xl border border-success-border bg-success-subtle px-4 py-3 text-sm text-success">{notice}</p>
     {/if}
 
-    {#if activeTab === 'providers'}
+    {#if activeTab === 'setup'}
+      <SetupSettings />
+    {:else if activeTab === 'providers'}
       <div class="grid gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
         <Card class="p-5">
           <div class="space-y-4">
@@ -4005,6 +4025,7 @@
         </div>
       </div>
     {:else if activeTab === 'routing'}
+      <ModelGrades canManage={isAdmin} onchange={refreshPageState} />
       <InferenceRoutes {providers} canManageGlobal={isAdmin} readOnly={auth.getSnapshot().user?.role === 'viewer'} onchange={(routes) => inferenceRoutes = routes} />
       {#if isAdmin}
       <Card class="p-5">
@@ -4020,6 +4041,10 @@
             <div class="space-y-3 rounded-2xl border border-separator bg-canvas/50 p-4 text-sm font-medium text-foreground">
               <div class="space-y-2">
                 <span>{route.label}</span>
+                {#if modelRouting[route.key]?.mode}<Badge class="ml-2">{modelRouting[route.key]?.mode === 'auto' ? 'Auto' : 'Pinned'}</Badge>{/if}
+                {#if modelRouting[route.key]?.mode === 'pinned' && autoRoles.includes(route.key)}
+                  <Button class="ml-2" variant="link" size="inline" disabled={busy} onclick={() => useAutomaticModel(route.key)}>Use automatic</Button>
+                {/if}
                 <select bind:value={routingForm[route.key].model} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" onchange={() => syncRouteThinkingEffort(route.key)}>
                   <option value="">{defaultModelOptionLabel(route.key)}</option>
                   {#each inferenceRoutes as named}
@@ -5025,7 +5050,7 @@
               </div>
              {/if}
 
-             <p class="text-xs text-quiet">{exec.executor_type} · {exec.shared ? 'Shared executor' : 'Private executor'} · Configuration v{exec.applied_config_version}{#if exec.is_default} · Default{/if}</p>
+             <p class="text-xs text-quiet">{exec.executor_type} · {exec.shared ? 'Shared executor' : 'Private executor'}{#if exec.inference_only} · Inference only{/if} · Configuration v{exec.applied_config_version}{#if exec.is_default} · Default{/if}</p>
               {#if !unavailable}
                 <ExecutorRuntimeDiagnostics executorId={exec.executor_id} initialExecutor={exec}
                   onUpdated={(updated) => { executorConfigs = executorConfigs.map((item) => item.executor_id === updated.executor_id ? updated : item); }} />
@@ -5042,6 +5067,11 @@
             {/if}
 
             {#if executorDetailTab === 'tools'}
+              {#if exec.inference_only}
+                <p class="text-sm text-muted" data-testid="executor-inference-only">
+                  This executor serves inference only. Its host sets <code>COGNIS_EXECUTOR_MODE=inference</code>, so it runs no tools, MCP servers, channels or browsers and is never assigned to agents. It only hosts harness sessions.
+                </p>
+              {/if}
               <ExecutorCapabilitiesPanel executor={exec} />
             {/if}
             <div hidden={executorDetailTab !== 'inference'}>
@@ -5071,7 +5101,7 @@
             {/if}
 
               {#if canConfigure}
-            {#if executorDetailTab === 'tools'}
+            {#if executorDetailTab === 'tools' && !exec.inference_only}
             <!-- Quick presets -->
             <div class="flex flex-wrap gap-2">
               <span class="text-xs text-muted self-center">Presets:</span>
@@ -5883,7 +5913,7 @@
             </details>
 
             {/if}
-            {#if executorDetailTab === 'tools'}
+            {#if executorDetailTab === 'tools' && !exec.inference_only}
             <!-- MCP Server Assignment -->
             {#if mcpServerConfigs.length > 0}
               {@const assignedIds = ((exec.config || {}).mcp_server_ids || []) as string[]}
@@ -5972,27 +6002,6 @@
               </div>
             </Card>
           {/if}
-
-          <Card class="p-5">
-            <div class="flex items-center justify-between gap-3">
-              <div>
-                <p class="text-xs uppercase tracking-[0.25em] text-muted">Setup guide</p>
-                <h2 class="mt-1 text-lg font-semibold text-strong">Readiness checklist</h2>
-              </div>
-              <Button variant="secondary" onclick={() => goto('/getting-started')}>Open setup guide</Button>
-            </div>
-            <div class="mt-4 grid gap-3 md:grid-cols-2">
-              {#each deriveGettingStartedSteps(diagnostics) as step}
-                <a class="rounded-2xl border border-separator bg-canvas/60 px-4 py-4" href={step.href}>
-                  <div class="flex items-center justify-between gap-3">
-                    <p class="font-medium text-strong">{step.label}</p>
-                    <ProviderStatusBadge status={step.done ? 'healthy' : 'degraded'} />
-                  </div>
-                  <p class="mt-2 text-sm text-muted">{step.description}</p>
-                </a>
-              {/each}
-            </div>
-          </Card>
 
           <div class="grid gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
             <Card class="p-5">

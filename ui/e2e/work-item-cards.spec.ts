@@ -564,7 +564,7 @@ test('a failed start keeps the prompt with its text, and Start again reuses the 
 
 // What a run produced: the agent's message as chat renders it, in a box that scrolls inside, and its deliverable.
 const LONG_RESULT = [
-  '**FCB-DR8P-BI-STD-02, C:\\ is at 90.5% (about 16 GB free of 167 GB).** This is not a sudden runaway: a large fixed amount of data and a normal cycle that has not drained this time.',
+  '**render-node-02, /var is at 90.5% (about 16 GB free of 167 GB).** This is not a sudden runaway: a large fixed amount of data and a normal cycle that has not drained this time.',
   '', '**Evidence**', '',
   ...Array.from({ length: 16 }, (_, index) => `- **Point ${index + 1}:** usage goes up 8–11 points, then drops back over about 12 hours, like an upload-then-delete or retention job.`),
 ].join('\n');
@@ -587,7 +587,7 @@ for (const [device, viewport, theme, lines] of [['390', { width: 390, height: 84
       await announce([doneRun({ last_result: { summary: LONG_RESULT, deliverable_id: null, at: minutesAgo(1) } })]);
       const card = page.locator('[data-work-row="t1"] article');
       const text = card.getByTestId('work-result-text');
-      await expect(text.locator('strong').first()).toContainText('FCB-DR8P-BI-STD-02');
+      await expect(text.locator('strong').first()).toContainText('render-node-02');
       expect(await text.textContent()).not.toContain('**');
       expect(await text.locator('li').count()).toBe(16);
       const box = await text.evaluate(node => {

@@ -154,6 +154,8 @@ async def manage(
             user_email=OWNER, agent_id="manager", agent_owner_email=OWNER, agent_type="primary"
         ),
         arguments={"action": action, "agent_id": "gardener", **extra},
+        # A person approved it: an agent's change to an agent needs that.
+        self_mutation_approved=True,
     )
     return {"error": result.output} if result.is_error else json.loads(result.output)
 
@@ -565,6 +567,94 @@ def test_an_executor_that_a_rule_names_cannot_be_deleted(client: TestClient) -> 
     owner = _auth_headers(client.app, email=OWNER, role="admin")
     refused = client.delete("/api/v1/executors/exec-isolated", headers=owner)
     assert refused.status_code == 409, refused.text
+
+
+def test_an_inference_only_executor_is_refused_for_agents(client: TestClient) -> None:
+    _seed(client, {"executor_id": "exec-home"})
+
+    async def serve_inference_only() -> None:
+        async with client.app.state.session_factory() as session:
+            row = await queries.get_executor_row(session, "exec-isolated")
+            row.runtime_metadata = {"capabilities": {"inference_only": True}}
+            await session.commit()
+
+    assert client.portal is not None
+    client.portal.call(serve_inference_only)
+    owner = _auth_headers(client.app, email=OWNER)
+    for execution in ({"executor_id": "exec-isolated"}, {"executor_rules": [RULE]}):
+        refused = client.put(
+            "/api/v1/agents/gardener", headers=owner, json={"execution": execution}
+        )
+        assert refused.status_code == 400, refused.text
+        assert "serves inference only" in refused.text
+    created = client.post(
+        "/api/v1/agents",
+        headers=owner,
+        json={
+            "agent_id": "helper",
+            "name": "Helper",
+            "execution": {"executor_id": "exec-isolated"},
+        },
+    )
+    assert created.status_code == 400, created.text
+    channel = client.post(
+        "/api/v1/channels/accounts",
+        headers=owner,
+        json={"channel_type": "signal", "agent_id": "gardener", "executor_id": "exec-isolated"},
+    )
+    assert channel.status_code == 400, channel.text
+    assert "serves inference only" in channel.text
+
+
+def test_an_agent_bound_before_the_mode_change_cannot_be_duplicated(client: TestClient) -> None:
+    _seed(client, {"executor_id": "exec-isolated"})
+
+    async def serve_inference_only() -> None:
+        async with client.app.state.session_factory() as session:
+            row = await queries.get_executor_row(session, "exec-isolated")
+            row.runtime_metadata = {"capabilities": {"inference_only": True}}
+            await session.commit()
+
+    assert client.portal is not None
+    client.portal.call(serve_inference_only)
+    owner = _auth_headers(client.app, email=OWNER)
+
+    refused = client.post("/api/v1/agents/gardener/duplicate", headers=owner)
+    assert refused.status_code == 400, refused.text
+    assert "serves inference only" in refused.text
+
+
+def test_a_channel_pinned_before_the_mode_change_cannot_be_enabled(client: TestClient) -> None:
+    _seed(client, {"executor_id": "exec-home"})
+
+    async def pin_then_switch_mode() -> str:
+        async with client.app.state.session_factory() as session:
+            account = await queries.create_channel_account(
+                session,
+                channel_type="telegram",
+                display_name="Bot",
+                agent_id="gardener",
+                user_email=OWNER,
+                adapter_location="executor",
+                executor_id="exec-isolated",
+            )
+            account.enabled = False
+            row = await queries.get_executor_row(session, "exec-isolated")
+            row.runtime_metadata = {"capabilities": {"inference_only": True}}
+            await session.commit()
+            return str(account.account_id)
+
+    assert client.portal is not None
+    account_id = client.portal.call(pin_then_switch_mode)
+    owner = _auth_headers(client.app, email=OWNER)
+    url = f"/api/v1/channels/accounts/{account_id}"
+
+    refused = client.patch(url, headers=owner, json={"enabled": True})
+    assert refused.status_code == 400, refused.text
+    assert "serves inference only" in refused.text
+    assert client.get(url, headers=owner).json()["enabled"] is False
+    renamed = client.patch(url, headers=owner, json={"display_name": "Old bot"})
+    assert renamed.status_code == 200, renamed.text
 
 
 def test_the_persons_own_executors_have_no_rules(client: TestClient) -> None:

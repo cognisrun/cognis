@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from cognis import json_codec as json
 from cognis.providers.llm.errors import LLMStreamProviderError, MidStreamErrorCategory
@@ -83,6 +83,7 @@ def harness_config(
     effort: str | None,
     context_window: int | None,
     dialect: ToolDialect,
+    prompt_cache_ttl: Literal["5m", "1h"] | None = None,
 ) -> HarnessConfig:
     """Return what is fixed for the harness process."""
 
@@ -103,6 +104,7 @@ def harness_config(
         base_url=options.get("api_base"),
         max_output_tokens=options.get("max_completion_tokens") or options.get("max_tokens"),
         output_schema=output_schema,
+        prompt_cache_ttl=prompt_cache_ttl,
     )
 
 

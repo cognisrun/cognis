@@ -144,6 +144,7 @@ async def test_agent_management_rejects_unbound_primary_activation_paths(tmp_pat
             with pytest.raises(AgentManagementError, match="executor_id or executor_selector"):
                 await handle_agent_management_action(
                     deps=deps,
+                    self_mutation_approved=True,
                     actor_email="owner@example.com",
                     current_agent_id="controller-agent",
                     arguments=arguments,
@@ -686,6 +687,7 @@ def test_disabled_users_cannot_receive_or_change_agent_shares(
         async def _tool(arguments: dict[str, object]) -> None:
             await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={"agent_id": "shared-agent", **arguments},
@@ -781,6 +783,7 @@ def test_agent_management_service_can_create_and_revoke_share(
             deps = AgentManagementDependencies(session_factory=client.app.state.session_factory)
             created = await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={
@@ -793,6 +796,7 @@ def test_agent_management_service_can_create_and_revoke_share(
             grant_id = created["share"]["grant_id"]
             revoked = await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={
@@ -838,12 +842,14 @@ def test_agent_management_settings_get_schema_and_update(
 
         initial = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "settings_get", "agent_id": "managed-agent"},
         )
         updated = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -866,6 +872,7 @@ def test_agent_management_settings_get_schema_and_update(
         )
         reread = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "settings_get", "agent_id": "managed-agent"},
@@ -882,6 +889,7 @@ def test_agent_management_settings_get_schema_and_update(
                 "enabled": True,
                 "max_managed_depth": 1,
                 "allowed_controller_agent_ids": ["controller-agent"],
+                "directed_by": None,
             },
             "system": {"enabled": False},
         }
@@ -922,6 +930,7 @@ def test_agent_management_list_includes_available_profiles(tmp_path: Path) -> No
 
         result = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "list"},
@@ -976,6 +985,7 @@ def test_agent_management_list_marks_current_agent_manageable(tmp_path: Path) ->
 
         result = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "list"},
@@ -1013,6 +1023,7 @@ def test_agent_management_settings_update_rejects_retired_workflow_fields(
         try:
             await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={
@@ -1053,6 +1064,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
 
         invalid = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1066,6 +1078,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
 
         updated = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1082,6 +1095,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
 
         kb_updated = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1094,6 +1108,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
 
         reread = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "knowledgebases_get", "agent_id": "managed-agent"},
@@ -1102,6 +1117,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
 
         created_with_kb = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1121,6 +1137,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
         assert created_with_kb["agent"]["permissions"]["delegation"]["allowed_agent_ids"] == []
         delegation_updated = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1138,6 +1155,7 @@ def test_agent_management_tool_assignment_crud_and_validation(tmp_path: Path) ->
         ]
         created_kb_state = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1198,6 +1216,7 @@ def test_agent_management_skill_assignment_crud_and_autoload(tmp_path: Path) -> 
 
         initial = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "skills_get", "agent_id": "managed-agent"},
@@ -1222,6 +1241,7 @@ def test_agent_management_skill_assignment_crud_and_autoload(tmp_path: Path) -> 
 
         added = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1243,6 +1263,7 @@ def test_agent_management_skill_assignment_crud_and_autoload(tmp_path: Path) -> 
         assert added["skill_assignments"][1]["auto_load_instructions"] is True
         readded = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1255,6 +1276,7 @@ def test_agent_management_skill_assignment_crud_and_autoload(tmp_path: Path) -> 
 
         updated = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1271,6 +1293,7 @@ def test_agent_management_skill_assignment_crud_and_autoload(tmp_path: Path) -> 
 
         removed = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1328,6 +1351,123 @@ def test_agent_management_skill_assignment_requires_self_mutation_approval(
     asyncio.run(_run())
 
 
+_WEAKENING = [
+    ("settings_update", {"settings": {"guardrails_backend": "none"}}),
+    ("settings_update", {"settings": {"guardrails_preset": "autonomous"}}),
+    ("settings_update", {"settings": {"approval_mode": "unattended"}}),
+    ("settings_update", {"settings": {"maximum_outcome": "approve"}}),
+    ("settings_update", {"settings": {"intaris_evaluation": "balanced"}}),
+    ("tools_add", {"allow_tools": ["builtin:manage_agents"]}),
+    ("tools_remove", {"deny_tools": ["builtin:knowledgebase_status"]}),
+    ("skills_add", {"skill_assignments": [{"skill_id": "coding"}]}),
+    ("credentials_grant", {"credential_id": "cred-1"}),
+    ("system_overrides_update", {"overrides": {"tools": {"allow_tools": ["builtin:bash"]}}}),
+    # Round 5: everything that is not provably harmless.
+    ("update", {"guardrails_backend": "none"}),
+    ("update", {"delegation": {"mode": "any"}}),
+    ("update", {"status": "active"}),
+    ("update", {"auto_profile_selection": True}),
+    ("settings_update", {"settings": {"analytics_enabled": False}}),
+    ("settings_update", {"settings": {"guardrails_preset": "cautious", "executor": {}}}),
+    ("create", {"name": "Fresh"}),
+    ("bindings_set", {"secondary_agent_ids": ["controller-agent"]}),
+    (
+        "hook_assignments_put",
+        {"assignment": {"hook_id": "system:working-reminder", "enabled": True}},
+    ),
+    ("knowledgebases_add", {"knowledgebase_ids": ["kb-1"]}),
+    ("share_create", {"grantee_email": "friend@example.com"}),
+    ("access_key_issue", {"name": "Trip planner"}),
+    ("federation_update", {"returns_documents": True}),
+    ("activate", {}),
+    ("system_enable", {}),
+    ("runtime_profiles_update", {"profile_id": "default"}),
+    ("skills_remove", {"skill_ids": ["coding"]}),
+    ("hook_assignments_remove", {"hook_id": "hook-1"}),
+]
+
+
+@pytest.mark.parametrize(("action", "change"), _WEAKENING, ids=[a for a, _ in _WEAKENING])
+def test_weakening_another_agents_protection_needs_a_person(
+    tmp_path: Path, action: str, change: dict
+) -> None:
+    async def _run() -> None:
+        deps = await _agent_management_test_deps(tmp_path)
+        async with deps.session_factory() as session:
+            await create_user(
+                session, email="owner@example.com", name="Owner", password_hash="hashed"
+            )
+            await create_agent(
+                session,
+                agent_id="helper",
+                owner_email="owner@example.com",
+                name="Helper",
+                status="active",
+                capabilities={"guardrails_preset": "cautious", "intaris_evaluation": "rules"},
+                tools={"deny_tools": ["builtin:knowledgebase_status"]},
+            )
+            await session.commit()
+
+        with pytest.raises(AgentManagementError, match="change to an agent requires explicit"):
+            await handle_agent_management_action(
+                deps=deps,
+                actor_email="owner@example.com",
+                current_agent_id="controller-agent",
+                arguments={"action": action, "agent_id": "helper", **change},
+            )
+        async with deps.session_factory() as session:
+            row = await get_agent(session, "helper")
+            fresh = await get_agent(session, "fresh")
+        assert row is not None and fresh is None
+        assert (row.capabilities or {}).get("guardrails_backend", "intaris") == "intaris"
+        assert row.tools == {"deny_tools": ["builtin:knowledgebase_status"]}
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("action", "change"),
+    [
+        ("settings_update", {"settings": {"guardrails_preset": "cautious"}}),
+        ("settings_update", {"settings": {"minimum_outcome": "escalate"}}),
+        ("settings_update", {"settings": {"maximum_outcome": "escalate"}}),
+        ("update", {"description": "Reviews pull requests", "system_prompt": "Be terse."}),
+        ("tools_add", {"deny_tools": ["builtin:knowledgebase_search"]}),
+        ("tools_remove", {"allow_tools": ["builtin:knowledgebase_status"]}),
+    ],
+    ids=["stricter-preset", "minimum", "maximum", "describing-text", "deny", "remove"],
+)
+def test_keeping_or_tightening_protection_needs_no_person(
+    tmp_path: Path, action: str, change: dict
+) -> None:
+    async def _run() -> None:
+        deps = await _agent_management_test_deps(tmp_path)
+        async with deps.session_factory() as session:
+            await create_user(
+                session, email="owner@example.com", name="Owner", password_hash="hashed"
+            )
+            await create_agent(
+                session,
+                agent_id="helper",
+                owner_email="owner@example.com",
+                name="Helper",
+                status="active",
+                capabilities={"guardrails_preset": "balanced"},
+                tools={"allow_tools": ["builtin:knowledgebase_status"]},
+            )
+            await session.commit()
+
+        result = await handle_agent_management_action(
+            deps=deps,
+            actor_email="owner@example.com",
+            current_agent_id="controller-agent",
+            arguments={"action": action, "agent_id": "helper", **change},
+        )
+        assert result["status"] == "updated", result
+
+    asyncio.run(_run())
+
+
 def test_agent_management_skill_assignment_rejects_unavailable_skill(tmp_path: Path) -> None:
     async def _run() -> None:
         deps = await _agent_management_test_deps(tmp_path)
@@ -1357,6 +1497,7 @@ def test_agent_management_skill_assignment_rejects_unavailable_skill(tmp_path: P
         try:
             await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={
@@ -1408,6 +1549,7 @@ def test_restricted_primary_cannot_expand_tool_assignment(tmp_path: Path) -> Non
 
         direct = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1418,6 +1560,7 @@ def test_restricted_primary_cannot_expand_tool_assignment(tmp_path: Path) -> Non
         )
         grouped = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={
@@ -1434,6 +1577,7 @@ def test_restricted_primary_cannot_expand_tool_assignment(tmp_path: Path) -> Non
 
         created = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,
             actor_email="owner@example.com",
             current_agent_id="controller-agent",
             arguments={"action": "create", "name": "Restricted child"},
@@ -1450,6 +1594,7 @@ def test_restricted_primary_cannot_expand_tool_assignment(tmp_path: Path) -> Non
             stable_tool_id(tool)
             for tool in select_static_tools(
                 created_definition,
+                memory_installed=frozenset(),
                 knowledgebase_enabled=True,
             )
         } <= {stable_tool_id(tool) for tool in deps.assignable_tools or []}
@@ -1457,6 +1602,7 @@ def test_restricted_primary_cannot_expand_tool_assignment(tmp_path: Path) -> Non
         try:
             await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,
                 actor_email="owner@example.com",
                 current_agent_id="controller-agent",
                 arguments={
@@ -1625,8 +1771,9 @@ def test_complex_native_examples_pass_handler_domain_validation(tmp_path: Path) 
                 agent_owner_email="owner@example.com",
                 agent_type="primary",
             ),
+            self_mutation_approved=True,
         )
-        assert settings_result.is_error is False
+        assert settings_result.is_error is False, settings_result.output
 
         assert MANAGE_SCHEDULES_TOOL.native_operations is not None
         schedule_example = next(

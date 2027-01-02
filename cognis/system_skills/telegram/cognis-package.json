@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "cognis.telegram",
+  "publisher": "cognis",
+  "name": "Telegram",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Talk to your agent in Telegram through a bot you create with BotFather.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your agent in Telegram",
+    "category": "productivity",
+    "keywords": ["telegram", "chat", "bot", "messaging"],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["agent_id", "bot_token"],
+    "properties": {
+      "agent_id": {
+        "type": "string",
+        "title": "Agent",
+        "description": "The agent that answers in Telegram.",
+        "x-cognis": "agent"
+      },
+      "bot_token": {
+        "type": "string",
+        "title": "Bot token",
+        "description": "The token BotFather gave you, saved as a credential (kind token).",
+        "x-cognis": "credential"
+      },
+      "display_name": {"type": "string", "title": "Name", "default": "Telegram", "maxLength": 80}
+    }
+  },
+  "integration": {
+    "provides": {"messaging": {"resource": "bot"}},
+    "checks": [{"key": "bot", "kind": "channel_status", "resource": "bot"}]
+  },
+  "resources": [
+    {
+      "key": "bot",
+      "kind": "channel_account",
+      "channel_type": "telegram",
+      "display_name": {"$eval": "config.display_name | default('Telegram')"},
+      "agent_id": {"$eval": "config.agent_id"},
+      "credentials": {"bot_token": {"$text": "$credential:{{ config.bot_token }}.token"}},
+      "dm_policy": "pairing"
+    }
+  ]
+}

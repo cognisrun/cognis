@@ -3,7 +3,7 @@
   "id": "cognis.journal",
   "action_exports": {"journal":"dashboard/exported-actions.json"},
   "name": "Journal",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "publisher": "cognis",
   "license": "Apache-2.0",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
@@ -112,6 +112,19 @@
             "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
           }
         }
+      },
+      "capture_agents": {
+        "type": "array",
+        "title": "Other agents who capture open loops",
+        "description": "The agents who follow up capture open loops from their chats. Add other agents you talk to.",
+        "items": {
+          "type": "object",
+          "title": "agent",
+          "additionalProperties": false,
+          "required": ["agent_id"],
+          "properties": {"agent_id": {"type": "string", "title": "Agent", "x-cognis": "agent"}}
+        },
+        "default": []
       },
       "timezone": {
         "type": "string",
@@ -292,7 +305,7 @@
       "key": "grant",
       "kind": "artifact_grant",
       "distinct": true,
-      "for_each": {"$eval": "config.handlers + [config.collector] + ([{'agent_id': config.review.agent_id | default(config.collector.agent_id)}] if config.review and config.review.enabled else [])"},
+      "for_each": {"$eval": "config.handlers + [config.collector] + ([{'agent_id': config.review.agent_id | default(config.collector.agent_id)}] if config.review and config.review.enabled else []) + (config.capture_agents | default([]))"},
       "for_each_key": {"$eval": "item.agent_id"},
       "artifact": {"$eval": "res.journal.id"},
       "agent_id": {"$eval": "item.agent_id"},
@@ -453,6 +466,15 @@
       "precheck": true,
       "allow_silent_completion": true,
       "enabled": {"$eval": "config.review.enabled"}
+    },
+    {
+      "key": "hook.capture",
+      "kind": "hook_assignment",
+      "distinct": true,
+      "for_each": {"$eval": "config.handlers + (config.capture_agents | default([]))"},
+      "for_each_key": {"$eval": "item.agent_id"},
+      "agent_id": {"$eval": "item.agent_id"},
+      "hook": "app:cognis.journal:capture"
     }
   ]
 }

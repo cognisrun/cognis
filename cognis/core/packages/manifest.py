@@ -33,6 +33,7 @@ from pydantic import (
 )
 
 from cognis.core.deliverable_media import RICH_MEDIA_MAX_DIMENSION, RICH_MEDIA_MAX_PIXELS
+from cognis.core.packages.capabilities import CAPABILITIES, core_capability, is_custom
 from cognis.core.packages.config_schema import check_schema
 from cognis.core.packages.files import DirectoryPackageFiles, PackageFileLimitError, PackageFiles
 from cognis.core.svg_sanitizer import sanitize_svg
@@ -326,6 +327,75 @@ class ArtifactGrantSpec(_Resource):
     permission: Literal["read", "write"]
 
 
+class AgentProfileSpec(_Model):
+    """A runtime profile of a package's agent: a model grade, never a provider or model."""
+
+    grade: Literal["fast", "standard", "smart", "frontier"]
+    # A reasoning level (``NORMALIZED_REASONING_LEVELS``); checked with the profile.
+    effort: str | None = None
+    description: str = ""
+    agent_switchable: bool = True
+    # The profile's own instructions (``system_prompt_extra``); a value or an asset.
+    instructions: Any = None
+
+
+class AgentSkillSpec(_Model):
+    """A skill the package's agent has; ``auto_load`` puts its instructions in every turn."""
+
+    skill_id: str
+    auto_load: bool = False
+
+
+class AgentSpec(_Resource):
+    """An agent the package creates and keeps as declared, group by group.
+
+    Its ID is chosen at the first plan from the rendered name. A group the person
+    changed is never written over (``agent_resources``). Removing the setup keeps the
+    agent, detached from the package.
+    """
+
+    kind: Literal["agent"]
+    name: Any
+    description: Any = None
+    instructions: Any = None
+    personality: Any = None
+    executor: Any = None
+    capabilities: Any = None
+    profiles: dict[str, AgentProfileSpec] = Field(default_factory=dict)
+    default_profile: str | None = None
+    skills: list[AgentSkillSpec] = Field(default_factory=list)
+    # No field turns on the management tools: an app never lets its agent manage
+    # Cognis; only the person does, in the agent's own settings.
+    directed_by: Any = None
+    # Creating the agent makes it the person's main assistant unless they chose one
+    # (``core/setup``); a chosen main assistant is never replaced.
+    main_assistant: bool = False
+
+    @model_validator(mode="after")
+    def _known_default(self) -> AgentSpec:
+        if self.default_profile is not None and self.default_profile not in self.profiles:
+            raise ValueError(f"{self.key}: default_profile must name one of its profiles")
+        if self.for_each is not None:
+            raise ValueError(f"{self.key}: an agent takes no for_each")
+        return self
+
+
+class HookAssignmentSpec(_Resource):
+    """A hook the package turns on for an agent.
+
+    ``hook`` is one of the package's own hooks (``app:<package id>:<name>``) or a
+    ``system:`` hook. ``on_remove`` says what removing the setup does: ``off`` turns
+    it off, ``keep`` leaves it on.
+    """
+
+    kind: Literal["hook_assignment"]
+    agent_id: Any
+    hook: str
+    run_separately: bool = False
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    on_remove: Literal["off", "keep"] = "off"
+
+
 class DerivationSpec(_Model):
     """A named value core derives from current state at plan and at mutation time."""
 
@@ -455,6 +525,115 @@ class AdoptedSpec(_Resource):
         return self
 
 
+class McpServerSpec(_Resource):
+    """An MCP server of the owner, made and kept by an integration's setup.
+
+    Values are expressions. A secret is never a value: ``env``, ``headers`` and
+    ``auth`` hold ``$credential:<id>.<field>`` references to credentials the person
+    picked in the form (``x-cognis: credential``). A local (``stdio``) server runs on
+    the owner's executor that ``executor`` names. The controller lists and calls a
+    remote server for its owner (``host: controller``), so it needs no executor and
+    reaches the owner's turns on every executor.
+    """
+
+    kind: Literal["mcp_server"]
+    name: Any
+    description: Any = None
+    transport: Literal["stdio", "streamable_http", "sse"]
+    command: Any = None
+    args: Any = Field(default_factory=list)
+    env: Any = Field(default_factory=dict)
+    url: Any = None
+    headers: Any = Field(default_factory=dict)
+    auth: Any = None
+    timeout_seconds: int = Field(default=30, ge=1, le=600)
+    executor: Any = None
+
+    @model_validator(mode="after")
+    def _transport_fields(self) -> McpServerSpec:
+        if self.transport == "stdio" and self.executor is None:
+            raise ValueError(f"{self.key}: a local MCP server needs an executor")
+        if self.transport != "stdio" and self.executor is not None:
+            raise ValueError(f"{self.key}: a remote MCP server runs on the controller")
+        if self.transport == "stdio" and self.command is None:
+            raise ValueError(f"{self.key}: a stdio server needs a command")
+        if self.transport != "stdio" and (self.url is None or self.command is not None):
+            raise ValueError(f"{self.key}: a remote server needs a url and no command")
+        return self
+
+
+class ChannelAccountSpec(_Resource):
+    """A chat channel account (Telegram, WhatsApp...) an integration's setup makes and keeps.
+
+    ``credentials`` maps the channel's credential fields to ``$credential:`` references;
+    ``settings`` are the channel's other fields.
+    """
+
+    kind: Literal["channel_account"]
+    channel_type: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
+    display_name: Any
+    agent_id: Any
+    credentials: Any = Field(default_factory=dict)
+    settings: Any = Field(default_factory=dict)
+    dm_policy: Any = "pairing"
+    allowed_senders: Any = Field(default_factory=list)
+    enabled: Any = True
+
+
+class ProvidedCapabilitySpec(_Model):
+    """How an integration serves one capability: the resource that serves it and, for an
+    MCP server, the tool each operation it provides calls (``operation: tool name``).
+
+    A publisher's own capability (``<publisher>.<name>``) lists which of its operations
+    only read in ``read_only``; a core capability's operations are defined by Cognis.
+    """
+
+    resource: str
+    operations: dict[str, str] = Field(default_factory=dict)
+    read_only: list[str] = Field(default_factory=list)
+
+
+class IntegrationCheckSpec(_Model):
+    """A check that proves the integration works, run as a system check (no agent).
+
+    ``tools_present``: the server lists every tool the integration's operations name. For
+    an OAuth server the check first refreshes the token at the issuer (which proves the
+    sign-in) and lists with it. A check never calls a service tool.
+    ``channel_status``: the channel account connects.
+    """
+
+    key: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
+    kind: Literal["tools_present", "channel_status"]
+    resource: str
+
+
+class IntegrationSpec(_Model):
+    """What makes a package an integration: the capabilities it provides and its checks."""
+
+    provides: dict[str, ProvidedCapabilitySpec] = Field(min_length=1)
+    checks: list[IntegrationCheckSpec] = Field(default_factory=list, max_length=8)
+
+
+class RequirementSpec(_Model):
+    """A capability an app needs from one of the person's integrations.
+
+    ``enabled_by`` names a boolean config path (``sources.calendar``); without it the app
+    always needs the capability.
+    """
+
+    operations: list[str] = Field(min_length=1)
+    enabled_by: str | None = Field(default=None, pattern=r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$")
+    title: str | None = Field(default=None, max_length=80)
+
+
+def _check_capability(name: str, where: str) -> None:
+    if core_capability(name) is None and not is_custom(name):
+        raise ValueError(
+            f"{where}: unknown capability {name!r}; use one of {sorted(CAPABILITIES)} "
+            "or a capability of your own as <publisher>.<name>"
+        )
+
+
 def _resource_tag(value: Any) -> str | None:
     """A resource's model: an adopted object (``adopt``, or the adopt-only
     ``data_artifact``), else the one its ``kind`` names."""
@@ -468,9 +647,13 @@ ResourceSpec = Annotated[
     Annotated[DuckDBArtifactSpec, Tag("duckdb_artifact")]
     | Annotated[DuckDBRowsSpec, Tag("duckdb_rows")]
     | Annotated[ArtifactGrantSpec, Tag("artifact_grant")]
+    | Annotated[AgentSpec, Tag("agent")]
+    | Annotated[HookAssignmentSpec, Tag("hook_assignment")]
     | Annotated[WorkflowSpec, Tag("workflow")]
     | Annotated[ScheduleSpec, Tag("schedule")]
     | Annotated[RichDocumentSpec, Tag("rich_document")]
+    | Annotated[McpServerSpec, Tag("mcp_server")]
+    | Annotated[ChannelAccountSpec, Tag("channel_account")]
     | Annotated[AdoptedSpec, Tag("adopted")],
     Discriminator(_resource_tag),
 ]
@@ -492,12 +675,19 @@ class PackageManifest(_Model):
     requires_cognis: Annotated[str, Field(pattern=_SEMVER)] | None = None
     skills: list[str] = Field(default_factory=list)
     app: AppSpec | None = None
+    # Makes the package an integration (``kind``): what it provides and how it is checked.
+    integration: IntegrationSpec | None = None
+    # Capabilities the package needs from the person's integrations, by capability.
+    requires: dict[str, RequirementSpec] = Field(default_factory=dict)
     action_exports: dict[str, str] = Field(default_factory=dict)
     store: StoreSpec | None = None
     config_schema: dict[str, Any]
     # The ``locales/`` catalog that has every key; required when the package has catalogs.
     default_language: str | None = None
     agent_brief_asset: str | None = None
+    # An agent template: a package whose setup is one agent (``kind: agent``), offered
+    # where a person makes a new agent.
+    template: bool = False
     adopt: AdoptSpec | None = None
     resources: list[ResourceSpec]
     badge: dict[str, Any] | None = None
@@ -527,6 +717,22 @@ class PackageManifest(_Model):
         hook_names = [hook.name for hook in self.hooks]
         if len(hook_names) != len(set(hook_names)):
             raise ValueError("hook names must be unique")
+        from cognis.core.hooks import BUNDLED_HOOKS, app_hook_id
+
+        own_hooks = {app_hook_id(self.id, name) for name in hook_names}
+        agents = [resource for resource in self.resources if isinstance(resource, AgentSpec)]
+        for index, resource in enumerate(self.resources):
+            if not isinstance(resource, HookAssignmentSpec):
+                continue
+            if resource.hook not in own_hooks | set(BUNDLED_HOOKS):
+                raise ValueError(
+                    f"{resource.key}: hook must be one of the package's own hooks or a system hook"
+                )
+            if any(isinstance(later, AgentSpec) for later in self.resources[index:]):
+                # The planner learns an agent's ID from its resource, so it comes first.
+                raise ValueError(f"{resource.key}: agents must come before hook assignments")
+        if self.template and len(agents) != 1:
+            raise ValueError("a template sets up exactly one agent")
         if any(key == "image" or key.startswith("image.") for key in keys):
             raise ValueError("resource keys starting with image are reserved for images")
         if self.app is not None and self.app.icon.image not in {None, *names}:
@@ -560,7 +766,65 @@ class PackageManifest(_Model):
                 f"store.source needs requires_cognis {SOURCE_REQUIRES_COGNIS} or later"
             )
         check_schema(self.config_schema)
+        self._check_integration()
         return self
+
+    def _check_integration(self) -> None:
+        """Capabilities, operations, the resources that serve them and checks must agree."""
+        servers = {
+            resource.key: resource
+            for resource in self.resources
+            if isinstance(resource, McpServerSpec | ChannelAccountSpec)
+        }
+        if servers and self.integration is None:
+            raise ValueError("only an integration package makes MCP servers or channel accounts")
+        if self.integration is not None and self.app is not None:
+            raise ValueError("a package is an integration or an app, not both")
+        if "integrations" in self.config_schema.get("properties", {}):
+            raise ValueError("config_schema: integrations is the field Cognis adds for requires")
+        for name, requirement in self.requires.items():
+            _check_capability(name, f"requires.{name}")
+            capability = core_capability(name)
+            if capability is not None:
+                unknown = [op for op in requirement.operations if op not in capability.operations]
+                if unknown:
+                    raise ValueError(f"requires.{name}: unknown operation {unknown[0]!r}")
+        if self.integration is None:
+            return
+        for name, provided in self.integration.provides.items():
+            where = f"integration.provides.{name}"
+            _check_capability(name, where)
+            resource = servers.get(provided.resource)
+            if resource is None:
+                raise ValueError(f"{where}: resource must name an mcp_server or channel_account")
+            if isinstance(resource, ChannelAccountSpec) and provided.operations:
+                raise ValueError(f"{where}: a channel account serves no tool operations")
+            capability = core_capability(name)
+            if capability is not None:
+                if provided.read_only:
+                    raise ValueError(f"{where}: Cognis defines which core operations only read")
+                unknown = [op for op in provided.operations if op not in capability.operations]
+                if unknown:
+                    raise ValueError(f"{where}: unknown operation {unknown[0]!r}")
+            elif not set(provided.read_only) <= set(provided.operations):
+                raise ValueError(f"{where}: read_only must list operations it provides")
+        keys = [check.key for check in self.integration.checks]
+        if len(keys) != len(set(keys)):
+            raise ValueError("integration check keys must be unique")
+        for check in self.integration.checks:
+            where = f"integration.checks.{check.key}"
+            resource = servers.get(check.resource)
+            expected = ChannelAccountSpec if check.kind == "channel_status" else McpServerSpec
+            if not isinstance(resource, expected):
+                needed = "channel_account" if expected is ChannelAccountSpec else "mcp_server"
+                raise ValueError(f"{where}: a {check.kind} check needs a {needed} resource")
+
+    @property
+    def kind(self) -> Literal["integration", "app", "skill"]:
+        """What the package is, by precedence: an integration, an app, else skills only."""
+        if self.integration is not None:
+            return "integration"
+        return "app" if self.app is not None else "skill"
 
     def resource(self, key: str) -> Any:
         """The resource spec with this key."""

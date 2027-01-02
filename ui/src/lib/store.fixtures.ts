@@ -61,7 +61,7 @@ export interface FixtureSource {
 }
 
 export function storeFixtures({ recorded, configuration }: FixtureSource) {
-  const journal = clone(recorded.catalog.listings[0]);
+  const journal = clone(recorded.catalog.listings.find((item) => item.package_id === 'cognis.journal')!);
   const categories = clone(recorded.catalog.categories);
   const derived = (patch: Partial<StoreListing> & Pick<StoreListing, 'package_id' | 'name' | 'tagline' | 'category'>): StoreListing => ({
     ...journal, keywords: [], banner_url: null, installed_version: null, configuration_count: 0, health_status: null,

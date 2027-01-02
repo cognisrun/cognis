@@ -111,6 +111,10 @@ class EventType(StrEnum):
     SCHEDULE_DISABLED = "schedule_disabled"
     SCHEDULE_ACTION_CHANGED = "schedule_action_changed"
 
+    # A system check of an integration setup changed its result. Content-free:
+    # owner, configuration, check key, the new and the previous status, error code.
+    PACKAGE_CHECK_CHANGED = "package_check_changed"
+
     # Unified notifications
     NOTIFICATION_CREATED = "notification_created"
     NOTIFICATION_RESOLVED = "notification_resolved"

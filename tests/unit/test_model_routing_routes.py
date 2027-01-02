@@ -162,18 +162,26 @@ def test_model_routing_put_round_trips_nested_entries_and_deletes_legacy_rows(
 
         assert response.status_code == 200
         payload = response.json()
-        assert payload["default"] == {"model": "gpt-5.4", "reasoning_effort": "xhigh"}
+        # A person's values are pinned: Cognis no longer chooses these roles.
+        assert payload["default"] == {
+            "model": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+            "mode": "pinned",
+        }
         assert payload["speech_to_text"] == {
             "model": "gpt-4o-transcribe",
             "reasoning_effort": None,
+            "mode": "pinned",
         }
         assert payload["attachment_analysis"] == {
             "model": "gpt-4o",
             "reasoning_effort": None,
+            "mode": "pinned",
         }
         assert payload["embedding"] == {
             "model": "text-embedding-3-small",
             "reasoning_effort": None,
+            "mode": "pinned",
         }
         assert "simple_inline" not in payload
 
@@ -234,16 +242,17 @@ def test_elevenlabs_transcription_models_can_be_saved_in_stt_routing(
         headers = _auth_headers(app, email="admin@example.com", role="admin")
         for model_id in model_ids:
             target = f"elevenlabs/{model_id}"
-            expected = {"model": target, "reasoning_effort": None}
+            sent = {"model": target, "reasoning_effort": None}
+            expected = {**sent, "mode": "pinned"}
             response = client.put(
-                "/api/v1/model-routing", headers=headers, json={"speech_to_text": expected}
+                "/api/v1/model-routing", headers=headers, json={"speech_to_text": sent}
             )
             assert response.status_code == 200, response.text
             assert response.json()["speech_to_text"] == expected
             read = client.get("/api/v1/model-routing", headers=headers)
             assert read.json()["speech_to_text"] == expected
             rejected = client.put(
-                "/api/v1/model-routing", headers=headers, json={"text_to_speech": expected}
+                "/api/v1/model-routing", headers=headers, json={"text_to_speech": sent}
             )
             assert rejected.status_code == 422
             assert (
@@ -276,9 +285,10 @@ def test_model_routing_get_does_not_invent_reasoning_defaults(
 
         assert response.status_code == 200
         payload = response.json()
-        assert payload["classifier"] == {"model": None, "reasoning_effort": None}
+        # A role without a row is chosen by Cognis (docs/specs/model-grades.md).
+        assert payload["classifier"] == {"model": None, "reasoning_effort": None, "mode": "auto"}
         assert "compaction" not in payload
-        assert payload["evaluator"] == {"model": None, "reasoning_effort": None}
+        assert payload["evaluator"] == {"model": None, "reasoning_effort": None, "mode": "auto"}
 
 
 def test_companion_routing_preserves_provider_references_across_save_reload_and_resave(
@@ -330,7 +340,7 @@ def test_companion_routing_preserves_provider_references_across_save_reload_and_
         response = client.put("/api/v1/model-routing", headers=headers, json=expected)
         assert response.status_code == 200, response.text
         for role, entry in expected.items():
-            assert response.json()[role] == entry
+            assert response.json()[role] == {**entry, "mode": "pinned"}
         loaded = client.get("/api/v1/model-routing", headers=headers)
         assert loaded.status_code == 200
         assert loaded.json() == response.json()
@@ -1189,6 +1199,7 @@ def test_model_routing_put_accepts_only_declared_embedding_models(
         assert accepted.json()["embedding"] == {
             "model": "text-embedding-3-small",
             "reasoning_effort": None,
+            "mode": "pinned",
         }
 
 
@@ -1236,6 +1247,7 @@ def test_model_routing_put_accepts_inferred_embedding_models(
         assert response.json()["embedding"] == {
             "model": "text-embedding-3-small",
             "reasoning_effort": None,
+            "mode": "pinned",
         }
 
 

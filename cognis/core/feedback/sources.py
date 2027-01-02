@@ -31,6 +31,7 @@ from cognis.core.feedback.primitives import (
 from cognis.core.project_access import (
     can_read_conversation,
     resolve_project_role_by_id,
+    role_satisfies,
 )
 from cognis.models import feedback as dto
 from cognis.models.rich_quiz import outside_reader_payload
@@ -189,6 +190,26 @@ class Sources:
             and await can_read_conversation(db, conversation, email)
         )
 
+    async def current_project_id(
+        self, db: AsyncSession, subject: rows.FeedbackSubjectRow
+    ) -> str | None:
+        """Return the project that holds the content now.
+
+        ``subject.project_id`` is only what it was when the subject was created.
+        """
+        source = SOURCE_ADAPTER.validate_python(subject.source)
+        if source.kind == "document":
+            lineage = subject.lineage_id or source.content_ref
+            head: SharedRow | None = (
+                await get_deliverable_lineage_head(db, lineage)
+                if source.content_ref.startswith("dlv_")
+                else await get_artifact_lineage_head(db, lineage)
+            )
+            return head.project_id if head else None
+        session = await db.get(Session, source.source_event.session_id)
+        conversation = await db.get(Conversation, session.conversation_id) if session else None
+        return conversation.project_id if conversation else None
+
     async def authorize(
         self,
         db: AsyncSession,
@@ -268,17 +289,33 @@ class Sources:
                     )
                     shared_comment = bool(access and access.allow_comments)
                     shared_action = bool(access and access.allow_actions)
-                _, membership = await resolve_project_role_by_id(
-                    db, subject.project_id, actor.user_email
+                project, membership = await resolve_project_role_by_id(
+                    db, await self.current_project_id(db, subject), actor.user_email
                 )
-                project_member = membership.role is not None
+                # Membership that can use an active project writes; a viewer only reads.
+                writes = (
+                    project is not None
+                    and project.status == "active"
+                    and role_satisfies(membership.role, "use")
+                )
+                # Where a member may send is limited by Submissions._require_sender_scope.
+                sends = writes and source.kind == "document"
                 caps = dto.FeedbackCapabilities.model_validate(
                     grant.capabilities
                     if grant
                     else {
                         "read": True,
-                        "comment": project_member or shared_comment,
-                        "act": project_member or shared_action,
+                        "comment": writes or shared_comment,
+                        "act": writes or shared_action,
+                        "dispatch": sends,
+                        "disclose": sends,
+                    }
+                )
+                # No explicit grant lets a non-owner send beyond what membership allows.
+                caps = caps.model_copy(
+                    update={
+                        "dispatch": caps.dispatch and sends,
+                        "disclose": caps.disclose and sends,
                     }
                 )
         else:

@@ -29,6 +29,10 @@ def _b64url_uint(value: int) -> str:
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
+def _call_facts_claim(call_facts_digest: str | None) -> dict[str, str]:
+    return {"call_facts_digest": call_facts_digest} if call_facts_digest else {}
+
+
 class JWTAuthProvider:
     """Sign and verify user, refresh, service, and exchange tokens."""
 
@@ -116,6 +120,7 @@ class JWTAuthProvider:
         governing_execution_id: str,
         governing_snapshot_id: str,
         declaration_digest: str,
+        call_facts_digest: str | None = None,
     ) -> str:
         """Mint a 60-second, Intaris-only controller declaration capability."""
         claims = {
@@ -128,6 +133,35 @@ class JWTAuthProvider:
         }
         if any(not isinstance(value, str) or not value.strip() for value in claims.values()):
             raise ValueError("Controller declaration bindings must be nonempty")
+        return self._sign(
+            {
+                **claims,
+                **_call_facts_claim(call_facts_digest),
+                "aud": ["intaris"],
+                "typ": "controller",
+                "capabilities": ["intaris:controller_context"],
+                "nbf": int(datetime.now(UTC).timestamp()),
+            },
+            60,
+        )
+
+    def sign_call_facts_jwt(
+        self,
+        subject: str,
+        agent_id: str,
+        *,
+        session_id: str,
+        call_facts_digest: str,
+    ) -> str:
+        """Mint a 60-second Intaris capability for one call's controller facts."""
+        claims = {
+            "sub": subject,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "call_facts_digest": call_facts_digest,
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in claims.values()):
+            raise ValueError("Controller call fact bindings must be nonempty")
         return self._sign(
             {
                 **claims,
@@ -147,6 +181,7 @@ class JWTAuthProvider:
         session_id: str,
         process_scope_digest: str,
         workflow_claims: dict[str, str] | None = None,
+        call_facts_digest: str | None = None,
     ) -> str:
         claims = {
             "sub": subject,
@@ -160,6 +195,7 @@ class JWTAuthProvider:
             {
                 **(workflow_claims or {}),
                 **claims,
+                **_call_facts_claim(call_facts_digest),
                 "aud": ["intaris"],
                 "typ": "controller",
                 "capabilities": ["intaris:controller_context", "intaris:process_lifecycle"],

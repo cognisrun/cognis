@@ -60,6 +60,23 @@ describe('store', () => {
     expect(screen.getAllByTestId('listing-card')).toHaveLength(1);
   });
 
+  it('lists integrations in their own section: Connect until the person has one, then what it is', async () => {
+    const value = storeCatalog();
+    const [journal] = value.listings;
+    const integration = (package_id: string, name: string) => ({ ...journal, package_id, name, kind: 'integration' as const, configuration_count: 0 });
+    value.listings = [...value.listings, integration('cognis.github', 'GitHub'), integration('cognis.telegram', 'Telegram')];
+    catalog.mockResolvedValue(value);
+    configurations.mockResolvedValue([{ ...personalSummary, id: 'pcfg_gh', title: 'GitHub', package_id: 'cognis.github', entry: null }]);
+    render(StoreView, { onSelect: vi.fn() });
+    const section = await screen.findByTestId('store-integrations');
+    const items = within(section).getAllByTestId('integration-item');
+    expect(items.map((item) => item.textContent)).toEqual([expect.stringContaining('GitHub'), expect.stringContaining('Telegram')]);
+    await vi.waitFor(() => expect(items[0]).toHaveTextContent('Connected'));
+    expect(within(items[0]).getByRole('link', { name: 'Open GitHub' })).toHaveAttribute('href', '/apps/pcfg_gh');
+    expect(within(items[1]).getByRole('link', { name: 'Connect Telegram' })).toHaveAttribute('href', '/store/cognis.telegram');
+    expect(within(screen.getByTestId('store-comes-with-cognis')).queryByText('GitHub')).not.toBeInTheDocument();
+  });
+
   it('switches between Discover and Yours with the segmented control', async () => {
     const onSelect = vi.fn();
     render(StoreView, { onSelect });
@@ -210,7 +227,8 @@ describe('store', () => {
     expect(screen.queryByTestId('store-your-apps')).not.toBeInTheDocument();
     expect(configurations).not.toHaveBeenCalled();
     await rerender({ tab: 'installed', projectId: 'proj_a', onSelect: vi.fn() });
-    expect(within((await screen.findAllByTestId('installed-row'))[0]).getByRole('link', { name: /Journal/ })).toHaveAttribute('href', '/store/cognis.journal?project=proj_a');
+    const journalRow = (await screen.findAllByTestId('installed-row')).find((row) => row.textContent?.includes('Journal'))!;
+    expect(within(journalRow).getByRole('link', { name: /Journal/ })).toHaveAttribute('href', '/store/cognis.journal?project=proj_a');
   });
 
   it('shows the store’s New on Cognis Store row first with source and verified publisher', async () => {

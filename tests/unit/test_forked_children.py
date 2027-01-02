@@ -27,6 +27,7 @@ from cognis.models.session import (
     SessionModel,
 )
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.providers.memory.backends import MemoryBackends
 
 ANTHROPIC = SimpleNamespace(config={"preset": "anthropic"})
 
@@ -182,7 +183,7 @@ async def _render(streams: _Streams, session: SessionModel) -> list[dict[str, An
     cache = SessionCache(streams)
     try:
         assembler = ContextAssembler(
-            memory=SimpleNamespace(),
+            memory=MemoryBackends({}),
             guardrails=streams,
             llm=_LLM(),
             session_cache=cache,

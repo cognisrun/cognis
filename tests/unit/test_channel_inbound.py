@@ -69,6 +69,7 @@ def _group_context_pipeline() -> tuple[
     scheduler.submit_turn = AsyncMock(return_value=None)
     scheduler.has_active_turn = MagicMock(return_value=False)
     context_service = MagicMock()
+    context_service.binds_participant = AsyncMock(return_value=False)
     context_service.admit_inbound = AsyncMock(return_value=None)
     context_service.capture_group_message = AsyncMock(
         return_value=SimpleNamespace(inbound_id="inbound-trigger")
@@ -132,6 +133,7 @@ async def test_authenticated_signal_inbound_records_target_before_managed_consum
     recorder = MagicMock()
     recorder.record = AsyncMock()
     managed = MagicMock()
+    managed.binds_participant = AsyncMock(return_value=False)
     managed.admit_inbound = AsyncMock(return_value=True)
     pipeline = InboundPipeline(
         session_factory=MagicMock(),
@@ -384,6 +386,9 @@ async def test_group_context_first_mention_attaches_context_and_primary_last_con
     assert call.kwargs["contextual_messages"][0]["intention_eligible"] is False
     assert call.kwargs["user_message_metadata"]["untrusted"] is True
     assert call.kwargs["intention_eligible"] is False
+    # Someone else in the group is not the memory subject: their words are never
+    # marked as the person's own (the scheduler marks only authenticated origins).
+    assert call.kwargs["admission_origin"] is None
     rendered = render_user_message(
         call.args[1],
         call.kwargs["user_message_metadata"],

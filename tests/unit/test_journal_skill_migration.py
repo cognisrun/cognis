@@ -54,7 +54,7 @@ INSERT INTO j.items (id, kind, title, agent_id, owner, source, source_ref, state
    'open', 'digest', '2026-11-01 10:00:00+00', '2026-11-02 10:00:00+00', NULL, NULL),
   ('rem:tyres', 'reminder', 'Change tyres', 'user', 'user', 'chat', NULL, 'open', 'digest',
    '2026-11-01 10:00:00+00', '2026-11-01 10:00:00+00', NULL, NULL),
-  ('cal:ev1', 'event', 'Dentist', 'lumi', 'user', 'check:calendar', 'ev1', 'done', 'digest',
+  ('cal:ev1', 'event', 'Dentist', 'mara', 'user', 'check:calendar', 'ev1', 'done', 'digest',
    '2026-11-01 10:00:00+00', '2026-11-03 10:00:00+00', NULL, '2026-11-02 10:00:00+00'),
   ('health:x', 'crew_health', 'Backup fails', 'riker', 'laforge', 'check:crew-health', 'x',
    'open', 'digest', '2026-11-01 10:00:00+00', '2026-11-01 10:00:00+00', NULL, NULL);
@@ -66,7 +66,7 @@ INSERT INTO j.events VALUES
 INSERT INTO j.checks (id, enabled, description, tool, args, transform_sql, interval_minutes,
   agent_id) VALUES
   ('calendar', true, 'Calendar', 'calendar_events', '{}',
-   'SELECT ''cal:x'' AS id FROM raw WHERE false', 30, 'lumi'),
+   'SELECT ''cal:x'' AS id FROM raw WHERE false', 30, 'mara'),
   ('old', false, 'Old check', 'retired_tool', '{}', 'SELECT 1 WHERE false', 60, 'riker');
 INSERT INTO j.notify_log VALUES ('2026-11-02 08:00:00+00', 'rem:tyres', 'daily_brief',
   'digest', NULL);
@@ -97,7 +97,7 @@ def migrate_inputs(**extra: Any) -> dict[str, Any]:
     return {
         "journal": JOURNAL,
         "owner_email": OWNER,
-        "agents": ["riker", "laforge", "lumi"],
+        "agents": ["riker", "laforge", "mara"],
         "primary_agent": "riker",
         "_assets": {name: skill_text(name) for name in ASSETS},
         **extra,
@@ -134,10 +134,10 @@ async def test_migration_keeps_items_and_maps_owners(tmp_path: Path, chat: bool)
     ) == [
         {
             "id": "cal:ev1",
-            "agent_id": "lumi",
+            "agent_id": "mara",
             "owner": OWNER_ACTOR,
-            "created_by": "lumi",
-            "updated_by": "lumi",
+            "created_by": "mara",
+            "updated_by": "mara",
             "closed": True,
         },
         {

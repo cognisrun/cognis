@@ -310,8 +310,8 @@ def test_normalize_streamable_http_url_removes_mcp_trailing_slash() -> None:
 
 def test_sanitize_mcp_tool_name_does_not_suffix_simple_normalization() -> None:
     assert (
-        sanitize_mcp_tool_name("mfg-portal", "alertmanager.alerts")
-        == "mcp_mfg-portal__alertmanager_alerts"
+        sanitize_mcp_tool_name("demo-portal", "notifier.alerts")
+        == "mcp_demo-portal__notifier_alerts"
     )
 
 
@@ -905,7 +905,7 @@ async def test_mcp_connect_timeout_surfaces_late_auth_cleanup_error(
         headers={
             "www-authenticate": (
                 'Bearer error="insufficient_scope", scope="tools.write tools.read", '
-                'resource_metadata="https://mfg.example/.well-known/oauth-protected-resource/mcp"'
+                'resource_metadata="https://portal.example/.well-known/oauth-protected-resource/mcp"'
             )
         },
         request=request,

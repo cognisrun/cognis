@@ -6,9 +6,9 @@ import hashlib
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
@@ -86,6 +86,9 @@ class ToolSource(BaseModel):
     type: str
     server_name: str | None = None
     server_id: str | None = None
+    # "controller" for a person's private MCP server that the controller hosts: a tool of
+    # their own account, never one for work that serves somebody else.
+    host: str | None = None
     raw_tool_name: str | None = None
     skill_id: str | None = None
     skill_version_id: str | None = None
@@ -552,6 +555,10 @@ def _minimal_schema_example(schema: dict[str, Any]) -> dict[str, Any]:
 def _example_value(schema: dict[str, Any]) -> Any:
     if "const" in schema:
         return schema["const"]
+    # A constrained value (a pattern, a format) states its own example.
+    examples = schema.get("examples")
+    if isinstance(examples, list) and examples:
+        return examples[0]
     enum = schema.get("enum")
     if isinstance(enum, list) and enum:
         return enum[0]
@@ -581,6 +588,21 @@ def tool_capabilities(tool: ToolDefinition) -> set[ToolCapability]:
     if tool.capabilities:
         return {ToolCapability(capability) for capability in tool.capabilities}
     return {ToolCapability.READ} if tool.read_only else {ToolCapability.WRITE}
+
+
+def brings_external_content(tool: ToolDefinition) -> bool:
+    """Whether the tool's result carries text written outside the session.
+
+    ``content_trust`` frames almost every result and so cannot tell this apart:
+    MCP servers, the web and the browser, and reading messages bring in text from
+    elsewhere; local files, shell output and Cognis records do not.
+    """
+    if tool.category == "mcp" or tool.source.type in {"intaris_mcp", "local_mcp"}:
+        return True
+    group = tool_profile_group(tool)
+    if group in {"web", "browser"}:
+        return True
+    return group == "communication" and tool.read_only
 
 
 AUTO_PROFILE_GROUPS: tuple[str, ...] = (
@@ -759,6 +781,10 @@ class MCPAuthConfig(BaseModel):
     issuer: str | None = None
     authorization_server: str | None = None
     resource: str | None = None
+    # RFC 8707 ``resource`` in authorization and token requests. Authorization servers that
+    # predate it (Google) are not documented to accept it; the token keeps the resource as its
+    # identity either way.
+    send_resource_indicator: bool = True
     scopes: list[str] = Field(default_factory=list)
     client_id: str | None = None
     client_secret_ref: str | None = None
@@ -771,6 +797,13 @@ class MCPAuthConfig(BaseModel):
     dynamic_client_registration: bool = False
     client_metadata_document_url: str | None = None
     authorization_params: dict[str, str] = Field(default_factory=dict)
+    # The servers one package setup made with the same group share one sign-in. Only the
+    # setup's ledger makes a server a member (cognis/core/mcp_oauth.py ``group_members``);
+    # the setup stores the group's scope union on every member.
+    authorization_group: str | None = Field(default=None, min_length=1, max_length=200)
+    # Where members of the group may live: ``https://host`` patterns, ``*`` within the
+    # first label only (``https://*mcp.example.org``). A member elsewhere gets no token.
+    member_origins: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_credential_binding(self) -> MCPAuthConfig:
@@ -922,6 +955,74 @@ MCP_SERVER_REPLACE_PROTOCOL = "mcp-server-replace-v1"
 # out of their streamed output, background jobs, results and receipts advertise
 # this at executor.ready.
 CREDENTIAL_MASKING_PROTOCOL = "credential-masking-v1"
+# Executors that answer ``executor.self_test`` (a fixed, read-only proof that a command
+# runs in the workspace and the browser is installed) advertise this at executor.ready.
+SELF_TEST_PROTOCOL = "executor-self-test-v1"
+
+
+# Every reason a self-test check can give. A new code needs a new protocol version,
+# because the controller refuses a reply with a code it does not know.
+SelfTestCode = Literal[
+    "workspace_missing",
+    "shell_missing",
+    "command_not_started",
+    "command_timeout",
+    "command_failed",
+    "browser_ready",
+    "browser_disabled",
+    "browser_not_installed",
+    "browser_check_failed",
+]
+SELF_TEST_MAX_LATENCY_MS = 600_000
+# A dotted version number, the only version text a self-test reply may carry.
+SELF_TEST_VERSION_PATTERN = r"^\d{1,6}(?:\.\d{1,6}){0,3}$"
+SelfTestVersion = Annotated[str, StringConstraints(pattern=SELF_TEST_VERSION_PATTERN)]
+BrowserDriver = Literal["playwright", "patchright"]
+
+
+class SelfTestCheck(BaseModel):
+    """One part of an executor self-test; ``code`` is a stable, content-free reason.
+
+    The browser check also names the configured driver and its installed version.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["passed", "failed", "skipped"]
+    code: SelfTestCode | None = None
+    latency_ms: int | None = Field(default=None, ge=0, le=SELF_TEST_MAX_LATENCY_MS)
+    driver: BrowserDriver | None = None
+    driver_version: SelfTestVersion | None = None
+
+
+class SelfTestResult(BaseModel):
+    """What ``executor.self_test`` reports: a command run and the browser installed."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    command: SelfTestCheck
+    browser: SelfTestCheck
+
+
+# ``executor_mode`` an executor announces at executor.ready when its host set
+# ``COGNIS_EXECUTOR_MODE=inference``: it serves inference only and runs no tools.
+INFERENCE_EXECUTOR_MODE = "inference"
+INFERENCE_ONLY_EXECUTOR_CODE = "executor_inference_only"
+INFERENCE_ONLY_EXECUTOR_MESSAGE = (
+    "This executor serves inference only (COGNIS_EXECUTOR_MODE=inference on its host); "
+    "it runs no tools, MCP servers, channels or browsers."
+)
+_INFERENCE_ONLY_METHODS = frozenset({"executor.configure", "tool.list", "executor.cancel"})
+_INFERENCE_ONLY_METHOD_PREFIXES = ("llm.", "harness.", "local_model.")
+
+
+def inference_only_allows(method: str) -> bool:
+    """Whether an inference-only executor serves this controller request.
+
+    The executor refuses every other request; the controller does not send them.
+    """
+
+    return method in _INFERENCE_ONLY_METHODS or method.startswith(_INFERENCE_ONLY_METHOD_PREFIXES)
 
 
 class ExecutorCapabilities(BaseModel):
@@ -942,6 +1043,8 @@ class ExecutorCapabilities(BaseModel):
     mcp_server_replace: bool = False
     # Masks resolved credential values at the source; ``CREDENTIAL_MASKING_PROTOCOL``.
     credential_masking: bool = False
+    # Answers ``executor.self_test``; ``SELF_TEST_PROTOCOL``.
+    self_test: bool = False
     # Enters a stored value only on the sites of its credential;
     # ``cognis.login_binding.CREDENTIAL_SITE_BINDING_PROTOCOL``.
     credential_sites: bool = False
@@ -952,9 +1055,17 @@ class ExecutorCapabilities(BaseModel):
     harness_v1: bool = False
     # Hosts harness sessions also while its local inference setting is off.
     harness_without_local_inference: bool = False
+    # Takes ``HarnessConfig.prompt_cache_ttl``; an older executor refuses the field.
+    harness_prompt_cache_ttl: bool = False
     # Resolves the environment references the controller marks in request options;
     # ``cognis.providers.llm.litellm_environment.ENVIRONMENT_REFERENCES_PROTOCOL``.
     environment_references: bool = False
+    # Streams tool-call argument pieces exactly and marks replacements;
+    # ``cognis.json_stream.TOOL_ARGUMENT_STREAM_PROTOCOL``.
+    tool_argument_replace_marker: bool = False
+    # Its host runs it in inference-only mode (``INFERENCE_EXECUTOR_MODE``): it refuses
+    # tools, MCP servers, channels and browsers by itself.
+    inference_only: bool = False
     tools: list[str] = Field(default_factory=list)
     inference: bool = False
     local_inference: bool = False
@@ -999,6 +1110,14 @@ class ExecutorConfig(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class RulesDecisionFacts(BaseModel):
+    """Content-free facts of a rules-profile decision (``evaluation_metadata.rules``)."""
+
+    rule_id: str | None = None
+    reason_code: str | None = None
+    unattended: bool = False
+
+
 class EvaluationResult(BaseModel):
     """Intaris evaluate response."""
 
@@ -1012,6 +1131,10 @@ class EvaluationResult(BaseModel):
     injection_detected: bool = False
     session_status: str | None = None
     status_reason: str | None = None
+    rules: RulesDecisionFacts | None = None
+    # Set when Intaris evaluated a bounded projection of the arguments: the
+    # digest of the arguments the approval covers for dispatch.
+    dispatch_args_digest: str | None = None
 
 
 class ToolResult(BaseModel):

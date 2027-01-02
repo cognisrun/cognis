@@ -117,6 +117,7 @@ nav:
       - guide/configuring-providers.md
       - guide/creating-agents.md
       - guide/agent-hooks.md
+      - guide/memory.md
       - guide/customizing-your-harness.md
       - guide/security-and-privacy.md
   - Guides:
@@ -139,6 +140,7 @@ nav:
           - guide/work-board.md
           - guide/journal.md
           - guide/my-day.md
+          - guide/integrations.md
           - guide/packages.md
       - Rich deliverables:
           - guide/rich-at-a-glance.md

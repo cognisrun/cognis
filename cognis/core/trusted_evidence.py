@@ -69,6 +69,11 @@ EVIDENCE_POLICY_MISMATCH_TOTAL = Counter(
     "Trusted evidence rows observed under a policy other than this controller's policy.",
 )
 
+# On a user_message event: the memory subject who wrote it, set by the controller only
+# when ``is_eligible_user_event`` admitted it (the person in their own app chat, or a
+# verified channel sender). Notes memory accepts quotes only from such events.
+SUBJECT_AUTHORED_KEY = "subject_authored_by"
+
 EvidenceOutcome = Literal[
     "accepted",
     "replayed",

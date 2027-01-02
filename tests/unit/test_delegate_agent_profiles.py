@@ -242,14 +242,14 @@ async def test_delegate_maps_child_creation_errors_to_safe_structured_results(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target_agent_id", [None, "", "laforge", "lumi"])
+@pytest.mark.parametrize("target_agent_id", [None, "", "laforge", "mara"])
 async def test_delegate_requires_eligible_secondary_target(
     target_agent_id: str | None,
 ) -> None:
     parent_agent = _agent("laforge")
     targets = [
         parent_agent,
-        _agent("lumi"),
+        _agent("mara"),
         _agent("system:explore", agent_type="secondary", is_system=True),
     ]
     session_manager = _FakeSessionManager()

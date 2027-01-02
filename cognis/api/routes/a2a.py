@@ -55,9 +55,10 @@ def _tasks(request: Request) -> A2ATasks:
 
 
 def _url(request: Request, agent_id: str) -> str:
-    runtime = federation_service(request).runtime
-    assert runtime is not None  # A request was verified.
-    return f"{runtime.local.origin}{AGENTS_PATH}/{agent_id}"
+    origin = federation_service(request).public_origin
+    # A request was verified, or came with a key, which needs a public address as well.
+    assert origin is not None
+    return f"{origin}{AGENTS_PATH}/{agent_id}"
 
 
 def _answer(body: bytes) -> Response:

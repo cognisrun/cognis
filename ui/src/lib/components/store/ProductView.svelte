@@ -12,7 +12,7 @@
   import Panel from '$lib/components/ui/Panel.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import { appLaunchHref, canSetUpInProject, planFailure } from '$lib/packages';
-  import { blockedLabel, categoryLabel, comesWithText, formatBytes, languageNames, orderShots, readmeParts, shotShape, type ShotShape, webUrl, withoutTitle } from '$lib/store';
+  import { blockedLabel, categoryLabel, comesWithText, formatBytes, languageNames, orderShots, readmeParts, setsUp, shotShape, type ShotShape, webUrl, withoutTitle } from '$lib/store';
   import { lifecycleFailure, versionOf } from '$lib/store-lifecycle';
   import { renderPackageMarkdown } from '$lib/store-markdown';
   import { auth } from '$lib/stores/auth';
@@ -58,8 +58,8 @@
   let withdrawVersion = $state<string | null>(null);
   let withdrawBusy = $state(false);
   let withdrawError = $state('');
-  // Set up exists for an app the person has: included with Cognis, or an instance app they got.
-  const canSetUp = $derived($auth.user?.role !== 'viewer' && product?.kind === 'app' && product.installed_version !== null);
+  // Set up exists for an app or integration the person has: included with Cognis, or an instance one they got.
+  const canSetUp = $derived($auth.user?.role !== 'viewer' && product !== null && setsUp(product.kind) && product.installed_version !== null);
   const projectBlocked = $derived(projectError || (project && !canSetUpInProject(project) ? 'You need to be a member of this project to set up an app in it.' : ''));
   const configurations = $derived(product?.configurations.filter((item) => item.status !== 'removed') ?? []);
   const sameName = $derived(catalog && product ? catalog.listings.filter((item) => item.publisher.id === product!.publisher.id && item.package_id !== product!.package_id) : []);
@@ -157,8 +157,8 @@
   async function got(updated: StoreProduct): Promise<void> {
     getOpen = false;
     product = updated;
-    notice = updated.kind === 'app' ? '' : `You have ${updated.name}. Your agents can use it now.`;
-    if (updated.kind === 'app' && $auth.user?.role !== 'viewer') await start('setup');
+    notice = setsUp(updated.kind) ? '' : `You have ${updated.name}. Your agents can use it now.`;
+    if (setsUp(updated.kind) && $auth.user?.role !== 'viewer') await start('setup');
     else void loadDetail();
   }
 

@@ -48,6 +48,7 @@ from cognis.models.task import TaskStatus
 from cognis.models.tool import NativeToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition, Workflow
 from cognis.providers.guardrails.errors import IntarisHTTPError
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import (
     create_conversation,
@@ -158,11 +159,11 @@ async def test_runtime_deferral_preserves_canonical_admission(
     factory = create_session_factory(db_engine)
     guardrails = _EventStore()
     llm = _CompletingLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     cache = SessionCache(guardrails)
     manager = _NoopSessionManager(session_factory=factory)
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=llm,
         session_cache=cache,
@@ -415,14 +416,14 @@ async def test_retry_after_failure_before_any_model_turn_admits_step_instruction
     factory = create_session_factory(db_engine)
     guardrails = _SessionEventStore()
     llm = _CompletingLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     cache = SessionCache(guardrails)
     loop = AgentLoop(
         providers=providers,
         session_manager=_NoopSessionManager(session_factory=factory),
         session_cache=cache,
         context_assembler=ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=guardrails,
             llm=llm,
             session_cache=cache,
@@ -617,7 +618,7 @@ async def test_live_step_input_answer_starts_fresh_outage_window(
     factory = create_session_factory(db_engine)
     guardrails = _SessionEventStore()
     llm = _AskThenUnavailableLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     cache = SessionCache(guardrails)
     loop = _replica_loop(factory, providers, cache)
     _, _, engine, task, _ = await _engine_runtime(
@@ -769,7 +770,7 @@ async def test_intaris_outage_while_recording_defers_and_resumes_without_duplica
     factory = create_session_factory(db_engine)
     guardrails = _SessionEventStore()
     llm = _CompletingLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     cache = SessionCache(guardrails)
     loop = _replica_loop(factory, providers, cache)
     _, _, engine, task, _ = await _engine_runtime(
@@ -965,7 +966,7 @@ async def test_answer_recorded_during_intaris_outage_settles_on_resume(
     factory = create_session_factory(db_engine)
     guardrails = _SessionEventStore()
     llm = _AskThenCompleteLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     cache = SessionCache(guardrails)
     loop = _replica_loop(factory, providers, cache)
     _, _, engine, task, _ = await _engine_runtime(
@@ -1179,7 +1180,7 @@ def _replica_loop(factory: Any, providers: Any, cache: SessionCache) -> AgentLoo
         session_manager=_NoopSessionManager(session_factory=factory),
         session_cache=cache,
         context_assembler=ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=providers.guardrails,
             llm=providers.llm,
             session_cache=cache,
@@ -1211,7 +1212,9 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
     db_engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/replicas.db")
     factory = create_session_factory(db_engine)
     guardrails = _SessionEventStore()
-    providers = SimpleNamespace(llm=_ReconnectingLLM(), guardrails=guardrails)
+    providers = SimpleNamespace(
+        memory=MemoryBackends({}), llm=_ReconnectingLLM(), guardrails=guardrails
+    )
     first_cache = SessionCache(guardrails)
     first_loop = _replica_loop(factory, providers, first_cache)
     _, _, first_engine, task, _ = await _engine_runtime(
@@ -1593,7 +1596,7 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
         }.get(case, "create_session")
     )
     llm = _CompletingLLM()
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=guardrails)
     first_cache = SessionCache(guardrails)
     first_loop = _replica_loop(factory, providers, first_cache)
     _, _, first_engine, task, _ = await _engine_runtime(

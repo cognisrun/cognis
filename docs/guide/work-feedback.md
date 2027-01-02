@@ -150,6 +150,20 @@ and public comment links show only that link's own comments.
 
 ## Review and send
 
+Who may do what with a project document follows your role in the project that
+holds the document now:
+
+| You are | On the document you can |
+|---|---|
+| Its owner | Comment, moderate, share and send any comment anywhere you can write |
+| A project member or manager | Comment, run its actions and send **your own** comments to **your own** agent, in a new or existing chat of that project |
+| A project viewer | Read |
+
+A member's destinations are therefore new chats with their own agents and their
+own chats in the document's project. Revising a task stays with the owner. A
+document shared with you directly keeps its **Allow comments** and **Allow
+actions** settings, which do not allow sending.
+
 Document listings in Library, Work, Recent Work, project resources, task outputs
 and chat show **N open** beside documents with unresolved comments. This count
 includes comments on earlier revisions and excludes removed threads; replies do

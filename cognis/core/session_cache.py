@@ -34,6 +34,7 @@ from cognis.core.canonical_history import (
     read_complete_history,
     require_completed_history_copy,
 )
+from cognis.core.content_provenance import is_untrusted_content_event
 from cognis.core.context_projection import (
     EVENT_SCOPED_OPERATIONS,
     OMIT_PRIOR_THINKING,
@@ -239,6 +240,9 @@ class CachedSessionState:
     loaded_skill_ids: set[str] = field(default_factory=set)
     loaded_skill_context_hashes: dict[str, str] = field(default_factory=dict)
     loaded_skill_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Monotonic: outside-written content reached this session's model
+    # (``content_provenance``); survives in-band compaction of the event.
+    untrusted_content_delivered: bool = False
     activated_skill_ids: set[str] = field(default_factory=set)
     activated_skill_tool_ids_by_skill: dict[str, set[str]] = field(default_factory=dict)
     activated_skill_tool_ids: set[str] = field(default_factory=set)
@@ -397,6 +401,7 @@ def _entry_payload(
         "loaded_skill_ids": sorted(entry.loaded_skill_ids),
         "loaded_skill_context_hashes": dict(entry.loaded_skill_context_hashes),
         "loaded_skill_snapshots": dict(entry.loaded_skill_snapshots),
+        "untrusted_content_delivered": entry.untrusted_content_delivered,
         "projection_scope_version": 1,
         "projection_decisions": {
             call_id: [dict(decision) for decision in decisions]
@@ -568,6 +573,7 @@ def _entry_from_payload(data: dict[str, Any]) -> CachedSessionState:
             for key, value in data.get("loaded_skill_snapshots", {}).items()
             if isinstance(key, str) and isinstance(value, dict)
         },
+        untrusted_content_delivered=data.get("untrusted_content_delivered") is True,
         activated_skill_ids={
             str(item)
             for item in data.get("activated_skill_ids", [])
@@ -2258,6 +2264,24 @@ class SessionCache:
             return None
         return entry.loaded_skill_context_hashes.get(skill_id)
 
+    async def load_untrusted_content(self, session: SessionModel) -> bool:
+        """Like ``has_untrusted_content``, refreshing the session from Intaris first."""
+        await self.refresh(session)
+        return self.has_untrusted_content(session.session_id)
+
+    def has_untrusted_content(self, session_id: str) -> bool:
+        """Whether outside-written content was delivered in this session.
+
+        The cached events are checked too: a payload written by a replica that
+        predates the flag still holds the recorded event.
+        """
+        entry = self.get_entry(session_id)
+        if entry is None:
+            return False
+        return entry.untrusted_content_delivered or any(
+            is_untrusted_content_event(event.type, event.data) for event in entry.events
+        )
+
     def get_loaded_skill_snapshots(self, session_id: str) -> dict[str, dict[str, Any]]:
         entry = self.get_entry(session_id)
         if entry is None:
@@ -3309,6 +3333,8 @@ class SessionCache:
 
     def _apply_cached_event(self, entry: CachedSessionState, event: CachedEvent) -> None:
         entry.event_seqs.add(event.seq)
+        if is_untrusted_content_event(event.type, event.data):
+            entry.untrusted_content_delivered = True
         alias_delta = event.data.get(MEMORY_ALIASES_METADATA)
         if alias_delta is not None and not entry.memory_aliases.apply(alias_delta):
             logger.warning(

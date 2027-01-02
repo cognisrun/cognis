@@ -514,7 +514,7 @@ def _print_summary(config: LocalSeedConfig) -> None:
                 "conversation_id": CONVERSATION_ID if config.seed_sample_conversation else None,
                 "host_executor_command": (
                     "set -a; source .local/cognis-compose/executor-token/"
-                    "host-executor.env; set +a; uvx cognis-executor"
+                    "host-executor.env; set +a; uvx --from 'cognis-executor[full]' cognis-executor"
                 ),
             },
             indent=2,

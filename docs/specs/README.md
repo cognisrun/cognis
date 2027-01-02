@@ -27,6 +27,8 @@ and immutable API-provider ownership for shared browser timelines.
 | `15-browser-credentials.md` | Browser automation, credential records, auth request flows, and cloud-native executor behavior |
 | `16-document-generation.md` | Internal document-generation pipeline and artifact flow |
 | `17-harness-providers.md` | Harness providers: Claude Code and Codex as LLM providers that own the model conversation while Cognis runs every tool |
+| `setup.md` | Setup, Doctor, starters, the first chat, the main assistant and agent access to them |
+| `model-grades.md` | Model grades (fast, standard, smart, frontier), plan presets, automatic and pinned roles, provider model discovery, update offers and retirement |
 | `20-auto-routing-implementation-plan.md` | Deterministic agent/workflow auto-routing, execution envelopes, classifier fallback, and rollout plan |
 | `21-workflow-deliverables.md` | Typed, versioned deliverables, `write_deliverable` tool, step_complete gate, and once-only channel delivery |
 | `22-step-profiles.md` | Step profiles (`unrestricted`, `research`, `coding`), tool classification taxonomy, per-step overrides |
@@ -49,6 +51,7 @@ and immutable API-provider ownership for shared browser timelines.
 | `implementation/stage-39-workflow-task-cockpit.md` | Planned end-to-end implementation stage for workflow definition pinning, UI-facing phases, deterministic steps, Task Cockpit, workflow authoring redesign, compatibility proof, and legacy UI removal |
 | `implementation/stage-42-work-cache-reconstruction.md` | Reconstructable Work caches: Intaris history availability, cache generations, fenced recovery, immutable summaries and Current Files, cache-only foreground reads, lazy file history, and canonical activity listing |
 | `knowledgebase.md` | Optional artifact-linked Knowledgebases: ownership and agent assignment, shared-agent use semantics, generic artifact attachment lifecycle, asynchronous Qdrant indexing, hybrid dense/lexical retrieval, metadata filters, source locators, and configuration notes |
+| `memory-backends.md` | Per-agent memory backends: installed set and resolution, the provider protocol, the built-in `notes` backend (DuckDB stores as artifacts, recorded prompt sections, BM25 search, write rules, idle pass and consolidation), Mnemory write mode, import between backends, the remember-queue dispatch boundary, and the default lifecycle rule. User guide: [Agent memory](../guide/memory.md) |
 | `officecli-tools.md` | Executor-native OfficeCLI runtime certification, Office tool surface, artifact behavior, and version bump checklist |
 | `native-binary-transfers.md` | Native raw-binary HTTP data plane: bounded-memory uploads/downloads, scoped grants and receipts, atomic artifact adoption, multi-controller consistency, and local 1 GiB qualification |
 | `recordings.md` | Recordings: artifact family and parent-only access, reserved resumable part uploads with completion reconciliation, tombstone retention after delete, bounded media decoding, per-chunk dispatch ledger and evidence-based retry, uploader device keys |

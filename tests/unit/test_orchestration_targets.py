@@ -92,7 +92,7 @@ async def test_target_snapshot_applies_typed_eligibility_matrix() -> None:
         agent_type="secondary",
         status="suspended",
     )
-    other_primary = _agent("lumi", agent_type="primary")
+    other_primary = _agent("mara", agent_type="primary")
     system_primary = _agent("system:primary", agent_type="primary", is_system=True)
     registry = _Registry(
         [
@@ -115,7 +115,7 @@ async def test_target_snapshot_applies_typed_eligibility_matrix() -> None:
     )
 
     assert [target.agent_id for target in snapshot.delegate] == ["system:code-review"]
-    assert [target.agent_id for target in snapshot.managed] == ["laforge", "lumi"]
+    assert [target.agent_id for target in snapshot.managed] == ["laforge", "mara"]
     code_review = next(
         target for target in snapshot.delegate if target.agent_id == "system:code-review"
     )
@@ -198,14 +198,14 @@ async def test_target_policy_filters_both_domains_and_honors_inbound_primary_pol
         permissions=AgentPermissions.model_validate(
             {
                 "delegation": {
-                    "allowed_agent_ids": ["lumi", "system:code-review"],
+                    "allowed_agent_ids": ["mara", "system:code-review"],
                     "primary": {"max_managed_depth": 1},
                 }
             }
         ),
     )
     accepted = _agent(
-        "lumi",
+        "mara",
         agent_type="primary",
         permissions=AgentPermissions.model_validate(
             {"delegation": {"primary": {"allowed_controller_agent_ids": ["laforge"]}}}
@@ -225,7 +225,7 @@ async def test_target_policy_filters_both_domains_and_honors_inbound_primary_pol
         _Registry([controller, accepted, denied, specialist, other_specialist])
     ).snapshot(controller_agent=controller, user_email="user@example.com")
 
-    assert [target.agent_id for target in snapshot.managed] == ["laforge", "lumi"]
+    assert [target.agent_id for target in snapshot.managed] == ["laforge", "mara"]
     assert [target.agent_id for target in snapshot.delegate] == ["system:code-review"]
 
 
@@ -288,3 +288,103 @@ async def test_managed_depth_removes_primary_targets_but_keeps_system_specialist
 
     assert snapshot.managed == ()
     assert [target.agent_id for target in snapshot.delegate] == ["system:explore"]
+
+
+def _directed(agent_id: str, directed_by: str, **policy: object) -> AgentDefinition:
+    return _agent(
+        agent_id,
+        agent_type="primary",
+        permissions=AgentPermissions.model_validate(
+            {"delegation": {"primary": {"directed_by": directed_by, **policy}}}
+        ),
+    )
+
+
+async def _may_manage(
+    service: OrchestrationTargetService, controller: AgentDefinition, target_id: str
+) -> bool:
+    try:
+        await service.require(
+            OrchestrationTargetMode.MANAGED,
+            target_agent_id=target_id,
+            controller_agent=controller,
+            user_email=controller.owner_email,
+        )
+    except OrchestrationTargetError as exc:
+        assert exc.code == "managed_target_not_eligible"
+        return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_directed_by_decides_who_may_open_and_continue_managed_work() -> None:
+    assistant = _agent("assistant", agent_type="primary")
+    helper = _agent("helper", agent_type="primary")
+    foreign = _agent("foreign", agent_type="primary", owner_email="other@example.com")
+    by_main = _directed("by-main", "main")
+    # directed_by wins over a controller list that would admit nobody here.
+    by_own = _directed("by-own", "own", allowed_controller_agent_ids=["someone-else"])
+    by_nobody = _directed("by-nobody", "nobody")
+    registry = _Registry([assistant, helper, foreign, by_main, by_own, by_nobody])
+
+    async def main_assistant(owner_email: str) -> str | None:
+        return "assistant" if owner_email == "user@example.com" else None
+
+    service = OrchestrationTargetService(registry, main_assistant=main_assistant)
+
+    assert await _may_manage(service, assistant, "by-main")
+    assert not await _may_manage(service, helper, "by-main")
+    assert await _may_manage(service, helper, "by-own")
+    assert not await _may_manage(service, foreign, "by-own")
+    assert not await _may_manage(service, foreign, "by-main")
+    assert not await _may_manage(service, assistant, "by-nobody")
+    # An agent can always continue its own work.
+    assert await _may_manage(service, by_nobody, "by-nobody")
+
+    snapshot = await service.snapshot(controller_agent=helper, user_email="user@example.com")
+    assert [target.agent_id for target in snapshot.managed] == [
+        "assistant",
+        "by-own",
+        "foreign",
+        "helper",
+    ]
+
+    # A change after discovery is enforced on the next call.
+    registry.agents["by-own"] = _directed("by-own", "nobody")
+    assert not await _may_manage(service, helper, "by-own")
+
+
+class _ChangedAfterListing(_Registry):
+    """The agent changes between the listing and the admission's own read of it."""
+
+    def __init__(self, listed: list[AgentDefinition], fresh: AgentDefinition) -> None:
+        super().__init__(listed)
+        self.fresh = fresh
+
+    async def get(
+        self,
+        agent_id: str,
+        *,
+        owner_email: str | None = None,
+    ) -> AgentDefinition | None:
+        if agent_id == self.fresh.agent_id:
+            return self.fresh
+        return await super().get(agent_id, owner_email=owner_email)
+
+
+@pytest.mark.asyncio
+async def test_admission_checks_the_definition_it_returns() -> None:
+    helper = _agent("helper", agent_type="primary")
+    registry = _ChangedAfterListing(
+        [helper, _directed("worker", "own")], _directed("worker", "nobody")
+    )
+
+    assert not await _may_manage(OrchestrationTargetService(registry), helper, "worker")
+
+
+@pytest.mark.asyncio
+async def test_directed_by_main_admits_nobody_without_a_main_assistant() -> None:
+    assistant = _agent("assistant", agent_type="primary")
+    service = OrchestrationTargetService(_Registry([assistant, _directed("by-main", "main")]))
+
+    assert not await _may_manage(service, assistant, "by-main")

@@ -25,10 +25,12 @@ async def configuration_readiness(
     llm: Any,
     owner_email: str,
     *,
+    mnemory_installed: bool,
     agents: list[AgentReadinessSnapshot] | None = None,
 ) -> dict[str, bool]:
     """Check effective models and owner-visible executors, not record counts.
 
+    Mnemory's companion routes count only when Mnemory is installed.
     This proves configuration only. Credentials, embedding dimensions, generation
     and tool execution require explicit functional verification.
     """
@@ -77,6 +79,8 @@ async def configuration_readiness(
 
     companion_ready = True
     for role in COMPANION_ROUTES:
+        if role.startswith("mnemory_") and not mnemory_installed:
+            continue
         companion_ready = await model_ready(role) and companion_ready
     agent_ready = False
     for agent in agents:

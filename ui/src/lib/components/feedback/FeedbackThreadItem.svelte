@@ -4,7 +4,7 @@
   import type { FeedbackThread } from '$lib/feedback/types';
   import { libraryHref } from '$lib/library';
   import { feedbackSourceState, targetSummary, viewedAnchor } from '$lib/feedback/target-summary';
-  import { commentStatus, sendableEntry } from '$lib/feedback/thread-status';
+  import { commentStatus, sendableBy } from '$lib/feedback/thread-status';
   import SavedFeedbackCapture from './SavedFeedbackCapture.svelte';
   import FeedbackPublicOutcome from './FeedbackPublicOutcome.svelte';
   import TargetQuote from './TargetQuote.svelte';
@@ -64,7 +64,7 @@
     {#snippet badge()}{#if index === 0 && showsStatus}<StatusBadge status={`comment_${status}`} />{/if}{/snippet}
     <div class="py-1">
       <div class="flex items-start gap-2">
-        {#if selectable && thread.state === 'open' && sendableEntry(entry)}<input class="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[rgb(var(--color-accent))] disabled:cursor-not-allowed" aria-label={`Include in message: ${entry.body}`} title="Send this comment" type="checkbox" disabled={!$snapshot.source?.capabilities.dispatch} checked={selected.includes(entry.entry_version_id)} onchange={(event) => onSelect(entry.entry_version_id, event.currentTarget.checked)} />{/if}
+        {#if selectable && thread.state === 'open' && sendableBy(entry, $snapshot.source?.capabilities)}<input class="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[rgb(var(--color-accent))] disabled:cursor-not-allowed" aria-label={`Include in message: ${entry.body}`} title="Send this comment" type="checkbox" disabled={!$snapshot.source?.capabilities.dispatch} checked={selected.includes(entry.entry_version_id)} onchange={(event) => onSelect(entry.entry_version_id, event.currentTarget.checked)} />{/if}
         <div class="min-w-0 flex-1">
           {#if editId === entry.entry_id}
             <CommentEntry {entry} body={false} />

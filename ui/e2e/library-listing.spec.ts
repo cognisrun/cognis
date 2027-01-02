@@ -120,7 +120,7 @@ test('previews: images load without layout shift, failures and other kinds show 
   await expect(kindOf('architectural plan')).toHaveAttribute('data-kind', 'pdf');
   await expect(kindOf('cost breakdown')).toHaveAttribute('data-kind', 'spreadsheet');
   await expect(kindOf('validation results')).toHaveAttribute('data-kind', 'json');
-  await expect(kindOf('all stations')).toHaveAttribute('data-kind', 'archive');
+  await expect(kindOf('all rooms')).toHaveAttribute('data-kind', 'archive');
   await expect(kindOf('Controller dump')).toHaveAttribute('data-kind', 'generic');
   await page.screenshot({ path: `${shots}/${info.project.name}-files-all.png`, fullPage: true });
 });

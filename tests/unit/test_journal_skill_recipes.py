@@ -143,7 +143,7 @@ async def test_crew_health_reports_each_problem_once(tmp_path: Path) -> None:
         return {
             "schedule_id": schedule_id,
             "name": schedule_id.title(),
-            "agent_id": "lumi",
+            "agent_id": "mara",
             "enabled": True,
             "disabled_reason": None,
             "consecutive_errors": 0,

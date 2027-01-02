@@ -1,31 +1,34 @@
-"""Helpers for replay-safe streamed JSON argument assembly."""
+"""Helpers for assembling streamed JSON tool-call arguments.
+
+Streamed tool-call deltas carry pieces of a call's arguments, and consumers
+append them exactly. A provider adapter that receives the whole arguments again
+(a Responses ``output_item.done``, for example) applies them with
+``merge_json_snapshot`` and, when they replace what it passed on, marks its
+delta with ``REPLACE_ARGUMENTS``. Nothing guesses replays from the text.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from cognis import json_codec as json
 
+# Key of a streamed tool-call delta whose arguments replace the call's text so far.
+REPLACE_ARGUMENTS = "replace_arguments"
+# Announced at executor.ready by executors whose streams follow this contract. The
+# controller joins streams of executors without it as before (legacy_tool_arguments).
+TOOL_ARGUMENT_STREAM_PROTOCOL = "tool-arguments-exact-v1"
+
 
 @dataclass(frozen=True)
 class IncrementalJsonMergeResult:
-    """Describes how a streamed JSON fragment merged into the accumulator."""
+    """Describes how a snapshot of streamed JSON merged into the accumulator."""
 
     merged: str
     emitted: str
     replaced: bool = False
-
-
-def _parse_json_object(raw: str) -> dict[str, Any] | None:
-    raw = raw.strip()
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def recover_trailing_json_object(raw: str) -> dict[str, Any] | None:
@@ -55,93 +58,27 @@ def recover_trailing_json_object(raw: str) -> dict[str, Any] | None:
     return recovered
 
 
-def _is_structural_continuation(existing: str, incoming: str) -> bool:
-    """Recognize nested values and delimiters before replay heuristics."""
+def join_tool_call_arguments(existing: str, tool_delta: Mapping[str, Any]) -> str:
+    """Return a call's arguments after one streamed tool-call delta."""
 
-    if _parse_json_object(incoming) is None and any(
-        char not in "{}[],: \t\r\n" for char in incoming
-    ):
-        return False
-    combined = (existing + incoming).strip()
-    if not combined.startswith("{"):
-        return False
-    try:
-        parsed = json.loads(combined)
-    except json.JSONDecodeError as error:
-        # A legal container prefix can still need a value, key, or closing
-        # delimiter. An earlier syntax error is not a valid continuation.
-        return error.pos == len(combined) and error.msg in {
-            "Expecting value",
-            "Expecting property name enclosed in double quotes",
-            "Expecting ',' delimiter",
-        }
-    return isinstance(parsed, dict)
+    function = tool_delta.get("function")
+    arguments = function.get("arguments") if isinstance(function, Mapping) else None
+    if not isinstance(arguments, str) or not arguments:
+        return existing
+    if tool_delta.get(REPLACE_ARGUMENTS):
+        return arguments
+    return existing + arguments
 
 
-def merge_incremental_json_fragment(existing: str, incoming: str) -> IncrementalJsonMergeResult:
-    """Merge a streamed JSON fragment into an accumulated string.
+def merge_json_snapshot(existing: str, snapshot: str) -> IncrementalJsonMergeResult:
+    """Apply a provider event that carries a call's whole arguments so far.
 
-    Providers sometimes replay a full prefix or restart from an overlapping
-    point after a mid-stream retry. They can also emit an invalid partial JSON
-    object before retrying with a complete corrected object. This helper
-    preserves the longest known valid accumulation and prefers a later complete
-    object over concatenating corruption into the final payload.
-
-    Replacement is only applied when the incoming complete object is at least
-    as long as the existing accumulation. A large in-progress accumulation for
-    a big tool call (e.g. ``write_deliverable`` with substantial content) is
-    normally still-unparseable simply because it isn't finished yet, not
-    because it is corrupt. If a later, unrelated, *smaller* fragment happens to
-    parse as a complete JSON object on its own, it must never be allowed to
-    discard a longer legitimate accumulation — that would silently truncate the
-    tool call to a fraction of its intended arguments. Genuine "invalid partial
-    then complete corrected replay" recoveries are, in practice, at least as
-    long as what came before, so this preserves that behavior while closing the
-    truncation gap.
+    The snapshot is authoritative: equal text changes nothing, a snapshot that
+    extends the text adds its suffix, and any other snapshot replaces the text.
     """
 
-    if not incoming:
+    if not snapshot or snapshot == existing:
         return IncrementalJsonMergeResult(merged=existing, emitted="")
-    if not existing:
-        return IncrementalJsonMergeResult(merged=incoming, emitted=incoming)
-    if incoming.startswith(existing):
-        return IncrementalJsonMergeResult(
-            merged=incoming,
-            emitted=incoming[len(existing) :],
-        )
-    if _is_structural_continuation(existing, incoming):
-        return IncrementalJsonMergeResult(merged=existing + incoming, emitted=incoming)
-    if existing.startswith(incoming):
-        return IncrementalJsonMergeResult(merged=existing, emitted="")
-
-    existing_object = _parse_json_object(existing)
-    incoming_object = _parse_json_object(incoming)
-    if incoming_object is not None and existing_object is None and len(incoming) >= len(existing):
-        return IncrementalJsonMergeResult(merged=incoming, emitted=incoming, replaced=True)
-    if (
-        incoming_object is not None
-        and existing_object is not None
-        and existing_object != incoming_object
-    ):
-        # Both the accumulation and the incoming fragment are complete,
-        # divergent, top-level JSON objects. Tool-call arguments are always a
-        # single top-level object, so two distinct complete objects on the same
-        # stream index are a provider double-feed (the same logical call resent
-        # with corrected/divergent arguments), never two intended parallel
-        # calls (those arrive on separate stream indexes). Concatenating them
-        # would corrupt the arguments and, downstream, fabricate a second tool
-        # call. Prefer the later complete object as the corrected replay even
-        # when it is shorter. The length guard applies only while the existing
-        # accumulation is incomplete; once both values are complete objects,
-        # appending either one is always invalid.
-        return IncrementalJsonMergeResult(merged=incoming, emitted=incoming, replaced=True)
-
-    max_overlap = min(len(existing), len(incoming))
-    for overlap in range(max_overlap, 0, -1):
-        if existing.endswith(incoming[:overlap]):
-            emitted = incoming[overlap:]
-            return IncrementalJsonMergeResult(
-                merged=existing + emitted,
-                emitted=emitted,
-            )
-    return IncrementalJsonMergeResult(merged=existing + incoming, emitted=incoming)
+    if snapshot.startswith(existing):
+        return IncrementalJsonMergeResult(merged=snapshot, emitted=snapshot[len(existing) :])
+    return IncrementalJsonMergeResult(merged=snapshot, emitted=snapshot, replaced=True)

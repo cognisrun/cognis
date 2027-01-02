@@ -27,6 +27,7 @@ from cognis.store.models import (
     Task,
 )
 from cognis.store.queries import (
+    create_agent_grant,
     create_artifact_record,
     create_conversation,
     create_deliverable,
@@ -39,6 +40,7 @@ from cognis.store.queries import (
 from cognis.tools.builtin.artifact_tools import handle_artifact_tool
 
 OWNER = "owner@example.com"
+COLLEAGUE = "colleague@example.com"
 
 
 def _metadata(session):
@@ -206,6 +208,46 @@ async def _work(factory, kind):
     return parent, producer, sibling, observer
 
 
+async def _without_membership(factory, *agent_ids):
+    """Make agents secondary: same owner and grants, but no access by membership.
+
+    Membership reaches only through a person's primary agents, so what these agents
+    read in a project comes from assignment, grants and provenance alone.
+    """
+    async with factory() as db:
+        for agent_id in agent_ids:
+            (await db.get(Agent, agent_id)).agent_type = "secondary"
+        await db.commit()
+
+
+async def _borrow_agent(factory, agent_id):
+    """Hand an agent to a colleague; the owner keeps using it through a use grant."""
+    async with factory() as db:
+        await create_user(db, COLLEAGUE, "Colleague", password_hash="test-hash")
+        (await db.get(Agent, agent_id)).owner_email = COLLEAGUE
+        await create_agent_grant(
+            db,
+            agent_id=agent_id,
+            grantee_user_email=OWNER,
+            executor_scope="owner_executor",
+            granted_by=COLLEAGUE,
+        )
+        await db.commit()
+
+
+async def _own_agent(factory):
+    """Open a chat with another agent of the owner: no assignment, no provenance."""
+    async with factory() as db:
+        db.add(Agent(agent_id="agent-own", owner_email=OWNER, name="Own"))
+        await db.flush()
+        await create_conversation(
+            db, OWNER, "agent-own", "agent_direct", conversation_id="conv-own"
+        )
+        session = await create_session(db, "conv-own", OWNER, "agent-own")
+        await db.commit()
+    return session
+
+
 async def _task_work(factory):
     parent, producer, sibling, observer = await _work(factory, "managed")
     async with factory() as db:
@@ -257,6 +299,10 @@ async def test_project_descendant_outputs_do_not_require_parent_project_assignme
         parent, producer, sibling, observer, step = await _task_work(factory)
     else:
         parent, producer, sibling, observer = await _work(factory, kind)
+    # A delegate parent is a specialist, which never gets membership access, so
+    # its primary agent stays primary.
+    limited = ["agent-observer"] if kind == "delegate" else ["agent-observer", "agent-owner"]
+    await _without_membership(factory, *limited)
     project_id = await _worker_project(factory)
     if step:
         async with factory() as db:
@@ -331,6 +377,10 @@ async def test_project_descendant_outputs_do_not_require_parent_project_assignme
     private_artifacts, private_deliverables = await _outputs(factory, rotated_parent)
     for ref in (private_artifacts[-1], private_deliverables[-1]):
         await _assert_surfaces(factory, rotated_producer, ref, allowed=False)
+    # The owner's primary agents reach the project's documents by membership.
+    own = await _own_agent(factory)
+    for ref in (artifacts[-1], deliverables[-1]):
+        await _assert_surfaces(factory, own, ref, allowed=True)
 
 
 async def _next_step(factory, previous, producer):
@@ -440,7 +490,11 @@ async def test_managed_ancestry_does_not_grant_worker_storage_or_reverse_access(
 async def test_latest_revision_requires_its_own_provenance(task_continuation_db, project_scoped):
     factory = task_continuation_db
     parent, producer, _sibling, _observer = await _work(factory, "managed")
-    project_id = await _worker_project(factory) if project_scoped else None
+    project_id = None
+    if project_scoped:
+        # Membership would let a primary agent read every revision of the document.
+        await _without_membership(factory, parent.agent_id)
+        project_id = await _worker_project(factory)
     artifacts, deliverables = await _outputs(factory, producer, project_id=project_id)
     async with factory() as db:
         unrelated = await create_session(db, "conv-observer", OWNER, "agent-observer")
@@ -492,11 +546,23 @@ async def test_latest_revision_requires_its_own_provenance(task_continuation_db,
         assert result.output.startswith(f"Access denied: {revisions[-1]} "), result.output
         assert not result.metadata
         await _assert_surfaces(factory, parent, revisions[-1], allowed=False)
+    if project_scoped:
+        own = await _own_agent(factory)
+        for revisions in (artifacts, deliverables):
+            await _assert_surfaces(factory, own, revisions[-1], allowed=True)
 
 
-async def test_descendant_output_grants_do_not_bypass_project_scope(task_continuation_db):
+@pytest.mark.parametrize("controller", ["secondary", "shared"])
+async def test_descendant_output_grants_do_not_bypass_project_scope(
+    task_continuation_db, controller
+):
     factory = task_continuation_db
     parent, producer, _sibling, _observer = await _work(factory, "managed")
+    # Without membership, only assignment and retained outputs reach the projects.
+    if controller == "shared":
+        await _borrow_agent(factory, parent.agent_id)
+    else:
+        await _without_membership(factory, parent.agent_id)
     artifacts, deliverables = await _outputs(factory, producer)
     async with factory() as db:
         for project_id in ("project-controller", "project-worker"):
@@ -527,6 +593,10 @@ async def test_descendant_output_grants_do_not_bypass_project_scope(task_continu
     # another project from this work.
     for ref in (artifacts[-1], deliverables[-1]):
         await _assert_surfaces(factory, parent, ref, allowed=False)
+    # The owner's own primary agent needs no assignment.
+    own = await _own_agent(factory)
+    for ref in (artifacts[-1], deliverables[-1]):
+        await _assert_surfaces(factory, own, ref, allowed=True)
     async with factory() as db:
         conversation = await db.get(Conversation, parent.conversation_id)
         conversation.project_id = "project-worker"
@@ -540,6 +610,7 @@ async def test_descendant_output_grants_do_not_bypass_project_scope(task_continu
         await db.commit()
     for ref in (artifacts[-1], deliverables[-1]):
         await _assert_surfaces(factory, parent, ref, allowed=False)
+        await _assert_surfaces(factory, own, ref, allowed=False)
 
 
 @pytest.mark.parametrize(
@@ -555,6 +626,8 @@ async def test_non_output_grants_do_not_grant_unassigned_project_access(
 ):
     factory = task_continuation_db
     parent, producer, _sibling, _observer = await _work(factory, "managed")
+    # Without membership, only the grant can reach the unassigned project.
+    await _without_membership(factory, parent.agent_id)
     project_id = await _worker_project(factory)
     async with factory() as db:
         await create_conversation(
@@ -564,6 +637,9 @@ async def test_non_output_grants_do_not_grant_unassigned_project_access(
         await db.commit()
     artifacts, deliverables = await _outputs(factory, unrelated, project_id=project_id)
     refs = [artifacts[-1], deliverables[-1]]
+    # The same grant on documents outside projects shows that the grant is effective.
+    loose_artifacts, loose_deliverables = await _outputs(factory, unrelated)
+    loose_refs = [loose_artifacts[-1], loose_deliverables[-1]]
     async with factory() as db:
         if grant_kind == "knowledgebase":
             kb = KnowledgebaseRow(
@@ -571,19 +647,20 @@ async def test_non_output_grants_do_not_grant_unassigned_project_access(
             )
             db.add(kb)
             await db.flush()
-            db.add(
-                KnowledgebaseArtifactRow(
-                    kb_artifact_id=f"kba_{uuid.uuid4().hex}",
-                    knowledgebase_id=kb.knowledgebase_id,
-                    artifact_id=artifacts[-1],
-                    status="ready",
+            refs, loose_refs = [artifacts[-1]], [loose_artifacts[-1]]
+            for ref in refs + loose_refs:
+                db.add(
+                    KnowledgebaseArtifactRow(
+                        kb_artifact_id=f"kba_{uuid.uuid4().hex}",
+                        knowledgebase_id=kb.knowledgebase_id,
+                        artifact_id=ref,
+                        status="ready",
+                    )
                 )
-            )
             reader = await db.get(Agent, parent.agent_id)
             reader.permissions = {"allowed_knowledgebases": [kb.knowledgebase_id]}
-            refs = [artifacts[-1]]
         else:
-            for ref in refs:
+            for ref in refs + loose_refs:
                 db.add(
                     ArtifactGrantRow(
                         owner_email=OWNER,
@@ -593,6 +670,8 @@ async def test_non_output_grants_do_not_grant_unassigned_project_access(
                     )
                 )
         await db.commit()
+    for ref in loose_refs:
+        await _assert_surfaces(factory, parent, ref, allowed=True)
     for ref in refs:
         await _assert_surfaces(factory, parent, ref, allowed=document_access)
     ungranted_artifacts, ungranted_deliverables = await _outputs(
@@ -600,6 +679,9 @@ async def test_non_output_grants_do_not_grant_unassigned_project_access(
     )
     for ref in (ungranted_artifacts[-1], ungranted_deliverables[-1]):
         await _assert_surfaces(factory, parent, ref, allowed=False)
+    own = await _own_agent(factory)
+    for ref in (ungranted_artifacts[-1], ungranted_deliverables[-1]):
+        await _assert_surfaces(factory, own, ref, allowed=True)
 
 
 async def test_retained_project_outputs_require_current_human_access(task_continuation_db):
@@ -638,6 +720,8 @@ async def test_retained_project_outputs_require_current_human_access(task_contin
 async def test_default_project_publication_survives_provenance_purge(task_continuation_db):
     factory = task_continuation_db
     parent, producer, _sibling, _observer = await _work(factory, "managed")
+    # Without membership, the controller reaches the project only through its outputs.
+    await _without_membership(factory, parent.agent_id)
     project_id = await _worker_project(factory)
     published = await _tool(
         factory, producer, "artifact_write", {"filename": "result.txt", "content": "Child result"}
@@ -674,6 +758,8 @@ async def test_default_project_publication_survives_provenance_purge(task_contin
     listed_ids = {item["artifact_id"] for item in listed.metadata["items"]}
     assert ref in listed_ids
     assert unrelated_ref not in listed_ids
+    own = await _own_agent(factory)
+    await _assert_surfaces(factory, own, unrelated_ref, allowed=True)
 
 
 async def test_output_read_access_does_not_authorize_project_revisions(task_continuation_db):
@@ -682,7 +768,23 @@ async def test_output_read_access_does_not_authorize_project_revisions(task_cont
 
     factory = task_continuation_db
     parent, producer, _sibling, _observer = await _work(factory, "managed")
-    project_id = await _worker_project(factory)
+    # The person only views the project, so neither membership nor output read
+    # access lets their agent revise its documents.
+    project_owner = "project-owner@example.com"
+    async with factory() as db:
+        await create_user(db, project_owner, "Project owner", password_hash="test-hash")
+        await db.commit()
+    project_id = await _worker_project(factory, owner_email=project_owner)
+    async with factory() as db:
+        grant = ProjectGrantRow(
+            grant_id=f"pgrant_{uuid.uuid4().hex}",
+            project_id=project_id,
+            grantee_user_email=OWNER,
+            permission="viewer",
+            granted_by=project_owner,
+        )
+        db.add(grant)
+        await db.commit()
     artifacts, deliverables = await _outputs(factory, producer, project_id=project_id)
     for ref in (artifacts[-1], deliverables[-1]):
         await _assert_surfaces(factory, parent, ref, allowed=True)
@@ -693,6 +795,71 @@ async def test_output_read_access_does_not_authorize_project_revisions(task_cont
         {"filename": "result.txt", "content": "Not authorized", "supersedes": artifacts[-1]},
     )
     assert revised.is_error
+    assert revised.metadata["reason"] == "supersedes_access_denied"
+    async with factory() as db:
+        with pytest.raises(DeliverableRevisionError, match="has no revise access to it"):
+            await authorize_supersedes_target(
+                db,
+                deliverables[-1],
+                user_email=OWNER,
+                accessor_conversation_id=parent.conversation_id,
+                accessor_agent_id=parent.agent_id,
+                accessor_session_id=parent.session_id,
+            )
+    async with factory() as db:
+        (await db.get(ProjectGrantRow, grant.grant_id)).permission = "member"
+        await db.commit()
+    as_member = await _tool(
+        factory,
+        parent,
+        "artifact_write",
+        {"filename": "result.txt", "content": "By a member", "supersedes": artifacts[-1]},
+    )
+    assert not as_member.is_error, as_member.output
+
+
+@pytest.mark.parametrize("role", ["member", "owner"])
+@pytest.mark.parametrize("controller", ["secondary", "shared"])
+async def test_retained_outputs_never_become_write_access(task_continuation_db, controller, role):
+    """Without membership or assignment, provenance reads an output and never revises it."""
+    from cognis.core.content_refs import authorize_supersedes_target
+    from cognis.models.deliverable import DeliverableRevisionError
+
+    factory = task_continuation_db
+    parent, producer, _sibling, _observer = await _work(factory, "managed")
+    if controller == "shared":
+        await _borrow_agent(factory, parent.agent_id)
+    else:
+        await _without_membership(factory, parent.agent_id)
+    project_owner = OWNER
+    if role == "member":
+        project_owner = "project-owner@example.com"
+        async with factory() as db:
+            await create_user(db, project_owner, "Project owner", password_hash="test-hash")
+            await db.commit()
+    project_id = await _worker_project(factory, owner_email=project_owner)
+    if role == "member":
+        async with factory() as db:
+            db.add(
+                ProjectGrantRow(
+                    grant_id=f"pgrant_{uuid.uuid4().hex}",
+                    project_id=project_id,
+                    grantee_user_email=OWNER,
+                    permission="member",
+                    granted_by=project_owner,
+                )
+            )
+            await db.commit()
+    artifacts, deliverables = await _outputs(factory, producer, project_id=project_id)
+    for ref in (artifacts[-1], deliverables[-1]):
+        await _assert_surfaces(factory, parent, ref, allowed=True)
+    revised = await _tool(
+        factory,
+        parent,
+        "artifact_write",
+        {"filename": "result.txt", "content": "Not authorized", "supersedes": artifacts[-1]},
+    )
+    assert revised.is_error, revised.output
     assert revised.metadata["reason"] == "supersedes_access_denied"
     async with factory() as db:
         with pytest.raises(DeliverableRevisionError, match="has no revise access to it"):

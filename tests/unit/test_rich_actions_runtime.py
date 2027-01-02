@@ -438,7 +438,9 @@ async def test_project_members_default_to_comment_and_act(actions):
     )
     assert resolved.capabilities.comment is True
     assert resolved.capabilities.act is True
-    assert resolved.capabilities.dispatch is False
+    # A member sends to their own agent; moderating stays with the owner.
+    assert resolved.capabilities.dispatch is True
+    assert resolved.capabilities.moderate is False
     result = await client.post(
         endpoint(row), headers={"x-test-user": OTHER}, json={"idempotency_key": "project"}
     )

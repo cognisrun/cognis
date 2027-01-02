@@ -286,6 +286,64 @@ async def test_channel_credentials_go_only_to_executors_their_owner_may_read(
         await manager.stop_all()
 
 
+@pytest.mark.parametrize(("credential_owner", "started"), [(ALICE, True), (ADMIN, False)])
+async def test_a_channel_account_uses_its_owners_own_credential(
+    store: Store, credential_owner: str, started: bool
+) -> None:
+    from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+
+    # An app's setup refers to a credential of the account's owner, never a secret name.
+    credentials = EncryptedDBCredentialsProvider(
+        store.session_factory, str(load_config().secrets_key_path)
+    )
+    await credentials.upsert_credential(
+        credential_id="bot",
+        user_email=credential_owner,
+        kind="token",
+        label="Bot",
+        payload={"token": OWN_VALUE},
+    )
+    executors = Executors("alice-laptop")
+    config = ChannelAccountConfig(
+        account_id="channel-2",
+        channel_type="signal",
+        display_name="Signal",
+        credential_refs={"password": "$credential:bot.token"},
+        agent_id="agent-user",
+        user_email=ALICE,
+        adapter_location="executor",
+        executor_id="alice-laptop",
+    )
+    async with store.session_factory() as session:
+        session.add(
+            ExecutorRow(
+                executor_id="alice-laptop",
+                name="alice-laptop",
+                owner_email=ALICE,
+                executor_type="websocket",
+            )
+        )
+        await session.commit()
+    manager = ChannelManager(
+        session_factory=store.session_factory,
+        inbound_pipeline=None,  # type: ignore[arg-type]
+        secrets_provider=store.secrets,
+        artifact_store=None,
+        event_bus=EventBus(),
+        ws_provider=executors,
+        credentials_provider=credentials,
+    )
+    try:
+        await manager.start_account(config)
+        sent = executors.connections["alice-laptop"].sent
+        # Another person's credential of the same name is never sent.
+        assert [call["credentials"].get("password") for call in sent][:1] == (
+            [OWN_VALUE] if started else [None]
+        )
+    finally:
+        await manager.stop_all()
+
+
 async def test_a_grant_goes_when_only_a_system_secret_is_left(store: Store) -> None:
     await store.secrets.set_secret(NAME, OWN_VALUE, ALICE)
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Upload from 'lucide-svelte/icons/upload';
   import Bot from 'lucide-svelte/icons/bot';
+  import Brain from 'lucide-svelte/icons/brain';
   import ArrowUpRight from 'lucide-svelte/icons/arrow-up-right';
   import MessageCircle from 'lucide-svelte/icons/message-circle';
   import Share2 from 'lucide-svelte/icons/share-2';
@@ -44,7 +45,7 @@
             <span class="truncate">{item.agent_name}</span>
           </span>
         {:else}
-          {@const OriginIcon = item.origin === 'user' ? Upload : Bot}
+          {@const OriginIcon = item.origin === 'user' ? Upload : item.origin === 'memory' ? Brain : Bot}
           <span class="inline-flex shrink-0 items-center gap-1"><OriginIcon size={14} aria-hidden="true" />{originLabel(item.origin)}</span>
         {/if}
         {#if item.project_name}

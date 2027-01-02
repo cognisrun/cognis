@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from cognis.providers.memory.backends import MemoryBackends
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from test_context_assembler import (  # noqa: E402
@@ -140,7 +142,7 @@ async def _tick(stop: asyncio.Event, gaps: list[float]) -> None:
 
 def _assembler(cache: _SessionCache) -> ContextAssembler:
     return ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_RealCountingLLM(),
         session_cache=cache,

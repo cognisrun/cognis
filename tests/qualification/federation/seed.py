@@ -122,7 +122,7 @@ def seed(instance: str) -> None:
         account |= {"password": PASSWORD, "role": "user"}
         admin.call("POST", "/api/v1/admin/users", account, known=409)
     for person in (*PEOPLE[instance], "admin"):
-        Session(instance, person).call("PUT", "/api/v1/onboarding", {"status": "dismissed"})
+        Session(instance, person).call("PUT", "/api/v1/setup", {"action": "dismiss"})
     owner = Session(instance, PEOPLE[instance][0])
     add_executor(owner, instance, "main", {"zone": "home"})
     if instance == "a":

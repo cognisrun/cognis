@@ -18,6 +18,10 @@ from sqlalchemy import select
 
 from cognis.core import tool_router as tool_router_module
 from cognis.core.chat_modes import is_plan_hidden_tool, is_plan_mutating_tool_call
+from cognis.core.policy_acknowledgements import (
+    isolate_policy_acknowledgements,
+    policy_acknowledgement,
+)
 from cognis.core.runtime import ExecutorNotAssignedError
 from cognis.core.tool_output_presentation import bound_tool_result_output
 from cognis.core.tool_router import (
@@ -1121,11 +1125,11 @@ async def _execute_controller_auth_failure(
 ) -> tuple[ToolResult, SimpleNamespace, list[str]]:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
-        name="mfg-portal",
+        name="demo-portal",
         status="active",
         transport="streamable_http",
         command=None,
-        url="https://mfg.example/mcp",
+        url="https://portal.example/mcp",
         args=[],
         env={},
         headers={},
@@ -1158,7 +1162,7 @@ async def _execute_controller_auth_failure(
         async def call_tool(self, raw_name: str, _arguments: dict[str, object]) -> object:
             tool_calls.append(raw_name)
             raise MCPClientError(
-                "mfg-portal",
+                "demo-portal",
                 "call_tool",
                 "timed out" if timed_out else "authorization rejected",
                 error_class="timeout" if timed_out else "http_status",
@@ -1187,20 +1191,20 @@ async def _execute_controller_auth_failure(
     )
     registered_tool = RegisteredTool(
         definition=ToolDefinition(
-            name="mcp_mfg_portal__tool",
+            name="mcp_demo_portal__tool",
             description="tool",
             parameters={"type": "object", "properties": {}},
             source=ToolSource(
                 type="local_mcp",
                 server_id="mcp_1",
-                server_name="mfg-portal",
+                server_name="demo-portal",
                 raw_tool_name="tool",
             ),
             read_only=read_only,
         )
     )
     result = await router._prepare_http_mcp_dispatch(
-        ToolCall(call_id="call_1", name="mcp_mfg_portal__tool", arguments={}),
+        ToolCall(call_id="call_1", name="mcp_demo_portal__tool", arguments={}),
         registered_tool=registered_tool,
         session=_session(),
         agent=_agent(),
@@ -1290,11 +1294,11 @@ async def test_controller_insufficient_scope_preserves_challenge(
 async def test_controller_executes_oauth_http_mcp_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
-        name="mfg-portal",
+        name="demo-portal",
         status="active",
         transport="streamable_http",
         command=None,
-        url="https://mfg.example/mcp",
+        url="https://portal.example/mcp",
         args=[],
         env={},
         headers={},
@@ -1383,20 +1387,20 @@ async def test_controller_executes_oauth_http_mcp_per_call(monkeypatch: pytest.M
     )
     registered_tool = RegisteredTool(
         definition=ToolDefinition(
-            name="mcp_mfg_portal__whoami",
+            name="mcp_demo_portal__whoami",
             description="whoami",
             parameters={"type": "object", "properties": {}},
             source=ToolSource(
                 type="local_mcp",
                 server_id="mcp_1",
-                server_name="mfg-portal",
+                server_name="demo-portal",
                 raw_tool_name="whoami",
             ),
         )
     )
 
     result = await router._prepare_http_mcp_dispatch(
-        ToolCall(call_id="call_1", name="mcp_mfg_portal__whoami", arguments={"x": 1}),
+        ToolCall(call_id="call_1", name="mcp_demo_portal__whoami", arguments={"x": 1}),
         registered_tool=registered_tool,
         session=_session(),
         agent=_agent(),
@@ -1415,11 +1419,11 @@ async def test_controller_executes_oauth_http_mcp_per_call(monkeypatch: pytest.M
 async def test_controller_oauth_mcp_returns_auth_required(monkeypatch: pytest.MonkeyPatch) -> None:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
-        name="mfg-portal",
+        name="demo-portal",
         status="active",
         transport="streamable_http",
         command=None,
-        url="https://mfg.example/mcp",
+        url="https://portal.example/mcp",
         args=[],
         env={},
         headers={},
@@ -1471,7 +1475,7 @@ async def test_controller_oauth_mcp_returns_auth_required(monkeypatch: pytest.Mo
     )
     registered_tool = RegisteredTool(
         definition=ToolDefinition(
-            name="mcp_mfg_portal__whoami",
+            name="mcp_demo_portal__whoami",
             description="whoami",
             parameters={"type": "object", "properties": {}},
             source=ToolSource(type="local_mcp", server_id="mcp_1", raw_tool_name="whoami"),
@@ -1479,7 +1483,7 @@ async def test_controller_oauth_mcp_returns_auth_required(monkeypatch: pytest.Mo
     )
 
     result = await router._prepare_http_mcp_dispatch(
-        ToolCall(call_id="call_1", name="mcp_mfg_portal__whoami", arguments={}),
+        ToolCall(call_id="call_1", name="mcp_demo_portal__whoami", arguments={}),
         registered_tool=registered_tool,
         session=_session(),
         agent=_agent(),
@@ -1488,14 +1492,14 @@ async def test_controller_oauth_mcp_returns_auth_required(monkeypatch: pytest.Mo
 
     assert result is not None
     assert result.is_error is True
-    assert "MCP authorization is required for mfg-portal" in result.output
+    assert "MCP authorization is required for demo-portal" in result.output
     assert "https://auth.example" in result.output
     assert "2026-01-02T03:04:05+00:00" in result.output
     assert "retry the tool call" in result.output
     assert result.metadata is not None
     assert result.metadata["code"] == "mcp_authorization_required"
     assert result.metadata["server_id"] == "mcp_1"
-    assert result.metadata["server_name"] == "mfg-portal"
+    assert result.metadata["server_name"] == "demo-portal"
     assert result.metadata["transaction_id"] == "txn_1"
     assert result.metadata["authorization_url"] == "https://auth.example"
     assert result.metadata["authorization_expires_at"] == "2026-01-02T03:04:05+00:00"
@@ -1508,11 +1512,11 @@ async def test_controller_oauth_mcp_returns_setup_failure_when_auth_url_missing(
 ) -> None:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
-        name="mfg-portal",
+        name="demo-portal",
         status="active",
         transport="streamable_http",
         command=None,
-        url="https://mfg.example/mcp",
+        url="https://portal.example/mcp",
         args=[],
         env={},
         headers={},
@@ -1561,7 +1565,7 @@ async def test_controller_oauth_mcp_returns_setup_failure_when_auth_url_missing(
     )
     registered_tool = RegisteredTool(
         definition=ToolDefinition(
-            name="mcp_mfg_portal__whoami",
+            name="mcp_demo_portal__whoami",
             description="whoami",
             parameters={"type": "object", "properties": {}},
             source=ToolSource(type="local_mcp", server_id="mcp_1", raw_tool_name="whoami"),
@@ -1569,7 +1573,7 @@ async def test_controller_oauth_mcp_returns_setup_failure_when_auth_url_missing(
     )
 
     result = await router._prepare_http_mcp_dispatch(
-        ToolCall(call_id="call_1", name="mcp_mfg_portal__whoami", arguments={}),
+        ToolCall(call_id="call_1", name="mcp_demo_portal__whoami", arguments={}),
         registered_tool=registered_tool,
         session=_session(),
         agent=_agent(),
@@ -1578,13 +1582,13 @@ async def test_controller_oauth_mcp_returns_setup_failure_when_auth_url_missing(
 
     assert result is not None
     assert result.is_error is True
-    assert "MCP OAuth setup failed for mfg-portal" in result.output
+    assert "MCP OAuth setup failed for demo-portal" in result.output
     assert "could not generate an OAuth authorization URL" in result.output
     assert "MCP authorization is required before this tool can be used" not in result.output
     assert result.metadata is not None
     assert result.metadata["code"] == "mcp_oauth_setup_failed"
     assert result.metadata["server_id"] == "mcp_1"
-    assert result.metadata["server_name"] == "mfg-portal"
+    assert result.metadata["server_name"] == "demo-portal"
     assert result.metadata["retryable"] is False
 
 
@@ -1594,11 +1598,11 @@ async def test_execute_bypasses_executor_for_oauth_http_mcp(
 ) -> None:
     mcp_row = _FakeMCPRow(
         server_id="mcp_1",
-        name="mfg-portal",
+        name="demo-portal",
         status="active",
         transport="streamable_http",
         command=None,
-        url="https://mfg.example/mcp",
+        url="https://portal.example/mcp",
         args=[],
         env={},
         headers={},
@@ -1653,7 +1657,7 @@ async def test_execute_bypasses_executor_for_oauth_http_mcp(
     monkeypatch.setattr(tool_router_module, "get_setting_value", fake_get_setting_value)
     monkeypatch.setattr(tool_router_module, "build_mcp_client", fake_build_mcp_client)
 
-    tool_name = "mcp_mfg_portal__whoami"
+    tool_name = "mcp_demo_portal__whoami"
     registry = ToolRegistry()
     registry.register(
         RegisteredTool(
@@ -2627,7 +2631,9 @@ async def test_evaluation_context_infers_executor_home_from_workspace_root() -> 
                 "working_directory": "/home/developer/src/cognis",
                 "executor_environment": {"executor_id": "exec-1", "home": None},
             },
-        )
+        ),
+        None,
+        _session(),
     )
 
     assert context["executor_environment"]["home"] == "/home/developer"
@@ -2646,12 +2652,24 @@ def test_decision_cache_key_separates_writes_by_arguments() -> None:
     assert key_a != key_b
 
 
+def _acknowledge(policy: dict) -> None:
+    """Record ``policy`` as what Intaris acknowledged for ``_session()`` this turn."""
+    with policy_acknowledgement("session-a", {"policy": policy}) as acknowledgement:
+        acknowledgement.acknowledge(policy)
+
+
+_BALANCED = {"evaluation_policy_version": "hybrid_v1", "profile": "balanced"}
+_RULES = {"evaluation_policy_version": "hybrid_v1", "profile": "rules", "preset": "balanced"}
+
+
 @pytest.mark.asyncio
+@isolate_policy_acknowledgements
 async def test_tool_router_caches_read_only_approval_across_arguments() -> None:
     """The first read-only approval warms the cache for subsequent reads of the same tool."""
 
     guardrails = _Guardrails()
     router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    _acknowledge(_BALANCED)
 
     first = await router.evaluate_tool_call(
         ToolCall(call_id="r1", name="memory_search", arguments={"query": "alpha"}),
@@ -2673,10 +2691,65 @@ async def test_tool_router_caches_read_only_approval_across_arguments() -> None:
 
 
 @pytest.mark.asyncio
+@isolate_policy_acknowledgements
+async def test_a_switch_to_rules_never_reuses_a_warm_read_approval() -> None:
+    """Rules decides each read by its path, so neither an approval cached under
+    another profile nor its own approvals are reused; without an acknowledged
+    profile the cache stays out too."""
+    seen: list[dict] = []
+
+    async def evaluate(session_id, tool_name, arguments, context, *, logical_call_id=None):
+        seen.append(dict(arguments))
+        return SimpleNamespace(
+            decision="approve", reasoning=None, risk=None, path=None, latency_ms=0, call_id="eval"
+        )
+
+    router = ToolRouter(guardrails=SimpleNamespace(evaluate=evaluate), non_bypassable_patterns=[])
+    agent = _agent({"*": Permission.EVALUATE})
+
+    async def read(query: str):
+        return await router.evaluate_tool_call(
+            ToolCall(call_id=query, name="memory_search", arguments={"query": query}),
+            agent,
+            _session(),
+            _readonly_registry(),
+        )
+
+    _acknowledge(_BALANCED)
+    await read("notes")
+    assert (await read("warm")).source == "guardrails_cache"
+    _acknowledge(_RULES)
+    assert (await read("secrets")).source == "guardrails"
+    assert (await read("keys")).source == "guardrails"
+    # Back on balanced, the rules reads left nothing behind; the old entry is
+    # still warm for its own profile.
+    _acknowledge(_BALANCED)
+    assert (await read("again")).source == "guardrails_cache"
+    assert seen == [{"query": "notes"}, {"query": "secrets"}, {"query": "keys"}]
+
+
+@pytest.mark.asyncio
+async def test_reads_without_an_acknowledged_profile_are_each_decided_by_intaris() -> None:
+    guardrails = _Guardrails()
+    router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    for query in ("alpha", "beta"):
+        decision = await router.evaluate_tool_call(
+            ToolCall(call_id=query, name="memory_search", arguments={"query": query}),
+            _agent({"*": Permission.EVALUATE}),
+            _session(),
+            _readonly_registry(),
+        )
+        assert decision.source == "guardrails"
+    assert guardrails.evaluate_calls == 2
+
+
+@pytest.mark.asyncio
+@isolate_policy_acknowledgements
 async def test_identified_task_calls_are_admitted_by_intaris_under_their_own_identity() -> None:
     """A task call never borrows a cached approval; a reserved replay takes the call's
     normal authorization path under its own identity."""
     identities: list[str | None] = []
+    _acknowledge(_BALANCED)
 
     async def evaluate(session_id, tool_name, arguments, context, *, logical_call_id=None):
         identities.append(logical_call_id)
@@ -2713,11 +2786,49 @@ async def test_identified_task_calls_are_admitted_by_intaris_under_their_own_ide
 
 
 @pytest.mark.asyncio
+@isolate_policy_acknowledgements
+async def test_a_stale_admission_is_never_asked_again_under_the_same_identity() -> None:
+    """Intaris never decides a stale admission's identity again; only a call
+    without one is asked again as it was (the task dispatch asks the next
+    attempt)."""
+    from cognis.providers.guardrails.conflicts import EvaluationConflict
+
+    identities: list[str | None] = []
+    closed: set[str] = set()
+    _acknowledge(_BALANCED)
+
+    async def evaluate(session_id, tool_name, arguments, context, *, logical_call_id=None):
+        identities.append(logical_call_id)
+        key = logical_call_id or "chat"
+        if key not in closed:
+            closed.add(key)
+            raise EvaluationConflict("stale_admission", "Session changed during evaluation")
+        if logical_call_id is not None:
+            raise EvaluationConflict("stale_admission", "Session changed during evaluation")
+        return SimpleNamespace(
+            decision="approve", reasoning=None, risk=None, path=None, latency_ms=0, call_id="eval"
+        )
+
+    router = ToolRouter(guardrails=SimpleNamespace(evaluate=evaluate), non_bypassable_patterns=[])
+    call = ToolCall(call_id="call-1", name="memory_search", arguments={"query": "alpha"})
+    agent = _agent({"*": Permission.EVALUATE})
+    chat = await router.evaluate_tool_call(call, agent, _session(), _readonly_registry())
+    assert chat.decision == "approve"
+    task = await router.evaluate_tool_call(
+        call, agent, _session(), _readonly_registry(), admission_attempt=0
+    )
+    assert (task.decision, task.conflict_code) == ("deny", "stale_admission")
+    assert identities == [None, None, "call-1"]
+
+
+@pytest.mark.asyncio
+@isolate_policy_acknowledgements
 async def test_tool_router_does_not_reuse_an_approval_from_another_step_run() -> None:
     """Workflow steps sharing one session (schedule prechecks) are each evaluated."""
 
     guardrails = _Guardrails()
     router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    _acknowledge(_BALANCED)
 
     async def evaluate(call_id: str, step_run_id: str) -> object:
         return await router.evaluate_tool_call(
@@ -2780,10 +2891,10 @@ async def test_tool_router_passes_executor_runtime_to_guardrails() -> None:
 async def test_evaluation_context_summarizes_tool_classification_and_parameters() -> None:
     router = ToolRouter(guardrails=_Guardrails(), non_bypassable_patterns=[])
     context = await router._evaluation_context(
-        ToolCall(call_id="r1", name="mcp_alertmanager__silences", arguments={}),
+        ToolCall(call_id="r1", name="mcp_notifier__silences", arguments={}),
         ToolDefinition(
-            name="mcp_alertmanager__silences",
-            description="List Alertmanager silences",
+            name="mcp_notifier__silences",
+            description="List Notifier silences",
             parameters={
                 "type": "object",
                 "required": ["filter"],
@@ -2797,8 +2908,8 @@ async def test_evaluation_context_summarizes_tool_classification_and_parameters(
             },
             source=ToolSource(
                 type="local_mcp",
-                server_id="alertmanager-prod",
-                server_name="alertmanager",
+                server_id="notifier-main",
+                server_name="notifier",
                 raw_tool_name="silences",
             ),
             category="observability",
@@ -2809,9 +2920,10 @@ async def test_evaluation_context_summarizes_tool_classification_and_parameters(
             classification_confidence=0.92,
             risk_level="low",
         ),
+        _session(),
     )
 
-    assert context["tool"]["id"] == "mcp:alertmanager-prod:silences"
+    assert context["tool"]["id"] == "mcp:notifier-main:silences"
     assert context["tool"]["read_only"] is True
     assert context["tool"]["classification"] == {
         "status": "ready",
@@ -2836,8 +2948,8 @@ async def test_tool_router_passes_skill_load_metadata_to_guardrails(monkeypatch)
         return [
             SimpleNamespace(
                 skill_id=skill_id,
-                name="sample-loki-query",
-                description="Query a fictional service's Loki logs.",
+                name="sample-log-query",
+                description="Query a fictional service's logs.",
                 tags=["observability"],
             )
         ]
@@ -2874,8 +2986,8 @@ async def test_tool_router_passes_skill_load_metadata_to_guardrails(monkeypatch)
     assert context["tool"]["description"] == "Load a skill by ID"
     assert context["tool"]["read_only"] is True
     assert context["skill"]["skill_id"] == "skill_111111111111"
-    assert context["skill"]["name"] == "sample-loki-query"
-    assert "Loki" in context["skill"]["description"]
+    assert context["skill"]["name"] == "sample-log-query"
+    assert "logs" in context["skill"]["description"]
 
 
 @pytest.mark.asyncio
@@ -3435,7 +3547,7 @@ async def test_tool_router_preserves_external_mcp_value_ref() -> None:
     registry.register(
         RegisteredTool(
             definition=ToolDefinition(
-                name="windmill_update_app",
+                name="automation_update_app",
                 description="update app",
                 parameters={
                     "type": "object",
@@ -3444,7 +3556,7 @@ async def test_tool_router_preserves_external_mcp_value_ref() -> None:
                 },
                 source=ToolSource(
                     type="local_mcp",
-                    server_name="windmill",
+                    server_name="automation",
                     raw_tool_name="update_app",
                 ),
                 non_bypassable=True,
@@ -3458,7 +3570,7 @@ async def test_tool_router_preserves_external_mcp_value_ref() -> None:
     result = await router.execute(
         ToolCall(
             call_id="external-value-ref-1",
-            name="windmill_update_app",
+            name="automation_update_app",
             arguments={"value_ref": external_ref},
         ),
         _session(),
@@ -4041,7 +4153,7 @@ async def test_tool_router_preserves_nested_external_value_ref() -> None:
         )
     )
     executor = _CapturingExecutor()
-    external_ref = "windmill-artifact-42"
+    external_ref = "automation-artifact-42"
 
     result = await router.execute(
         ToolCall(
@@ -5160,10 +5272,12 @@ async def test_artifact_read_uses_effective_owner_for_attachment_analysis_route(
     assert result.is_error is False
     assert result.output == "Analyzed with route."
     assert routing_owner_emails == ["artifact-owner@example.com"]
+    # The analysis request runs for the same person whose route it uses.
     assert llm.kwargs == {
         "model": "vision-route",
         "task_type": "attachment_analysis",
         "provider_id": "route-provider",
+        "acting_user_email": "artifact-owner@example.com",
     }
 
 

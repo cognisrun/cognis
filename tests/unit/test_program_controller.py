@@ -1316,6 +1316,7 @@ def test_tool_runtime_metadata_preserves_trusted_program_caller_marker() -> None
     loop.session_cache = SimpleNamespace(
         get_loaded_skill_snapshots=lambda _session_id: {},
         get_events_since_compaction=lambda _session_id, types: [],
+        has_untrusted_content=lambda _session_id: False,
     )
     program_id = uuid.uuid4().hex
     execution_id = uuid.uuid4().hex
@@ -1326,6 +1327,10 @@ def test_tool_runtime_metadata_preserves_trusted_program_caller_marker() -> None
         session=SimpleNamespace(session_id=session_id, user_email="ptc-user"),
         pending_events=[],
         memory_policy=None,
+        external_content_seen=False,
+        follow_up=None,
+        user_message_metadata=None,
+        contextual_messages=[],
     )
     call = ToolCall(
         call_id=uuid.uuid4().hex,

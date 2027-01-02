@@ -6,11 +6,16 @@ tool is enabled on that executor.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from cognis.core.executor_availability import is_executor_type_available
-from cognis.core.executor_policy import ExecutorPolicy, is_executor_row_usable
+from cognis.core.executor_policy import (
+    ExecutorPolicy,
+    executor_is_inference_only,
+    inference_only_refusal,
+    is_executor_row_usable,
+)
 from cognis.logging import get_logger
 from cognis.models.tool import ToolDefinition
 from cognis.ownership import is_shared_owner_email
@@ -94,6 +99,7 @@ def select_executor_for_agent(
             if policy is not None
             else is_executor_type_available(getattr(executor, "executor_type", ""))
             and getattr(executor, "status", None) == "active"
+            and not executor_is_inference_only(executor)
             and (
                 owner_email is None
                 or getattr(executor, "owner_email", None) == owner_email
@@ -155,4 +161,65 @@ def select_executor_for_agent(
         if _usable(ex) and is_shared_owner_email(getattr(ex, "owner_email", None)):
             return ex
 
+    return None
+
+
+def inference_only_binding_refusal(
+    execution: dict[str, Any] | None, executors: Iterable[Any]
+) -> str | None:
+    """Why an agent's executor bindings would put an inference-only executor to tool work.
+
+    Checks the primary binding, additional executors and every executor rule. A binding by
+    ID to such an executor is refused, and so is a label selector that matches only such
+    executors. A selector that also matches other executors is allowed: resolution never
+    picks an inference-only executor for tool work.
+    """
+
+    from cognis.core.executor_rules import EXECUTOR_RULES_KEY
+
+    rows = list(executors)
+    by_id = {getattr(row, "executor_id", None): row for row in rows}
+
+    def refusal(binding: object) -> str | None:
+        if not isinstance(binding, dict):
+            return None
+        executor_id = binding.get("executor_id")
+        if isinstance(executor_id, str):
+            row = by_id.get(executor_id.strip())
+            if row is not None and executor_is_inference_only(row):
+                return inference_only_refusal(executor_id.strip())
+        selector = binding.get("executor_selector")
+        if isinstance(selector, dict) and selector:
+            matches = [
+                row
+                for row in rows
+                if labels_match(
+                    getattr(row, "labels", None), {k: str(v) for k, v in selector.items()}
+                )
+            ]
+            if matches and all(executor_is_inference_only(row) for row in matches):
+                return (
+                    f"The executor selector {selector} matches only executors that serve "
+                    "inference only (COGNIS_EXECUTOR_MODE=inference on their hosts); they run "
+                    "no tools. Choose labels of an executor that runs tools."
+                )
+        return None
+
+    def holder_refusal(holder: object) -> str | None:
+        if not isinstance(holder, dict):
+            return None
+        additional = holder.get("additional_executors")
+        for binding in [holder, *(additional if isinstance(additional, list) else [])]:
+            message = refusal(binding)
+            if message is not None:
+                return message
+        return None
+
+    if not isinstance(execution, dict):
+        return None
+    rules = execution.get(EXECUTOR_RULES_KEY)
+    for holder in [execution, *(rules if isinstance(rules, list) else [])]:
+        message = holder_refusal(holder)
+        if message is not None:
+            return message
     return None

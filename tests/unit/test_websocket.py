@@ -2720,7 +2720,7 @@ def test_managed_question_payload_includes_safe_origin_fields() -> None:
                 "questions": [{"id": "scope", "question": "Which scope?"}],
                 "context": {"context": "Choose a scope."},
                 "managed_conversation_title": "Research helper",
-                "managed_target_agent_id": "lumi",
+                "managed_target_agent_id": "mara",
                 "managed_origin_conversation_id": "conversation-child",
             },
         },
@@ -2731,7 +2731,7 @@ def test_managed_question_payload_includes_safe_origin_fields() -> None:
     assert payload is not None
     assert payload["type"] == "workflow_step_question"
     assert payload["managed_conversation_title"] == "Research helper"
-    assert payload["managed_target_agent_id"] == "lumi"
+    assert payload["managed_target_agent_id"] == "mara"
     assert payload["managed_origin_conversation_id"] == "conversation-child"
 
 

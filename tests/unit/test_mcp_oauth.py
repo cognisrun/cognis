@@ -854,6 +854,18 @@ class _MemorySessionFactory:
         return self.session
 
 
+def _oauth_server(server_id: str, url: str) -> SimpleNamespace:
+    """A standalone executor-hosted OAuth server (no shared sign-in group)."""
+    return SimpleNamespace(
+        server_id=server_id,
+        url=url,
+        host="executor",
+        owner_email="alice@example.com",
+        headers={},
+        auth_config={"type": "oauth2"},
+    )
+
+
 def _oauth_service_for_tests(tmp_path, memory_session: _MemorySession) -> MCPOAuthService:
     key_path = tmp_path / "key"
     key_path.write_bytes(base64.urlsafe_b64encode(b"9" * 32))
@@ -2776,6 +2788,10 @@ async def test_device_code_polling_handles_pending_and_stores_token(
         return SimpleNamespace(**kwargs)
 
     monkeypatch.setattr("cognis.core.mcp_oauth.get_mcp_oauth_transaction", fake_get_transaction)
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_server",
+        AsyncMock(return_value=_oauth_server("mcp-1", "https://mcp.example/mcp")),
+    )
     monkeypatch.setattr("cognis.core.mcp_oauth.upsert_mcp_oauth_token", fake_upsert)
     monkeypatch.setattr(service, "_exchange_device_code", exchange)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
@@ -4529,6 +4545,10 @@ async def test_reauthorization_unions_existing_and_challenge_scopes(
     token = SimpleNamespace(scopes=["configured.read", "existing.inspect"])
     session = _MemorySession()
     service = _oauth_service_for_tests(tmp_path, session)
+    monkeypatch.setattr(
+        "cognis.core.mcp_oauth.get_mcp_server",
+        AsyncMock(return_value=_oauth_server("mcp-1", "https://mcp.example/mcp")),
+    )
     monkeypatch.setattr(
         "cognis.core.mcp_oauth.get_mcp_oauth_token_for_server",
         AsyncMock(return_value=token),

@@ -392,6 +392,7 @@ async def _manage(env: _Env, action: str, **arguments: Any) -> dict[str, Any]:
         deps=deps,
         actor_email=ALICE,
         current_agent_id="agent-2",
+        self_mutation_approved=True,  # a person approved the change
         arguments={"action": action, "agent_id": "agent-1", **arguments},
     )
 

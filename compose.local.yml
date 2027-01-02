@@ -7,8 +7,12 @@ services:
       - qdrant-local-data:/qdrant/storage
     restart: unless-stopped
 
+  # Optional long-term memory. Start it with COMPOSE_PROFILES=memory and
+  # COGNIS_MNEMORY_URL=http://mnemory:8050 (see .env.local.example).
   mnemory:
     image: ${MNEMORY_IMAGE:-ghcr.io/cognisrun/mnemory:latest}
+    profiles:
+      - memory
     depends_on:
       qdrant:
         condition: service_started
@@ -91,7 +95,8 @@ services:
       COGNIS_PORT: 8080
       COGNIS_PUBLIC_BASE_URL: ${COGNIS_PUBLIC_BASE_URL:-http://localhost:8080}
       COGNIS_LOG_FORMAT: ${COGNIS_LOG_FORMAT:-text}
-      COGNIS_MNEMORY_URL: http://mnemory:8050
+      # Empty without the memory profile: Cognis runs without Mnemory.
+      COGNIS_MNEMORY_URL: ${COGNIS_MNEMORY_URL:-}
       COGNIS_INTARIS_URL: http://intaris:8060
       COGNIS_KNOWLEDGEBASE_VECTOR_BACKEND: qdrant
       COGNIS_KNOWLEDGEBASE_QDRANT_URL: http://qdrant:6333
@@ -119,8 +124,6 @@ services:
       cognis:
         # Both processes bootstrap the shared database; serialize startup.
         condition: service_healthy
-      mnemory:
-        condition: service_started
       intaris:
         condition: service_started
     profiles:
@@ -128,7 +131,7 @@ services:
     environment:
       COGNIS_DATA_DIR: /data
       COGNIS_LOG_FORMAT: ${COGNIS_LOG_FORMAT:-text}
-      COGNIS_MNEMORY_URL: http://mnemory:8050
+      COGNIS_MNEMORY_URL: ${COGNIS_MNEMORY_URL:-}
       COGNIS_INTARIS_URL: http://intaris:8060
       COGNIS_LOCAL_ADMIN_EMAIL: ${COGNIS_LOCAL_ADMIN_EMAIL:-admin@cognis-e2e.localdev.me}
       COGNIS_LOCAL_ADMIN_PASSWORD: ${COGNIS_LOCAL_ADMIN_PASSWORD:-cognis-local-admin}

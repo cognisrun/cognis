@@ -13,7 +13,13 @@ import uuid
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 # Negotiated at ``executor.ready``. An executor without it never gets a harness call.
 HARNESS_PROTOCOL = "harness-v1"
@@ -119,6 +125,16 @@ class HarnessConfig(_Contract):
     max_output_tokens: int | None = None
     # JSON schema the answer must satisfy; only for ephemeral exchanges.
     output_schema: dict[str, Any] | None = None
+    # Lifetime of the prompt cache the harness writes; None leaves its own default. Only
+    # for an executor that announced ``harness_prompt_cache_ttl``; never on the wire unset.
+    prompt_cache_ttl: Literal["5m", "1h"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_unset_cache_ttl(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("prompt_cache_ttl") is None:
+            data.pop("prompt_cache_ttl", None)
+        return data
 
 
 class HarnessTranscriptSource(_Contract):
@@ -158,6 +174,27 @@ class HarnessExchangeRequest(_Contract):
     compact: bool = False
     # Controller state the harness must see again after it compacted by itself.
     after_compaction: list[HarnessMessage] = Field(default_factory=list)
+
+
+def without_harness_cache_ttl(llm_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return ``llm.complete`` arguments without ``HarnessConfig.prompt_cache_ttl``.
+
+    For an executor, or a controller that forwards to one, that has not announced it.
+    """
+    request_kwargs = llm_kwargs.get("request_kwargs")
+    if not isinstance(request_kwargs, dict):
+        return llm_kwargs
+    harness = request_kwargs.get(HARNESS_REQUEST_KEY)
+    if not isinstance(harness, dict):
+        return llm_kwargs
+    config = harness.get("config")
+    if not isinstance(config, dict) or "prompt_cache_ttl" not in config:
+        return llm_kwargs
+    config = {key: value for key, value in config.items() if key != "prompt_cache_ttl"}
+    return {
+        **llm_kwargs,
+        "request_kwargs": {**request_kwargs, HARNESS_REQUEST_KEY: {**harness, "config": config}},
+    }
 
 
 class HarnessTranscriptEvent(_Contract):

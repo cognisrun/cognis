@@ -75,22 +75,18 @@ def test_the_offered_name_of_an_argument_wins(
 def test_calls_stream_unless_their_arguments_have_other_names() -> None:
     stream = ToolCallStream(CLAUDE, {"bash", "grep"})
 
-    assert stream.feed([part(0, "", "Bash")]) == [
-        {"index": 0, "id": "call-0", "function": {"name": "bash", "arguments": ""}}
-    ]
-    assert stream.feed([part(0, '{"comm')]) == [part(0, '{"comm')]
-    # The name comes at once, the arguments only when they can be translated.
-    assert stream.feed([part(1, "", "Grep")]) == [
-        {"index": 1, "id": "call-1", "function": {"name": "grep"}}
-    ]
-    assert stream.feed([part(1, '{"glob": "*.py", ')]) == []
-    assert stream.feed([part(1, '"-i": true}')]) == []
-    assert stream.feed([part(2, '{"glob', "Grep")]) == [
-        {"index": 2, "id": "call-2", "function": {"name": "grep"}}
-    ]
-    whole, broken = stream.finish()
-    assert whole["index"] == 1
-    assert whole["function"]["arguments"].replace(" ", "") == (
+    assert stream.feed([part(0, "", "Bash")]) == [part(0, "", "bash")]
+    assert stream.feed([part(0, '{"command": "printf a')]) == [part(0, '{"command": "printf a')]
+    assert stream.feed([part(0, 'a"}')]) == [part(0, 'a"}')]
+    # The name comes at once, the arguments only when they can be translated; each
+    # piece still shows that the call goes on.
+    assert stream.feed([part(1, "", "Grep")]) == [part(1, "", "grep")]
+    assert stream.feed([part(1, '{"glob": "*.py", ')]) == [part(1, "")]
+    assert stream.feed([part(1, '"-i": true}')]) == [part(1, "")]
+    assert stream.feed([part(2, '{"glob', "Grep")]) == [part(2, "", "grep")]
+    grep, broken = stream.finish()
+    assert grep["index"] == 1
+    assert grep["function"]["arguments"].replace(" ", "") == (
         '{"include":"*.py","case_insensitive":true}'
     )
     assert broken == {"index": 2, "function": {"arguments": '{"glob'}}

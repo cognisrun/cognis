@@ -787,6 +787,34 @@ async def test_provider_output_keeps_the_credential_reference_an_update_needs(de
 
 
 @pytest.mark.asyncio
+async def test_provider_output_keeps_the_model_prices_an_update_needs(deps):
+    # An update replaces the whole configuration, so the agent must read real prices.
+    models = [
+        {
+            "model_id": "claude-opus-5-6",
+            "max_input_tokens": 872_000,
+            "max_output_tokens": 128_000,
+            "input_cost_per_mtok": 4.0,
+            "pricing": {"cache_creation_input_token_cost_1hr": 8e-06},
+        }
+    ]
+    created = await call(
+        deps,
+        "manage_providers",
+        "create",
+        payload={
+            "provider_id": "priced",
+            "display_name": "Priced",
+            "location": "controller",
+            "config": {"preset": "openai", "models": models},
+        },
+    )
+    assert not created.is_error, created.output
+    read = await call(deps, "manage_providers", "get", provider_id="priced")
+    assert json.loads(read.output)["config"]["models"] == models
+
+
+@pytest.mark.asyncio
 async def test_only_managers_install_a_harness_for_a_shared_provider(deps):
     prepare = AsyncMock(return_value=["lab"])
     result = await handle_system_management_tool(
@@ -866,3 +894,77 @@ async def test_agents_configure_and_repair_claude_code(deps):
     result = await call(deps, "manage_providers", "harness_prepare", provider_id="claude")
     assert json.loads(result.output) == {"executor_ids": ["lab"]}
     assert prepared == ["saved claude", "claude"]
+
+
+async def test_model_grades_plans_and_modes_through_the_tools(deps):
+    from dataclasses import replace
+
+    from cognis.core.model_setup import ModelSetup
+
+    deps = replace(deps, model_setup=ModelSetup(deps.session_factory, deps.llm))
+    async with deps.session_factory() as session:
+        provider = await session.get(LLMProvider, "global-provider")
+        provider.config = {
+            "models": [
+                {"model_id": model}
+                for model in ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
+            ]
+        }
+        await session.commit()
+
+    plans = json.loads((await call(deps, "manage_routes", "plans_list")).output)
+    assert plans["recommended"] == "mixed"
+    preview = await call(deps, "manage_routes", "plan_apply", plan_id="mixed", preview=True)
+    assert json.loads(preview.output)["dry_run"] is True
+    grades = json.loads((await call(deps, "manage_routes", "grades_get")).output)["grades"]
+    assert {g["grade"]: g["identity"] for g in grades}["smart"] is None
+
+    applied = await call(deps, "manage_routes", "plan_apply", plan_id="mixed")
+    assert not applied.is_error, applied.output
+    grades = json.loads((await call(deps, "manage_routes", "grades_get")).output)["grades"]
+    assert {g["grade"]: g["identity"] for g in grades} == {
+        "fast": "anthropic/claude-haiku@5.5",
+        "standard": "anthropic/claude-sonnet@5.6",
+        "smart": "anthropic/claude-opus@5.6",
+        "frontier": "anthropic/claude-opus@5.6",
+    }
+
+    pinned = await call(deps, "manage_routes", "mode_set", task_type="default", mode="pinned")
+    assert not pinned.is_error, pinned.output
+    bindings = json.loads((await call(deps, "manage_routes", "bindings_get")).output)["bindings"]
+    assert bindings["default"] == {
+        "model": "cognis/smart",
+        "reasoning_effort": "low",
+        "mode": "pinned",
+    }
+    both = await call(
+        deps, "manage_routes", "mode_set", task_type="default", grade="fast", mode="auto"
+    )
+    assert both.is_error
+    # A preview is refused exactly where the change itself would be, and changes nothing.
+    for refused in (
+        {"task_type": "default", "grade": "fast", "mode": "auto"},
+        {"task_type": "image_generation", "mode": "pinned"},
+        {"task_type": "memory", "mode": "auto"},
+    ):
+        preview = await call(deps, "manage_routes", "mode_set", preview=True, **refused)
+        assert preview.is_error, refused
+    preview = await call(
+        deps, "manage_routes", "mode_set", task_type="default", mode="auto", preview=True
+    )
+    assert not preview.is_error, preview.output
+    assert json.loads(preview.output) == {
+        "preview": True,
+        "role": "default",
+        "grade": None,
+        "mode": "auto",
+        "version_policy": None,
+    }
+    bindings = json.loads((await call(deps, "manage_routes", "bindings_get")).output)["bindings"]
+    assert bindings["default"]["mode"] == "pinned"
+
+    capabilities = json.loads((await call(deps, "manage_providers", "capabilities_get")).output)
+    assert capabilities["capabilities"]["chat"] is True
+    assert capabilities["capabilities"]["image_generation"] is False
+    offers = json.loads((await call(deps, "manage_routes", "offers_list", status="all")).output)
+    assert offers == {"offers": []}

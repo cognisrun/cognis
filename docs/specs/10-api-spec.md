@@ -1209,7 +1209,19 @@ math, and override semantics.
 ```
 GET    /api/v1/model-routing                  → Current routing policy
 PUT    /api/v1/model-routing                  → Update routing policy (admin only)
+POST   /api/v1/model-routing/{role}/mode      → Auto or pinned for an automatic role
+GET    /api/v1/model-plans                    → Plans, their choices, recommended and current plan
+POST   /api/v1/model-plans/apply              → Apply a plan (global scope: admin only)
+GET    /api/v1/model-grades                   → Grades the caller resolves
+POST   /api/v1/model-grades/{grade}/mode      → Auto or pinned, version policy
+GET    /api/v1/model-capabilities             → Which features have a model
+POST   /api/v1/model-discovery/refresh        → Ask providers for their models now (admin only)
+GET    /api/v1/model-offers                   → Model update offers the caller may act on
+POST   /api/v1/model-offers/{id}/accept       → Apply an offer
+POST   /api/v1/model-offers/{id}/dismiss      → Keep the current model
 ```
+
+See [Model grades](model-grades.md) for grades, plans, discovery and updates.
 
 ### Workflows
 

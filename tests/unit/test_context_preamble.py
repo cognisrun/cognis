@@ -15,6 +15,7 @@ from cognis.core.session_cache import SessionCache
 from cognis.models.session import EventAppendResult, EventReadResult, SessionEvent
 from cognis.providers.llm.message_projection import project_messages_for_provider
 from cognis.providers.llm.responses_bridge import messages_to_responses_input
+from cognis.providers.memory.backends import MemoryBackends
 from tests.unit.test_context_assembler import (
     _LLM,
     _agent,
@@ -76,7 +77,7 @@ async def test_preamble_prefix_extension_and_cold_replay(
 
     def assembler(active_cache: SessionCache) -> ContextAssembler:
         return ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=guardrails,
             llm=_LLM(),
             session_cache=active_cache,
@@ -185,7 +186,7 @@ async def test_recovered_policy_supersedes_mid_turn_unknown(cold: bool) -> None:
     cache = SessionCache(guardrails)
     session = _session()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,
@@ -243,7 +244,7 @@ async def test_preamble_cancellation_reconciles_and_preview_never_writes(
     cache = SessionCache(guardrails)
     session = _session()
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=cache,

@@ -126,7 +126,7 @@ rules that another transport must reproduce.
 | Conversation and session metadata | Cognis DB |
 | Session content, event sequence, compaction history, and tool-call audit | Intaris |
 | Guardrail decisions and behavioral analysis | Intaris |
-| Persistent memories and recall artifacts | Mnemory |
+| Persistent memories and recall artifacts | Mnemory, or Cognis artifacts for notes memory |
 | Tool runtime state and browser profiles | Executor |
 
 - Do not copy Intaris-derived state into Cognis DB.
@@ -215,7 +215,11 @@ A program's nested calls and approval re-evaluations, which their receipts bind,
 carry none. Identified calls never use the router's read-decision cache; a
 reserved replay otherwise takes its call's normal authorization path. Call IDs,
 events and receipts are unchanged. An unmarked re-entry keeps the admitted
-identity, so Intaris still rejects it. A call an allow rule or disabled guardrails
+identity, so Intaris still rejects it. A `stale_admission` answer to an identified
+call (the session changed while Intaris decided it; Intaris never decides that
+identity again) is a new admission: nothing was dispatched, and the live dispatch
+reserves the next attempt the same way and asks once more. Only calls without an
+identity are asked again unchanged. A call an allow rule or disabled guardrails
 approve without Intaris has no admission, and legacy-evaluation sessions ignore
 the identity (deterministic steps drop their declaration there).
 Guardrails `none` holds for declared steps too: no declaration, evaluation or

@@ -2582,6 +2582,10 @@ class InferenceRoute(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+    # Grade and auto/pinned maintenance (docs/specs/model-grades.md); NULL is a pinned
+    # custom route. Kept out of ``config`` so older controllers still validate it.
+    # Declared last, where the migration appends it.
+    selection: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class InferenceBinding(Base):
@@ -2625,6 +2629,86 @@ class ModelRouting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+    # ``{"mode": "auto"|"pinned", ...}``; NULL is pinned (rows set by a person).
+    # Declared last, where the migration appends it.
+    selection: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class ProviderModelPresence(Base):
+    """When discovery saw a provider's model, so additions and retirements are decided once."""
+
+    __tablename__ = "provider_model_presence"
+
+    provider_id: Mapped[str] = mapped_column(
+        String, ForeignKey("llm_providers.provider_id", ondelete="CASCADE"), primary_key=True
+    )
+    model_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    first_seen_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # Successful runs in a row that did not list the model, and since when.
+    consecutive_misses: Mapped[int] = mapped_column(nullable=False, default=0)
+    missing_since: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    # The model was among the saved models during a run; when it is gone later, the
+    # person removed it and it is not offered again.
+    saved_once: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="live")
+    # The discovered model metadata when the model is offered to the planner; never
+    # written into the provider's saved models, which resolution by model name reads.
+    entry: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    # The provider configuration (discovered_models.provider_revision) the model was
+    # last listed under; the entry counts only while the provider still has it.
+    provider_revision: Mapped[str | None] = mapped_column(String(64))
+
+
+class ModelDiscoveryState(Base):
+    """Per-provider discovery deadline and outcome, never upstream payloads."""
+
+    __tablename__ = "model_discovery_state"
+
+    provider_id: Mapped[str] = mapped_column(
+        String, ForeignKey("llm_providers.provider_id", ondelete="CASCADE"), primary_key=True
+    )
+    checked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    next_check_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    catalog_digest: Mapped[str | None] = mapped_column(String(64))
+    failures: Mapped[int] = mapped_column(nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(String(200))
+    # The one run allowed to record an outcome, and until when its claim holds.
+    claim_token: Mapped[str | None] = mapped_column(String(32))
+    claim_until: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+
+
+class ModelOffer(Base):
+    """A proposed or applied model change of one route, role, agent or profile."""
+
+    __tablename__ = "model_offers"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_model_offers_dedupe"),
+        Index("ix_model_offers_owner_status", "owner_email", "status"),
+    )
+
+    offer_id: Mapped[str] = mapped_column(String, primary_key=True)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    # ``update`` (a newer version) or ``retired`` (a model that is gone).
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    subject_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    subject_ref: Mapped[str] = mapped_column(String(512), nullable=False)
+    subject_label: Mapped[str] = mapped_column(String(200), nullable=False)
+    from_model: Mapped[str] = mapped_column(String(512), nullable=False)
+    to_model: Mapped[str | None] = mapped_column(String(512))
+    # open | accepted | dismissed | superseded | applied_auto | unresolved
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # SHA-256 of kind, subject, from and to.
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    # Revision of the subject the offer was made for (a route's revision, else its
+    # updated_at); accepting writes only while the subject still has it.
+    subject_revision: Mapped[str | None] = mapped_column(String(64))
 
 
 class Secret(Base):
@@ -4122,6 +4206,12 @@ class MCPServerRow(Base):
         String, ForeignKey("users.email", ondelete="CASCADE"), nullable=False
     )
     status: Mapped[str] = mapped_column(String, nullable=False, default="active")
+    # Who connects to the server: "executor" (the executors it is assigned to) or
+    # "controller" (a private remote HTTP server the controller lists and calls for its
+    # owner, whatever executor the turn uses; see core/controller_mcp.py).
+    host: Mapped[str] = mapped_column(
+        String, nullable=False, default="executor", server_default="executor"
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
@@ -4130,6 +4220,26 @@ class MCPServerRow(Base):
     )
 
     __table_args__ = (UniqueConstraint("name", "owner_email", name="uq_mcp_server_name_owner"),)
+
+
+class MCPControllerCatalogRow(Base):
+    """The tools a controller-hosted MCP server listed last (content-free metadata).
+
+    A catalog listed before the server's last change or its owner's last sign-in is
+    stale and is listed again before use.
+    """
+
+    __tablename__ = "mcp_controller_catalogs"
+
+    server_id: Mapped[str] = mapped_column(
+        String, ForeignKey("mcp_servers.server_id", ondelete="CASCADE"), primary_key=True
+    )
+    # The MCP tools/list entries: name, description, inputSchema, annotations.
+    tools: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    listed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # A fixed code when the last listing failed (then ``tools`` is empty); never an
+    # upstream message.
+    error_code: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class MCPOAuthTokenRow(Base):
@@ -4508,11 +4618,44 @@ class InboxNotificationRow(Base):
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
     read_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    # System notices (problem plus fix, cognis.core.inbox.SystemNotice) set the
+    # columns below; plain informational entries leave them empty.
+    severity: Mapped[str | None] = mapped_column(String, nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    subject: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    occurrence: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # "admins": shown only while the recipient is an active admin (instance problems).
+    audience: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The last occurrence Fix it sent to an assistant, written in that turn's admission
+    # transaction; unlike the admission row it outlives a purge of the chat.
+    fix_admitted_occurrence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fix_turn_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    fix_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
     __table_args__ = (
         Index("ix_inbox_user_created", "user_email", "created_at", "notification_id"),
         Index("ix_inbox_user_read", "user_email", "read_at"),
+        Index("ux_inbox_user_dedupe", "user_email", "dedupe_key", unique=True),
     )
+
+
+class DoctorReportRow(Base):
+    """The latest Doctor run of a person: content-free check outcomes only."""
+
+    __tablename__ = "doctor_reports"
+
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), primary_key=True
+    )
+    # Bumped by every run that starts; only the newest run writes its outcome.
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # The last finished run; empty (finished_at NULL) until the first one ends.
+    run_id: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    checks: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
 
 
 class NotificationRow(Base):
@@ -5878,6 +6021,27 @@ class PackageLedgerRow(Base):
     observed_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
     detail: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     applied_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class PackageCheckRow(Base):
+    """The latest result of one system check an integration setup declares.
+
+    Content-free: a status, an error code and timing, never tool output.
+    """
+
+    __tablename__ = "package_checks"
+
+    configuration_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("package_configurations.configuration_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    check_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # ok, failed or needs_authorization.
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ran_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class PackageClaimRow(Base):

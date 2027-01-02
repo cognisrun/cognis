@@ -29,6 +29,7 @@ from cognis.models.tool import Permission, ToolResult
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.providers.llm.availability import InferenceAvailability
 from cognis.providers.llm.errors import LLMStreamProviderError
+from cognis.providers.llm.harness.service import HarnessService
 from cognis.store import queries
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.support.harness_stack import MODEL, Executor, Stack, collect
@@ -40,6 +41,7 @@ from tests.support.scripted_anthropic import (
     text,
     thinking,
 )
+from tests.unit.harness_env import until
 from tests.unit.test_agent_hooks import factory  # noqa: F401
 from tests.unit.test_forked_child_requests import _Fence
 from tests.unit.test_harness_context_run_step import OWNER, Chat, Router, _compact
@@ -317,6 +319,63 @@ async def test_the_owners_private_tool_executor_hosts_its_session(world: World) 
     assert (await chat.turn("two")).content == "From the shared one."
     assert executor.exchanges() == []
     assert len(idle.exchanges()) == 1
+
+
+async def test_pieces_that_meet_between_two_equal_characters(world: World) -> None:
+    # The endpoint streams each block in two halves: "Co" + "ol." and, for the call,
+    # '{"command": "printf \'a' + 'abbccddeeff\' | wc -c"}'.
+    api = world.api
+    executor = await world.stack.executor(world.a, _INSTALLED, "exec-1", enabled_tools=["bash"])
+    chat = _ToolChat(world.factory, world.a.llm, model=MODEL)
+    chat.executor = executor
+    command = "printf 'aabbccddeeff' | wc -c"
+    api.reply(text("Cool."), call("Bash", {"command": command}, "toolu_1"))
+    api.reply(text("Done."))
+
+    connection = world.a.websocket.get_ready_connection("exec-1")
+    await chat.turn("count", executor_connection=connection, active_executor_id="exec-1")
+
+    events = chat.events()
+    assert [e["data"]["content"] for e in events if e["type"] == "assistant_message"] == [
+        "Cool.",
+        "Done.",
+    ]
+    [recorded] = [e["data"] for e in events if e["type"] == "tool_call"]
+    assert json.loads(recorded["arguments"]) == {"command": command}
+    # The command ran as the model wrote it.
+    [result] = [
+        block
+        for message in api.last.messages
+        for block in message["content"]
+        if block["type"] == "tool_result"
+    ]
+    assert "\n12\n" in result["content"][0]["text"]
+
+
+async def test_arguments_that_stream_longer_than_the_idle_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the start of the exchange may need the service's own heartbeat.
+    monkeypatch.setattr("cognis.providers.llm.harness.service._LIVENESS_SECONDS", 0.2)
+    api, chat = world.api, world.chat
+    await world.stack.provider(
+        "patient",
+        model="claude-patient",
+        model_info={"context_window": 200_000, "stream_idle_timeout_seconds": 2},
+        api_base=api.url,
+    )
+    chat.model = "claude-patient"
+    await world.executor()
+    # Each piece comes within the limit, all of them take longer.
+    api.reply(call("Bash", {"command": "ls"}, "toolu_1"), pause=1.2)
+    api.reply(text("Done."))
+
+    assert (await chat.turn("one")).content == "Done."
+    assert conversation(api.last) == [
+        "user: one",
+        'call toolu_1: Bash {"command": "ls"}',
+        "tool toolu_1: result toolu_1",
+    ]
 
 
 async def test_the_executor_is_lost_between_turns(world: World) -> None:
@@ -672,6 +731,47 @@ async def test_a_compaction_is_booked_when_the_answer_fails(
     ].count((1_500, 10)) == 1
 
 
+@pytest.mark.parametrize("limit", [300_000, None], ids=["limit", "model-window"])
+async def test_the_harness_compacts_within_the_context_window_limit(
+    world: World, limit: int | None
+) -> None:
+    api, chat = world.api, world.chat
+    await world.stack.provider(
+        "large", model="claude-large", model_info={"context_window": 1_000_000}, api_base=api.url
+    )
+    chat.model, chat.context_window_limit = "claude-large", limit
+    await world.executor()
+    await chat.turn("one")
+    # Claude Code compacts at its window less 20,000 for output and 13,000 to spare:
+    # 267,000 of a 300,000 limit, 967,000 of the model's own window.
+    api.input_tokens = 280_000
+    await chat.turn("two")
+    api.input_tokens = 1_500
+    api.reply(text("Third."))
+    assert (await chat.turn("three")).content == "Third."
+    assert len(chat.summaries()) == (1 if limit else 0)
+
+
+async def test_a_requested_compaction_keeps_the_context_window_limit(world: World) -> None:
+    api, chat = world.api, world.chat
+    await world.stack.provider(
+        "large", model="claude-large", model_info={"context_window": 1_000_000}, api_base=api.url
+    )
+    # Four long answers fill the limit by half; a compaction keeps the newest 30 %.
+    chat.model, chat.context_window_limit = "claude-large", 100_000
+    executor = await world.executor()
+    for number in range(1, 5):
+        api.reply(text(f"Answer {number}." + " word" * 12_000))
+        await chat.turn(f"question {number}")
+
+    await _compact(chat, "command")
+
+    exchanges = executor.exchanges()
+    assert exchanges[-1]["compact"]
+    # Another window would make the executor reopen the live session.
+    assert {exchange["config"]["context_window"] for exchange in exchanges} == {100_000}
+
+
 @pytest.mark.parametrize("how", ["command", "idle"])
 @pytest.mark.parametrize("live", [True, False], ids=["live", "resumed"])
 async def test_a_requested_compaction(world: World, how: str, live: bool) -> None:
@@ -866,6 +966,149 @@ async def test_a_fork_leaves_its_source_alone(world: World, direct_chat: bool) -
     parent, forked = await world.stack.row(), await world.stack.row("sess_fork_child")
     assert parent is not None and forked is not None
     assert parent.native_session_id != forked.native_session_id
+
+
+async def test_a_finished_child_leaves_no_process_and_resumes_later(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, chat = world.api, world.chat
+    executor = await world.executor()
+    api.reply(text("First."))
+    await chat.turn("one")
+    loop = chat.loop()
+    child = await provision_forked_child(
+        session_manager=loop.session_manager,
+        providers=loop.providers,
+        session_cache=loop.session_cache,
+        source_session=chat.session,
+        conversation=chat.conversation,
+        agent=chat.agent,
+        session_id="sess_done_child",
+        mode="hook",
+        task_description="Side question",
+        intention="Answer a side question.",
+        delegation_metadata={"internal": True},
+        through_seq=None,
+    )
+
+    async def ask(prompt: str) -> None:
+        await loop.run_internal_child_session(
+            child_session=child,
+            conversation=chat.conversation,
+            agent=chat.agent,
+            prompt=prompt,
+            parent_session=chat.session,
+            cancel_event=asyncio.Event(),
+            execution_fence=_Fence(),
+        )
+
+    # The executor ends the child's process only when the test lets it.
+    released = asyncio.Event()
+    close = HarnessService._close
+
+    async def held_close(service: HarnessService, target: Any, record: Any) -> None:
+        await released.wait()
+        await close(service, target, record)
+
+    monkeypatch.setattr(HarnessService, "_close", held_close)
+    api.reply(text("Child."))
+    # The answer does not wait for the process to end.
+    await asyncio.wait_for(ask("Side question."), 30)
+    assert _processes() == 2
+    released.set()
+    # Then only the chat's own session keeps its process.
+    await until(lambda: _processes() == 1, timeout=30)
+
+    api.reply(text("Again."))
+    await ask("Follow-up question.")
+    assert conversation(api.last) == [
+        "user: one",
+        "assistant: First.",
+        "user: Side question.",
+        "assistant: Child.",
+        "user: Follow-up question.",
+    ]
+    # The follow-up went on from the child's stored transcript.
+    assert executor.uploads() == 1
+    await until(lambda: _processes() == 1, timeout=30)
+
+
+def _cache_lifetimes(request: Request) -> set[str]:
+    """The lifetimes of the request's cache markers; a marker without one lasts 5 minutes."""
+    system = request.body.get("system")
+    blocks = [
+        *(system if isinstance(system, list) else []),
+        *request.body.get("tools", []),
+        *(
+            block
+            for message in request.messages
+            if isinstance(message["content"], list)
+            for block in message["content"]
+        ),
+    ]
+    return {block["cache_control"].get("ttl", "5m") for block in blocks if "cache_control" in block}
+
+
+@pytest.mark.parametrize("credential", ["api_key", "subscription_token"])
+async def test_a_chat_caches_for_an_hour_and_its_child_for_five_minutes(
+    world: World, credential: str
+) -> None:
+    # Left alone, Claude Code caches for 5 minutes with an API key and for an hour on a
+    # subscription, children included.
+    api, chat = world.api, world.chat
+    await world.stack.provider(
+        "claude-account",
+        model="claude-account-model",
+        model_info={"context_window": 200_000},
+        api_base=api.url,
+        credential_kind=credential,
+        secret="synthetic-key-000002",
+    )
+    chat.model = "claude-account-model"
+    await world.executor()
+    api.reply(text("First."))
+    await chat.turn("one")
+    assert _cache_lifetimes(api.last) == {"1h"}
+
+    loop = chat.loop()
+    child = await provision_forked_child(
+        session_manager=loop.session_manager,
+        providers=loop.providers,
+        session_cache=loop.session_cache,
+        source_session=chat.session,
+        conversation=chat.conversation,
+        agent=chat.agent,
+        session_id="sess_short_child",
+        mode="hook",
+        task_description="Side question",
+        intention="Answer a side question.",
+        delegation_metadata={"internal": True},
+        through_seq=None,
+    )
+    api.reply(text("Child."))
+    await loop.run_internal_child_session(
+        child_session=child,
+        conversation=chat.conversation,
+        agent=chat.agent,
+        prompt="Side question.",
+        parent_session=chat.session,
+        cancel_event=asyncio.Event(),
+        execution_fence=_Fence(),
+    )
+    assert _cache_lifetimes(api.last) == {"5m"}
+
+    # A one-shot request of the chat, such as its title, is never continued.
+    api.reply(text("A title"))
+    await world.a.llm.generate(
+        [{"role": "system", "content": "Write a title."}, {"role": "user", "content": "one"}],
+        model="claude-account-model",
+        provider_id="claude-account",
+        task_type="title",
+        acting_user_email=OWNER,
+        cognis_session_id=chat.session.session_id,
+    )
+    assert "Write a title." in api.last.system
+    assert _cache_lifetimes(api.last) == {"5m"}
 
 
 async def test_images_reach_the_model(world: World) -> None:

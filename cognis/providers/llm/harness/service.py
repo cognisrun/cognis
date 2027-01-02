@@ -14,18 +14,25 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from enum import StrEnum, auto
 from typing import Any
 
 from pydantic import TypeAdapter
 
 from cognis.core.harness_executors import HARNESS_NAMES
+from cognis.models.tool import ExecutorHandle
 from cognis.providers.executor.delivery import DeliveryState, ExecutorDeliveryError
-from cognis.providers.executor.websocket import ExecutorRPCError
+from cognis.providers.executor.websocket import (
+    ExecutorRPCError,
+    executor_reconnect_retry_budget_seconds,
+)
 from cognis.providers.llm.errors import LLMStreamProviderError, MidStreamErrorCategory
 from cognis.providers.llm.harness.dialect import ToolCallStream, ToolDialect
 from cognis.providers.llm.harness.request import (
@@ -66,7 +73,7 @@ from cognis.providers.llm.harness_contracts import (
     HarnessTranscriptSource,
     HarnessUsageEvent,
 )
-from cognis.providers.llm.recovery import InferenceUnavailable, active_attempt_budget
+from cognis.providers.llm.recovery import AttemptBudget, InferenceUnavailable, active_attempt_budget
 from cognis.providers.llm.usage_binding import UsageBinding
 
 logger = logging.getLogger(__name__)
@@ -77,6 +84,9 @@ _RPC_SECONDS = 60.0
 # Below every idle limit of a stream consumer.
 _LIVENESS_SECONDS = 15.0
 _GONE = "gone"
+_DEADLINE_MARGIN_SECONDS = 1.0
+# How often a wait for a returning executor reads again which executors may host.
+_RECHECK_SECONDS = 5.0
 # Refusals of one executor, the most useful one to report first.
 _REFUSALS = {
     HarnessErrorCode.INSTALLING: "{name} is still being installed on the executor. "
@@ -144,7 +154,10 @@ class HarnessCall:
     after_compaction: Sequence[Mapping[str, Any]] = ()
     compact: bool = False
     usage_binding: UsageBinding | None = None
-    on_rate_limit: Callable[[HarnessRateLimitEvent], None] | None = None
+    on_rate_limit: Callable[[HarnessRateLimitEvent], Awaitable[None]] | None = None
+    # Tells the person that the exchange waits for an executor to come back:
+    # ``(executor_id, unavailable_since, recovered)``.
+    on_executor_wait: Callable[[str, datetime, bool], Awaitable[None]] | None = None
 
 
 @dataclass(slots=True)
@@ -182,6 +195,22 @@ class HarnessService:
         if record is not None:
             await self._store.rebind(record, new_session_id)
 
+    async def close(self, session_id: str, epoch: int) -> None:
+        """End the live harness session that the caller's last exchange left at ``epoch``.
+
+        The row and its stored transcript stay: a later exchange finds the session gone
+        and resumes from the transcript. A session claimed since by another exchange
+        belongs to that one: the row shows its newer epoch here, and the executor
+        refuses the older close once that exchange has reached it.
+        """
+
+        record = await self._store.load(session_id)
+        if record is None or record.epoch != epoch:
+            return
+        target = await self._router.harness_host(record.executor_id)
+        if target is not None:
+            await self._close(target, record)
+
     async def stream(self, call: HarnessCall) -> AsyncGenerator[dict[str, Any], None]:
         """Stream one model response in the shape of the other providers."""
 
@@ -189,22 +218,23 @@ class HarnessService:
         if budget is not None:
             await budget.before_dispatch()
             budget.before_transport()
-        async with aclosing(_with_liveness(self._stream(call))) as chunks:
+        async with aclosing(_with_liveness(self._stream(call, budget))) as chunks:
             async for chunk in chunks:
                 yield chunk
 
-    async def _stream(self, call: HarnessCall) -> AsyncGenerator[dict[str, Any], None]:
+    async def _stream(
+        self, call: HarnessCall, budget: AttemptBudget | None
+    ) -> AsyncGenerator[dict[str, Any], None]:
         if call.api is not None:
             call, prior = await self._take_api(call)
         else:
             prior = await self._store.load(call.session_id) if call.session_id else None
-        targets = await self._router.harness_targets(
-            call.harness,
-            executor_id=call.executor_id,
-            executor_labels=call.executor_labels,
-            provider_owner=call.provider_owner,
-            preferred_executor_id=prior.executor_id if prior else call.preferred_executor_id,
-        )
+        preferred = prior.executor_id if prior else call.preferred_executor_id
+        targets = await self._targets(call, preferred)
+        waited = False
+        if not targets:
+            waited = True
+            targets = await self._wait_for_host(call, preferred, budget)
         if call.api is not None and prior is None and targets:
             prior = await self._store.create_api(
                 call.api,
@@ -220,35 +250,152 @@ class HarnessService:
             # The first claim starts from the row this request took or created.
             exchange.held = prior
         refusals: list[str] = []
-        for target in targets:
-            answer = (
-                self._ephemeral(exchange, target)
-                if call.session_id is None
-                else self._session(exchange, target, prior.executor_id if prior else None)
-            )
-            try:
-                async with aclosing(answer) as chunks:
-                    async for chunk in chunks:
-                        yield chunk
-                return
-            except _Refused as refused:
-                refusals.append(refused.code)
-                logger.info(
-                    "harness executor refused an exchange",
-                    extra={
-                        "extra_data": {
-                            "executor_id": target[1].executor_id,
-                            "session_id": call.session_id,
-                            "code": refused.code,
-                        }
-                    },
+        while True:
+            for target in targets:
+                answer = (
+                    self._ephemeral(exchange, target)
+                    if call.session_id is None
+                    else self._session(exchange, target, prior.executor_id if prior else None)
                 )
-            except StaleHarnessEpoch as stale:
-                raise _taken_over() from stale
+                try:
+                    async with aclosing(answer) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                    return
+                except _Refused as refused:
+                    refusals.append(refused.code)
+                    logger.info(
+                        "harness executor refused an exchange",
+                        extra={
+                            "extra_data": {
+                                "executor_id": target[1].executor_id,
+                                "session_id": call.session_id,
+                                "code": refused.code,
+                            }
+                        },
+                    )
+                except StaleHarnessEpoch as stale:
+                    raise _taken_over() from stale
+            # Every executor went away before the exchange reached it: nothing was sent.
+            if waited or not refusals or any(code != _GONE for code in refusals):
+                break
+            waited = True
+            targets = await self._wait_for_host(call, preferred, budget)
+            if not targets:
+                break
+            refusals = []
         template = next(
             (text for code, text in _REFUSALS.items() if code in refusals), _NO_EXECUTOR
         )
         raise HarnessUnavailable(template.format(name=HARNESS_NAMES[call.harness]))
+
+    async def _targets(
+        self, call: HarnessCall, preferred: str | None
+    ) -> list[tuple[Any, ExecutorHandle]]:
+        return list(
+            await self._router.harness_targets(
+                call.harness,
+                executor_id=call.executor_id,
+                executor_labels=call.executor_labels,
+                provider_owner=call.provider_owner,
+                preferred_executor_id=preferred,
+            )
+        )
+
+    async def _returning(self, call: HarnessCall, preferred: str | None) -> list[str]:
+        return list(
+            await self._router.harness_hosts_returning(
+                call.harness,
+                executor_id=call.executor_id,
+                executor_labels=call.executor_labels,
+                provider_owner=call.provider_owner,
+                preferred_executor_id=preferred,
+            )
+        )
+
+    async def _wait_for_host(
+        self, call: HarnessCall, preferred: str | None, budget: AttemptBudget | None
+    ) -> list[tuple[Any, ExecutorHandle]]:
+        """Wait for an executor that may host the harness and is only away, as in a restart.
+
+        The same-executor reconnect budget of tool calls bounds the wait, and the route's
+        recovery settings bound it further: the request deadline, and while another
+        route target could serve, the target recovery window, so failover still comes.
+        Returns no targets when no such executor exists, so a refusal stays final;
+        raises when none came back in time.
+        """
+
+        loop = asyncio.get_running_loop()
+        window = executor_reconnect_retry_budget_seconds()
+        if budget is not None:
+            # Give up a moment before the request deadline, which would end the
+            # request with a bare timeout instead of the reason.
+            window = min(window, budget.remaining - _DEADLINE_MARGIN_SECONDS)
+            if budget.others_remain:
+                window = min(window, budget.target_recovery_window_seconds)
+                if budget.recovery_until is not None:
+                    # A recovery of this target already runs; its window stays.
+                    window = min(window, budget.recovery_until - time.monotonic())
+        if window <= 0:
+            return []
+        # One cutoff for every step of the wait, lookups and the notice included.
+        deadline = loop.time() + window
+        announced: str | None = None
+        since = datetime.now(UTC)
+        returning: list[str] = []
+        try:
+            async with asyncio.timeout_at(deadline) as cutoff:
+                while True:
+                    # Read again each round: a host whose settings now refuse it for
+                    # good ends its part of the wait.
+                    returning = await self._returning(call, preferred)
+                    if not returning:
+                        # No executor can host any more: the refusal is final.
+                        if announced is not None and call.on_executor_wait is not None:
+                            await call.on_executor_wait(announced, since, True)
+                        return []
+                    if announced is None:
+                        announced = returning[0]
+                        logger.info(
+                            "harness exchange waits for an executor",
+                            extra={
+                                "extra_data": {
+                                    "executor_ids": returning,
+                                    "session_id": call.session_id,
+                                    "window_seconds": window,
+                                }
+                            },
+                        )
+                        if call.on_executor_wait is not None:
+                            await call.on_executor_wait(announced, since, False)
+                    if await self._router.wait_for_harness_host(
+                        returning, timeout=_RECHECK_SECONDS
+                    ):
+                        targets = await self._targets(call, preferred)
+                        if targets:
+                            if call.on_executor_wait is not None:
+                                # Ends the wait the chat was told about.
+                                await call.on_executor_wait(announced, since, True)
+                            return targets
+                        # Connected, still applying its settings.
+                        await asyncio.sleep(0.5)
+        except TimeoutError:
+            if not cutoff.expired():
+                raise
+        logger.warning(
+            "harness executor did not come back",
+            extra={
+                "extra_data": {
+                    "executor_ids": returning,
+                    "session_id": call.session_id,
+                    "window_seconds": window,
+                }
+            },
+        )
+        raise HarnessUnavailable(
+            f"The executor for {HARNESS_NAMES[call.harness]} did not come back within "
+            f"{math.ceil(window)} seconds."
+        )
 
     async def _take_api(self, call: HarnessCall) -> tuple[HarnessCall, HarnessSessionRecord | None]:
         """Take the caller's API session that the request continues, if one does.
@@ -556,7 +703,7 @@ class HarnessService:
                     elif isinstance(event, HarnessUsageEvent):
                         book(event)
                     elif call.on_rate_limit is not None:
-                        call.on_rate_limit(event)
+                        await call.on_rate_limit(event)
                     continue
                 if not chunk.get("done"):
                     delta = {
@@ -604,6 +751,7 @@ class HarnessService:
                             "harness": {
                                 "response_id": result.anchor,
                                 "compactions": compactions,
+                                "epoch": request.epoch,
                             }
                         }
                         if record is not None and call.api is None

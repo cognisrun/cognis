@@ -13,6 +13,7 @@ from cognis.core.shell_file_inspection import is_shell_file_inspection
 from cognis.models.agent import AgentDefinition
 from cognis.models.tool import NativeToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
     _FakeContextAssembler,
@@ -143,7 +144,7 @@ def _registry() -> ToolRegistry:
 async def _run(commands: list[str]) -> list[list[dict[str, Any]]]:
     llm = _BashLLM(commands)
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),

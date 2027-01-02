@@ -1,11 +1,11 @@
 <script lang="ts">
   import { api } from '$lib/api/client';
   import { withField, type SchemaChoices } from '$lib/packages';
-  import type { Agent, PackageConfigSchema } from '$lib/types/api';
+  import type { Agent, PackageConfigSchema, PackageIntegrationChoice } from '$lib/types/api';
   import SchemaField from './SchemaField.svelte';
 
   /** Renders a package config schema; widgets load only the lists the schema uses. */
-  let { schema, value, errors = {}, locked = false, agentIds = null, agentsPending = false, onchange }: {
+  let { schema, value, errors = {}, locked = false, agentIds = null, agentsPending = false, integrations = {}, onchange }: {
     schema: PackageConfigSchema;
     value: Record<string, unknown>;
     /** Messages by dotted path, from client checks and server 422 responses. */
@@ -15,12 +15,17 @@
     agentIds?: ReadonlySet<string> | null;
     /** The project's agents are still being read: say nothing about their absence yet. */
     agentsPending?: boolean;
+    /** The person's integrations that can fill each of the app's requirements. */
+    integrations?: Record<string, PackageIntegrationChoice[]>;
     onchange: (next: Record<string, unknown>) => void;
   } = $props();
 
   let choices = $state<SchemaChoices>({ agents: [], executors: [], projects: [], credentials: [] });
   let loadError = $state('');
-  const shown = $derived<SchemaChoices>(agentIds ? { ...choices, agents: choices.agents.filter((agent) => agentIds.has(agent.agent_id)) } : choices);
+  const shown = $derived<SchemaChoices>({
+    ...choices, integrations,
+    ...(agentIds ? { agents: choices.agents.filter((agent) => agentIds.has(agent.agent_id)) } : {})
+  });
   const noAgents = $derived(!agentsPending && agentIds !== null && widgetsOf(schema).has('agent') && shown.agents.length === 0 && choices.agents.length > 0);
 
   function widgetsOf(node: PackageConfigSchema, found = new Set<string>()): Set<string> {

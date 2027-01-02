@@ -36,6 +36,7 @@ from cognis.models.agent import AgentDefinition, AgentLLMConfig
 from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.models.tool import ToolCall
 from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.providers.memory.mnemory import MnemoryProvider
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.database import create_session_factory
@@ -140,7 +141,7 @@ async def test_context_assembly_reads_the_memories_of_the_person_it_serves(
     mnemory: Mnemory, kind: str, subject: str
 ) -> None:
     assembler = ContextAssembler(
-        memory=mnemory.provider,
+        memory=MemoryBackends({"mnemory": mnemory.provider}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -162,7 +163,7 @@ async def test_a_conversation_that_lost_its_person_reads_no_memories(mnemory: Mn
     conversation = _conversation("a2a")
     conversation.context.platform_data = {}
     assembler = ContextAssembler(
-        memory=mnemory.provider,
+        memory=MemoryBackends({"mnemory": mnemory.provider}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -180,7 +181,9 @@ async def test_a_conversation_that_lost_its_person_reads_no_memories(mnemory: Mn
 async def test_memory_tools_search_the_memories_of_the_turn(
     mnemory: Mnemory, subject: str | None, expected: str
 ) -> None:
-    router = ToolRouter(guardrails=_RouterGuardrails(), memory=mnemory.provider)
+    router = ToolRouter(
+        guardrails=_RouterGuardrails(), memory=MemoryBackends({"mnemory": mnemory.provider})
+    )
     call = ToolCall(
         call_id="call-1",
         name="memory_search",

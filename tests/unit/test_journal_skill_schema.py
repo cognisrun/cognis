@@ -107,21 +107,21 @@ def test_handler_writes_own_item(store: JournalStore) -> None:
 def test_other_agent_cannot_change_an_item_it_does_not_handle(store: JournalStore) -> None:
     add(store, actor="laforge", agent="laforge")
 
-    with pytest.raises(SQLFailure, match="handled by laforge, not lumi"):
-        snooze(store, actor="lumi")
+    with pytest.raises(SQLFailure, match="handled by laforge, not mara"):
+        snooze(store, actor="mara")
 
 
 def test_agent_cannot_create_an_item_for_another_agent_without_handoff(
     store: JournalStore,
 ) -> None:
-    with pytest.raises(SQLFailure, match="handled by lumi, not laforge"):
-        add(store, actor="laforge", agent="lumi")
+    with pytest.raises(SQLFailure, match="handled by mara, not laforge"):
+        add(store, actor="laforge", agent="mara")
 
 
 def test_handoff_assigns_an_item_to_another_agent(store: JournalStore) -> None:
-    add(store, actor="laforge", agent="lumi", action="handoff")
+    add(store, actor="laforge", agent="mara", action="handoff")
 
-    assert store.query("SELECT agent_id FROM j.items") == [{"agent_id": "lumi"}]
+    assert store.query("SELECT agent_id FROM j.items") == [{"agent_id": "mara"}]
 
 
 def test_person_may_change_any_item(store: JournalStore) -> None:
@@ -172,16 +172,16 @@ def test_a_snoozed_item_needs_attention_only_after_it_wakes(store: JournalStore)
 
 def test_collector_writes_other_agents_items_only_for_a_check(store: JournalStore) -> None:
     add(
-        store, actor="riker", agent="lumi", item_id="cal:1", source="check:calendar", action="check"
+        store, actor="riker", agent="mara", item_id="cal:1", source="check:calendar", action="check"
     )
 
-    with pytest.raises(SQLFailure, match="handled by lumi, not riker"):
-        add(store, actor="riker", agent="lumi", item_id="rem:2", action="add")
+    with pytest.raises(SQLFailure, match="handled by mara, not riker"):
+        add(store, actor="riker", agent="mara", item_id="rem:2", action="add")
 
 
 def test_non_collector_cannot_use_check_events_to_write_for_others(store: JournalStore) -> None:
-    with pytest.raises(SQLFailure, match="handled by lumi, not laforge"):
-        add(store, actor="laforge", agent="lumi", item_id="cal:1", action="check")
+    with pytest.raises(SQLFailure, match="handled by mara, not laforge"):
+        add(store, actor="laforge", agent="mara", item_id="cal:1", action="check")
 
 
 @pytest.mark.parametrize(
@@ -287,17 +287,17 @@ def test_guard_rejects_a_second_open_item_for_the_same_source(store: JournalStor
 
 
 def test_guard_rejects_spoofed_writer_columns(store: JournalStore) -> None:
-    with pytest.raises(SQLFailure, match="events: actor must be laforge, not lumi"):
+    with pytest.raises(SQLFailure, match="events: actor must be laforge, not mara"):
         store.sql(
-            "INSERT INTO j.events VALUES (now(), NULL, 'lumi', 'note', NULL)",
+            "INSERT INTO j.events VALUES (now(), NULL, 'mara', 'note', NULL)",
             actor="laforge",
             commit="spoof",
         )
     add(store, actor="laforge", agent="laforge")
-    with pytest.raises(SQLFailure, match="updated_by must be laforge, not lumi"):
+    with pytest.raises(SQLFailure, match="updated_by must be laforge, not mara"):
         store.sql(
             [
-                "UPDATE j.items SET notes = 'x', updated_at = now(), updated_by = 'lumi'",
+                "UPDATE j.items SET notes = 'x', updated_at = now(), updated_by = 'mara'",
                 "INSERT INTO j.events VALUES (now(), 'wait:landlord', current_actor(), 'update', NULL)",
             ],
             actor="laforge",
@@ -320,13 +320,13 @@ def test_rows_written_earlier_do_not_block_unrelated_writes(store: JournalStore)
     # A row that breaks today's rules, written while no guard existed.
     store.sql(
         [
-            "INSERT INTO j.items VALUES ('legacy', 'unknown', 't', 'lumi', 'user', 'chat', NULL, "
+            "INSERT INTO j.items VALUES ('legacy', 'unknown', 't', 'mara', 'user', 'chat', NULL, "
             "NULL, 'open', 'digest', NULL, NULL, NULL, NULL, NULL, "
-            "TIMESTAMPTZ '2026-01-01 00:00:00+00', 'lumi', TIMESTAMPTZ '2026-01-01 00:00:00+00', "
-            "'lumi', NULL)",
+            "TIMESTAMPTZ '2026-01-01 00:00:00+00', 'mara', TIMESTAMPTZ '2026-01-01 00:00:00+00', "
+            "'mara', NULL)",
             "DROP VIEW j.cognis_guard",
         ],
-        actor="lumi",
+        actor="mara",
         commit="legacy",
     )
     store.sql(skill_text("schema/guard.sql"), actor="setup", commit="guard")
@@ -352,7 +352,7 @@ def test_an_unchanged_batch_publishes_nothing(store: JournalStore) -> None:
 
 def test_export_renders_open_items_per_handler(store: JournalStore) -> None:
     add(store, actor="laforge", agent="laforge")
-    add(store, actor="lumi", agent="lumi", item_id="rem:tyres", kind="reminder", owner="ext:Garage")
+    add(store, actor="mara", agent="mara", item_id="rem:tyres", kind="reminder", owner="ext:Garage")
     store.sql(
         [
             "UPDATE j.items SET state = 'done', closed_at = now(), updated_at = now(), "

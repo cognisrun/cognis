@@ -25,6 +25,7 @@ from cognis.core.federation.grants import ACTIVE, FederationGrant, GrantOrigin, 
 from cognis.core.federation.sharing import FederationSharing
 from cognis.core.feedback.primitives import FeedbackError, affected
 from cognis.core.packages.privacy import personal_setup
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 from cognis.store.document_locks import lock_document_lineages
 from cognis.store.models import (
     ArtifactRecordRow,
@@ -128,6 +129,8 @@ async def set_person(
 ) -> PeoplePage:
     """Serialize with document edits; CAS fences concurrent grants and revocation."""
     row = await owned_document(db, kind, ref, email, lock=True)
+    if _memory_store(row):
+        raise LookupError("Memory stores cannot be shared.")
     if await personal_setup(db, row):
         raise LookupError("Personal app documents cannot be shared.")
     try:
@@ -188,6 +191,11 @@ async def set_person(
         )
     await db.commit()
     return await people(db, email, kind, ref)
+
+
+def _memory_store(row: Any) -> bool:
+    """Notes memory stores stay the person's own: no person grant reaches them."""
+    return isinstance(row, ArtifactRecordRow) and row.purpose in MEMORY_STORE_PURPOSES
 
 
 async def _insert_grant(db: AsyncSession, values: dict[str, Any]) -> Any:
@@ -254,6 +262,7 @@ async def person_share_target(
         or row.status == "temporary"
         or row.expires_at is not None
         or row.namespace in {"avatars", "tool_outputs"}
+        or _memory_store(row)
     ):
         return None
     return target
@@ -302,6 +311,8 @@ async def grant_person_on_send(
     with revisions and owner edits; the caller's transaction owns the commit.
     """
     row = await owned_document(db, kind, ref, owner_email, lock=True)
+    if _memory_store(row):
+        raise LookupError("Memory stores cannot be shared.")
     if await personal_setup(db, row):
         raise LookupError("Personal app documents cannot be shared.")
     principal = principal_email.strip().lower()

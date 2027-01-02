@@ -1,43 +1,10 @@
-import type { ExecutorConfig, LLMProvider, ModelEntry, ModelRouting } from '$lib/types/api';
-import { isChatModel, isDecisionModel } from '$lib/providers';
+import type { ExecutorConfig } from '$lib/types/api';
 
 export function executorReady(executor: ExecutorConfig): boolean {
   return executor.status === 'active' && executor.available
     && ['active', 'degraded'].includes(executor.runtime_state)
     && executor.desired_config_version === executor.applied_config_version
     && !!executor.observed_tools?.length;
-}
-
-export function modelReference(provider: LLMProvider, model: ModelEntry): string {
-  return model.model_id.startsWith(`${provider.provider_id}/`)
-    ? model.model_id : `${provider.provider_id}/${model.model_id}`;
-}
-
-/** Suggestions use actual discovered capabilities and literal upstream IDs. */
-export function recommendedRoutes(provider: LLMProvider, current: ModelRouting): Record<string, { model: string }> {
-  const models = provider.models;
-  const chat = models.filter((model) => isChatModel(model) && model.supports_tools);
-  const lite = chat.find((model) => model.model_id === 'openai/gpt-oss-20b');
-  const smart = chat.find((model) => model.model_id === 'openai/gpt-oss-120b');
-  const decision = models.find((model) => model.model_id === 'typesafe/jev-1.13' && isDecisionModel(model));
-  const embedding = models.find((model) => model.supports_embedding && /(^|\/)text-embedding-3-small$/.test(model.model_id));
-  const image = models.find((model) => model.supports_image_generation && /gemini.*image/.test(model.model_id))
-    ?? models.find((model) => model.supports_image_generation);
-  const suggestions: Record<string, ModelEntry | undefined> = {
-    default: smart ?? lite,
-    classifier: lite ?? smart,
-    companion_lite: lite ?? smart,
-    companion_smart: smart ?? lite,
-    companion_embedding: embedding,
-    intaris_evaluation: decision ?? lite,
-    // Mirrors the validated production setup: memory extraction also uses 120B.
-    mnemory_extraction: smart,
-    mnemory_retrieval: smart,
-    image_generation: image,
-  };
-  return Object.fromEntries(Object.entries(suggestions)
-    .filter(([role, model]) => model && !current[role as keyof ModelRouting]?.model)
-    .map(([role, model]) => [role, { model: modelReference(provider, model!) }]));
 }
 
 export function shellQuote(value: string): string {

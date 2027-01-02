@@ -8,6 +8,8 @@ instantiate the correct adapter.
 
 from __future__ import annotations
 
+from typing import Any
+
 from cognis.channels.addressing import ADDRESS_KINDS
 from cognis.models.channel import (
     ChannelCapabilities,
@@ -153,9 +155,14 @@ WHATSAPP_META = ChannelMeta(
             secret=False,
         ),
         CredentialField(
+            name="app_secret",
+            label="App secret",
+            description="App secret of the Meta app; Meta signs webhook events with it",
+        ),
+        CredentialField(
             name="verify_token",
             label="Webhook verify token",
-            description="Token for webhook URL verification",
+            description="Any value you choose; type the same value as the verify token in Meta",
         ),
     ],
     setting_fields=[
@@ -660,6 +667,15 @@ for _meta in CHANNEL_REGISTRY.values():
 def get_channel_meta(channel_type: str) -> ChannelMeta | None:
     """Look up metadata for a channel type."""
     return CHANNEL_REGISTRY.get(channel_type)
+
+
+def settings_with_defaults(meta: ChannelMeta, settings: dict[str, Any] | None) -> dict[str, Any]:
+    """An account's settings, with the channel type's defaults for those not given."""
+    resolved = {
+        field.name: field.default for field in meta.setting_fields if field.default is not None
+    }
+    resolved.update(settings or {})
+    return resolved
 
 
 def list_channel_types() -> list[ChannelMeta]:

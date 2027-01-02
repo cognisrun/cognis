@@ -44,6 +44,7 @@ from cognis.providers.llm.anthropic.thinking_replay import (
 )
 from cognis.providers.llm.anthropic.transport import _payload
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import upsert_setting
 from tests.unit.test_context_assembler import (
@@ -110,7 +111,7 @@ async def _assemble(
     llm: Any | None = None,
 ) -> ContextAssemblyResult:
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=intaris,
         llm=llm or _ExplicitCacheLLM(),
         session_cache=cache,

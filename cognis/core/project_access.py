@@ -23,6 +23,7 @@ from cognis.core.a2a_remote import (
     REMOTE_PRIVATE,
     is_remote_agent_conversation,
 )
+from cognis.core.executor_rules import work_audience
 from cognis.core.long_lived_chat import is_long_lived_chat_context
 from cognis.core.packages.privacy import personal_setup
 from cognis.core.project_readers import ProjectReader, RemoteMember
@@ -652,19 +653,66 @@ async def agent_usable_in_project(
     return grant is not None
 
 
+def is_own_primary_agent(agent: Any, user_email: ProjectReader) -> bool:
+    """Return whether ``agent`` is a primary agent of ``user_email`` (a local person).
+
+    Project membership is what lets a person work in a project with their own
+    agents; assignment only shares an agent with the other members.
+    """
+
+    return (
+        isinstance(user_email, str)
+        and bool(user_email)
+        and str(getattr(agent, "owner_email", "") or "") == user_email
+        and getattr(agent, "agent_type", "primary") == "primary"
+        and not bool(getattr(agent, "is_system", False))
+        and not str(getattr(agent, "agent_id", "")).startswith("system:")
+    )
+
+
+def runtime_allows_membership(runtime_access: Any) -> bool:
+    """Return whether a turn's own-agent project access may come from membership.
+
+    Specialists (``system:`` tool agents) keep their parent's assignments, and
+    work for a person on another instance (``project_only``) reaches only what
+    the project's assignment gives.
+    """
+
+    access = runtime_access if isinstance(runtime_access, dict) else {}
+    tool_agent = access.get("tool_agent_id") or access.get("agent_id")
+    return (
+        isinstance(tool_agent, str)
+        and not tool_agent.startswith("system:")
+        and access.get("project_only") is not True
+    )
+
+
 async def agent_works_with_project(
     session: AsyncSession,
     *,
     agent: Any,
     user_email: str,
     project_id: str,
+    membership: bool = False,
+    conversation_id: str | None = None,
 ) -> bool:
     """Return whether ``agent`` may use ``project_id`` content in ``user_email``'s work.
 
-    The agent must be assigned to a project the user belongs to, and the user
-    must be allowed to run it there by any grant, not only member sharing.
+    With ``membership`` (see ``runtime_allows_membership``), the person's own
+    primary agents work in every active project the person belongs to, unless
+    the work in ``conversation_id`` serves outside people (see
+    ``work_audience``). Any other agent must be assigned to a project the user
+    belongs to, and the user must be allowed to run it there by any grant, not
+    only member sharing.
     """
 
+    if (
+        membership
+        and is_own_primary_agent(agent, user_email)
+        and not await work_audience(session, user_email=user_email, conversation_id=conversation_id)
+    ):
+        project, role = await resolve_project_role_by_id(session, project_id, user_email)
+        return project is not None and project.status == "active" and role.role is not None
     from cognis.store.project_queries import get_project_agent_member_assignment
 
     assignment = await get_project_agent_member_assignment(

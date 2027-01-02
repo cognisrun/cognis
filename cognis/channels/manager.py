@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -21,7 +22,7 @@ from time import monotonic
 from typing import Any, cast
 
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.channels.inbound import InboundPipeline
 from cognis.channels.protocol import BaseChannelAdapter, InboundCallback
@@ -49,6 +50,7 @@ from cognis.store.models import (
     ChannelAccountRow,
     CoordinationLeaseRow,
 )
+from cognis.value_refs import parse_value_reference
 
 logger = get_logger(__name__)
 _CHANNEL_LEASE_TTL_SECONDS = 45.0
@@ -129,10 +131,13 @@ class ChannelManager:
         event_bus: EventBus,
         ws_provider: Any | None = None,  # WebSocketExecutorProvider (for executor-hosted channels)
         controller_owner_id: str = "simple-controller",
+        credentials_provider: Any | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._inbound_pipeline = inbound_pipeline
         self._secrets_provider = secrets_provider
+        # Resolves ``$credential:<id>.<field>`` refs (accounts an app's setup made).
+        self._credentials_provider = credentials_provider
         self._artifact_store = artifact_store
         self._event_bus = event_bus
         self._ws_provider = ws_provider
@@ -398,6 +403,19 @@ class ChannelManager:
         """Return whether this controller owns the current account lease."""
         return self._owns_current_account(account_id)
 
+    def owned_account_ids(self) -> list[str]:
+        """Return the accounts whose current lease this controller holds."""
+        return [account_id for account_id in self._leases if self._owns_current_account(account_id)]
+
+    async def account_runs_elsewhere(self, session: AsyncSession, account_id: str) -> bool:
+        """Return whether another controller holds the account's unexpired lease."""
+        if self._owns_current_account(account_id):
+            return False
+        owner = await self._lease_store.current_owner_in_session(
+            session, f"channel-account:{account_id}"
+        )
+        return owner is not None and owner != self._controller_owner_id
+
     def get_config(self, account_id: str) -> ChannelAccountConfig | None:
         """Get the config for an account."""
         return self._configs.get(account_id)
@@ -500,7 +518,9 @@ class ChannelManager:
         """
         adapter = self.get_adapter(account_id)
         config = self._configs.get(account_id)
-        if adapter is None or config is None:
+        # The path's channel type must be the account's: a public path of one type
+        # (WhatsApp) never reaches another type's verifier.
+        if adapter is None or config is None or config.channel_type != channel_type:
             logger.warning(
                 "channel manager: webhook for unknown account",
                 extra={
@@ -531,6 +551,26 @@ class ChannelManager:
         if callable(handler):
             return cast(dict[str, Any] | None, await handler(body))
         return None
+
+    async def verify_subscription_token(
+        self, *, channel_type: str, account_id: str, token: str
+    ) -> bool:
+        """Whether ``token`` is the account's ``verify_token`` credential.
+
+        Read from the store and the account's credentials, so any replica answers a
+        platform's subscription challenge, not only the one running the adapter.
+        """
+        from cognis.store.queries import get_channel_account
+
+        async with self._session_factory() as session:
+            row = await get_channel_account(session, account_id)
+        if row is None or row.channel_type != channel_type or not token:
+            return False
+        if "verify_token" not in (row.credential_refs or {}):
+            return False
+        credentials = await self._resolve_credentials(_row_to_config(row))
+        expected = credentials.get("verify_token", "")
+        return bool(expected) and hmac.compare_digest(token.encode(), expected.encode())
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -663,6 +703,7 @@ class ChannelManager:
         credentials may be system secrets, runs only on executors of the instance; a user's
         channel runs on those and on the user's own executors.
         """
+        from cognis.core.executor_policy import executor_is_inference_only
         from cognis.store.queries import get_executor_row
 
         if self._ws_provider is None:
@@ -678,11 +719,22 @@ class ChannelManager:
         if not candidates:
             return None
         owners: dict[str, str | None] = {}
+        inference_only: set[str] = set()
         async with self._session_factory() as session:
             for executor_id in candidates:
-                row = await get_executor_row(session, executor_id)
-                if row is not None:
+                row = await get_executor_row(session, executor_id, defer_observed_tools=True)
+                if row is None:
+                    continue
+                if executor_is_inference_only(row):
+                    inference_only.add(executor_id)
+                else:
                     owners[executor_id] = row.owner_email
+
+        if config.executor_id in inference_only:
+            raise ChannelExecutorNotAllowed(
+                f"Channel account {config.account_id} may not run on executor "
+                f"{config.executor_id}: it serves inference only and runs no channels."
+            )
 
         def allowed(executor_id: str) -> bool:
             if executor_id not in owners:
@@ -1219,12 +1271,22 @@ class ChannelManager:
         credentials: dict[str, str] = {}
         for ref_name, secret_name in config.credential_refs.items():
             try:
-                value = await self._secrets_provider.get_secret(
-                    name=secret_name,
-                    user_id=config.user_email,
-                    agent_id=config.agent_id,
-                    include_system=is_shared_owner_email(config.user_email),
-                )
+                reference = parse_value_reference(secret_name)
+                if reference is not None and reference.kind == "credential":
+                    # The owner's own credential, as for an MCP server of theirs.
+                    if self._credentials_provider is None:
+                        raise RuntimeError("no credentials provider")
+                    resolution = await self._credentials_provider.resolve_owner_value(
+                        reference.name, reference.field, user_email=config.user_email
+                    )
+                    value = reference.prefix + str(resolution.value)
+                else:
+                    value = await self._secrets_provider.get_secret(
+                        name=secret_name,
+                        user_id=config.user_email,
+                        agent_id=config.agent_id,
+                        include_system=is_shared_owner_email(config.user_email),
+                    )
                 credentials[ref_name] = value
             except SystemSecretNotAvailable:
                 raise
@@ -1239,9 +1301,10 @@ class ChannelManager:
                     },
                 )
         # Also include non-secret settings that adapters need as credentials
-        # (e.g., API URLs, phone numbers)
+        # (e.g., API URLs, phone numbers). A named credential that did not resolve stays
+        # missing: readable settings never stand in for it.
         for key, value in config.settings.items():
-            if key not in credentials and isinstance(value, str):
+            if key not in config.credential_refs and isinstance(value, str):
                 credentials[key] = value
         return credentials
 

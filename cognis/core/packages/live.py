@@ -897,6 +897,30 @@ class LiveReader:
         row = await self.workflow(workflow_id)
         return workflow_definition_digest(dict(row.definition or {})) if row is not None else None
 
+    async def agent(self, agent_id: str) -> Any:
+        """An agent row by ID (any owner: the caller decides whether it may be used)."""
+        from cognis.store.queries import get_agent
+
+        async with self.factory() as db:
+            return await get_agent(db, agent_id)
+
+    async def hook_assignment(self, agent_id: str, hook_id: str) -> Any:
+        """An agent's assignment of one hook, or None."""
+        from cognis.store.models import AgentHookAssignmentRow
+
+        async with self.factory() as db:
+            return await db.get(AgentHookAssignmentRow, (agent_id, hook_id))
+
+    async def running_hook_digest(self, hook_id: str) -> str | None:
+        """The digest of the definition the owner's agents run for ``hook_id`` now,
+        or None when it resolves to none (``core.hooks.resolve_hook``)."""
+        from cognis.core.hooks import resolve_hook
+        from cognis.core.packages.agent_resources import hook_definition_digest
+
+        async with self.factory() as db:
+            found = await resolve_hook(db, self.owner, hook_id)
+        return hook_definition_digest(found[0] if found is not None else None)
+
     async def schedules(self) -> list[Schedule]:
         """The owner's schedules, read once."""
         if self._schedules is None:

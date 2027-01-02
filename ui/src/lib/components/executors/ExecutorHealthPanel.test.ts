@@ -70,6 +70,7 @@ function executor(overrides: Partial<ExecutorConfig> = {}): ExecutorConfig {
     ollama_port: 11434,
     ollama_endpoint: 'http://127.0.0.1:11434',
     local_inference_config_status: 'confirmed',
+    inference_only: false,
     status: 'active',
     runtime_state: 'active',
     desired_config_version: 1,

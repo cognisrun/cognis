@@ -1,6 +1,8 @@
 """The way in for programs with an access key: who asks, and how often they may be wrong.
 
-Beside :class:`FederationGate`, which proves other instances by their signature. Whatever is
+Beside :class:`FederationGate`, which proves other instances by their signature, and independent
+of it: keys work in every federation mode and without this instance's federation key, unless
+the administrator turned them off (``a2a.access_keys_enabled``). Whatever is
 wrong with a key gets the same answer: a key that is missing, unknown, expired or revoked, one of
 another agent, an agent that does not exist, and an owner who is disabled.
 
@@ -18,8 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.core.a2a.access_keys import AccessKeys, KeyCaller, claimed_key
 from cognis.core.a2a.agents import RemoteAgents
-from cognis.core.federation.gate import FederationGate, FederationRateLimitedError, RateLimit
+from cognis.core.federation.gate import (
+    CLIENT_FACTOR,
+    FederationInactiveError,
+    FederationRateLimitedError,
+    RateLimit,
+)
 from cognis.core.federation.key_source import client_network
+from cognis.core.federation.policy import FederationPolicy, ProgramRefusal
 from cognis.core.federation.tokens import FederationAuthError
 
 WRONG_PER_ADDRESS: Final = 60
@@ -32,27 +40,35 @@ class KeyGate:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
+        policy: FederationPolicy,
         keys: AccessKeys,
         agents: RemoteAgents,
     ) -> None:
         """``keys`` says whose a key is, and ``agents`` what it allows."""
         self._session_factory = session_factory
+        self._policy = policy
         self._keys = keys
         self._agents = agents
+        self._clients = RateLimit("program_client")
         self._wrong_from = RateLimit("access_key_address")
         self._wrong_for = RateLimit("access_key")
         self._programs = RateLimit("program")
 
-    async def admit(
-        self, gate: FederationGate, presented: str, agent_id: str, *, client_ip: str
-    ) -> KeyCaller:
+    async def admit(self, presented: str, agent_id: str, *, client_ip: str) -> KeyCaller:
         """Return the program that may use the agent now.
 
-        Raises :class:`FederationInactiveError`, :class:`FederationRateLimitedError`, and
-        :class:`FederationAuthError`, which is the same for every reason.
+        Raises :class:`FederationInactiveError` while no key can work here, so the routes do
+        not exist, :class:`FederationRateLimitedError`, and :class:`FederationAuthError`, which
+        is the same for every other reason.
         """
-        state = await gate.open_for(client_ip)
+        state = await self._policy.read()
+        if state.program_refusal(None) in (
+            ProgramRefusal.ACCESS_KEYS_DISABLED,
+            ProgramRefusal.NO_PUBLIC_ADDRESS,
+        ):
+            raise FederationInactiveError
         address, claimed = client_network(client_ip), claimed_key(presented)
+        await self._clients.check(address, CLIENT_FACTOR * state.inbound_requests_per_minute)
         if await self._wrong_from.is_reached(address, WRONG_PER_ADDRESS) or (
             claimed and await self._wrong_for.is_reached(claimed, WRONG_PER_KEY)
         ):

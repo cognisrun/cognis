@@ -405,6 +405,38 @@ async def test_an_answer_that_may_be_lost_is_not_sent_again(
     assert len(setup.agent.messages) == 2
 
 
+@sqlite
+async def test_a_retry_that_failed_can_be_retried(setup: Setup) -> None:
+    async def short(context: Any, updater: Any, queue: Any) -> None:
+        await begin(context, updater, queue)
+        await updater.complete(updater.new_agent_message([part("At one.")]))
+
+    refusals = 2
+
+    async def refuse(request: Request) -> Response | None:
+        nonlocal refusals
+        if not request.url.path.endswith("message:send") or refusals == 0:
+            return None
+        refusals -= 1
+        return Response(status_code=400)
+
+    setup.agent.work = short
+    setup.agent.before = refuse
+    chat = await Chat.start(setup.app, (await setup.add())["agent_id"])
+    await chat.send("When does it go?")
+    failed = await chat.idle()
+    assert failed.status == "failed"
+    await chat.retry(failed.turn_id)
+    # The retry failed as well, and that turn can be tried again too.
+    retried = await chat.idle()
+    assert retried.status == "failed" and retried.turn_id != failed.turn_id
+    await chat.retry(retried.turn_id)
+
+    assert (await chat.idle()).status == "completed"
+    assert (await chat.said("assistant"))[-1] == "At one."
+    assert [turn.status for turn in await chat.turns()] == ["failed", "failed", "completed"]
+
+
 @both_databases
 async def test_stop_reaches_the_agent(setup: Setup) -> None:
     async def work(context: Any, updater: Any, queue: Any) -> None:

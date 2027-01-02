@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import delete, select, update
 
+from cognis.core.controller_mcp import HOST_EXECUTOR, host_refusal
+from cognis.core.executor_policy import executor_is_inference_only, inference_only_refusal
 from cognis.core.mcp_credentials import resolve_mcp_credential
 from cognis.core.mcp_oauth import MCPOAuthError
 from cognis.core.mcp_reference_access import (
@@ -25,6 +28,7 @@ from cognis.core.mcp_values import (
     visible_auth_config,
     visible_config_values,
 )
+from cognis.core.packages.ownership import OwnedByAppError, structure_owner
 from cognis.models.credential import CredentialAccessError
 from cognis.models.tool import MCP_SERVER_IDS_KEY, MCPServerConfig, effective_mcp_auth_config
 from cognis.ownership import is_shared_owner_email
@@ -45,6 +49,34 @@ class MCPManagementError(ValueError):
     def __init__(self, message: str, *, code: str = "mcp_management_error") -> None:
         super().__init__(message)
         self.code = code
+
+
+# What an installed app's setup decides about its servers: where they are, how they sign
+# in (shared sign-in group, origins, scopes, client) and who calls them. Only the app's
+# plan and apply change these; names, descriptions and timeouts stay editable.
+_APP_FIXED_FIELDS = ("url", "auth_config", "host")
+
+
+async def app_server_refusal(
+    session: Any, existing: Any, updates: dict[str, Any]
+) -> OwnedByAppError | None:
+    """The refusal of ``updates`` when they change where or how an installed app's
+    server connects (``packages.ownership``); None when the update is allowed."""
+    changed = False
+    for field in _APP_FIXED_FIELDS:
+        if field not in updates:
+            continue
+        if field == "auth_config":
+            headers = updates.get("headers", existing.headers)
+            after = effective_mcp_auth_config(updates[field], headers).model_dump(mode="json")
+            before = effective_mcp_auth_config(existing.auth_config, existing.headers)
+            changed |= after != before.model_dump(mode="json")
+        else:
+            changed |= updates[field] != getattr(existing, field)
+    if not changed:
+        return None
+    owner = await structure_owner(session, ("mcp_server",), existing.server_id)
+    return OwnedByAppError(owner) if owner is not None else None
 
 
 ReconfigureCallback = Callable[[str, str], Awaitable[None]]
@@ -82,6 +114,7 @@ def _server_payload(row: Any) -> dict[str, Any]:
         "auth_config": auth_payload,
         "timeout_seconds": row.timeout_seconds,
         "status": row.status,
+        "host": row.host,
         "updated_at": row.updated_at.isoformat(),
     }
 
@@ -180,9 +213,24 @@ async def handle_mcp_management_action(
         except ValueError as exc:
             raise MCPManagementError(str(exc)) from exc
         await _authorize_write(deps, actor_email, config)
+        host = str(arguments.get("host") or HOST_EXECUTOR)
         async with deps.session_factory() as session:
+            refusal = await host_refusal(
+                session,
+                SimpleNamespace(
+                    transport=config.transport,
+                    auth_config=config.auth_config,
+                    headers=config.headers,
+                    owner_email=actor_email,
+                    server_id=None,
+                ),
+                host,
+            )
+            if refusal is not None:
+                raise MCPManagementError(refusal[1])
             row = await create_mcp_server(
                 session,
+                host=host,
                 server_id=config.server_id,
                 name=config.name,
                 transport=config.transport,
@@ -220,6 +268,7 @@ async def handle_mcp_management_action(
                 "auth_config",
                 "timeout_seconds",
                 "description",
+                "host",
             )
             if key in arguments
         }
@@ -229,6 +278,10 @@ async def handle_mcp_management_action(
         stored_auth = effective_mcp_auth_config(existing.auth_config, existing.headers)
         if isinstance(updates.get("auth_config"), dict):
             updates["auth_config"] = preserve_masked_auth(updates["auth_config"], stored_auth)
+        async with deps.session_factory() as session:
+            owned = await app_server_refusal(session, existing, updates)
+        if owned is not None:
+            raise MCPManagementError(str(owned), code=owned.code)
         merged = {
             key: updates.get(key, getattr(existing, key))
             for key in (
@@ -252,6 +305,19 @@ async def handle_mcp_management_action(
             await _authorize_write(deps, actor_email, config, previous=existing)
         revision = _parse_revision(str(expected))
         async with deps.session_factory() as session:
+            refusal = await host_refusal(
+                session,
+                SimpleNamespace(
+                    transport=config.transport,
+                    auth_config=merged["auth_config"],
+                    headers=merged["headers"],
+                    owner_email=actor_email,
+                    server_id=server_id,
+                ),
+                str(updates.get("host", existing.host)),
+            )
+            if refusal is not None:
+                raise MCPManagementError(refusal[1])
             result = await session.execute(
                 update(MCPServerRow)
                 .where(
@@ -302,6 +368,14 @@ async def handle_mcp_management_action(
                 raise MCPManagementError(
                     f"MCP server is assigned to executor(s): {', '.join(references)}"
                 )
+            # Its sign-in state references the server: it goes in the same commit.
+            releases = (
+                await deps.oauth_service.forget_server(
+                    session, owner_email=actor_email, server_id=server_id
+                )
+                if deps.oauth_service is not None
+                else []
+            )
             result = await session.execute(
                 delete(MCPServerRow).where(
                     MCPServerRow.server_id == server_id,
@@ -312,6 +386,8 @@ async def handle_mcp_management_action(
             if result.rowcount != 1:
                 raise MCPManagementError("MCP server changed; inspect it and retry")
             await session.commit()
+        if releases and deps.oauth_service is not None:
+            await deps.oauth_service.release_forgotten(releases)
         return {"status": "deleted", "server_id": server_id}
     if action.startswith("assignments_"):
         executor_id = str(arguments["executor_id"])
@@ -369,6 +445,8 @@ async def handle_mcp_management_action(
             ).scalar_one_or_none()
             if row is None or int(row.desired_config_version or 0) != expected:
                 raise MCPManagementError("Executor configuration changed; inspect it and retry")
+            if action != "assignments_remove" and requested and executor_is_inference_only(row):
+                raise MCPManagementError(inference_only_refusal(executor_id))
             current = list((row.config or {}).get(MCP_SERVER_IDS_KEY, []))
             if action == "assignments_set":
                 updated = requested

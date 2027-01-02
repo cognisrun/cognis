@@ -108,6 +108,28 @@ def harness_host_refusal(
     return None
 
 
+def harness_host_returning(
+    executor: Any, *, provider_owner: str | None, harness: HarnessKind
+) -> bool:
+    """Whether ``executor`` hosts ``harness`` again once it is back, as after a restart.
+
+    It may host now, it is connected and still applying its settings, or it is offline
+    and hosted this harness when it was last connected. Any other refusal stays final.
+    """
+
+    refusal = harness_host_refusal(executor, provider_owner=provider_owner, harness=harness)
+    if refusal in {None, HarnessHostRefusal.CONFIGURATION_PENDING}:
+        return True
+    if refusal is not HarnessHostRefusal.OFFLINE:
+        return False
+    metadata = executor.runtime_metadata or {}
+    capabilities = ExecutorCapabilities.model_validate(metadata.get("capabilities") or {})
+    if harness_needs_local_inference(executor) and not executor_local_inference_enabled(executor):
+        # Its settings turned off what it needs; a restart does not change that.
+        return False
+    return capabilities.harness_v1 and harness_status(metadata, harness) is not None
+
+
 class HarnessHostState(StrEnum):
     """Whether a harness can run on an executor, as people and agents see it."""
 

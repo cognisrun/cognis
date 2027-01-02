@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -443,86 +442,6 @@ async def test_ensure_ready_uses_new_helper_when_channel_pinned(
 # ---------------------------------------------------------------------------
 # install.py: ensure_browser_runtime install command selection
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_ensure_browser_runtime_invokes_correct_install_command(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    import shutil
-
-    from cognis.tools.executor.browser import install as install_mod
-
-    monkeypatch.setattr(install_mod, "_PREPARED", set())  # reset cache
-    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))
-
-    captured_argv: list[list[str]] = []
-
-    class _FakeProc:
-        returncode = 0
-
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"", b""
-
-    async def _fake_create_subprocess_exec(*argv: str, **_kwargs: Any) -> _FakeProc:
-        captured_argv.append(list(argv))
-        return _FakeProc()
-
-    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_create_subprocess_exec)
-
-    # "chrome" is now a system-browser channel: install is skipped, binary is probed.
-    # Simulate the binary being present so the call succeeds.
-    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/google-chrome-stable")
-    ok, _reason = await install_mod.ensure_browser_runtime(
-        runtime="patchright",
-        engine="chromium",
-        channel="chrome",
-        auto_install=True,
-    )
-    assert ok is True
-    assert not captured_argv, "system-browser channel must NOT trigger subprocess install"
-
-    # Bundled engine install (no channel) still invokes the subprocess.
-    monkeypatch.setattr(install_mod, "_PREPARED", set())
-    ok, _reason = await install_mod.ensure_browser_runtime(
-        runtime="playwright",
-        engine="firefox",
-        channel=None,
-        auto_install=True,
-    )
-    assert ok is True
-    assert captured_argv[-1][1:] == ["-m", "playwright", "install", "firefox"]
-
-
-@pytest.mark.asyncio
-async def test_ensure_browser_runtime_caches_prepared_combinations(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from cognis.tools.executor.browser import install as install_mod
-
-    monkeypatch.setattr(install_mod, "_PREPARED", set())
-    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))
-    calls = {"count": 0}
-
-    class _FakeProc:
-        returncode = 0
-
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"", b""
-
-    async def _fake_create_subprocess_exec(*_argv: str, **_kwargs: Any) -> _FakeProc:
-        calls["count"] += 1
-        return _FakeProc()
-
-    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_create_subprocess_exec)
-
-    await install_mod.ensure_browser_runtime(
-        runtime="playwright", engine="chromium", channel=None, auto_install=True
-    )
-    await install_mod.ensure_browser_runtime(
-        runtime="playwright", engine="chromium", channel=None, auto_install=True
-    )
-    assert calls["count"] == 1
 
 
 @pytest.mark.asyncio

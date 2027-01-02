@@ -430,6 +430,9 @@ _PUBLIC_LINK_PREVIEW_ICON_PATH = re.compile(
     r"/api/v1/public/link-previews/dlv_[0-9a-f]{32}/icon\.png"
 )
 _PUBLIC_SSO_PATH = re.compile(r"/api/auth/sso/[a-z0-9-]{1,32}/(?:start|callback)")
+# Meta calls a WhatsApp account's webhook without a session; the route checks Meta's
+# verify token (GET) and App Secret signature (POST) itself.
+_PUBLIC_WHATSAPP_WEBHOOK_PATH = re.compile(r"/api/v1/channels/webhook/whatsapp/[A-Za-z0-9_-]{1,64}")
 _MAP_TILE_PATH = re.compile(r"/api/v1/deliverables/[^/]+/map-tiles/[0-9]+/[0-9]+/[0-9]+\.png")
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
     r"/api/v1/deliverables/standalone-assets/assets/[A-Za-z0-9_./-]+"
@@ -537,6 +540,11 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 return JSONResponse(status_code=404, content={"detail": "Not found"})
             return await call_next(request)
         if (request.method.upper(), request.url.path) in PUBLIC_ROUTES:
+            return await call_next(request)
+        if (
+            request.method.upper() in {"GET", "POST"}
+            and _PUBLIC_WHATSAPP_WEBHOOK_PATH.fullmatch(request.url.path) is not None
+        ):
             return await call_next(request)
         if request.method.upper() == "GET" and (
             _PUBLIC_STANDALONE_ASSET_PATH.fullmatch(request.url.path) is not None

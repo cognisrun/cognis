@@ -81,7 +81,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 - name: COGNIS_REQUIRE_EXTERNAL_CRYPTO
   value: {{ .Values.crypto.requireExternal | quote }}
 - name: COGNIS_MNEMORY_URL
-  value: {{ .Values.config.mnemoryUrl | quote }}
+  value: {{ ternary .Values.config.mnemoryUrl "" (.Values.mnemory.enabled | default false) | quote }}
 - name: COGNIS_INTARIS_URL
   value: {{ .Values.config.intarisUrl | quote }}
 - name: COGNIS_PUBLIC_BASE_URL

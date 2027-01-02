@@ -430,7 +430,7 @@ async def test_listing_reports_sharing_and_identity_marks(library_app):
     app, client = library_app
     async with app.state.session_factory() as session:
         await session.execute(
-            sa.update(Agent).values(avatar_image_id="img_lumi", avatar_url="/legacy.png")
+            sa.update(Agent).values(avatar_image_id="img_mara", avatar_url="/legacy.png")
         )
         await session.execute(
             sa.update(ProjectRow).values(metadata_json={"icon": "rocket", "color": "#112233"})
@@ -446,7 +446,7 @@ async def test_listing_reports_sharing_and_identity_marks(library_app):
     assert shared["sharing"] == ["project"]
     assert (
         shared["agent_avatar_url"]
-        == "/api/v1/images/img_lumi?size=256&conversation_id=library-shared"
+        == "/api/v1/images/img_mara?size=256&conversation_id=library-shared"
     )
     assert shared["project_icon"] == "rocket"
     assert shared["project_color"] == "#112233"

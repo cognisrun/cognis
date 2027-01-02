@@ -34,6 +34,7 @@ from cognis.store.hook_schema import (
     ensure_hook_run_separately,
 )
 from cognis.store.migrations.compat import normalize_legacy_profile_override_revision
+from cognis.store.model_grades_schema import ensure_model_grades_schema
 from cognis.store.models import Base, Setting
 from cognis.store.queries import (
     count_users,
@@ -223,6 +224,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(ensure_hook_activation_boundary)
         await conn.run_sync(ensure_hook_handoff)
         await conn.run_sync(ensure_hook_run_separately)
+        await conn.run_sync(ensure_model_grades_schema)
         await conn.run_sync(_ensure_session_lifecycle_columns)
         await conn.run_sync(_ensure_delegate_lineage_column)
         await conn.run_sync(_ensure_session_compaction_columns)
@@ -345,6 +347,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
 
         await conn.run_sync(ensure_project_agent_sharing)
         from cognis.store.packages_schema import (
+            ensure_package_checks,
             ensure_package_picks,
             ensure_package_plan_callers,
             ensure_package_plan_project,
@@ -359,6 +362,10 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(ensure_package_picks)
         await conn.run_sync(ensure_package_release_source)
         await conn.run_sync(ensure_package_status_line)
+        await conn.run_sync(ensure_package_checks)
+        from cognis.store.controller_mcp_schema import ensure_controller_mcp
+
+        await conn.run_sync(ensure_controller_mcp)
         from cognis.store.skill_shares_schema import ensure_skill_shares_and_store
 
         await conn.run_sync(ensure_skill_shares_and_store)
@@ -471,6 +478,9 @@ def _ensure_notification_inbox(sync_conn: object) -> None:
     from cognis.store.models import InboxNotificationRow
 
     cast(Any, InboxNotificationRow.__table__).create(sync_conn, checkfirst=True)
+    from cognis.store.setup_schema import ensure_system_notice_schema
+
+    ensure_system_notice_schema(cast(Any, sync_conn))
 
 
 def _ensure_notification_attention_columns(sync_conn: object) -> None:

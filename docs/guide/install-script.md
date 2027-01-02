@@ -6,8 +6,10 @@ The quickest way to run Cognis on one Linux or macOS machine:
 curl -fsSL https://cognis.run/install.sh | sh
 ```
 
-The script installs the controller with Mnemory and Intaris, creates your admin
-account, and connects the same machine as an executor under its host name. It
+The script installs the controller with Intaris, creates your admin account,
+and connects the same machine as an executor under its host name. Mnemory
+(long-term memory for agents) is optional: add `--with-mnemory`, now or in a
+later run. Installs made before this choice keep Mnemory. It
 never uses sudo, sends no telemetry, and keeps existing settings and data when
 you run it again. Read it first at <https://cognis.run/install.sh>.
 
@@ -55,7 +57,8 @@ curl -fsSL https://cognis.run/install.sh | sh -s -- --help
 
 | Option | Environment | Meaning |
 |---|---|---|
-| `--controller` | | Install only the controller, Mnemory and Intaris |
+| `--controller` | | Install only the controller and Intaris (and Mnemory) |
+| `--with-mnemory` | `COGNIS_WITH_MNEMORY=1` | Also install Mnemory; a later run with it adds Mnemory to an existing install |
 | `--executor` | | Install only an executor for an existing controller |
 | `--method native\|brew\|uv\|docker` | `COGNIS_INSTALL_METHOD` | Choose the method |
 | `--dir PATH` | `COGNIS_DIR` | Data directory (native `~/.cognis`, Docker `~/cognis`) |

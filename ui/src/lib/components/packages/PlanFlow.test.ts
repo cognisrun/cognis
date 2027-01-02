@@ -80,7 +80,7 @@ describe('plan flow', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Review changes' }));
     // Blank text values are left out; the server fills their defaults.
     const { triage_rules: _blank, ...config } = saved.config;
-    await waitFor(() => expect(createPlan).toHaveBeenCalledWith({ package_id: 'cognis.journal', configuration_id: saved.id, action: 'configure', config }));
+    await waitFor(() => expect(createPlan).toHaveBeenCalledWith({ package_id: 'cognis.journal', configuration_id: saved.id, action: 'configure', config: { ...config, capture_agents: [] } }));
   });
 
   it('returns a stale adoption to its form with the chosen inputs, so ambiguity can be resolved again', async () => {

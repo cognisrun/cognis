@@ -509,6 +509,7 @@ def test_dashboard_issues_have_a_fixed_result_cap(
                     )
                     executor.status = "active"
                     executor.runtime_state = "offline"
+                    executor.last_observed_at = datetime.now(UTC) - EXECUTOR_OFFLINE_GRACE * 2
                 await session.commit()
 
         client.portal.call(_seed)
@@ -557,6 +558,15 @@ def test_dashboard_issues_suppress_recent_transient_executor_disconnect(
                 expired.status = "active"
                 expired.runtime_state = "offline"
                 expired.last_observed_at = now - EXECUTOR_OFFLINE_GRACE
+                # Added in Setup and not connected yet: waiting, not broken.
+                added = await create_executor(
+                    session,
+                    executor_id="exec-added",
+                    name="Added",
+                    executor_type="websocket",
+                    owner_email="owner@example.com",
+                )
+                added.status = "active"
                 await session.commit()
 
         client.portal.call(_seed)
@@ -570,6 +580,7 @@ def test_dashboard_issues_suppress_recent_transient_executor_disconnect(
             if issue["kind"] == "executor_unavailable"
         }
         assert unavailable_ids == {"exec-expired"}
+        assert "exec-added" not in {issue["resource"]["id"] for issue in payload["issues"]}
 
 
 def test_schedule_issue_dismissal_is_incident_scoped_and_survives_reconciliation(

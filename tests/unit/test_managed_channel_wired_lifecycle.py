@@ -21,6 +21,7 @@ from cognis.models.channel import ChannelAccountConfig, ChannelCapabilities, Inb
 from cognis.models.config import ModelInfo
 from cognis.models.session import ConversationContext
 from cognis.models.tool import ToolCall
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store import queries
 from cognis.store.models import (
     ChannelDeliveryOutboxRow,
@@ -241,6 +242,7 @@ async def test_wired_managed_channel_lifecycle(
     llm = _ScriptedLLM()
     llm.set_artifact_store = lambda store: None
     llm.set_reauthorization_observer = lambda observer: None
+    llm.set_executor_recovery_notices = lambda dispatcher: None
     llm.close = AsyncMock()
     llm.aclose = AsyncMock()
     llm.resolve_model = AsyncMock(return_value="test-model")
@@ -316,7 +318,7 @@ async def test_wired_managed_channel_lifecycle(
         providers = build_registry(*args, **kwargs)
         providers.llm = llm
         providers.guardrails = guardrails
-        providers.memory = memory
+        providers.memory = MemoryBackends({"mnemory": memory})
         return providers
 
     monkeypatch.setattr(app_module, "build_provider_registry", external_providers)

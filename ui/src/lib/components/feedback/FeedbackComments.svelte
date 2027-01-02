@@ -4,7 +4,7 @@
   import type { FeedbackEntryVersion, FeedbackThread } from '$lib/feedback/types';
   import type { FeedbackReviewSource } from '$lib/feedback/review-selection';
   import { feedbackSourceState, isOutdated, targetSummary, viewedAnchor } from '$lib/feedback/target-summary';
-  import { commentStatus, entrySent, sendableEntry } from '$lib/feedback/thread-status';
+  import { commentStatus, entrySent, sendableBy } from '$lib/feedback/thread-status';
   import FeedbackThreadItem from './FeedbackThreadItem.svelte';
   import TargetQuote from './TargetQuote.svelte';
   import UnsentReply from './UnsentReply.svelte';
@@ -41,7 +41,7 @@
   });
   // Only open human comments can be sent; agent answers and resolved threads stay out.
   const sendable = $derived($snapshot.threads.filter(thread => thread.state === 'open' && !thread.hidden)
-    .map(thread => ({ thread, entries: thread.entries.filter(sendableEntry) }))
+    .map(thread => ({ thread, entries: thread.entries.filter(entry => sendableBy(entry, $snapshot.source?.capabilities)) }))
     .filter(value => value.entries.length));
   // Unsent comments start selected; an explicit tick or untick overrides that per comment version.
   let overrides = $state<Record<string, boolean>>({});

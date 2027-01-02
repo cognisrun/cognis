@@ -42,6 +42,7 @@ from cognis.models.workflow import (
     WorkflowState,
     pin_effective_workflow,
 )
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.runtime_context import (
     current_effective_working_directory,
     current_executor_environment,
@@ -957,6 +958,7 @@ async def _engine_runtime(
         session_factory=session_factory,
         providers=SimpleNamespace(
             llm=AsyncMock(),
+            memory=MemoryBackends({}),
             guardrails=SimpleNamespace(
                 record_events=AsyncMock(return_value=SimpleNamespace(ok=True))
             ),
@@ -2051,6 +2053,66 @@ async def test_deterministic_scope_uses_acknowledged_session_policy(
         else:
             guardrails.declare_workflow_step.assert_awaited_once()
             assert binding.declaration is guardrails.declare_workflow_step.call_args.args[0]
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_tool_step_evaluates_under_the_policy_intaris_acknowledged_for_it(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rules-only evaluation context depends on the step's acknowledged profile,
+    so a task step must see the acknowledgement of its own policy refresh."""
+    from cognis.core.policy_acknowledgements import (
+        acknowledged_session_policy,
+        policy_acknowledgement,
+    )
+
+    rules = {
+        "evaluation_policy_version": "hybrid_v1",
+        "profile": "rules",
+        "preset": "cautious",
+        "judge": {"mode": "off"},
+    }
+    loop = _DeterministicAgentLoop()
+    db_engine, _, engine, task, _ = await _engine_runtime(tmp_path, agent_loop=loop)
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="read",
+                description="Read",
+                parameters={"type": "object"},
+                source=ToolSource(type="executor"),
+                read_only=True,
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry)
+
+    async def refresh(session: object) -> dict:
+        # What SessionManager does once Intaris confirms the write.
+        with policy_acknowledgement(session.intaris_session_id, {"policy": rules}) as ack:
+            ack.acknowledge(rules)
+        return rules
+
+    engine._session_manager.refresh_intaris_session_policy.side_effect = refresh
+    seen: list[dict | None] = []
+
+    async def dispatch(ctx: object, call: object) -> ToolResult:
+        seen.append(acknowledged_session_policy(ctx.session.intaris_session_id))
+        return ToolResult(output="Read")
+
+    monkeypatch.setattr(loop, "execute_controller_tool", dispatch)
+    workflow = Workflow(
+        workflow_id="wf-acknowledged",
+        name="Acknowledged",
+        steps=[StepDefinition(name="read", type="tool_call", tool_call={"tool": "read"})],
+    )
+    try:
+        result = await engine.execute_workflow(task, workflow)
+        assert result.status == TaskStatus.COMPLETED
+        assert seen == [rules]
     finally:
         await db_engine.dispose()
 

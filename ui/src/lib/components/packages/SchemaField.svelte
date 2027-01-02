@@ -7,8 +7,9 @@
   import Input from '$lib/components/ui/Input.svelte';
   import { cronHint, defaultValue, isNullable, looksLikeCron, primaryType, withField, type SchemaChoices } from '$lib/packages';
   import { localTimezone, timezoneOptions } from '$lib/timezones';
-  import type { PackageConfigSchema } from '$lib/types/api';
+  import type { CredentialMetadata, PackageConfigSchema } from '$lib/types/api';
   import ArtifactPicker from './ArtifactPicker.svelte';
+  import NewCredential from './NewCredential.svelte';
   import SchemaField from './SchemaField.svelte';
 
   let { schema, value, path, name, required = false, errors, choices, locked = false, bare = false, agentId = '', onchange }: {
@@ -43,6 +44,10 @@
   const freeObject = $derived(type === 'object' && !schema.properties);
   let jsonText = $state<string | null>(null);
   let jsonError = $state('');
+  // Credentials saved from this field, listed until the form's own list is read again.
+  let saved = $state<CredentialMetadata[]>([]);
+  let entering = $state(false);
+  const integrationChoices = $derived(choices.integrations?.[schema['x-cognis-capability'] ?? ''] ?? []);
 
   function commitNumber(raw: string): void {
     if (raw === '') return onchange(undefined);
@@ -163,16 +168,36 @@
         <option value={zone}>{zone}{zone === localTimezone ? ' (local)' : ''}</option>
       {/each}
     </select>
+  {:else if widget === 'integration'}
+    <select id={fieldId} value={text} disabled={readOnly} aria-invalid={error ? 'true' : undefined} data-testid="integration-select"
+      class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
+      onchange={(event) => onchange(event.currentTarget.value || undefined)}>
+      <option value="">{integrationChoices.length === 1 ? `Automatic (${integrationChoices[0].title})` : integrationChoices.length ? 'Choose a connection…' : 'No connection yet'}</option>
+      {#each integrationChoices as item (item.configuration_id)}<option value={item.configuration_id}>{item.title}</option>{/each}
+    </select>
+    {#if !integrationChoices.length}
+      <p class="text-xs text-muted">Set up a connection under Integrations in Apps. Until then the app uses its agent's own tools.</p>
+    {/if}
   {:else if widget === 'executor' || widget === 'project' || widget === 'credential'}
     {@const options = widget === 'executor' ? choices.executors.map((item) => [item.executor_id, item.name])
       : widget === 'project' ? choices.projects.map((item) => [item.project_id, item.name])
-      : choices.credentials.map((item) => [item.credential_id, item.label])}
-    <select id={fieldId} value={text} disabled={readOnly} aria-invalid={error ? 'true' : undefined}
-      class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
-      onchange={(event) => onchange(event.currentTarget.value || undefined)}>
-      <option value="">{required ? 'Select…' : 'None'}</option>
-      {#each options as [optionValue, optionLabel] (optionValue)}<option value={optionValue}>{optionLabel}</option>{/each}
-    </select>
+      : [...choices.credentials, ...saved.filter((item) => !choices.credentials.some((known) => known.credential_id === item.credential_id))]
+        .map((item) => [item.credential_id, item.label])}
+    <div class="flex min-w-0 items-center gap-2">
+      <select id={fieldId} value={text} disabled={readOnly} aria-invalid={error ? 'true' : undefined}
+        class="w-full min-w-0 rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
+        onchange={(event) => onchange(event.currentTarget.value || undefined)}>
+        <option value="">{required ? 'Select…' : 'None'}</option>
+        {#each options as [optionValue, optionLabel] (optionValue)}<option value={optionValue}>{optionLabel}</option>{/each}
+      </select>
+      {#if widget === 'credential' && !readOnly}
+        <Button variant="secondary" size="sm" onclick={() => { entering = true; }}>New…</Button>
+      {/if}
+    </div>
+    {#if entering}
+      <NewCredential {label} suggestedName={label} onClose={() => { entering = false; }}
+        onsaved={(credential) => { saved = [...saved, credential]; entering = false; onchange(credential.credential_id); }} />
+    {/if}
   {:else if type === 'boolean'}
     <label class="flex items-center gap-2 text-sm text-secondary">
       <input id={fieldId} type="checkbox" checked={value === true} disabled={readOnly} onchange={(event) => onchange(event.currentTarget.checked)} />

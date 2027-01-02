@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,6 +14,12 @@ from cognis.providers.llm.recovery import InferenceCandidate, InferencePlan
 from cognis.providers.llm.recovery_policy import RecoveryPolicy, RouteTarget
 from cognis.providers.llm.route_store import InferenceRouteStore
 from cognis.store.models import LLMProvider
+
+logger = logging.getLogger(__name__)
+
+GRADE_REFERENCES = frozenset(
+    f"cognis/{grade}" for grade in ("fast", "standard", "smart", "frontier")
+)
 
 
 @dataclass
@@ -115,6 +122,16 @@ async def build_inference_plan(
     if model and model.startswith("routes/"):
         task_type, model, provider_id = model.removeprefix("routes/"), None, None
     route_scope = owner
+    if (
+        model in GRADE_REFERENCES
+        and provider_id in (None, "cognis")
+        and not any(
+            route.config.name == model.removeprefix("cognis/") for route in await store.list(owner)
+        )
+    ):
+        # System agents name a grade; until a provider offers models and the planner
+        # creates the grades, they use the role binding like an agent without a model.
+        model = provider_id = None
     if model is None and provider_id is None:
         role = await store.role(task_type, owner)
         if role is not None:
@@ -165,6 +182,21 @@ async def build_inference_plan(
         )
         if row is None:
             raise ValueError("Inference target is unavailable")
+        if scope != "direct":
+            # Checked against ``row``, the configuration the candidate and its account
+            # fingerprint are built from: a target the provider no longer offers (not
+            # saved, and not listed under this configuration) is skipped, and the
+            # route's other targets still serve until the planner rebuilds it.
+            async with provider.session_factory() as session:
+                offered = await LiteLLMProvider._provider_offers_model(session, row, resolved)
+            if not offered:
+                logger.info(
+                    "Inference route target not offered route=%s provider=%s model=%s",
+                    binding_reference,
+                    target.provider_id,
+                    resolved,
+                )
+                continue
         account_fingerprint = provider_account_fingerprint(row)
         fingerprint = hashlib.sha256(
             json.dumps(

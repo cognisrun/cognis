@@ -107,11 +107,19 @@ class StepProfileUnavailableError(LookupError):
 
     code = STEP_PROFILE_UNAVAILABLE
 
-    def __init__(self, profile_id: str, referenced_by: str, *, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        profile_id: str,
+        referenced_by: str,
+        *,
+        detail: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        """``message`` replaces the default text for a profile that exists but is not allowed."""
         self.profile_id = profile_id
         self.referenced_by = referenced_by
         reason = f": {detail}" if detail else f" (selected by the {referenced_by})."
-        super().__init__(f"Step profile {profile_id!r} is no longer available{reason}")
+        super().__init__(message or f"Step profile {profile_id!r} is no longer available{reason}")
 
     @property
     def message(self) -> str:
@@ -199,6 +207,8 @@ _SEED_DEFERRED_BUILTINS = (
     "dashboard_dock",
     # Dismissing dashboard notices is occasional.
     "dashboard_notices",
+    # Setup and Doctor are occasional.
+    "cognis_setup",
     # Changing the person's app keyboard shortcuts is occasional.
     "app_keymap",
     # So is answering shares from other instances and changing one's profile.
@@ -220,6 +230,7 @@ _SEED_DEFERRED_BUILTINS = (
     "package_apply",
     "package_discard",
     "package_status",
+    "package_check",
     # Publishing and installing packages is rarer still.
     "package_publish",
     "package_export",
@@ -403,7 +414,11 @@ SEED_STEP_PROFILES: dict[str, StepProfileDefinition] = {
     "system:federation": StepProfileDefinition(
         profile_id="system:federation",
         name="Federation",
-        description="Turns for people on other Cognis instances: read the web and the clock, nothing else.",
+        description=(
+            "Turns for people on other Cognis instances and programs with an access key: the "
+            "web, the clock, and the knowledge bases and skills attached to the agent, nothing "
+            "else."
+        ),
         mode=StepProfileMode.HARD,
         config=StepProfileConfig(
             matrix={},
@@ -415,6 +430,13 @@ SEED_STEP_PROFILES: dict[str, StepProfileDefinition] = {
                     "builtin:format_datetime",
                     "builtin:web_search",
                     "builtin:web_fetch",
+                    # Only the agent's own: an agent context requires assignment
+                    # (cognis.knowledgebase.access.resolve_knowledgebase_access).
+                    "builtin:knowledgebase_search",
+                    "builtin:knowledgebase_read_source_context",
+                    # Only the skills attached to the agent itself
+                    # (cognis.core.skill_access.a2a_skill_limit).
+                    "builtin:skill_load",
                 ],
                 exclude=[],
             ),

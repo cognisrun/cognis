@@ -201,6 +201,8 @@ async def test_controllers_take_turns(world: World) -> None:
     ]
     assert len(api.requests) == 3
     assert executor.uploads() == 0
+    # Codex sets no cache lifetime; the field would only reopen its live thread.
+    assert all("prompt_cache_ttl" not in exchange["config"] for exchange in executor.exchanges())
 
 
 async def test_stop_and_go_on(world: World) -> None:
@@ -256,6 +258,31 @@ async def test_a_fallback_and_the_return(world: World) -> None:
     ]
     assert continues(api.requests[0], api.last)
     assert len(api.requests) == 3
+
+
+@pytest.mark.parametrize("limit", [150_000, None], ids=["limit", "model-window"])
+async def test_codex_compacts_within_the_context_window_limit(
+    world: World, limit: int | None
+) -> None:
+    api, chat = world.api, world.chat
+    # Codex itself holds an unknown model to a smaller window than 1M.
+    await world.stack.provider(
+        "large",
+        model="gpt-large",
+        model_info={"context_window": 240_000},
+        preset="codex_cli",
+        api_base=api.url,
+    )
+    chat.model, chat.context_window_limit = "gpt-large", limit
+    await world.executor()
+    await chat.turn("one")
+    # The adapter compacts at 90% of the window: 135,000 of the limit, 216,000 without.
+    api.input_tokens = 140_000
+    await chat.turn("two")
+    api.input_tokens = 1_500
+    api.reply(text("Third."))
+    assert (await chat.turn("three")).content == "Third."
+    assert len(chat.summaries()) == (1 if limit else 0)
 
 
 @pytest.mark.parametrize("how", ["command", "idle"])

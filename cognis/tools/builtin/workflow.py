@@ -305,6 +305,138 @@ PACKAGE_DISCARD_TOOL = ToolDefinition(
     read_only=False,
     mutation_kind="update",
 )
+
+
+def _setup_operation(
+    action: str,
+    summary: str,
+    kind: str,
+    properties: dict[str, Any] | None = None,
+    *,
+    example: dict[str, Any] | None = None,
+    side_effects: tuple[str, ...] = (),
+) -> NativeToolOperation:
+    """One action of ``cognis_setup``, selected by its ``action`` value."""
+    mutation_kind = ToolMutationKind(kind)
+    return NativeToolOperation(
+        operation=action,
+        summary=summary,
+        mutation_kind=mutation_kind,
+        input_schema={
+            "type": "object",
+            "properties": {"action": {"type": "string", "const": action}, **(properties or {})},
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        semantics=declared_default_semantics(mutation_kind),
+        examples=[{"action": action, **(example or {})}],
+        side_effects=list(side_effects),
+    )
+
+
+SETUP_TOOL = ToolDefinition(
+    name="cognis_setup",
+    description=(
+        "The person's Cognis setup and Doctor. get: setup progress, their choices, their main "
+        "assistant and the starters on offer. update: start or run setup again, move to a step, "
+        "record starters, time zone and language, finish or dismiss it. set_main_assistant: "
+        "which of the person's own agents quick switch opens and Fix it asks. doctor_run: check "
+        "for real (one call per model grade, a tool run on each executor, services and apps); "
+        "it costs a few model calls. doctor_report: the last result. notices: open system "
+        "notices with their subjects. Changes only in the person's own chat, and only when they "
+        "asked. Letting an assistant manage Cognis is theirs alone to turn on, in Settings."
+    ),
+    parameters={},
+    # Each action is its own operation, so a read is declared a read (plan mode, read-only
+    # profiles and the guardrails' declaration in ``guardrail_effects``).
+    native_operations=[
+        _setup_operation("get", "Setup progress, choices, main assistant and starters.", "read"),
+        _setup_operation(
+            "update",
+            "Start or run setup again, move to a step, record starters, time zone and "
+            "language, finish or dismiss it.",
+            "update",
+            {
+                "change": {
+                    "type": "string",
+                    "enum": ["start", "step", "complete", "dismiss"],
+                    "description": "For update.",
+                },
+                "step": {
+                    "type": "string",
+                    "enum": ["models", "executor", "assistant", "starters", "chat"],
+                },
+                "starters": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+                "timezone": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9_+./-]+$",
+                    "description": "An IANA time zone, such as Europe/Prague.",
+                },
+                "language": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+                    "description": "A BCP-47 language tag, such as cs or en-GB.",
+                },
+            },
+            example={"change": "step", "step": "starters"},
+            side_effects=("Changes the person's setup progress and choices.",),
+        ),
+        _setup_operation(
+            "set_main_assistant",
+            "Which of the person's own agents quick switch opens and Fix it asks.",
+            "update",
+            {"agent_id": {"type": "string", "description": "For set_main_assistant."}},
+            example={"agent_id": "assistant"},
+            side_effects=("Changes the person's main assistant.",),
+        ),
+        _setup_operation(
+            "doctor_run",
+            "Check for real: one call per model grade, a tool run on each executor, "
+            "services and apps.",
+            "update",
+            side_effects=(
+                "Spends inference: a few model calls, one per model grade. Runs a tool on "
+                "each executor and records a new Doctor report.",
+            ),
+        ),
+        _setup_operation("doctor_report", "The last Doctor result.", "read"),
+        _setup_operation("notices", "Open system notices with their subjects.", "read"),
+    ],
+    source=_SOURCE,
+    category="system",
+    profile_group="system",
+    read_only=False,
+    timeout_seconds=600,
+)
+PACKAGE_CHECK_TOOL = ToolDefinition(
+    name="package_check",
+    description=(
+        "Run the checks of an integration setup (a connection such as a mail, calendar "
+        "or chat service) and return whether each works: ok, failed with an error code, "
+        "or needs_authorization (the person signs in again in the service's settings). "
+        "A check renews the sign-in with the service's sign-in provider and lists the "
+        "service's tools with it; it calls no tool of the service. Run it after setting up or changing a connection, and when "
+        "an app that uses it reports trouble. Only for a setup the user owns."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "configuration_id": {
+                "type": "string",
+                "description": "The integration setup (pcfg_...) to check.",
+            },
+        },
+        "required": ["configuration_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="update",
+)
 PACKAGE_STATUS_TOOL = ToolDefinition(
     name="package_status",
     description=(

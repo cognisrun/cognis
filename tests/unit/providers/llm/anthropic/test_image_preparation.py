@@ -29,8 +29,9 @@ async def _session_factory() -> AsyncIterator[object]:
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("authorized", [False, True])
 @pytest.mark.parametrize("route", ["native", "executor", "proxy"])
+@pytest.mark.parametrize("guest", [False, True])
 async def test_anthropic_generation_normalizes_many_images_before_native_serialization(
-    monkeypatch: pytest.MonkeyPatch, streaming: bool, authorized: bool, route: str
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, authorized: bool, route: str, guest: bool
 ) -> None:
     source = io.BytesIO()
     Image.new("RGB", (4096, 1024), "red").save(source, format="PNG")
@@ -155,6 +156,11 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
         "cognis_conversation_id": "conv_images",
         "cognis_agent_id": "agent_images",
     }
+    # A guest of the owner's shared agent: the request runs on the owner's models,
+    # the images in the conversation are the guest's.
+    content_owner = "guest@test.local" if guest else "owner@test.local"
+    if guest:
+        identity["cognis_content_owner_email"] = content_owner
     try:
         if streaming:
             chunks = [chunk async for chunk in service.stream_generate(messages, **identity)]
@@ -190,7 +196,7 @@ async def test_anthropic_generation_normalizes_many_images_before_native_seriali
             )
             store.async_load.assert_not_awaited()
         authorization.assert_awaited_once()
-        assert authorization.await_args.kwargs["owner_email"] == identity["acting_user_email"]
+        assert authorization.await_args.kwargs["owner_email"] == content_owner
         assert (
             authorization.await_args.kwargs["conversation_id"] == identity["cognis_conversation_id"]
         )

@@ -156,6 +156,7 @@ from cognis.providers.llm.per_message_effort import (
     REASONING_EFFORT_SETTING_EVENT_FIELD,
 )
 from cognis.providers.llm.responses_bridge import RESPONSES_TOOL_CALL_TYPES
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.providers.memory.policy import MemoryRuntimePolicy, resolve_memory_policy
 from cognis.runtime_context import scoped_runtime_context
 from cognis.settings_schema import get_setting_spec
@@ -1439,7 +1440,7 @@ class ContextAssembler:
     def __init__(
         self,
         *,
-        memory: Any,
+        memory: MemoryBackends,
         guardrails: Any,
         llm: Any,
         session_cache: Any,
@@ -1477,7 +1478,7 @@ class ContextAssembler:
         cls,
         *,
         session_factory: async_sessionmaker[AsyncSession],
-        memory: Any,
+        memory: MemoryBackends,
         guardrails: Any,
         llm: Any,
         session_cache: Any,
@@ -1586,8 +1587,12 @@ class ContextAssembler:
         tool_schema_tokens_override: int | None = None,
         memory_policy: MemoryRuntimePolicy | None = None,
         first_turn_request: bool = False,
+        acting_owner: str | None = None,
     ) -> ContextAssemblyResult:
         """Build the LLM message list for a single turn.
+
+        ``acting_owner`` is whose models the turn uses (``StepContext.acting_owner``);
+        ``None`` is the session's user, the acting owner of a person's own agent.
 
         ``prior_context`` is an optional list of messages to inject after
         session history and before the user message.  Used by the workflow
@@ -1618,6 +1623,7 @@ class ContextAssembler:
             memory_policy = resolve_memory_policy(
                 agent,
                 resolve_conversation_agent_profile(agent, session, conversation),
+                self.memory.installed,
             )
         if not memory_policy.enabled:
             skip_memory = True
@@ -1653,18 +1659,24 @@ class ContextAssembler:
                 tool_schema_tokens_override=tool_schema_tokens_override,
                 memory_policy=memory_policy,
                 drop_prior_thinking=drop_prior_thinking,
+                acting_owner=acting_owner,
             )
+        owner = acting_owner or session.user_email
 
         cached_intention = self.session_cache.get_intention(session.session_id)
         refreshed_cache_entry: Any | None = None
         performed_refresh = False
         # A Mnemory session means that the prefix was recorded before. A forked
-        # child has none yet, and a mode without core bootstrap never gets one, so
-        # look for a recorded prefix there too before building another.
+        # child has none yet, a mode without core bootstrap never gets one, and a
+        # backend that is not bound to a backend session (notes) leaves no trace in
+        # Cognis, so look for a recorded prefix there too before building another:
+        # a cold controller must not record a second snapshot in the middle of a
+        # session.
         if not self.session_cache.get_prefix_entries(session.session_id) and (
             session.mnemory_session_id is not None
             or fork_origin(session) is not None
             or not memory_policy.bootstrap_core
+            or not memory_policy.session_bound
         ):
             refreshed_cache_entry = await self.session_cache.refresh(session)
             performed_refresh = True
@@ -1698,7 +1710,7 @@ class ContextAssembler:
                     return {"search_results": []}
                 with turn_stage("context.recall", session_id=session.session_id):
                     return await asyncio.wait_for(
-                        self.memory.recall(
+                        self.memory.for_agent(agent).recall(
                             query=user_message,
                             session_id=session.mnemory_session_id,
                             labels=conversation.context.memory_labels,
@@ -1913,7 +1925,7 @@ class ContextAssembler:
                     explicit_model=explicit_model,
                     task_type="default",
                     explicit_provider_id=explicit_provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                     **(
                         {"cognis_session_id": session.session_id}
                         if hasattr(self.llm, "inference_recovery")
@@ -1931,7 +1943,7 @@ class ContextAssembler:
                     explicit_model=explicit_model,
                     task_type="default",
                     explicit_provider_id=explicit_provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 resolved_model = await self.llm.resolve_model(
@@ -1943,15 +1955,13 @@ class ContextAssembler:
                 model_info = await self.llm.get_model_info(
                     resolved_model,
                     provider_id=provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 model_info = await self.llm.get_model_info(resolved_model)
         else:
             try:
-                model_info = await self.llm.get_model_info(
-                    resolved_model, acting_user_email=session.user_email
-                )
+                model_info = await self.llm.get_model_info(resolved_model, acting_user_email=owner)
             except TypeError:
                 model_info = await self.llm.get_model_info(resolved_model)
         if model_info.model_id == "unknown":
@@ -2423,6 +2433,7 @@ class ContextAssembler:
         executor_environment: ExecutorEnvironmentSnapshot | None = None,
         executor_pool: Any = None,
         active_executor_id: str | None = None,
+        acting_owner: str | None = None,
     ) -> ContextAssemblyResult:
         """Prepare auxiliary inference from detached history, without memory or prefix writes."""
         if not snapshot.prefix_entries:
@@ -2440,6 +2451,7 @@ class ContextAssembler:
             active_executor_id=active_executor_id,
             snapshot=snapshot,
             resolved_target=resolved_target,
+            acting_owner=acting_owner,
         )
 
     async def _assemble_without_memory(
@@ -2477,6 +2489,7 @@ class ContextAssembler:
         memory_policy: MemoryRuntimePolicy | None = None,
         snapshot: CanonicalContextSnapshot | None = None,
         resolved_target: tuple[str, str | None] | None = None,
+        acting_owner: str | None = None,
     ) -> ContextAssemblyResult:
         """Assemble context without Mnemory calls — for secondary agents.
 
@@ -2484,10 +2497,12 @@ class ContextAssembler:
         recalled memories, intention fetch. Keeps: system prompt,
         system instructions, compaction summary, history, prior step context.
         """
+        owner = acting_owner or session.user_email
         if memory_policy is None:
             memory_policy = resolve_memory_policy(
                 agent,
                 resolve_conversation_agent_profile(agent, session, conversation),
+                self.memory.installed,
             )
         degraded_sources: list[str] = []
 
@@ -2522,7 +2537,7 @@ class ContextAssembler:
                     explicit_model=explicit_model,
                     task_type="default",
                     explicit_provider_id=explicit_provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 resolved_model, provider_id = await self.llm.resolve_model_target(
@@ -2535,7 +2550,7 @@ class ContextAssembler:
                     explicit_model=explicit_model,
                     task_type="default",
                     explicit_provider_id=explicit_provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 resolved_model = await self.llm.resolve_model(
@@ -2547,15 +2562,13 @@ class ContextAssembler:
                 model_info = await self.llm.get_model_info(
                     resolved_model,
                     provider_id=provider_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=owner,
                 )
             except TypeError:
                 model_info = await self.llm.get_model_info(resolved_model)
         else:
             try:
-                model_info = await self.llm.get_model_info(
-                    resolved_model, acting_user_email=session.user_email
-                )
+                model_info = await self.llm.get_model_info(resolved_model, acting_user_email=owner)
             except TypeError:
                 model_info = await self.llm.get_model_info(resolved_model)
         if model_info.model_id == "unknown":
@@ -2999,6 +3012,18 @@ class ContextAssembler:
         policy_changed = cache_tracks_policy and (
             cached_policy_fingerprint != memory_policy.policy_fingerprint
         )
+        # A mode change of a backend without a backend session keeps the recorded
+        # memory snapshot; only a policy that no longer loads core memories (memory
+        # off, or a mode without them) drops it.
+        kept_core = (
+            self._prefix_content(cached_entries, "core_memories")
+            if policy_changed
+            and not memory_policy.session_bound
+            and memory_policy.enabled
+            and memory_policy.bootstrap_core
+            and not allow_empty_memory
+            else None
+        )
         if policy_changed:
             cached_entries = managed_context_entries
         if allow_empty_memory:
@@ -3024,6 +3049,7 @@ class ContextAssembler:
             and not policy_changed
             and (
                 allow_empty_memory
+                or not memory_policy.session_bound
                 or session.mnemory_session_id is not None
                 or fork_origin(session) is not None
             )
@@ -3054,7 +3080,26 @@ class ContextAssembler:
             requested_session_id = session.mnemory_session_id
             previous_mnemory_session_id = session.mnemory_session_id
             recall_session_id = session.mnemory_session_id
-            if not allow_empty_memory and memory_policy.bootstrap_core:
+            if kept_core:
+                core_memories = kept_core
+            elif (
+                not allow_empty_memory
+                and memory_policy.bootstrap_core
+                and not memory_policy.session_bound
+            ):
+                # The backend renders its sections for this agent and person;
+                # an empty store simply has none.
+                identity_payload = await self._load_identity_payload(
+                    session_id=None,
+                    session=session,
+                    agent=agent,
+                    memory_labels=memory_labels,
+                    context=context,
+                )
+                raw_core = identity_payload.get("core_memories")
+                if isinstance(raw_core, str) and raw_core.strip():
+                    core_memories = raw_core.strip()
+            elif not allow_empty_memory and memory_policy.bootstrap_core:
                 identity_payload = await self._load_identity_payload(
                     session_id=session.mnemory_session_id,
                     session=session,
@@ -3280,13 +3325,10 @@ class ContextAssembler:
             agent_id=session.agent_id,
             agent_owner_email=agent.owner_email,
         ):
-            return cast(
-                dict[str, Any],
-                await self.memory.load_session_identity(
-                    session_id=session_id,
-                    labels=memory_labels,
-                    context=context,
-                ),
+            return await self.memory.for_agent(agent).load_session_identity(
+                session_id=session_id,
+                labels=memory_labels,
+                context=context,
             )
 
     async def _adopt_mnemory_session(

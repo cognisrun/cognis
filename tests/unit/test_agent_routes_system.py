@@ -4,13 +4,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
-from cognis.api.routes.agents import _validate_agent_definition_payload
+from cognis.core.agent_writes import AgentWriteError
+from cognis.core.agent_writes import validate_agent_definition as _validate_agent_definition_payload
 from cognis.models.agent import AgentDefinition
 from cognis.store.queries import create_agent, create_user
+
+INSTALLED = frozenset({"mnemory", "none"})
 
 
 def _create_test_client(monkeypatch: object, tmp_path: Path) -> TestClient:
@@ -78,6 +80,138 @@ def test_memory_backend_descriptors_are_authoritative(monkeypatch: object, tmp_p
         ]
 
 
+def test_overlapping_applications_keep_their_own_installed_memory_backends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def backend_ids(client: TestClient) -> list[str]:
+        response = client.get("/api/v1/agents/memory-backends", headers=headers(client))
+        assert response.status_code == 200
+        return [item["id"] for item in response.json()["items"]]
+
+    def headers(client: TestClient) -> dict[str, str]:
+        return _auth_headers(client.app, email="user@example.com")
+
+    def create_mnemory_agent(client: TestClient) -> int:
+        return client.post(
+            "/api/v1/agents",
+            headers=headers(client),
+            json={
+                "agent_id": "remembering-agent",
+                "name": "Remembering",
+                "status": "draft",
+                "capabilities": {"memory_backend": "mnemory"},
+            },
+        ).status_code
+
+    monkeypatch.setenv("COGNIS_HOST", "127.0.0.1")
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "with-mnemory"))
+    monkeypatch.setenv("COGNIS_MNEMORY_URL", "http://127.0.0.1:9")
+    with TestClient(create_app()) as with_mnemory:
+        with_mnemory.portal.call(_seed_user, with_mnemory.app)
+        monkeypatch.setattr(
+            with_mnemory.app.state.providers.memory.provider("mnemory"),
+            "replace_bootstrap_identity",
+            AsyncMock(),
+        )
+
+        monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path / "without-mnemory"))
+        monkeypatch.setenv("COGNIS_MNEMORY_URL", "")
+        with TestClient(create_app()) as without_mnemory:
+            without_mnemory.portal.call(_seed_user, without_mnemory.app)
+
+            assert backend_ids(with_mnemory) == ["mnemory", "none", "notes"]
+            assert backend_ids(without_mnemory) == ["none", "notes"]
+            assert create_mnemory_agent(without_mnemory) == 400
+            assert create_mnemory_agent(with_mnemory) == 200
+
+        # The other application's shutdown leaves this one's backends alone.
+        assert backend_ids(with_mnemory) == ["mnemory", "none", "notes"]
+
+
+@pytest.mark.parametrize(
+    ("mnemory_url", "configured_default", "expected"),
+    [
+        # Notes memory is built in, so it is the default unless one is configured.
+        ("", "", "notes"),
+        ("http://127.0.0.1:9", "", "notes"),
+        ("", "none", "none"),
+        ("http://127.0.0.1:9", "mnemory", "mnemory"),
+    ],
+)
+def test_new_agent_with_default_capabilities_gets_an_installed_memory_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mnemory_url: str,
+    configured_default: str,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("COGNIS_HOST", "127.0.0.1")
+    monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("COGNIS_MNEMORY_URL", mnemory_url)
+    monkeypatch.setenv("COGNIS_DEFAULT_MEMORY_BACKEND", configured_default)
+    with TestClient(create_app()) as client:
+        client.portal.call(_seed_user, client.app)
+        if mnemory_url:
+            monkeypatch.setattr(
+                client.app.state.providers.memory.provider("mnemory"),
+                "replace_bootstrap_identity",
+                AsyncMock(),
+            )
+        headers = _auth_headers(client.app, email="user@example.com")
+
+        for agent_id, capabilities in (
+            ("plain-agent", None),
+            ("partial-agent", {"analytics_enabled": True}),
+        ):
+            created = client.post(
+                "/api/v1/agents",
+                headers=headers,
+                json={
+                    "agent_id": agent_id,
+                    "name": "Plain",
+                    "status": "draft",
+                    "capabilities": capabilities,
+                },
+            )
+            assert created.status_code == 200, created.text
+            stored = AgentDefinition.model_validate(
+                client.get(f"/api/v1/agents/{agent_id}", headers=headers).json()
+            )
+            assert stored.capabilities.memory_backend == expected
+            # A new Mnemory agent lets each turn choose how memories are written.
+            assert stored.capabilities.memory_backend_options.get("write") == (
+                "auto" if expected == "mnemory" else None
+            )
+
+        # A partial update that leaves memory out keeps the stored backend.
+        updated = client.put(
+            "/api/v1/agents/plain-agent",
+            headers=headers,
+            json={"capabilities": {"analytics_enabled": False}},
+        )
+        assert updated.status_code == 200, updated.text
+        stored = AgentDefinition.model_validate(
+            client.get("/api/v1/agents/plain-agent", headers=headers).json()
+        )
+        assert stored.capabilities.memory_backend == expected
+        listing = client.get("/api/v1/agents/memory-backends", headers=headers)
+        assert listing.json()["new_agent_default"] == expected
+
+        if mnemory_url and expected != "mnemory":
+            # An agent switched to Mnemory gets the settings of a new Mnemory agent.
+            switched = client.put(
+                "/api/v1/agents/plain-agent",
+                headers=headers,
+                json={"capabilities": {"memory_backend": "mnemory"}},
+            )
+            assert switched.status_code == 200, switched.text
+            stored = AgentDefinition.model_validate(
+                client.get("/api/v1/agents/plain-agent", headers=headers).json()
+            )
+            assert stored.capabilities.memory_backend == "mnemory"
+            assert stored.capabilities.memory_backend_options.get("write") == "auto"
+
+
 def test_new_unknown_memory_backend_is_rejected_but_existing_value_can_round_trip() -> None:
     payload: dict[str, object] = {
         "agent_id": "future-agent",
@@ -90,11 +224,12 @@ def test_new_unknown_memory_backend_is_rejected_but_existing_value_can_round_tri
         },
     }
 
-    with pytest.raises(HTTPException, match="Unknown memory_backend 'future-memory'"):
-        _validate_agent_definition_payload(payload)
+    with pytest.raises(AgentWriteError, match="Unknown memory_backend 'future-memory'"):
+        _validate_agent_definition_payload(payload, installed_memory_backends=INSTALLED)
 
     definition = _validate_agent_definition_payload(
         payload,
+        installed_memory_backends=INSTALLED,
         allowed_unavailable_memory_backend="future-memory",
         allowed_unavailable_memory_options={"future_option": True},
     )
@@ -109,9 +244,10 @@ def test_new_unknown_memory_backend_is_rejected_but_existing_value_can_round_tri
             "guardrails_backend": "intaris",
         },
     }
-    with pytest.raises(HTTPException, match="Unknown memory_backend 'future-memory'"):
+    with pytest.raises(AgentWriteError, match="Unknown memory_backend 'future-memory'"):
         _validate_agent_definition_payload(
             changed_payload,
+            installed_memory_backends=INSTALLED,
             allowed_unavailable_memory_backend="future-memory",
             allowed_unavailable_memory_options={"future_option": True},
         )
@@ -138,6 +274,7 @@ def test_unavailable_backend_profile_options_are_read_only() -> None:
 
     definition = _validate_agent_definition_payload(
         payload,
+        installed_memory_backends=INSTALLED,
         allowed_unavailable_memory_backend="future-memory",
         allowed_unavailable_memory_options={"future_option": True},
         allowed_unavailable_profile_memory_options=allowed_profiles,
@@ -155,9 +292,10 @@ def test_unavailable_backend_profile_options_are_read_only() -> None:
             }
         },
     }
-    with pytest.raises(HTTPException, match="Unknown memory_backend 'future-memory'"):
+    with pytest.raises(AgentWriteError, match="Unknown memory_backend 'future-memory'"):
         _validate_agent_definition_payload(
             changed_payload,
+            installed_memory_backends=INSTALLED,
             allowed_unavailable_memory_backend="future-memory",
             allowed_unavailable_memory_options={"future_option": True},
             allowed_unavailable_profile_memory_options=allowed_profiles,
@@ -175,9 +313,10 @@ def test_unavailable_backend_profile_options_are_read_only() -> None:
             },
         },
     }
-    with pytest.raises(HTTPException, match="Unknown memory_backend 'future-memory'"):
+    with pytest.raises(AgentWriteError, match="Unknown memory_backend 'future-memory'"):
         _validate_agent_definition_payload(
             added_payload,
+            installed_memory_backends=INSTALLED,
             allowed_unavailable_memory_backend="future-memory",
             allowed_unavailable_memory_options={"future_option": True},
             allowed_unavailable_profile_memory_options=allowed_profiles,
@@ -198,13 +337,14 @@ def test_duplicate_preserves_unavailable_backend_fail_closed_configuration(
         assert response.status_code == 200
         body = response.json()
         assert body["capabilities"] == {
-            "analytics_enabled": True,
+            "analytics_enabled": False,
             "memory_backend": "future-memory",
             "memory_backend_options": {"future_option": True},
             "guardrails_backend": "intaris",
             "minimum_outcome": None,
             "maximum_outcome": None,
             "intaris_evaluation": "legacy",
+            "guardrails_preset": "balanced",
             "approval_mode": "ask",
             "escalation_timeout_seconds": None,
         }
@@ -219,7 +359,9 @@ def test_analytics_agent_api_create_update_roundtrip(monkeypatch, tmp_path, back
         client.portal.call(_seed_user, client.app)
         headers = _auth_headers(client.app, email="user@example.com")
         monkeypatch.setattr(
-            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+            client.app.state.providers.memory.provider("mnemory"),
+            "replace_bootstrap_identity",
+            AsyncMock(),
         )
         payload = {
             "agent_id": "analytics-agent",
@@ -255,7 +397,9 @@ def test_new_agent_starts_without_analytics(monkeypatch, tmp_path, capabilities)
         client.portal.call(_seed_user, client.app)
         headers = _auth_headers(client.app, email="user@example.com")
         monkeypatch.setattr(
-            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+            client.app.state.providers.memory.provider("mnemory"),
+            "replace_bootstrap_identity",
+            AsyncMock(),
         )
         payload = {"agent_id": "new-agent", "name": "New", "capabilities": capabilities}
         created = client.post("/api/v1/agents", headers=headers, json=payload)
@@ -269,7 +413,7 @@ def test_new_agent_starts_without_analytics(monkeypatch, tmp_path, capabilities)
 
 
 @pytest.mark.parametrize("stored", [None, {}, {"guardrails_backend": "none"}])
-def test_agent_stored_without_analytics_value_keeps_analytics(
+def test_agent_stored_without_analytics_value_records_no_analytics(
     monkeypatch, tmp_path, stored
 ) -> None:
     async def seed(app) -> None:
@@ -291,14 +435,14 @@ def test_agent_stored_without_analytics_value_keeps_analytics(
         url = "/api/v1/agents/stored-agent"
 
         loaded = AgentDefinition.model_validate(client.get(url, headers=headers).json())
-        assert loaded.capabilities.analytics_enabled is True
+        assert loaded.capabilities.analytics_enabled is False
         copied = client.post(f"{url}/duplicate", headers=headers)
-        assert copied.json()["capabilities"]["analytics_enabled"] is True
+        assert copied.json()["capabilities"]["analytics_enabled"] is False
         updated = client.put(
             url, headers=headers, json={"capabilities": {"memory_backend": "none"}}
         )
         assert updated.status_code == 200, updated.text
-        assert updated.json()["capabilities"]["analytics_enabled"] is True
+        assert updated.json()["capabilities"]["analytics_enabled"] is False
 
 
 def test_partial_capabilities_update_keeps_analytics_off(monkeypatch, tmp_path) -> None:
@@ -306,7 +450,9 @@ def test_partial_capabilities_update_keeps_analytics_off(monkeypatch, tmp_path) 
         client.portal.call(_seed_user, client.app)
         headers = _auth_headers(client.app, email="user@example.com")
         monkeypatch.setattr(
-            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+            client.app.state.providers.memory.provider("mnemory"),
+            "replace_bootstrap_identity",
+            AsyncMock(),
         )
         client.post("/api/v1/agents", headers=headers, json={"agent_id": "a1", "name": "A"})
         updated = client.put(

@@ -396,7 +396,8 @@ async def outside(
         await stack.enter_async_context(app.running())
         await app.allow_many_requests()
         yield Setup(app, agent, world, authority)
-        await app.app.state.federation.runtime.client.aclose()
+        # The same client as the runtime's, and there also without a federation key.
+        await app.app.state.federation.program_client.aclose()
 
 
 def decoded(message: a2a_pb2.Message) -> dict[str, Any]:

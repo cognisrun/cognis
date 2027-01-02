@@ -566,7 +566,7 @@ def test_schedule_precheck_round_trip(monkeypatch: object, tmp_path: Path) -> No
             f"/api/v1/schedules/{triggered.json()['schedule_id']}",
             headers=headers,
             json={
-                "name": "Journal handler (Lumi)",
+                "name": "Journal handler (Mara)",
                 "description": None,
                 "schedule_type": "trigger",
                 "cron_expr": None,

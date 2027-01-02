@@ -2,8 +2,8 @@
 
 Local Compose is a supported single-instance deployment for local personal use,
 demos, development, and implementation-test feedback loops. It runs the Cognis
-controller/UI, Mnemory, Intaris, Qdrant, and a WebSocket executor on one Docker
-Compose project.
+controller/UI, Intaris, Qdrant, a WebSocket executor and, optionally, Mnemory
+on one Docker Compose project.
 
 This is not a production high-availability deployment. For shared or public
 deployments, use the production guidance in [Deployment](deployment.md).
@@ -13,10 +13,19 @@ deployments, use the production guidance in [Deployment](deployment.md).
 `compose.local.yml` starts:
 
 - `qdrant` for local vector storage
-- `mnemory` from the published `ghcr.io/cognisrun/mnemory:latest` image
+- `mnemory` from the published `ghcr.io/cognisrun/mnemory:latest` image, only
+  with the `memory` profile (see below)
 - `intaris` from the published `ghcr.io/cognisrun/intaris:latest` image
 - `cognis`, built from this repository by default
 - `cognis-executor`, built from this repository by default
+
+Mnemory gives agents long-term memory and is optional. Cognis works without it.
+To run it, set both variables in `.env.local` before you start the stack:
+
+```bash
+COMPOSE_PROFILES=memory
+COGNIS_MNEMORY_URL=http://mnemory:8050
+```
 
 The dependency image tags can be overridden:
 
@@ -106,7 +115,7 @@ blank to create your administrator using the one-time setup URL. Start only the
 controller and companions; the guide will pair your executor later:
 
 ```bash
-docker compose --env-file .env.local -f compose.local.yml up -d --build --wait cognis mnemory intaris qdrant
+docker compose --env-file .env.local -f compose.local.yml up -d --build --wait cognis intaris qdrant
 docker compose --env-file .env.local -f compose.local.yml logs cognis
 ```
 

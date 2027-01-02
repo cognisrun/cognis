@@ -29,7 +29,8 @@ Apps are made of these parts. You can use each part without an app too.
 
 | Part | What it is |
 |---|---|
-| **Agent** | An assistant with its own instructions, memory, tools and limits. |
+| **Agent** | An assistant with its own instructions, memory, tools and limits. An app can make one: an agent template such as Assistant or Coding agent. |
+| **[Hook](agent-hooks.md)** | Work an agent does on its own at a moment such as a quiet chat. An app can bring hooks and turn them on for your agents. |
 | **[Skill](tools-and-skills.md)** | Written know-how that an agent loads when it needs it, for example how to read one of your systems. It can bring its own tools. |
 | **[Workflow](workflows.md)** | A list of steps. A step can be a fixed tool call, a program or a condition, or it can hand the work to an agent. |
 | **[Schedule](schedules.md)** | Starts a workflow at set times. |
@@ -37,7 +38,8 @@ Apps are made of these parts. You can use each part without an app too.
 | **Data file** | The app's memory, usually a small database in one file (DuckDB). Each change is kept as a new revision. |
 | **[Rich document](rich-at-a-glance.md)** | The pages you see. They read the data file live and have buttons. |
 | **Action** | What a button in a document does. |
-| **[Package](packages.md)** | The parts of an app in one installable unit, usually with a settings form. A package can also bring only skills. |
+| **[Package](packages.md)** | The parts of an app in one installable unit, usually with a settings form. A package can also bring only skills, or make one agent (a template). |
+| **[Integration](integrations.md)** | A package that connects your account at a service (Google, GitHub, Telegram…) once. An app that needs a calendar or mail names what it needs, and you pick which integration gives it. |
 | **Preset** | An optional set of words and rules for one field of work. |
 | **[Store](https://store.cognis.run)** | Where you find more packages. People in your Cognis can share theirs as well. |
 

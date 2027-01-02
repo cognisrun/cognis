@@ -172,9 +172,15 @@ sso:
   #   clientId: cognis
   #   existingSecret: cognis-sso-company
 
+# Long-term memory is optional. The chart does not install Mnemory; enable this
+# when one runs at config.mnemoryUrl. Disabled, Cognis runs without memory.
+mnemory:
+  enabled: false
+
 config:
   dataDir: /data
   publicBaseUrl: ""
+  # Used only with mnemory.enabled=true.
   mnemoryUrl: http://mnemory:8050
   intarisUrl: http://intaris:8060
   logLevel: info

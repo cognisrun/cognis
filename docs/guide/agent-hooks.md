@@ -55,7 +55,9 @@ keeps the session action available.
   corrections. This preset writes versioned skills, not just advice.
 - **Capture open loops** (brought by the Journal app): when the chat goes quiet,
   write its commitments, replies you wait for, reminders, deadlines and decisions
-  into your Journal and update the items it moved on.
+  into your Journal and update the items it moved on. The Journal turns it on for
+  its handler agents and the agents you add under its capture agents; turning it
+  off for an agent stays off.
 
 Every bundled idle hook waits 25 minutes of quiet, the default for new hooks too.
 Bundled hooks and hooks an app brings are read-only. Use **Customize** to create an

@@ -81,7 +81,8 @@
   {:else}
     <ConfigurationForm packageId={detail.id} schema={detail.config_schema} agentBrief={detail.agent_brief}
       configurationId={configuration?.id ?? null} current={configuration?.config} projectId={appProject} projectLocked={appProject !== null && (projectId !== null || configuration !== null)}
-      submitLabel={kind === 'settings' ? 'Review changes' : 'Review setup'} onPlan={planned} />
+      submitLabel={kind === 'settings' ? 'Review changes' : 'Review setup'} integrationChoices={detail.integration_choices ?? {}}
+      signIn={detail.sign_in ?? null} onPlan={planned} />
   {/if}
   <Button variant="ghost" size="sm" onclick={onClose}>Close</Button>
 </div>

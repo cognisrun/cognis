@@ -14,6 +14,8 @@ from pydantic import ValidationError
 
 from cognis.api.package_models import ValidationIssue, ValidationReport
 from cognis.core.management import validate_workflow_definition
+from cognis.core.packages.agent_resources import template_capability_issue, template_skill_issue
+from cognis.core.packages.audiences import package_skill_id
 from cognis.core.packages.catalog import derive_capabilities, static_workflow_definition
 from cognis.core.packages.expressions import Evaluator
 from cognis.core.packages.federated_release import FEDERATED_PUBLISHER
@@ -22,6 +24,7 @@ from cognis.core.packages.locales import catalog_findings, document_catalogs
 from cognis.core.packages.manifest import (
     MANIFEST_FILENAME,
     AdoptedSpec,
+    AgentSpec,
     ManifestError,
     PackageManifest,
     RichDocumentSpec,
@@ -446,6 +449,37 @@ def _label_defaults(schema: Any, pointer: str) -> list[tuple[str, Any]]:
     return found
 
 
+# Agent settings a published package may set only to a literal value: guardrails and
+# approvals the reviewer reads in the manifest, not an expression's outcome.
+_LITERAL_AGENT_SETTINGS = ("guardrails_backend", "approval_mode")
+
+
+def _check_agent(resource: AgentSpec, manifest: PackageManifest, report: ValidationReport) -> None:
+    """A published agent gets only the settings and skills the template allowlist names
+    (``agent_resources``; the plan checks computed values again)."""
+    name = f"agent {resource.key!r}"
+    capabilities = resource.capabilities
+    if (
+        capabilities is not None
+        and not isinstance(capabilities, dict)
+        or (isinstance(capabilities, dict) and any(key.startswith("$") for key in capabilities))
+    ):
+        report._error(MANIFEST_FILENAME, f"{name} must list its capabilities one by one")
+    else:
+        for key, value in sorted((capabilities or {}).items()):
+            computed = isinstance(value, dict)
+            if computed and key in _LITERAL_AGENT_SETTINGS:
+                issue: str | None = f"may not set {key} to a computed value"
+            else:
+                issue = template_capability_issue(key, None if computed else value)
+            if issue:
+                report._error(MANIFEST_FILENAME, f"{name} {issue}")
+    release_skills = {package_skill_id(manifest.id, local) for local in manifest.skills}
+    for skill in resource.skills:
+        if issue := template_skill_issue(skill.skill_id, release_skills=release_skills):
+            report._error(MANIFEST_FILENAME, f"{name} {issue}")
+
+
 def _check_literal_ids(
     raw: dict[str, Any], files: ZipPackageFiles, report: ValidationReport
 ) -> None:
@@ -558,6 +592,8 @@ def validate_archive(
             _check_rich(resource, manifest, files, report)
         elif isinstance(resource, AdoptedSpec) and resource.template is not None:
             _check_adopted_template(resource, manifest, files, report)
+        elif isinstance(resource, AgentSpec):
+            _check_agent(resource, manifest, report)
         elif isinstance(resource, ScheduleSpec):
             target = resource.workflow_id
             if not any(

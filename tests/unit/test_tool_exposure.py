@@ -11,12 +11,18 @@ from cognis.core.tool_exposure import (
     ToolExposureContract,
     filter_edit_tools_for_model,
     prepare_tool_exposure,
+    presented_tool_definition,
     reverse_tool_argument_aliases,
     validate_direct_schema_sizes,
 )
 from cognis.models.config import ModelInfo
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
-from cognis.models.tool import ToolSource, sanitize_mcp_tool_name, stable_tool_id
+from cognis.models.tool import (
+    ToolSource,
+    sanitize_mcp_tool_name,
+    stable_tool_id,
+    tool_input_schema,
+)
 from cognis.tools.builtin.tool_search import CALL_TOOL_TOOL, DESCRIBE_TOOL_TOOL, SEARCH_TOOLS_TOOL
 
 
@@ -482,6 +488,36 @@ def test_prepare_tool_exposure_uses_explicit_compact_schema_only_for_provider() 
 
     assert result.tools[0]["function"]["parameters"] == compact
     assert tool.parameters == authoritative
+
+
+def test_a_declaration_is_prepared_once_per_visible_name_and_description() -> None:
+    # A controller declaration is presented on every model response; its authoritative
+    # schema can be megabytes, so it must not be revalidated each time.
+    schema = {"type": "object", "properties": {"payload": {"type": "object"}}}
+    declared = ToolDefinition(
+        name="large_write",
+        description="Write a large document.",
+        parameters=schema,
+        source=ToolSource(type="controller"),
+        category="system",
+    )
+
+    first = presented_tool_definition(declared, name="large_write", description="Write.")
+    again = presented_tool_definition(declared, name="large_write", description="Write.")
+    renamed = presented_tool_definition(declared, name="chat_write", description="Write it.")
+
+    assert again is first
+    assert (first.name, first.description) == ("large_write", "Write.")
+    assert (renamed.name, renamed.description) == ("chat_write", "Write it.")
+    assert tool_input_schema(first) == tool_input_schema(renamed) == schema
+
+    # Variants built for one exposure only never push out a declaration in use.
+    for number in range(600):
+        variant = declared.model_copy(update={"description": f"Variant {number}."})
+        presented_tool_definition(variant, name="large_write", description=variant.description)
+        assert (
+            presented_tool_definition(declared, name="large_write", description="Write.") is first
+        )
 
 
 def test_direct_schema_size_guard_warns_without_blocking_exposure(
@@ -1109,8 +1145,8 @@ def test_prepare_tool_exposure_sanitizes_skill_visible_names() -> None:
 def test_anthropic_tool_exposure_aliases_invalid_argument_property_names() -> None:
     long_name = "segment." * 12
     mcp_tool = ToolDefinition(
-        name=sanitize_mcp_tool_name("mfg-portal", "mimir.series"),
-        description="mimir series",
+        name=sanitize_mcp_tool_name("demo-portal", "metrics.series"),
+        description="metrics series",
         parameters={
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1139,8 +1175,8 @@ def test_anthropic_tool_exposure_aliases_invalid_argument_property_names() -> No
         },
         source=ToolSource(
             type="intaris_mcp",
-            server_name="mfg-portal",
-            raw_tool_name="mimir.series",
+            server_name="demo-portal",
+            raw_tool_name="metrics.series",
         ),
         category="mcp",
     )
@@ -1177,8 +1213,8 @@ def test_anthropic_tool_exposure_aliases_invalid_argument_property_names() -> No
 
 def test_anthropic_schema_compatible_contract_aliases_arbitrary_model_ids() -> None:
     mcp_tool = ToolDefinition(
-        name=sanitize_mcp_tool_name("mfg-portal", "mimir.series"),
-        description="mimir series",
+        name=sanitize_mcp_tool_name("demo-portal", "metrics.series"),
+        description="metrics series",
         parameters={
             "type": "object",
             "properties": {"match[]": {"type": "array", "items": {"type": "string"}}},
@@ -1186,8 +1222,8 @@ def test_anthropic_schema_compatible_contract_aliases_arbitrary_model_ids() -> N
         },
         source=ToolSource(
             type="intaris_mcp",
-            server_name="mfg-portal",
-            raw_tool_name="mimir.series",
+            server_name="demo-portal",
+            raw_tool_name="metrics.series",
         ),
         category="mcp",
     )
@@ -1291,8 +1327,8 @@ def test_reverse_tool_argument_aliases_restores_canonical_mcp_arguments() -> Non
 
 def test_anthropic_argument_aliases_follow_local_schema_refs() -> None:
     mcp_tool = ToolDefinition(
-        name=sanitize_mcp_tool_name("mfg-portal", "mimir.labels"),
-        description="mimir labels",
+        name=sanitize_mcp_tool_name("demo-portal", "metrics.labels"),
+        description="metrics labels",
         parameters={
             "type": "object",
             "properties": {
@@ -1308,8 +1344,8 @@ def test_anthropic_argument_aliases_follow_local_schema_refs() -> None:
         },
         source=ToolSource(
             type="intaris_mcp",
-            server_name="mfg-portal",
-            raw_tool_name="mimir.labels",
+            server_name="demo-portal",
+            raw_tool_name="metrics.labels",
         ),
         category="mcp",
     )

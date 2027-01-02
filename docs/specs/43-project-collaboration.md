@@ -165,6 +165,25 @@ own conversation in the same project with the same agent and a reference
 back to the source. Without such an agent the conversation is read-only with
 no continuation.
 
+### Comments on project documents
+
+Feedback capabilities of somebody who does not own the document follow their
+role on the project that holds the document now, not the one it had when it was
+first commented on (`core/feedback/sources.py`). Viewers only read. Members and
+managers of an active project comment, run actions and send comments; direct
+person shares keep their own comment and action flags.
+
+Sending has one more rule for non-owners, checked at preflight and again at
+admission (`Submissions._require_sender_scope`): only the sender's own entries,
+only to the sender's own primary agent, and only into a new or existing chat of
+the document's current active project. Task revision is owner-only. An explicit
+feedback grant can withdraw dispatch and disclosure from a non-owner but never
+add them: without that role, including on a document in no project, they cannot
+send. Admission holds the document lineage and project locks until it commits,
+so an archive, role change or new revision cannot commit in between. An agent
+that answers such a comment resolves another person's thread only when its
+sender moderates the document.
+
 ## Leaving and removal
 
 - `POST /projects/{id}/leave` revokes the caller's grants. With

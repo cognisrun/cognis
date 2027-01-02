@@ -165,13 +165,20 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
         "developer",
         "fun",
     ]
-    # Cognis bundles Journal, My Day and Work board; Journal is the featured app.
+    # Cognis bundles Journal, My Day and Work board and the integrations;
+    # Journal is the featured app.
     assert [item["package_id"] for item in catalog["listings"]] == [
+        "cognis.github",
+        "cognis.google-workspace",
         "cognis.journal",
+        "cognis.linear",
         "cognis.my-day",
+        "cognis.notion",
+        "cognis.telegram",
+        "cognis.todoist",
         "cognis.work-board",
     ]
-    listing = catalog["listings"][0]
+    listing = catalog["listings"][2]
     assert catalog["featured"] == listing
     assert {key: product[key] for key in listing} == listing
     assert listing["package_id"] == "cognis.journal"

@@ -8,6 +8,7 @@ from cognis.core.context import ContextAssembler
 from cognis.core.current_policy_context import is_current_policy_message, refresh_current_policy
 from cognis.core.prompts import PromptContext
 from cognis.models.session import IntarisSession
+from cognis.providers.memory.backends import MemoryBackends
 from tests.unit.test_context_assembler import (
     _LLM,
     _agent,
@@ -56,7 +57,7 @@ async def test_actual_prompt_current_policy_is_not_historical_denial_authority(
         )
     )
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=_SessionCache(),
@@ -141,6 +142,38 @@ async def test_actual_prompt_current_policy_is_not_historical_denial_authority(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "policy,profile,preset",
+    [
+        (
+            {"evaluation_policy_version": "hybrid_v1", "profile": "rules", "preset": "cautious"},
+            "rules",
+            "cautious",
+        ),
+        # A Rules policy Cognis could not have sent is not a known profile.
+        (
+            {"evaluation_policy_version": "hybrid_v1", "profile": "rules", "preset": "lenient"},
+            "unknown",
+            None,
+        ),
+        ({"evaluation_policy_version": "hybrid_v1", "profile": "strict"}, "strict", None),
+    ],
+)
+async def test_snapshot_names_the_acknowledged_rules_preset(policy, profile, preset):
+    session = _session()
+    guardrails = _Guardrails()
+    guardrails.get_session = AsyncMock(return_value=acknowledged(session, policy))
+    messages: list[dict] = []
+    await refresh_current_policy(messages, guardrails, session)
+    notice = messages[-1]["content"]
+    assert f'"profile": "{profile}"' in notice
+    if preset is None:
+        assert '"preset"' not in notice
+    else:
+        assert f'"preset": "{preset}"' in notice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "policy", [None, {"maximum_outcome": False}, {"maximum_outcome": "not-approved"}]
 )
 async def test_unknown_or_false_policy_never_claims_approve(policy):
@@ -148,7 +181,7 @@ async def test_unknown_or_false_policy_never_claims_approve(policy):
     guardrails = _Guardrails()
     guardrails.get_session = AsyncMock(return_value=acknowledged(session, policy))
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=guardrails,
         llm=_LLM(),
         session_cache=_SessionCache(),

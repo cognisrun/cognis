@@ -12,7 +12,7 @@ test('phone app header: overflow keeps the selected label whole and compact navi
   const context = await newContext(browser, browserName, 390);
   try {
     const page = await context.newPage();
-    await open(page, 'library', 'testar');
+    await open(page, 'library', 'orchard');
     const tabs = page.getByRole('tablist', { name: 'Document pages' });
     await expect(tabs).toBeVisible();
     const toolbar = page.getByTestId('document-toolbar');
@@ -44,7 +44,7 @@ test('phone app header: the page row scrolls by its arrows and by a swipe, and s
   const context = await newContext(browser, browserName, 390);
   try {
     const page = await context.newPage();
-    await open(page, 'standalone', 'testar');
+    await open(page, 'standalone', 'orchard');
     const tabs = page.getByRole('tablist', { name: 'Document pages' });
     await expect(tabs).toBeVisible();
     const scroll = () => tabs.evaluate(row => row.scrollLeft);
@@ -109,7 +109,7 @@ test('phone reader: the status bar samples the app colour from a fixed strip tha
   const context = await newContext(browser, browserName, 390);
   try {
     const page = await context.newPage();
-    await open(page, 'chat card', 'testar');
+    await open(page, 'chat card', 'orchard');
     const view = page.getByTestId('rich-deliverable-full-view');
     const strip = page.locator('[data-status-bar-colour]');
     // WebKit colours the status bar of a Home Screen app from a fixed, full-width element more than 10px tall
@@ -587,7 +587,7 @@ async function scrollSurface(page: Page, surface: Surface, top: number) {
 
 for (const width of [1440, 390]) {
   test.describe(`${width}px`, () => {
-    for (const fixture of ['testar', 'coffee'] as const) {
+    for (const fixture of ['orchard', 'coffee'] as const) {
       for (const surface of surfaces) {
         test(`${fixture} on ${surface}: one header above a flat, sticky page bar`, async ({ browser, browserName }, info) => {
           const context = await newContext(browser, browserName, width);
@@ -662,9 +662,9 @@ for (const width of [1440, 390]) {
         const context = await newContext(browser, browserName, width);
         const page = await context.newPage();
         try {
-          await open(page, surface, 'testar');
+          await open(page, surface, 'orchard');
           const scope = scopeOf(page, surface);
-          await pageTab(scope, '1. MongoDB on edge').click();
+          await pageTab(scope, '1. Shared press day').click();
           const diagram = scope.locator('.rich-mermaid').first();
           await expect(diagram.locator('svg')).toBeVisible({ timeout: 20_000 });
           const fit = await diagram.evaluate(node => {
@@ -684,7 +684,7 @@ for (const width of [1440, 390]) {
           const enlarge = diagram.getByRole('button', { name: 'Enlarge diagram' });
           // Touch taps on a phone; the keyboard on a desktop, including inside the fullscreen view.
           if (width < 600) await enlarge.tap(); else { await enlarge.focus(); await page.keyboard.press('Enter'); }
-          const viewer = page.getByRole('dialog', { name: 'Data path' });
+          const viewer = page.getByRole('dialog', { name: 'Fruit path' });
           await expect(viewer).toBeVisible();
           const image = viewer.locator('.svg-image');
           await expect(image.locator('svg text, svg foreignObject').first()).toBeAttached();

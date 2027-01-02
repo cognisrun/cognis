@@ -169,6 +169,53 @@ def test_typed_evaluation_and_precedence(mode: str) -> None:
     assert inherited == policy
 
 
+@pytest.mark.parametrize("preset", ["cautious", "balanced", "autonomous"])
+def test_rules_sessions_send_their_preset_and_judge_use(preset: str) -> None:
+    agent = SimpleNamespace(
+        capabilities=AgentCapabilities(intaris_evaluation="rules", guardrails_preset=preset)
+    )
+    attended = _intaris_session_policy("/tmp/work", agent=agent)
+    assert attended["profile"] == "rules"
+    assert attended["preset"] == preset
+    assert attended["judge"] == {"mode": "off"}
+
+    unattended = _intaris_session_policy("/tmp/work", agent=agent, interaction_mode="none")
+    assert unattended["preset"] == preset
+    assert unattended["judge"] == {
+        "mode": "auto",
+        "allowed_decisions": ["approve", "deny"],
+        "on_uncertain": "deny",
+        "allow_human_escalation": False,
+    }
+
+
+@pytest.mark.parametrize("mode", ["legacy", "strict", "balanced", "bounded_autonomy"])
+def test_other_evaluations_get_no_preset_or_judge_mode(mode: str) -> None:
+    agent = SimpleNamespace(
+        capabilities=AgentCapabilities(intaris_evaluation=mode, guardrails_preset="autonomous")
+    )
+    attended = _intaris_session_policy("/tmp/work", agent=agent)
+    assert "preset" not in attended
+    assert "judge" not in attended
+    unattended = _intaris_session_policy("/tmp/work", agent=agent, interaction_mode="none")
+    assert "preset" not in unattended
+    assert "mode" not in unattended.get("judge", {})
+
+
+def test_rules_chosen_for_one_session_uses_the_default_preset() -> None:
+    agent = SimpleNamespace(capabilities=AgentCapabilities(intaris_evaluation="balanced"))
+    policy = _intaris_session_policy(
+        "/tmp/work", agent=agent, session_policy={"intaris_evaluation": "rules"}
+    )
+    assert policy["profile"] == "rules"
+    assert policy["preset"] == "balanced"
+
+
+def test_unknown_preset_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        AgentCapabilities(guardrails_preset="reckless")
+
+
 def test_default_validation_and_workflow_has_no_fourth_precedence() -> None:
     assert AgentCapabilities().intaris_evaluation == "balanced"
     assert _intaris_session_policy(None)["evaluation_policy_version"] == "hybrid_v1"
@@ -321,6 +368,75 @@ async def test_wire_acknowledgement(operation: str, mode: str, matches: bool) ->
                 )
 
         if matches:
+            await invoke()
+        else:
+            with pytest.raises(ValueError, match="did not acknowledge"):
+                await invoke()
+    finally:
+        await provider.client.aclose()
+
+
+_RULES_REQUEST = {
+    "evaluation_policy_version": "hybrid_v1",
+    "profile": "rules",
+    "preset": "balanced",
+    "judge": {"mode": "advisory"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "update", "delegated"])
+@pytest.mark.parametrize("where", ["snapshot", "stored_policy"])
+@pytest.mark.parametrize(
+    ("stored", "accepted"),
+    [
+        ({"preset": "balanced", "judge": {"mode": "advisory"}}, True),
+        # Narrower than asked, as a delegated child's inheritance makes it.
+        ({"preset": "cautious", "judge": {"mode": "off"}}, True),
+        ({"preset": "autonomous", "judge": {"mode": "advisory"}}, False),
+        ({"preset": "balanced", "judge": {"mode": "auto"}}, False),
+        # No Judge mode means Intaris's default, auto.
+        ({"preset": "balanced"}, False),
+        ({"judge": {"mode": "advisory"}}, False),
+    ],
+)
+async def test_a_wider_rules_acknowledgement_fails_closed(
+    operation: str, where: str, stored: dict, accepted: bool
+) -> None:
+    acknowledged = {"evaluation_policy_version": "hybrid_v1", "profile": "rules"}
+    # Intaris names the settings in the activated snapshot; an older answer
+    # has them only in the stored policy.
+    snapshot = {**acknowledged, **stored} if where == "snapshot" else acknowledged
+    if where == "snapshot" and "preset" not in stored:
+        snapshot = {**snapshot, "preset": None}
+    response = {
+        "active_policy": snapshot,
+        "policy": {**acknowledged, **stored} if where == "stored_policy" else acknowledged,
+        "analytics_enabled": True,
+        "guardrails_enabled": True,
+        **({"parent_session_id": "parent-a"} if operation == "delegated" else {}),
+    }
+    provider = IntarisProvider(
+        "http://intaris.test", SimpleNamespace(sign_service_jwt=lambda *a, **kw: "signed-token")
+    )
+    await provider.client.aclose()
+    provider.client = httpx.AsyncClient(
+        base_url="http://intaris.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response)),
+    )
+
+    async def invoke() -> None:
+        if operation == "update":
+            await provider.update_session_policy(
+                "session-rules", agent_id="agent-rules", policy=_RULES_REQUEST
+            )
+        else:
+            await provider.create_session(
+                "session-rules", "Rules run", "agent-rules", policy=_RULES_REQUEST
+            )
+
+    try:
+        if accepted:
             await invoke()
         else:
             with pytest.raises(ValueError, match="did not acknowledge"):

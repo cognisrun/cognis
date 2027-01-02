@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from cognis.core.chat_modes import call_is_read_only
+from cognis.core.content_provenance import recovered_result_brings_outside_content
 from cognis.core.harness_guards import tool_call_argument_fingerprint
 from cognis.core.runtime import TransientExecutorUnavailable
 from cognis.core.task_execution import (
@@ -813,6 +814,13 @@ async def recover_task_tools(
                         ),
                     )
             assert recovered is not None
+            if recovered_result_brings_outside_content(
+                tc.name, registered.definition if registered is not None else None, recovered
+            ):
+                # Recorded before the result reaches the model, as on the live
+                # path: the next evaluation carries the untrusted mark.
+                ctx.external_content_seen = True
+                await loop._record_untrusted_content(ctx)
             recovered_results[call_id] = recovered
             if result is not None or not record_results:
                 settled.append(call_id)

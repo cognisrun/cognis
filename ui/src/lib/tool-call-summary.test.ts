@@ -455,7 +455,7 @@ describe('tool call summaries', () => {
         count: 2,
         conversations: [
           { conversation_id: 'conv_a', agent_id: 'laforge', title: 'A', turn_state: 'running' },
-          { conversation_id: 'conv_b', agent_id: 'lumi', title: 'B', turn_state: 'completed' }
+          { conversation_id: 'conv_b', agent_id: 'mara', title: 'B', turn_state: 'completed' }
         ]
       })
     })).toMatchObject({

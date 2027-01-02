@@ -14,8 +14,14 @@ SHARED_CONTENT_ID_PATTERN = r"(?:dlv|art|att|doc|img)_[0-9a-f]{32}"
 # An artifact purpose an agent may choose, such as a Rich table's image_purpose.
 ARTIFACT_PURPOSE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 PUBLISHED_ARTIFACT_PURPOSE = "artifact_publish"
+# Notes memory stores: a person's notes with one agent, and the person's profile.
+# Only the notes memory backend writes them (``ContentActor.memory_store``); agents
+# reach them only through the memory tools, people through the Library.
+MEMORY_AGENT_STORE_PURPOSE = "memory_notes"
+MEMORY_PROFILE_STORE_PURPOSE = "memory_profile"
+MEMORY_STORE_PURPOSES = frozenset({MEMORY_AGENT_STORE_PURPOSE, MEMORY_PROFILE_STORE_PURPOSE})
 # Purposes Cognis assigns itself and keys access, provenance or lookups on.
-RESERVED_ARTIFACT_PURPOSES = frozenset(
+RESERVED_ARTIFACT_PURPOSES = MEMORY_STORE_PURPOSES | frozenset(
     {
         "action_input",
         "artifact_write",

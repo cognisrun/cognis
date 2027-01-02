@@ -100,8 +100,9 @@ class ToolCallStream:
 
     Only tools the caller ``offered`` under their Cognis names come back renamed: a
     caller that offers its own ``Read`` gets ``Read``. Arguments pass unchanged while
-    they stream when a tool's names match. Calls of the other tools are held back until
-    they are complete.
+    they stream when a tool's argument names match. The arguments of the other tools
+    are held back until they are complete and can be translated; their pieces still
+    pass on, with empty arguments, so the stream's idle watchdog sees the call progress.
     """
 
     def __init__(self, dialect: ToolDialect, offered: Iterable[str]) -> None:
@@ -112,6 +113,7 @@ class ToolCallStream:
             for ours, renamed in dialect.arguments.items()
             if ours in offered
         }
+        # By index: the Cognis name of a held call, and its argument pieces.
         self._held: dict[int, tuple[str, list[str]]] = {}
 
     def feed(self, deltas: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -119,16 +121,14 @@ class ToolCallStream:
         passed = []
         for delta in deltas:
             index = int(delta.get("index") or 0)
-            function = dict(delta.get("function") or {})
-            name = function.get("name")
-            if name:
+            function: dict[str, Any] = dict(delta.get("function") or {})
+            if name := function.get("name"):
                 function["name"] = self._names.get(name, name)
                 if function["name"] in self._arguments:
                     self._held[index] = (function["name"], [])
             if index in self._held:
-                self._held[index][1].append(function.pop("arguments", None) or "")
-                if not name:
-                    continue
+                self._held[index][1].append(function.get("arguments") or "")
+                function["arguments"] = ""
             passed.append({**delta, "function": function})
         return passed
 
@@ -136,7 +136,6 @@ class ToolCallStream:
         """Return the held arguments, translated, when the answer is complete."""
         deltas = []
         for index, (name, parts) in self._held.items():
-            renamed = self._arguments[name]
             text = "".join(parts)
             try:
                 arguments = json.loads(text)
@@ -144,7 +143,7 @@ class ToolCallStream:
                 arguments = None
             # Broken arguments pass as they are: the agent loop reports them to the model.
             if isinstance(arguments, dict):
-                text = json.dumps(_translated(name, arguments, renamed))
+                text = json.dumps(_translated(name, arguments, self._arguments[name]))
             deltas.append({"index": index, "function": {"arguments": text}})
         self._held.clear()
         return deltas

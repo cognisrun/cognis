@@ -12,8 +12,12 @@ from typing import Any, cast
 from sqlalchemy import or_, select
 
 from cognis.core.executor_resolution import labels_match
-from cognis.core.harness_executors import harness_host_refusal, selector_matches
-from cognis.json_stream import merge_incremental_json_fragment
+from cognis.core.harness_executors import (
+    harness_host_refusal,
+    harness_host_returning,
+    selector_matches,
+)
+from cognis.json_stream import join_tool_call_arguments
 from cognis.models.config import ImageGenerationResult, SpeechToTextResult, TextToSpeechResult
 from cognis.models.executor_inference import executor_local_inference_routable
 from cognis.models.speech import MAX_SPEECH_FRAME_BYTES, SpeechStreamEvent
@@ -30,6 +34,10 @@ from cognis.providers.llm.harness_contracts import (
     HARNESS_USAGE_KEY,
     HarnessExchangeRequest,
     HarnessKind,
+)
+from cognis.providers.llm.legacy_tool_arguments import (
+    LEGACY_TOOL_ARGUMENT_MERGE,
+    merge_legacy_tool_arguments,
 )
 from cognis.providers.llm.litellm_environment import ENVIRONMENT_REFERENCES_KEY
 from cognis.providers.llm.ollama import OllamaToolCallSequencer, ollama_model_name
@@ -185,12 +193,15 @@ async def collect_stream(
                 function = entry["function"]
                 if function_delta.get("name"):
                     function["name"] = str(function_delta["name"])
-                if function_delta.get("arguments"):
-                    merged = merge_incremental_json_fragment(
+                if chunk.get(LEGACY_TOOL_ARGUMENT_MERGE) is True:
+                    function["arguments"] = merge_legacy_tool_arguments(
                         str(function["arguments"]),
-                        str(function_delta["arguments"]),
+                        str(function_delta.get("arguments") or ""),
                     )
-                    function["arguments"] = merged.merged
+                else:
+                    function["arguments"] = join_tool_call_arguments(
+                        str(function["arguments"]), tool_delta
+                    )
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
         if chunk.get("usage"):
@@ -391,6 +402,10 @@ class InferenceRouter:
         tool_call_sequencer = (
             OllamaToolCallSequencer() if model.startswith("ollama_chat/") else None
         )
+        legacy_tool_arguments = (
+            getattr(getattr(conn, "capabilities", None), "tool_argument_replace_marker", False)
+            is not True
+        )
         try:
             async for chunk in conn.llm_complete_stream(
                 request_id=request_id,
@@ -510,6 +525,8 @@ class InferenceRouter:
                     out_chunk["response_message_phase"] = response_message_phase
                 if tool_call_sequencer is not None:
                     tool_call_sequencer.apply(out_chunk)
+                if legacy_tool_arguments and delta["tool_calls"]:
+                    out_chunk[LEGACY_TOOL_ARGUMENT_MERGE] = True
                 yield out_chunk
         except ExecutorDisconnectedError:
             yield {
@@ -967,6 +984,66 @@ class InferenceRouter:
             except ExecutorDisconnectedError:
                 continue
         return targets
+
+    async def harness_hosts_returning(
+        self,
+        harness: HarnessKind,
+        *,
+        executor_id: str | None,
+        executor_labels: dict[str, str] | None,
+        provider_owner: str | None,
+        preferred_executor_id: str | None = None,
+    ) -> list[str]:
+        """Return executors that host this harness again once they are back, as after a restart."""
+
+        if self._session_factory is None:
+            return []
+        async with self._session_factory() as session:
+            rows = list(
+                await session.scalars(
+                    select(ExecutorRow)
+                    .where(ExecutorRow.status == "active")
+                    .options(executor_observed_tools_deferred())
+                )
+            )
+        rows.sort(key=lambda row: (row.executor_id != preferred_executor_id, row.executor_id))
+        return [
+            row.executor_id
+            for row in rows
+            if selector_matches(row, executor_id=executor_id, executor_labels=executor_labels)
+            and harness_host_returning(row, provider_owner=provider_owner, harness=harness)
+        ]
+
+    async def wait_for_harness_host(self, executor_ids: list[str], *, timeout: float) -> bool:
+        """Wait until one of ``executor_ids`` is connected; ``False`` when none is in time."""
+
+        waits = [
+            asyncio.ensure_future(self._ws_provider.wait_for_connection(item, timeout=timeout))
+            for item in executor_ids
+        ]
+        try:
+            for ready in asyncio.as_completed(waits):
+                if await ready is not None:
+                    return True
+            return False
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
+    async def harness_host(self, executor_id: str) -> tuple[Any, ExecutorHandle] | None:
+        """Return the connection to the executor that holds a harness session, if connected.
+
+        Only to end a session there: ending one needs no eligibility.
+        """
+
+        for handle in await self._ws_provider.list_active():
+            if handle.executor_id == executor_id:
+                try:
+                    return await self._ws_provider.get_executor(handle), handle
+                except ExecutorDisconnectedError:
+                    return None
+        return None
 
     async def route_harness(
         self,

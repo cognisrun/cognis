@@ -469,7 +469,8 @@ export function needsYouRows(input: {
   const notifications = input.notifications
     // A failed action's notification opens the document at its button; the work row is its place here
     // (when the failure still counts), so the notification stays in the bell only.
-    .filter((item) => !item.read_at && !listed.has(underlyingOfHref(item.href) ?? '') && !ACTION_LINK.test(item.href))
+    // A resolved notice (a Doctor failure that passed since) no longer needs the person.
+    .filter((item) => !item.read_at && !item.resolved_at && !listed.has(underlyingOfHref(item.href) ?? '') && !ACTION_LINK.test(item.href))
     .map((item): NeedsYouRow => ({ kind: 'notification', key: `notification:${item.notification_id}`, title: item.title, item }));
   const rows = [...answers.map((entry) => entry.row), ...issues, ...notifications];
   const seen = new Set<string>();

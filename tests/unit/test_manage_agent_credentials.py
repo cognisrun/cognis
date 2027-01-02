@@ -97,7 +97,11 @@ async def deps(request: Any, tmp_path: Any) -> Any:
             await admin.dispose()
 
 
-async def action(deps: Any, operation: str, **kwargs: Any) -> dict[str, Any]:
+async def action(
+    deps: Any, operation: str, *, approved: bool = True, **kwargs: Any
+) -> dict[str, Any]:
+    """One manage_agents call; a person approved it unless ``approved=False``
+    (an agent's change to an agent needs that)."""
     return await handle_agent_management_action(
         deps=deps,
         actor_email=OWNER,
@@ -108,6 +112,7 @@ async def action(deps: Any, operation: str, **kwargs: Any) -> dict[str, Any]:
             "credential_id": "account",
             **kwargs,
         },
+        self_mutation_approved=approved,
     )
 
 
@@ -253,7 +258,13 @@ async def test_concurrent_grants_have_one_cas_winner(deps: Any, monkeypatch: Any
 @pytest.mark.asyncio
 async def test_self_mutation_requires_explicit_approval(deps: Any) -> None:
     with pytest.raises(AgentManagementError, match="Self mutation"):
-        await action(deps, "credentials_grant", agent_id="manager")
+        await action(deps, "credentials_grant", approved=False, agent_id="manager")
+
+
+@pytest.mark.asyncio
+async def test_granting_another_agent_a_credential_requires_explicit_approval(deps: Any) -> None:
+    with pytest.raises(AgentManagementError, match="change to an agent requires explicit"):
+        await action(deps, "credentials_grant", approved=False)
 
 
 @pytest.mark.asyncio
@@ -306,6 +317,8 @@ async def test_user_credential_requested_by_another_agent_can_be_granted_and_use
                 agent_id="manager",
                 agent_owner_email=OWNER,
             ),
+            # A person approved the changes.
+            self_mutation_approved=True,
         )
         assert not result.is_error, result.output
         assert CANARY not in result.output

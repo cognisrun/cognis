@@ -22,6 +22,13 @@ sources, requires explicit agent opt-in at execution, and always evaluates these
 non-bypassable operations. The handler checks root owner primary context and
 loads the trusted user's current role; arguments cannot supply actor identity.
 
+Model grades, plans, offers and discovery are `manage_routes` operations
+(`grades_get`, `plans_list`, `plan_apply`, `mode_set`, `reconcile`, `offers_list`,
+`offer_accept`, `offer_dismiss`) and `manage_providers` operations
+(`discovery_refresh`, `capabilities_get`); see [Model grades](model-grades.md). A tool
+whose capability has no model stays exposed and returns the typed error
+`capability_not_configured`.
+
 ### The person's own profile and incoming shares
 
 `my_profile`, `incoming_shares`, `federation_blocks`, `document_people` and `external_agents`
@@ -1330,6 +1337,41 @@ MCP servers are **user-scoped** — each user manages their own servers.
 Assignment to executors is validated: ``config.mcp_server_ids`` may only
 reference servers owned by the same user as the executor.
 
+### Servers the Controller Hosts
+
+A server's ``host`` says who connects to it. ``executor`` (the default, and every
+server made before the field existed) runs on the executors it is assigned to.
+``controller`` is for a person's private remote server (streamable HTTP or SSE; auth
+``none``, ``static_headers`` or ``oauth2``): the controller lists and calls it itself,
+so it reaches every turn the owner runs, on any executor, including the instance's
+shared one, and needs no assignment (an assigned server cannot become
+controller-hosted, and a controller-hosted one cannot be assigned). stdio servers,
+``credential_bearer`` bindings and shared servers stay on executors. Owner:
+``cognis/core/controller_mcp.py``.
+
+- **Who uses it:** only turns whose acting user is the server's owner and the agent's
+  owner. A shared agent used by someone else does not get it; a call from another
+  person's turn is refused (``controller_host_not_owner``) without a connection.
+- **Catalog:** ``mcp_controller_catalogs`` keeps the last ``tools/list`` (names,
+  descriptions, schemas, annotations; no results). A turn lists again only when the
+  catalog is missing, older than the server's last change or the owner's last token
+  change, or failed more than five minutes ago. The listing uses the owner's stored
+  header values and OAuth token; without a token it lists anonymously (some services
+  list tools without sign-in). A failed listing stores a fixed code and leaves the
+  server's tools out. The runtime inventory and the effective-tools preview both
+  merge the same catalog through ``_merge_remote_runtime_inventory``.
+- **Calls:** ``ToolRouter._prepare_http_mcp_dispatch`` calls the tool with the same
+  values after the normal Intaris evaluation and frames the result as untrusted,
+  like controller OAuth calls. A refused static credential is ``mcp_credential_rejected``
+  (no sign-in to renew); OAuth keeps its authorization card.
+- **Destinations:** every request and redirect goes through the pinned transport with
+  the OAuth endpoint policy (https, no private, loopback or link-local address unless
+  listed in ``COGNIS_MCP_OAUTH_TRUSTED_DESTINATIONS``); a refusal is
+  ``destination_refused``.
+- **Integrations:** a package's remote ``mcp_server`` is created with
+  ``host: controller``; its checks list the tools now and may call one tool the
+  server marks read-only (``readOnlyHint``).
+
 ### Stored Values of MCP Servers
 
 `cognis.value_refs` (in `cognis-common`) owns the grammar: `$credential:<id>.<field>` with
@@ -1444,7 +1486,17 @@ Discovery follows protected-resource metadata / ``WWW-Authenticate`` hints,
 authorization-server metadata with OIDC fallback, issuer consistency checks,
 PKCE S256 for authorization-code flow, advertised
 ``device_authorization_endpoint`` support for device-code flow, and the OAuth
-resource parameter. In ``auto`` mode, existing configured ``client_id`` or
+resource parameter (RFC 8707). ``send_resource_indicator: false`` leaves that
+parameter out of authorization and token requests for authorization servers
+that do not document it (Google); the token still records the resource as its
+identity. ``authorization_group`` gives one sign-in to several OAuth servers of
+one owner: the group's oldest active server (then the lowest ID) is its holder,
+and starting, completing, showing and disconnecting the sign-in of any member
+act on the holder's transaction and token, which every member sends. Members ask
+for the same scopes (an integration's setup stores the union of its group on each
+server and names the group after the setup, so a second setup signs in on its
+own); a controller-hosted member lists its tools again when the holder's token
+changes. Owner: ``MCPOAuthService.authorization_holder``. In ``auto`` mode, existing configured ``client_id`` or
 ``redirect_uri`` keeps the authorization-code path; otherwise Cognis may use
 device-code flow when the authorization server advertises it. User-provided
 ``authorization_params`` may add provider-specific non-reserved parameters but

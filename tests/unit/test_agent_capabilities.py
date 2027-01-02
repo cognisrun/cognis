@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cognis.models.agent import AgentCapabilities, AgentDefinition
-from cognis.providers.backends import get_backend, list_backends, resolve_agent_backends
+from cognis.providers.backends import get_backend, list_backends
 from cognis.store.models import Agent
 
 # ---------------------------------------------------------------------------
@@ -23,7 +23,7 @@ class TestAgentCapabilities:
         assert cap.guardrails_backend == "intaris"
         assert cap.memory_enabled is True
         assert cap.guardrails_enabled is True
-        assert cap.analytics_enabled is True
+        assert cap.analytics_enabled is False
 
     @pytest.mark.parametrize("backend", ["none", "intaris"])
     @pytest.mark.parametrize("analytics", [False, True])
@@ -126,42 +126,12 @@ class TestBackendRegistry:
         with pytest.raises(ValueError, match="Unknown memory backend"):
             get_backend("memory", "unknown-backend")
 
-    def test_mnemory_backend_returns_registry_memory(self) -> None:
-        mock_config = MagicMock()
-        mock_registry = MagicMock()
-        mock_registry.memory = MagicMock(name="mnemory_provider")
-
-        backend = get_backend("memory", "mnemory")
-        result = backend.factory(mock_config, mock_registry)
-        assert result is mock_registry.memory
-
     def test_null_memory_backend_returns_null_provider(self) -> None:
         from cognis.providers.backends.memory.null import NullMemoryProvider
 
-        mock_config = MagicMock()
-        mock_registry = MagicMock()
-
         backend = get_backend("memory", "none")
-        result = backend.factory(mock_config, mock_registry)
+        result = backend.factory(MagicMock())
         assert isinstance(result, NullMemoryProvider)
-
-    def test_unavailable_memory_backend_resolves_to_null_provider(self) -> None:
-        from cognis.providers.backends.memory.null import NullMemoryProvider
-
-        agent = AgentDefinition(
-            agent_id="future-agent",
-            owner_email="owner@example.com",
-            name="Future backend",
-            capabilities=AgentCapabilities(memory_backend="future-memory"),
-        )
-        config = MagicMock(default_memory_backend="mnemory", default_guardrails_backend="intaris")
-        registry = MagicMock()
-        registry.guardrails = MagicMock(name="intaris_provider")
-
-        memory, guardrails = resolve_agent_backends(agent, config, registry)
-
-        assert isinstance(memory, NullMemoryProvider)
-        assert guardrails is registry.guardrails
 
     def test_intaris_backend_returns_registry_guardrails(self) -> None:
         mock_config = MagicMock()
@@ -200,11 +170,6 @@ class TestNullMemoryProvider:
     async def test_recall_returns_empty(self, provider: Any) -> None:
         result = await provider.recall("test query")
         assert result["memories"] == []
-
-    @pytest.mark.asyncio
-    async def test_remember_is_noop(self, provider: Any) -> None:
-        # Should not raise
-        await provider.remember("sess_1", [{"role": "user", "content": "hi"}])
 
     @pytest.mark.asyncio
     async def test_load_session_identity_returns_empty(self, provider: Any) -> None:
@@ -327,7 +292,7 @@ class TestToolRouterCapabilityGating:
             },
         )
 
-        selected = select_static_tools(agent)
+        selected = select_static_tools(agent, memory_installed=frozenset({"mnemory", "none"}))
 
         assert all(tool.category != "memory" for tool in selected)
 
@@ -341,7 +306,7 @@ class TestToolRouterCapabilityGating:
             name="Test",
         )
 
-        selected = select_static_tools(agent)
+        selected = select_static_tools(agent, memory_installed=frozenset({"mnemory", "none"}))
 
         assert any(tool.category == "memory" for tool in selected)
 

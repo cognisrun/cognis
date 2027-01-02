@@ -208,6 +208,16 @@ _SETTINGS_SCHEMA: dict[str, Any] = {
                             "type": ["array", "null"],
                             "items": {"type": "string"},
                         },
+                        "directed_by": {
+                            "type": ["string", "null"],
+                            "enum": ["main", "own", "nobody", None],
+                            "description": (
+                                "Who may direct this agent in managed conversations: the "
+                                "owner's main assistant, any of the owner's agents, or nobody "
+                                "else (the agent can still direct itself). When set it "
+                                "replaces allowed_controller_agent_ids."
+                            ),
+                        },
                     },
                 },
                 "system": {
@@ -509,7 +519,10 @@ _BASE_SCHEMA: dict[str, Any] = {
             "description": (
                 "Hard step profile that bounds the agent's work for people on other instances, or "
                 "for the program with the access key. "
-                "system:federation, the default, allows only reading the web and the clock. "
+                "system:federation, the default, allows the web, the clock, the knowledge "
+                "bases assigned to this agent and the skills attached to it (not those "
+                "attached to all agents). Any other choice must be a hard profile that a "
+                "user created; other system profiles are refused. "
                 "These people are not trusted: whatever the profile admits, they can ask for."
             ),
         },

@@ -43,7 +43,7 @@ function entry(overrides: Partial<TrashEntry> = {}): TrashEntry {
   return {
     trash_id: 'trash_1', kind: 'deliverable', lineage_id: 'dlv_1', scope: 'document', owner_email: 'owner@example.com',
     project_id: null, title: 'Release plan', item_count: 3, original_bytes: 4096, stored_bytes: null,
-    actor_kind: 'agent', actor_email: 'owner@example.com', actor_agent_id: 'lumi', rule_id: null, chat_attachments_allowed: false,
+    actor_kind: 'agent', actor_email: 'owner@example.com', actor_agent_id: 'mara', rule_id: null, chat_attachments_allowed: false,
     state: 'trashed', trashed_at: '2026-12-01T10:00:00Z', purge_after: '2099-12-08T10:00:00Z', restored_at: null, purged_at: null,
     ...overrides,
   };
@@ -115,7 +115,7 @@ describe('TrashView', () => {
 
     const plan = (await screen.findByText('Release plan')).closest('tr') as HTMLElement;
     expect(plan).toHaveTextContent('Document, 3 revisions');
-    expect(plan).toHaveTextContent('Agent lumi');
+    expect(plan).toHaveTextContent('Agent mara');
     const exported = screen.getByText('Old export').closest('tr') as HTMLElement;
     expect(exported).toHaveTextContent('You');
 

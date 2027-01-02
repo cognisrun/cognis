@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock
 import psutil
 import pytest
 
+from cognis.core.context_projection import tool_result_ceiling_chars
+from cognis.core.untrusted_content import untrusted_frame_max_overhead
 from cognis.executor.config import get_config_paths
 from cognis.executor.harness.claude import ClaudeAdapter
 from cognis.executor.harness.host import HarnessHost
@@ -27,7 +29,14 @@ from cognis.executor.harness.install import CLAUDE_CODE_RELEASE
 from cognis.executor.runner import ExecutorConfig, ExecutorRunner
 from cognis.providers.llm.harness_contracts import HarnessConfig, HarnessRuntimeConfig
 from tests.support.harness import TOOLS, Session, assistant, notice, result, user
-from tests.support.scripted_anthropic import ScriptedAnthropic, call, text, thinking
+from tests.support.scripted_anthropic import (
+    ScriptedAnthropic,
+    call,
+    history_rewrites,
+    is_compaction,
+    text,
+    thinking,
+)
 
 _ROOT = Path(
     os.environ.get("COGNIS_TEST_CLAUDE_CODE_PATH")
@@ -325,6 +334,74 @@ async def test_auto_compaction_adds_the_controller_state(
     await session.send(user("after"), transcript=source)
     assert api.summary in api.last.dump()
     assert _conversation(api)[-1] == ("user", "after")
+
+
+@pytest.mark.parametrize(
+    ("window", "below", "above"),
+    # Claude Code takes no window under 100,000 and compacts at 67,000 of that one; the
+    # executor lowers the point to 64% of it for a 64,000 window: 51,200.
+    [(64_000, 49_000, 53_000), (200_000, 165_000, 169_000)],
+)
+async def test_auto_compaction_starts_within_the_window(
+    api: ScriptedAnthropic, host: HarnessHost, window: int, below: int, above: int
+) -> None:
+    async def compacts(tokens: int) -> bool:
+        session = Session(host, _config(api, context_window=window))
+        api.input_tokens = 1_000
+        await session.send(user("first"))
+        api.input_tokens = tokens
+        api.reply(call("Bash", {}, "toolu_1"))
+        await session.send(user("work"))
+        api.input_tokens = 1_500
+        answer = await session.send(result("toolu_1", "r"))
+        assert answer.result is not None
+        return bool(answer.events("compaction"))
+
+    assert not await compacts(below)
+    assert await compacts(above)
+
+
+async def test_the_largest_cognis_result_reaches_the_model_unchanged(
+    api: ScriptedAnthropic, session: Session
+) -> None:
+    largest = tool_result_ceiling_chars(sys.maxsize) + untrusted_frame_max_overhead("tool_result")
+    output = ("line of synthetic tool output\n" * largest)[:largest]
+    api.reply(call("Bash", {"command": "x"}, "toolu_1"))
+    await session.send(user("work"))
+
+    await session.send(result("toolu_1", output))
+
+    (seen,) = [
+        block["content"]
+        for message in api.last.messages
+        for block in message["content"]
+        if block["type"] == "tool_result"
+    ]
+    assert seen in (output, [text(output)])
+
+
+async def test_pressure_never_clears_results_before_compaction(
+    api: ScriptedAnthropic, session: Session
+) -> None:
+    # A 200,000 window compacts at 167,000; the history grows toward it first.
+    session.config = _config(api, context_window=200_000)
+    api.reply(call("Bash", {"command": "1"}, "toolu_1"), input_tokens=20_000)
+    await session.send(user("work"))
+    for number in range(2, 10):
+        api.reply(
+            call("Bash", {"command": str(number)}, f"toolu_{number}"),
+            input_tokens=min(20_000 * number, 170_000),
+        )
+        await session.send(result(f"toolu_{number - 1}", f"output {number - 1}\n" * 400))
+    api.reply(text("Done."), input_tokens=1_500)
+
+    answer = await session.send(result("toolu_9", "output 9\n" * 400))
+
+    assert answer.text == "Done."
+    assert answer.events("compaction")
+    # Every answer before the compaction was checked.
+    assert [is_compaction(r) for r in api.requests].index(True) >= 9
+    assert history_rewrites(api.requests) == []
 
 
 @pytest.mark.parametrize("live", [True, False])

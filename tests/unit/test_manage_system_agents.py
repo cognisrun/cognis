@@ -91,6 +91,7 @@ async def call(
             agent_type="primary",
         ),
         arguments=arguments,
+        self_mutation_approved=True,  # a person approved the change
     )
     if result.is_error:
         return False, result.output
@@ -133,7 +134,7 @@ async def test_override_update_patch_semantics_and_revision(deps: Any) -> None:
             "agent_id": "system:explore",
             "expected_updated_at": "",
             "overrides": {
-                "llm_config": {"reasoning_effort": "high"},
+                "llm_config": {"reasoning_effort": "low"},
                 "tools": {"builtin_tools": ["read", "grep", "web_fetch"]},
             },
         },
@@ -142,11 +143,11 @@ async def test_override_update_patch_semantics_and_revision(deps: Any) -> None:
     revision = payload["system_agent"]["override_updated_at"]
     assert revision
     agent = await effective(deps, "system:explore")
-    assert agent.llm_config.reasoning_effort == "high"
+    assert agent.llm_config.reasoning_effort == "low"
     assert agent.tools == {"builtin_tools": ["read", "grep", "web_fetch"]}
     # Overrides are per user.
     other = await effective(deps, "system:explore", owner=OTHER)
-    assert other.llm_config.reasoning_effort == "low"
+    assert other.llm_config.reasoning_effort == "high"
 
     # Stale revision ("no override") is rejected without mutation.
     ok, error = await call(
@@ -172,7 +173,7 @@ async def test_override_update_patch_semantics_and_revision(deps: Any) -> None:
     )
     assert ok, payload
     agent = await effective(deps, "system:explore")
-    assert agent.llm_config.reasoning_effort == "low"
+    assert agent.llm_config.reasoning_effort == "high"
     assert agent.tools == {"builtin_tools": ["read", "grep", "web_fetch"]}
 
 

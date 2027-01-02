@@ -99,7 +99,7 @@ describe('InspectorOverview', () => {
       ...overview,
       workstreams: [{
         key: 'root', root_key: 'root', parent_key: null, kind: 'conversation', edge_kind: 'contains', ordinal: 0,
-        session_id: 's1', event_store_session_id: 's1', title: 'Focused work', agent_id: 'lumi',
+        session_id: 's1', event_store_session_id: 's1', title: 'Focused work', agent_id: 'mara',
         agent_profile_id: 'developer-senior', model: 'profile-model', reasoning_effort: 'high', status: 'idle', current: true,
         superseded: false, activity_state: 'ongoing',
       }],
@@ -107,13 +107,13 @@ describe('InspectorOverview', () => {
     render(InspectorOverview, {
       overview: withSession,
       focusedSession: withSession.workstreams[0],
-      agents: [{ agent_id: 'lumi', display_name: 'Lumi Agent', avatar_url: '/avatar.png' }],
+      agents: [{ agent_id: 'mara', display_name: 'Mara Agent', avatar_url: '/avatar.png' }],
       contextUsage: { model: 'test', agent_profile_id: 'live-profile', reasoning_effort: 'low', prompt_tokens: 62_646, max_input_tokens: 10, max_context_tokens: 500_000, percentage: 99 },
       diagnosticsFreshness: 'current',
     });
     expect(screen.getByTestId('overview-context-window')).toHaveTextContent('62,646 / 500,000 (13%)');
     expect(screen.getAllByText('Running').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Lumi Agent').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Mara Agent').length).toBeGreaterThan(0);
     expect(screen.getAllByTestId('activity-avatar').length).toBeGreaterThan(0);
     expect(screen.getByText('developer-senior')).toBeTruthy();
     expect(screen.getByText('profile-model')).toBeTruthy();
@@ -130,7 +130,7 @@ describe('InspectorOverview', () => {
       ...overview,
       workstreams: [{
         key: 'root', root_key: 'root', parent_key: null, kind: 'conversation', edge_kind: 'contains', ordinal: 0,
-        session_id: 's1', event_store_session_id: 's1', title: 'Focused work', agent_id: 'lumi',
+        session_id: 's1', event_store_session_id: 's1', title: 'Focused work', agent_id: 'mara',
         agent_profile_id: 'smart', model: 'gpt-5.6-sol', reasoning_effort: 'high', status: 'active', current: true,
         superseded: false, activity_state: 'ongoing', execution_state: 'running',
         active_turn_id: 'turn-new', execution_turn_id: 'turn-old',
@@ -161,7 +161,7 @@ describe('InspectorOverview', () => {
       ...overview,
       workstreams: [{
         key: 'root', root_key: 'root', parent_key: null, kind: 'conversation', edge_kind: 'contains', ordinal: 0,
-        session_id: 's1', event_store_session_id: 's1', title: 'Done', agent_id: 'lumi',
+        session_id: 's1', event_store_session_id: 's1', title: 'Done', agent_id: 'mara',
         agent_profile_id: 'developer', model: 'test-model', reasoning_effort: 'low',
         status: 'completed', current: true, superseded: false, activity_state: 'closed',
       }],
@@ -221,7 +221,7 @@ describe('InspectorOverview', () => {
     const focused = {
       key: 'root', root_key: 'root', parent_key: null, kind: 'conversation' as const,
       edge_kind: 'contains' as const, ordinal: 0, session_id: 's1',
-      event_store_session_id: 's1', title: 'Current work', agent_id: 'lumi',
+      event_store_session_id: 's1', title: 'Current work', agent_id: 'mara',
       current: true, superseded: false,
       status: 'completed',
       activity_state: 'closed' as const,
@@ -259,14 +259,14 @@ describe('InspectorOverview', () => {
         {
           key: 'root', root_key: 'root', parent_key: null, kind: 'conversation',
           edge_kind: 'contains', ordinal: 0, session_id: 'root-session',
-          event_store_session_id: 'root-session', title: 'Root', agent_id: 'lumi',
+          event_store_session_id: 'root-session', title: 'Root', agent_id: 'mara',
           status: 'completed', current: false, superseded: false, activity_state: 'closed',
         },
         {
           key: 'logical-child', root_key: 'root', parent_key: 'root', kind: 'managed_agent',
           edge_kind: 'contains', ordinal: 1, session_id: 'canonical-child',
           backing_session_ids: ['old-child'], event_store_session_id: 'canonical-child',
-          title: 'Logical child', agent_id: 'lumi', status: 'completed', current: false,
+          title: 'Logical child', agent_id: 'mara', status: 'completed', current: false,
           superseded: false, activity_state: 'closed',
         },
       ],

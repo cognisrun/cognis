@@ -1,0 +1,113 @@
+{
+  "description": "Canonical JSON digests shared by Intaris and its clients: keys sorted by code point, no whitespace, UTF-8 without \\u escapes for non-ASCII, no NaN or Infinity. Floats follow Python's repr. The source of truth is intaris/tests/canonical_digest_vectors.json; clients copy it unchanged.",
+  "vectors": [
+    {
+      "name": "key order and literals",
+      "value": {
+        "b": 1,
+        "a": [
+          true,
+          false,
+          null
+        ]
+      },
+      "canonical": "{\"a\":[true,false,null],\"b\":1}",
+      "sha256": "087e44ed138472a81a4a0f8ae84e8f358d0d957d27f51123952aa88c007b1f9f"
+    },
+    {
+      "name": "non-ASCII text stays UTF-8",
+      "value": {
+        "name": "Žluťoučký kůň",
+        "emoji": "😀"
+      },
+      "canonical": "{\"emoji\":\"😀\",\"name\":\"Žluťoučký kůň\"}",
+      "sha256": "3ae2cd8f0b25b83e1cadf7332a7c4c0d0af63347ff39a893f82a0ad49eebe798"
+    },
+    {
+      "name": "escapes: quote, backslash, newline, tab, control character",
+      "value": {
+        "text": "quote\" backslash\\ newline\n tab\t ctrl\u0001"
+      },
+      "canonical": "{\"text\":\"quote\\\" backslash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
+      "sha256": "a1318b2ff344ba0c74f2c346e71b0893b1a88231d1b197fc000be080409c5904"
+    },
+    {
+      "name": "keys sort by code point, not UTF-16 unit",
+      "value": {
+        "ﬁ": 1,
+        "😀": 2,
+        "Z": 3,
+        "a": 4,
+        "é": 5
+      },
+      "canonical": "{\"Z\":3,\"a\":4,\"é\":5,\"ﬁ\":1,\"😀\":2}",
+      "sha256": "ebf0586987b4da407e33951cd8489a5862240a09e22143ba9b431fc3e235ff5a"
+    },
+    {
+      "name": "slash and line separator are not escaped",
+      "value": {
+        "path": "/work/repo/a b",
+        "sep": "x y"
+      },
+      "canonical": "{\"path\":\"/work/repo/a b\",\"sep\":\"x y\"}",
+      "sha256": "d20e68f796de6aa906f5871ff924c36d6df4cdb02514672346360084f8f7e4f1"
+    },
+    {
+      "name": "integers of any size",
+      "value": {
+        "int": 12345678901234567890,
+        "neg": -7,
+        "zero": 0
+      },
+      "canonical": "{\"int\":12345678901234567890,\"neg\":-7,\"zero\":0}",
+      "sha256": "200cfb62969b777d5a1b6869c6b03f26d0c92c5413f50f5136de7d2c781ca469"
+    },
+    {
+      "name": "floats follow Python repr",
+      "value": {
+        "f": 1.5,
+        "small": 1e-07,
+        "big": 1e+16
+      },
+      "canonical": "{\"big\":1e+16,\"f\":1.5,\"small\":1e-07}",
+      "sha256": "fdc414a3ae3d73f28c1816fc755bf26401b39a4b6c7ac62d16722a80a7ff0ed7"
+    },
+    {
+      "name": "empty and nested containers",
+      "value": {
+        "empty_list": [],
+        "empty_obj": {},
+        "nested": {
+          "z": {
+            "y": "x"
+          }
+        }
+      },
+      "canonical": "{\"empty_list\":[],\"empty_obj\":{},\"nested\":{\"z\":{\"y\":\"x\"}}}",
+      "sha256": "b238f1acdfdfbb7f3b6717cd88a276d1aaaa5154a349c112dd8901360b3bb83e"
+    },
+    {
+      "name": "call facts",
+      "value": {
+        "tool": "bash",
+        "args_digest": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "logical_call_id": "call-7.a0",
+        "executor_id": "exec-1",
+        "working_directory": "/work/repo",
+        "home": "/home/alice",
+        "isolation": "container",
+        "declaration": {
+          "source": {
+            "type": "executor"
+          },
+          "read_only": false,
+          "capabilities": [
+            "write"
+          ]
+        }
+      },
+      "canonical": "{\"args_digest\":\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\",\"declaration\":{\"capabilities\":[\"write\"],\"read_only\":false,\"source\":{\"type\":\"executor\"}},\"executor_id\":\"exec-1\",\"home\":\"/home/alice\",\"isolation\":\"container\",\"logical_call_id\":\"call-7.a0\",\"tool\":\"bash\",\"working_directory\":\"/work/repo\"}",
+      "sha256": "c28e37c16033e947f37e48738b487d57fff95a4d9e6b20f161b75893e8f53b37"
+    }
+  ]
+}

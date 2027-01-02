@@ -87,7 +87,8 @@ class LibraryItem(BaseModel):
     updated_at: datetime
     size_bytes: int = 0
     status: str
-    origin: Literal["user", "agent", "other"]
+    # ``memory``: an agent's notes store or the person's profile (About you).
+    origin: Literal["user", "agent", "other", "memory"]
     is_readonly: bool = False
     # May move the item to Trash: its owner, or an owner or manager of its project.
     can_trash: bool = False

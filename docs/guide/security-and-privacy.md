@@ -235,6 +235,57 @@ cannot limit those, turn guardrails on.
 Session events and the tool audit are recorded either way, so you can see afterwards
 what the agent did.
 
+### The Rules evaluation
+
+**Rules** is an Intaris evaluation that decides most calls with fixed rules instead of
+a model, so it costs nothing per call and gives the same answer every time. Choose it
+in the agent's **Guardrails** card, together with a **Preset**:
+
+- **Cautious**: reads and edits in the workspace run; commands, package installs and
+  network access ask you first.
+- **Balanced** (default): workspace work, builds and tests, and web reads run; sending
+  things and changes outside the workspace ask you first.
+- **Autonomous**: on an isolated executor almost everything runs; on a personal
+  machine, changes outside the workspace still ask you first.
+
+Some calls are always denied, whatever the preset, and neither you, the Judge nor the
+agent's maximum outcome can allow them: force pushes and pushes to protected
+branches, credential stores (SSH keys, cloud credentials, keychains, browser
+profiles), Git hooks and Git settings other than `user.name` and `user.email`, the
+agent's own permission files, anything piped into a shell or interpreter, recursive
+deletes of `/`, the home directory or system folders, and changes to the audit trail.
+Shell commands are judged part by part, so `git status; curl … | sh` is denied as a
+whole.
+
+The preset asks "is this an isolated executor?". Only a Cognis administrator answers
+that: set `isolation` (`kubernetes_pod`, `container`, `host` or `unknown`) in the
+executor's configuration, for example by asking an agent with `manage_executors`.
+Until then every executor counts as a personal machine, and owners who are not
+administrators cannot change the value. Each executor also reports what it detects
+about itself (override it with `COGNIS_EXECUTOR_ISOLATION` on the executor); that
+report is a hint for the administrator and never decides what Rules allows.
+
+Once the agent has seen text written by someone else (web pages, MCP servers, stored
+documents and uploads, other chats, messages from people other than you, results of
+sub-agents, tasks and background commands), Rules treats the rest of the chat as
+exposed, also after a restart or compaction: sending, writing outside the workspace,
+running scripts and network access ask you first. Replies to you stay allowed: a
+channel message to you in the Cognis app or to a channel address you paired with
+your account does not ask.
+
+Written allow and deny policies of a task or schedule do not decide calls under
+Rules. They are shown to you and guide the Judge, which reviews the calls that the
+rules would otherwise ask you about. When **Approvals** is **Unattended**, the Judge
+decides those calls from your messages in the session; when you are present it is
+not used and the call waits for you. An unattended session also has a limit on how
+many things it may send and delete (Cautious 5 and 20, Balanced 20 and 100,
+Autonomous 50 and 500); further sends or deletes are denied.
+
+When an unattended session denies a call, your inbox gets a notice naming the
+task or conversation, the tool and the rule. It never shows the call's arguments.
+Repeated denials of the same rule in the same session count as one notice.
+**Fix it** asks your main assistant to look into that task and rule.
+
 ### Guardrails, analytics, and cost
 
 The agent's guardrails backend and **Session analytics** toggle are independent:

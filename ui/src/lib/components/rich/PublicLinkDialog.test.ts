@@ -122,6 +122,15 @@ it('does not offer comment sharing without disclosure permission', () => {
   expect(screen.queryByText('Manage links and access')).toBeNull();
 });
 
+it('offers no public link to a project member who may only send to their own agent', async () => {
+  const resolved = source();
+  resolved.capabilities = { ...resolved.capabilities, dispatch: true, moderate: false };
+  render(PublicLinkDialog, { createLink: vi.fn(), feedbackSource: resolved, onClose: vi.fn() });
+  await publicLinks();
+  expect(screen.getByText('Public link creation is unavailable here.')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Create public link' })).toBeNull();
+});
+
 it('confirms every copy of a created link, also after the automatic copy failed', async () => {
   const writeText = vi.fn().mockRejectedValueOnce(new Error('Not allowed')).mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });

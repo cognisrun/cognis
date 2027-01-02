@@ -37,6 +37,7 @@ from cognis.api.executor_runtime import (
     executor_replaces_mcp_servers,
     may_have_been_delivered,
     publish_mcp_runtime_change,
+    ready_negotiated_capabilities,
     reload_mcp_server_credentials_locked,
     schedule_executor_reconfigure,
 )
@@ -258,7 +259,8 @@ class MCPValueWatcher:
             if forget_backoff:
                 self._forget_backoff(executor_id)
             connection = self._websocket().get_local_connection(executor_id)
-            if connection is None:
+            if connection is None or ready_negotiated_capabilities(connection)["inference_only"]:
+                # An inference-only executor runs no MCP servers and gets no values.
                 return
             row = await self._settled_row(executor_id)
             if row is None:

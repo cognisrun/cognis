@@ -1,5 +1,6 @@
 import { isActiveToolStatus, type ToolCallTimelineItem } from '$lib/timeline-render-model';
 import {
+  delegationResultLeftChildRunning,
   delegationToolCallDisplayTitle,
   managedConversationToolPresentation,
   memoryToolPresentation,
@@ -34,6 +35,22 @@ export function isDelegationTool(item: ToolCallTimelineItem): boolean {
 
 export function delegationIsActive(item: ToolCallTimelineItem): boolean {
   return ['started', 'running', 'active'].includes(item.delegation?.status ?? '');
+}
+
+/**
+ * What became of the child of a delegation call that returned while the child kept
+ * working. The call's own status then says only that it returned; the card shows
+ * the child's state instead, until the child ends. Null for every other call.
+ */
+export function backgroundChildState(item: ToolCallTimelineItem): 'running' | 'failed' | 'cancelled' | null {
+  if (!isDelegationTool(item) || item.isError) return null;
+  if (item.status !== 'completed' && item.status !== 'complete') return null;
+  if (!delegationResultLeftChildRunning(item.result)) return null;
+  const status = item.delegation?.status ?? '';
+  if (delegationIsActive(item)) return 'running';
+  if (status === 'failed') return 'failed';
+  if (status === 'cancelled' || status === 'canceled') return 'cancelled';
+  return null;
 }
 
 export function delegationIsQueued(item: ToolCallTimelineItem): boolean {

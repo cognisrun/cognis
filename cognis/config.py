@@ -63,7 +63,19 @@ def _trusted_proxy_cidrs(raw: str) -> tuple[str, ...]:
 
 def mcp_oauth_trusted_destinations() -> dict[tuple[str, int], tuple[str, ...]]:
     """Read the controller-admin-only, exact-origin OAuth destination policy."""
-    name = "COGNIS_MCP_OAUTH_TRUSTED_DESTINATIONS"
+    return _trusted_destinations("COGNIS_MCP_OAUTH_TRUSTED_DESTINATIONS")
+
+
+def controller_mcp_trusted_destinations() -> dict[tuple[str, int], tuple[str, ...]]:
+    """Read the operator's exceptions for MCP servers the controller hosts.
+
+    Without an entry such a server must resolve to public addresses only; an entry lets one
+    exact ``host:port`` reach narrow private CIDRs. Separate from the OAuth policy.
+    """
+    return _trusted_destinations("COGNIS_CONTROLLER_MCP_TRUSTED_DESTINATIONS")
+
+
+def _trusted_destinations(name: str) -> dict[tuple[str, int], tuple[str, ...]]:
     raw = os.environ.get(name, "{}")
 
     def unique_entries(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -170,6 +182,7 @@ class CognisConfig:
     shutdown_cancel_timeout_seconds: float
 
     # Service URLs
+    # Empty when Mnemory is not installed: the controller then creates no client.
     mnemory_url: str
     intaris_url: str
     public_mnemory_ui_url: str
@@ -264,7 +277,9 @@ class CognisConfig:
     initial_admin_email: str | None
     initial_admin_password: str | None
 
-    # Default backend selection (overridden per-agent via AgentCapabilities)
+    # Default backend selection (overridden per-agent via AgentCapabilities).
+    # The memory backend written to new agents; empty means notes when
+    # installed, else none. Stored agents keep their own backend.
     default_memory_backend: str
     default_guardrails_backend: str
 
@@ -364,7 +379,7 @@ def load_config() -> CognisConfig:
     lsp_enabled_raw = os.environ.get("COGNIS_LSP_ENABLED", "true").strip().lower()
     lsp_auto_install_raw = os.environ.get("COGNIS_LSP_AUTO_INSTALL", "true").strip().lower()
 
-    mnemory_url = os.environ.get("COGNIS_MNEMORY_URL", "http://localhost:8050").rstrip("/")
+    mnemory_url = os.environ.get("COGNIS_MNEMORY_URL", "http://localhost:8050").strip().rstrip("/")
     intaris_url = os.environ.get("COGNIS_INTARIS_URL", "http://localhost:8060").rstrip("/")
     public_mnemory_ui_url = os.environ.get("PUBLIC_MNEMORY_UI_URL", mnemory_url).rstrip("/")
     public_intaris_ui_url = os.environ.get("PUBLIC_INTARIS_UI_URL", intaris_url).rstrip("/")
@@ -579,7 +594,7 @@ def load_config() -> CognisConfig:
         # Preserve nonempty passwords verbatim; only absence disables seeding.
         initial_admin_email=os.environ.get("COGNIS_INITIAL_ADMIN_EMAIL") or None,
         initial_admin_password=os.environ.get("COGNIS_INITIAL_ADMIN_PASSWORD") or None,
-        default_memory_backend=os.environ.get("COGNIS_DEFAULT_MEMORY_BACKEND", "mnemory"),
+        default_memory_backend=os.environ.get("COGNIS_DEFAULT_MEMORY_BACKEND", "").strip(),
         default_guardrails_backend=os.environ.get("COGNIS_DEFAULT_GUARDRAILS_BACKEND", "intaris"),
         trusted_evidence_enabled=_bool_env("COGNIS_TRUSTED_EVIDENCE_ENABLED", False),
         trusted_evidence_owner_allowlist=_trusted_evidence_owner_allowlist(

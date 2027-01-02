@@ -977,6 +977,7 @@ class CompactionStrategy:
         self,
         session: SessionModel,
         *,
+        acting_owner: str,
         events: list[Any],
         last_compaction_summary: str | None = None,
         trigger: str = "preview",
@@ -987,7 +988,8 @@ class CompactionStrategy:
         Used by the ``summarize_conversation`` tool, which reads a conversation
         from outside it: there is no conversation request to reuse, so the
         events are rendered as text into a separate request on the auxiliary
-        generation route, sized to its model's input budget.
+        generation route, sized to its model's input budget. ``acting_owner`` is
+        whose models the calling turn uses; the summary runs on them.
         """
         await self.refresh_settings()
         entry = SimpleNamespace(
@@ -997,9 +999,9 @@ class CompactionStrategy:
 
         # Resolve the model and token budget before splitting so the preserved
         # tail itself is budgeted, not just the summary input.
-        resolved_model = await self._resolve_preview_model(session.user_email)
+        resolved_model = await self._resolve_preview_model(acting_owner)
         max_input_tokens = await self._resolve_max_input_tokens(
-            resolved_model, acting_user_email=session.user_email
+            resolved_model, acting_user_email=acting_owner
         )
         count_tokens_fn = self._calibrated_count_tokens_fn(
             session.session_id, model=resolved_model, provider_id=None
@@ -1064,7 +1066,7 @@ class CompactionStrategy:
                     cognis_session_id=session.session_id,
                     cognis_conversation_id=session.conversation_id,
                     cognis_agent_id=session.agent_id,
-                    acting_user_email=session.user_email,
+                    acting_user_email=acting_owner,
                 )
                 candidate = extract_text_from_response(response).strip()
                 if not candidate:

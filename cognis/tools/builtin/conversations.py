@@ -25,6 +25,7 @@ from cognis.models.search import SearchRequestFilters, SearchSessionsRequest
 from cognis.models.session import ConversationContext, SessionModel
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolCapability, ToolSource
+from cognis.ownership import acting_owner
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.project_queries import list_project_conversations
 from cognis.store.queries import (
@@ -1379,8 +1380,16 @@ def build_conversation_tool_handlers(
                 "tail_start_seq": None,
             }
 
+        runtime_access = context.runtime_metadata.get("runtime_access")
         result = await strategy.preview_summary_from_events(
             session_model,
+            # The calling turn's agent decides whose models write the summary.
+            acting_owner=acting_owner(
+                user_email,
+                runtime_access.get("agent_owner_email")
+                if isinstance(runtime_access, dict)
+                else None,
+            ),
             events=[event for event in events if event.seq > last_compaction_seq],
             last_compaction_summary=last_compaction_summary,
             trigger="tool_preview",

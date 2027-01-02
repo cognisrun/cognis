@@ -25,6 +25,7 @@ from cognis.models.deliverable import Deliverable
 from cognis.models.session import ConversationContext, ConversationModel
 from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, _load_skill_template
 from cognis.tools.builtin.tool_search import VALIDATE_TOOL_CALL_TOOL, search_inventory
 from cognis.tools.introspection import describe_available_tool
@@ -82,7 +83,9 @@ def _context() -> StepContext:
 
 def _loop(llm=None) -> AgentLoop:
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm or _SingleTextLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=llm or _SingleTextLLM(), guardrails=_NoopGuardrails()
+        ),
         context_assembler=_FakeContextAssembler(),
         tool_router=SimpleNamespace(),
         session_manager=_NoopSessionManager(),

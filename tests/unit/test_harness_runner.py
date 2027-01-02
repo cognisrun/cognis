@@ -141,6 +141,7 @@ async def test_configure_reports_the_installation(env: Env) -> None:
     ready = env.runner._build_ready_params(None, env.runner._capability_report)
     assert ready["harness_protocol"] == "harness-v1"
     assert ready["harness_without_local_inference"] is True
+    assert ready["harness_prompt_cache_ttl"] is True
     assert ready["harness_runtimes"]["claude_code"]["state"] == "ready"
     prepared = await env.controller.call("harness.prepare", {"harness": "claude_code"})
     assert prepared["result"] == status

@@ -3,13 +3,14 @@
   import { api } from '$lib/api/client';
   import Button from '$lib/components/ui/Button.svelte';
   import { agentValues, compactConfig, dropUnusableAgents, initialConfig, planFailure, validateConfig } from '$lib/packages';
-  import type { PackageConfigSchema, PackagePlan, PackagePlanRequest } from '$lib/types/api';
+  import type { PackageConfigSchema, PackageIntegrationChoice, PackagePlan, PackagePlanRequest, PackageSignIn } from '$lib/types/api';
   import ContinueWithAgent from './ContinueWithAgent.svelte';
+  import SignInSetup from './SignInSetup.svelte';
   import ProjectChoice, { type ProjectState } from './ProjectChoice.svelte';
   import SchemaForm from './SchemaForm.svelte';
 
   /** The Configure form: new setup of a package, or the settings of an existing configuration. */
-  let { packageId, schema, agentBrief, configurationId = null, current, projectId = null, projectLocked = false, submitLabel = 'Review changes', onPlan }: {
+  let { packageId, schema, agentBrief, configurationId = null, current, projectId = null, projectLocked = false, submitLabel = 'Review changes', integrationChoices = {}, signIn = null, onPlan }: {
     packageId: string;
     schema: PackageConfigSchema;
     agentBrief: string | null;
@@ -21,6 +22,10 @@
     /** The project cannot be changed: the setup started from the project, or the app exists. */
     projectLocked?: boolean;
     submitLabel?: string;
+    /** An app's requirements: the person's integrations that can fill each one. */
+    integrationChoices?: Record<string, PackageIntegrationChoice[]>;
+    /** An integration that signs in with the person's own OAuth client: how this instance does it. */
+    signIn?: PackageSignIn | null;
     onPlan: (plan: PackagePlan, request: PackagePlanRequest) => void;
   } = $props();
 
@@ -97,8 +102,9 @@
 </script>
 
 <form class="min-w-0 space-y-5" onsubmit={submit} aria-label="Configure" novalidate>
+  {#if signIn}<SignInSetup {signIn} />{/if}
   <ProjectChoice value={projectId} locked={projectLocked || configurationId !== null} disabled={busy} onchange={projectChosen} />
-  <SchemaForm {schema} value={values} {errors} locked={configurationId !== null} {agentIds} agentsPending={projectStatus === 'loading'} onchange={edited} />
+  <SchemaForm {schema} value={values} {errors} locked={configurationId !== null} {agentIds} agentsPending={projectStatus === 'loading'} integrations={integrationChoices} onchange={edited} />
   {#if inventory}
     <section class="space-y-1 text-sm" aria-live="polite">
       <strong>{czech ? 'Dostupné zdroje autora' : 'Writer source access'}</strong>

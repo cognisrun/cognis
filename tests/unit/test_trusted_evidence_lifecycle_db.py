@@ -1350,6 +1350,109 @@ async def test_owner_mutation_before_evidence_mint_is_terminal_and_unblocks_ordi
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_backend_switch_during_evidence_read_is_skipped_before_signing(
+    tmp_path, monkeypatch, ADMISSION
+) -> None:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/backend-switch.db")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        session.add_all([User(email="user@example.com"), User(email="owner@example.com")])
+        await session.flush()
+        session.add_all(
+            [
+                Agent(agent_id="agent-1", owner_email="owner@example.com", name="Agent"),
+                Conversation(
+                    conversation_id="conversation-1",
+                    user_email="user@example.com",
+                    agent_id="agent-1",
+                    context_type="chat",
+                ),
+                Session(
+                    session_id="session-1",
+                    conversation_id="conversation-1",
+                    user_email="user@example.com",
+                    agent_id="agent-1",
+                    intaris_session_id="intaris-1",
+                    mnemory_session_id="mnemory-1",
+                ),
+            ]
+        )
+        await session.commit()
+    admission = deserialize_evidence_admission(ADMISSION)
+    assert admission is not None
+    event_hash_value = "0" * 64
+    evidence_id = deterministic_queue_id(EVIDENCE_QUEUE_KIND, event_hash_value)
+    payload = {
+        "item_id": evidence_id,
+        "queue_kind": EVIDENCE_QUEUE_KIND,
+        "event_hash": event_hash_value,
+        "event_seq": 7,
+        "cognis_session_id": "session-1",
+        "intaris_session_id": "intaris-1",
+        "conversation_id": "conversation-1",
+        "turn_id": "turn-1",
+        "user_email": "user@example.com",
+        "owner_email": "owner@example.com",
+        "agent_owner_email": "owner@example.com",
+        "agent_id": "agent-1",
+        "policy_agent_id": "agent-1",
+        "admission_event_id": admission.event_binding.get("event_id"),
+        "marker_admitted_at": admission.admitted_at,
+        TRUSTED_EVIDENCE_ADMISSION_KEY: ADMISSION,
+    }
+
+    class Auth:
+        sign_calls = 0
+
+        def sign_evidence_jwt(self, _body) -> str:
+            self.sign_calls += 1
+            return "token"
+
+    class Worker:
+        def __init__(self) -> None:
+            self.auth_provider = Auth()
+            self.sent: list[object] = []
+
+        async def remember_evidence(self, body, _token):
+            self.sent.append(body)
+            return SimpleNamespace(status="accepted", status_code=202)
+
+    worker = Worker()
+    queue = RememberRetryQueue(
+        worker,
+        session_factory=factory,
+        event_reader=SimpleNamespace(),
+        trusted_evidence_enabled=True,
+        trusted_evidence_owner_allowlist=("owner@example.com",),
+        trusted_evidence_admission_key=ADMISSION_KEY,
+    )
+    await queue.enqueue(payload)
+    claimed = await queue._claim_due_durable_items(1)
+    assert len(claimed) == 1
+
+    async def read_while_agent_switches_to_no_memory(_payload):
+        # The owner turns memory off while the Intaris read is in flight.
+        async with factory() as session:
+            agent = await session.get(Agent, "agent-1")
+            agent.capabilities = {**(agent.capabilities or {}), "memory_backend": "none"}
+            await session.commit()
+        return _evidence_body()
+
+    monkeypatch.setattr(queue, "_resolve_evidence_body", read_while_agent_switches_to_no_memory)
+    await queue._process_evidence_item(claimed[0])
+
+    assert worker.sent == []
+    assert worker.auth_provider.sign_calls == 0
+    async with factory() as session:
+        evidence = await session.get(RememberQueueRow, evidence_id)
+        assert evidence is not None
+        assert (evidence.status, evidence.attempts, evidence.last_error) == ("skipped", 1, None)
+    await engine.dispose()
+
+
 def _evidence_body() -> EvidenceRememberRequest:
     return EvidenceRememberRequest.model_validate(
         {

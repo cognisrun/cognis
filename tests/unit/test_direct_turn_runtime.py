@@ -19,6 +19,7 @@ from cognis.core.direct_turn_runtime import (
     BackgroundDirectTurnFence,
     DirectTurnExecutionFence,
     DurableDirectTurnRuntime,
+    JoinedDirectTurnFence,
     StaleDirectTurnOwner,
     UnboundToolDispatch,
 )
@@ -2806,6 +2807,57 @@ async def test_unknown_dispatch_binding_does_not_abort_a_held_fence(tmp_path: Pa
     assert row.outcome["tool_dispatch_groups"][0]["tool_calls"] == [
         _pending_descriptor("call-parent")
     ]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_before_detach", [False, True])
+async def test_detached_child_runs_a_call_whose_batch_left_the_parent_journal(
+    tmp_path: Path, settled_before_detach: bool
+) -> None:
+    # One model response of a joined delegate child with two serial calls:
+    # persisting the response journals both on the parent turn, then each call
+    # records its own batch (replacing the child's group), runs, and settles it
+    # (removing the group). The parent stops waiting while the first call runs
+    # or after it settled.
+    engine, store, leases = await _stores(tmp_path)
+    request_id, lease = await _running_tool_turn(store, leases, "detached-serial")
+    parent = DirectTurnExecutionFence(store=store, request_id=request_id, lease=lease)
+    child = JoinedDirectTurnFence(parent)
+    key = {"session_id": "sess-child", "turn_id": "turn-child"}
+
+    async def child_calls() -> list[tuple[str, str, str | None]]:
+        row = await store.get(request_id)
+        assert row is not None
+        return [
+            (descriptor["call_id"], descriptor["dispatch_state"], descriptor.get("executor_id"))
+            for group in read_tool_dispatch_groups(row.outcome)
+            if group.session_id == "sess-child"
+            for descriptor in group.tool_calls
+        ]
+
+    await child.record_tool_dispatch(
+        **key, descriptors=[_pending_descriptor("c1"), _pending_descriptor("c2")]
+    )
+    await child.record_tool_dispatch(**key, descriptors=[_pending_descriptor("c1")])
+    await child.bind_tool_dispatch("c1", "executor-1", None, **key, dispatch_state="dispatching")
+    if settled_before_detach:
+        await child.complete_tool_dispatch(**key, call_ids=["c1"])
+    child.detach()
+    if not settled_before_detach:
+        # c1 is still on the parent's journal, so its delivery keeps being recorded.
+        await child.bind_tool_dispatch("c1", "executor-1", None, **key, dispatch_state="sent")
+        assert await child_calls() == [("c1", "sent", "executor-1")]
+        await child.complete_tool_dispatch(**key, call_ids=["c1"])
+    journal_before_c2 = await child_calls()
+
+    # c2 left the parent's journal when c1's batch replaced the group.
+    await child.record_tool_dispatch(**key, descriptors=[_pending_descriptor("c2")])
+    await child.bind_tool_dispatch("c2", "executor-1", None, **key, dispatch_state="dispatching")
+    await child.bind_tool_dispatch("c2", "executor-1", None, **key, dispatch_state="sent")
+    await child.complete_tool_dispatch(**key, call_ids=["c2"])
+
+    assert await child_calls() == journal_before_c2
     await engine.dispose()
 
 

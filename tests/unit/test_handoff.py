@@ -22,6 +22,7 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.config import ModelInfo
 from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.models.tool import NativeToolDefinition
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 
 
@@ -97,12 +98,12 @@ def _setup():
             )
         )
     )
-    providers = SimpleNamespace(llm=llm, guardrails=guardrails)
+    providers = SimpleNamespace(llm=llm, guardrails=guardrails, memory=MemoryBackends({}))
     cache = SessionCache(guardrails)
     cache.acquire_context_snapshot = AsyncMock(return_value=snapshot)
     cache.append_recorded_events = AsyncMock()
     assembler = ContextAssembler(
-        memory=SimpleNamespace(),
+        memory=MemoryBackends({}),
         guardrails=guardrails,
         llm=llm,
         session_cache=cache,

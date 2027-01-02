@@ -10,7 +10,7 @@
   import DeliverableReferenceActions from './DeliverableReferenceActions.svelte';
   import {
     toolCallSubtitle as headerSubtitle, toolDetailsStartExpanded,
-    isDelegationTool, delegationIsActive, delegationIsQueued, toolFrameClass,
+    isDelegationTool, backgroundChildState, delegationIsActive, delegationIsQueued, toolFrameClass,
   } from '$lib/tool-call-header';
   import { isActiveToolStatus, type ToolCallTimelineItem } from '$lib/timeline-render-model';
   import type { TimelineScope } from '$lib/chat-v2/types';
@@ -294,6 +294,8 @@
   const delegationRunning = $derived(
     isDelegateTool() && !delegationIsQueued(item) && (isActiveToolStatus(item.status) || isDelegationActive())
   );
+  // A child that has not reported a tool call yet has no count to show.
+  const delegationToolCalls = $derived(delegation?.toolCallCount ? delegation.toolCallCount : null);
 
   function descriptionText(target: ToolCallTimelineItem = item): string {
     const description = withDescription(target, scope).arguments?.description;
@@ -401,7 +403,8 @@
   }
 
   function delegationStatusDisplayText(): string {
-    const status = delegationStatusLabel();
+    const label = delegationStatusLabel();
+    const status = label === 'started' ? 'running' : label;
     const detail = delegation?.error ?? delegation?.resultSummary ?? delegation?.summary;
     return cancellationOriginLabel(cancellationOrigin(status, detail))
       ?? (status ? status.charAt(0).toUpperCase() + status.slice(1) : '');
@@ -536,7 +539,7 @@
   }
 
   function hasDelegationProgressStats(): boolean {
-    return delegation?.toolCallCount != null || Boolean(delegation?.lastTool);
+    return delegationToolCalls != null || Boolean(delegation?.lastTool);
   }
 
   function hasDelegationProgressLead(): boolean {
@@ -575,18 +578,22 @@
     return 'text-info';
   }
 
-  function executionStatusLabel(): 'Queued' | 'Running' | 'Waiting' | 'Success' | 'Failure' | 'Denied' {
+  function executionStatusLabel():
+    'Queued' | 'Running' | 'In background' | 'Waiting' | 'Success' | 'Failure' | 'Cancelled' | 'Denied' {
     if (item.status === 'denied') return 'Denied';
     if (isWaitingToolStatus()) return 'Waiting';
     if (delegationIsQueued(item)) return 'Queued';
     if (isActiveToolStatus(item.status)) return 'Running';
-    return item.isError || item.status === 'failed' ? 'Failure' : 'Success';
+    const childState = backgroundChildState(item);
+    if (childState === 'running') return 'In background';
+    if (childState === 'cancelled') return 'Cancelled';
+    return item.isError || item.status === 'failed' || childState === 'failed' ? 'Failure' : 'Success';
   }
 
   function executionStatusColor(): string {
     const status = executionStatusLabel();
     if (status === 'Failure') return 'text-danger';
-    if (status === 'Denied') return 'text-warning';
+    if (status === 'Denied' || status === 'Cancelled') return 'text-warning';
     if (status === 'Waiting') return 'text-warning';
     if (status === 'Success') return 'text-success';
     return 'text-info';
@@ -990,26 +997,26 @@
                 {:else if !delegation?.error && delegationSummaryText() && !delegationOutputText()}
                   <span class="min-w-0 whitespace-pre-wrap text-secondary">{delegationSummaryText()}</span>
                 {/if}
-                {#if delegation?.toolCallCount != null}
+                {#if delegationToolCalls != null}
                   {#if hasDelegationProgressLead()}
                     <span class="legacy-separator text-quiet">·</span>
                   {/if}
                   <span class="tabular-nums text-muted">
                     {#if delegation?.maxToolCalls != null && delegation.maxToolCalls > 0}
-                      {delegation.toolCallCount}/{delegation.maxToolCalls} tool calls
+                      {delegationToolCalls}/{delegation.maxToolCalls} tool calls
                     {:else}
-                      {delegation.toolCallCount} tool calls
+                      {delegationToolCalls} tool calls
                     {/if}
                   </span>
                 {/if}
                 {#if delegation?.lastTool}
-                  {#if hasDelegationProgressLead() || delegation?.toolCallCount != null}
+                  {#if hasDelegationProgressLead() || delegationToolCalls != null}
                     <span class="legacy-separator text-quiet">·</span>
                   {/if}
                   <span class="min-w-0 truncate text-muted" title={delegation.lastTool}>last: <span class="font-mono text-secondary">{delegation.lastTool}</span></span>
                 {/if}
               </div>
-              {#if delegation?.toolCallCount != null && delegation?.maxToolCalls != null && delegation.maxToolCalls > 0}
+              {#if delegationToolCalls != null && delegation?.maxToolCalls != null && delegation.maxToolCalls > 0}
                 <div class="h-1 overflow-hidden rounded-full bg-raised/80">
                   <div class="h-full rounded-full bg-info transition-all duration-500" style={`width: ${delegationProgressPercent()}%`}></div>
                 </div>

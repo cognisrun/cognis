@@ -12,6 +12,7 @@ import yaml
 )
 def test_seed_waits_for_controller_bootstrap(filename: str, service: str) -> None:
     root = Path(__file__).resolve().parents[2]
-    config = yaml.safe_load((root / filename).read_text())
+    # Compose merge tags (``!reset``) are not plain YAML.
+    config = yaml.safe_load((root / filename).read_text().replace("!reset", ""))
     assert config["services"][service]["depends_on"]["cognis"]["condition"] == "service_healthy"
     assert "/api/health" in (root / "Dockerfile").read_text()

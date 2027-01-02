@@ -61,6 +61,7 @@ from cognis.core.deliverable_pdf import (
     update_deliverable_cache_key,
 )
 from cognis.core.deliverable_reads import DeliverablePayloadUnavailable, load_readable_document
+from cognis.core.deliverable_shares import public_deliverable_head
 from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS, EvaluationError
 from cognis.core.feedback.primitives import Actor
 from cognis.core.image_variants import downscaled_image, pdf_first_page
@@ -1649,23 +1650,10 @@ async def _public_deliverable(request: Request, deliverable_id: str) -> Delivera
     Links name the revision they were created from, but outside viewers always see the latest
     version; the head must belong to the same owner.
     """
-    from cognis.core.packages.privacy import personal_setup
-
     async with request.app.state.session_factory() as session:
-        row = await get_deliverable(session, deliverable_id)
-        if (
-            row is None
-            or not deliverable_row_is_readable(row)
-            or await personal_setup(session, row)
-        ):
-            raise api_exception(404, "not_found", "Deliverable not found")
-        head = await get_deliverable_lineage_head(session, deliverable_lineage_key(row))
-        if (
-            head is not None
-            and head.deliverable_id != row.deliverable_id
-            and head.owner_email == row.owner_email
-        ):
-            row = head
+        row = await public_deliverable_head(session, deliverable_id)
+    if row is None:
+        raise api_exception(404, "not_found", "Deliverable not found")
     await _hydrate_available_payload(row, request.app.state.artifact_store)
     note_content_access("deliverable", row.deliverable_id, "public")
     return row

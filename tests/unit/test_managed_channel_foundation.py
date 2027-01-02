@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import func, select, update
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognis.channels.constants import MANAGED_CHANNEL_OBJECTIVE_MAX_CHARS
 from cognis.channels.delivery import ChannelDeliveryService
+from cognis.channels.inbound import InboundPipeline
 from cognis.channels.managed import (
     MANAGED_RESUME_ADMISSION_GRACE,
     ManagedChannelService,
@@ -36,7 +37,12 @@ from cognis.core.external_managed_policy import (
 )
 from cognis.core.turn_scheduler import TurnResult, TurnScheduler
 from cognis.models.artifact import AttachmentRef
-from cognis.models.channel import ChannelCapabilities, InboundMessage, OutboundMessage
+from cognis.models.channel import (
+    ChannelAccountConfig,
+    ChannelCapabilities,
+    InboundMessage,
+    OutboundMessage,
+)
 from cognis.providers.memory.policy import MemoryRuntimePolicy
 from cognis.store import queries
 from cognis.store.database import create_session_factory
@@ -719,6 +725,33 @@ async def test_managed_child_can_authorize_parent_artifact_for_outbound_delivery
             owner_email="owner@example.com",
         )
     await engine.dispose()
+
+
+def test_a_channel_never_calls_the_persons_own_hosted_account_tools() -> None:
+    """Even when a creation snapshot and its allowlist name it, a tool of the owner's
+    controller-hosted private MCP server stays out of a channel, by its definition."""
+    context = SimpleNamespace(
+        platform_data={
+            "managed_conversation_kind": "channel",
+            "managed_creation_policy_snapshot": {
+                "tool_ids": ["mcp:tasks:list_tasks"],
+                "explicit_tool_allowlist": ["mcp:tasks:list_tasks"],
+            },
+        }
+    )
+
+    def allowed(host: str) -> bool:
+        tool = SimpleNamespace(source=SimpleNamespace(host=host))
+        return external_tool_allowed(
+            tool_name="list_tasks",
+            tool_id="mcp:tasks:list_tasks",
+            context=context,
+            memory_backend_configured=False,
+            tool=tool,
+        )
+
+    assert not allowed("controller")
+    assert allowed("executor")
 
 
 def test_external_policy_is_monotonic_and_disables_ambient_memory() -> None:
@@ -3041,4 +3074,207 @@ async def test_nonretryable_managed_final_is_abandoned_once(
             )
         ).scalar_one()
         assert notification_count == 1
+    await engine.dispose()
+
+
+async def _participant_pipeline(tmp_path, name: str):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / name}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        link, _, _, _ = await _seed_channel_link(session)
+        await session.commit()
+    scheduler = SimpleNamespace(
+        submit_turn=AsyncMock(return_value=None),
+        has_active_turn=lambda _conversation_id: False,
+        wait_until_turn_released=AsyncMock(),
+    )
+    pairing = SimpleNamespace(ensure_verified_sender=AsyncMock(return_value=None))
+    pipeline = InboundPipeline(
+        session_factory=factory,
+        turn_scheduler=scheduler,
+        session_manager=MagicMock(),
+        pairing_service=pairing,
+        channel_manager_ref=lambda: None,
+        managed_channel_service=ManagedChannelService(factory, turn_scheduler=scheduler),
+    )
+    return engine, factory, link, scheduler, pairing, pipeline
+
+
+def _participant_message(
+    chat_id: str, *, chat_type: str = "direct", thread_id: str | None = None
+) -> InboundMessage:
+    return InboundMessage(
+        channel_type="signal",
+        account_id="account-1",
+        chat_id=chat_id,
+        chat_type=chat_type,
+        thread_id=thread_id,
+        sender_id="sender-1",
+        sender_name="Participant",
+        message_id=f"reply-{chat_id}",
+        content="My reply to the agent",
+        timestamp=datetime.now(UTC),
+    )
+
+
+def _owner_only_account(
+    dm_policy: str, *, channel_type: str = "signal", owner_address: str = "owner-number"
+) -> ChannelAccountConfig:
+    return ChannelAccountConfig(
+        account_id="account-1",
+        channel_type=channel_type,
+        display_name=channel_type,
+        agent_id="target",
+        user_email="owner@example.com",
+        dm_policy=dm_policy,
+        group_policy="allowlist",
+        allowed_senders=[owner_address],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dm_policy", ["allowlist", "pairing"])
+async def test_managed_participant_reply_reaches_channel_under_any_sender_policy(
+    tmp_path, dm_policy: str
+) -> None:
+    engine, factory, _, scheduler, pairing, pipeline = await _participant_pipeline(
+        tmp_path, f"participant-{dm_policy}.db"
+    )
+
+    await pipeline.process(_participant_message("chat-1"), _owner_only_account(dm_policy))
+
+    scheduler.submit_turn.assert_awaited_once()
+    assert scheduler.submit_turn.await_args.args[1] == "My reply to the agent"
+    assert scheduler.submit_turn.await_args.kwargs["user_email"] == "owner@example.com"
+    pairing.ensure_verified_sender.assert_not_awaited()
+    async with factory() as session:
+        ledger = (await session.execute(select(ChannelInboundLedgerRow))).scalars().all()
+    assert [(row.binding_id, row.disposition) for row in ledger] == [("binding-1", "admitted")]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_occupied", [False, True])
+async def test_matrix_participant_thread_reply_reaches_channel_under_allowlist(
+    tmp_path, thread_occupied: bool
+) -> None:
+    engine, factory, link, scheduler, pairing, pipeline = await _participant_pipeline(
+        tmp_path, f"participant-matrix-thread-{thread_occupied}.db"
+    )
+    root_event_id = "$participant-root"
+    async with factory() as session:
+        binding = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        assert binding is not None
+        binding.channel_type = "matrix"
+        binding.chat_id = "!dm:example.org"
+        binding.sender_id = "@participant:example.net"
+        session.add(
+            ChannelInboundLedgerRow(
+                inbound_id="inbound-root",
+                user_email="owner@example.com",
+                account_id=binding.account_id,
+                binding_id=binding.binding_id,
+                channel_type="matrix",
+                chat_id=binding.chat_id,
+                thread_key="",
+                message_id=root_event_id,
+                sender_id=binding.sender_id,
+                occurred_at=datetime.now(UTC),
+                observed_at=datetime.now(UTC),
+                ordering_key="root",
+                ordering_source="provider",
+                content="Earlier reply",
+                disposition="admitted",
+                platform_data={},
+            )
+        )
+        if thread_occupied:
+            # An explicit send from the owner's agent already owns that thread.
+            session.add(
+                ChannelDeliveryOutboxRow(
+                    delivery_id="delivery-in-thread",
+                    user_email="owner@example.com",
+                    conversation_id="conversation-1",
+                    source_type="channel_tool_message",
+                    source_id="tool-call-1",
+                    channel_type="matrix",
+                    account_id=binding.account_id,
+                    chat_id=binding.chat_id,
+                    thread_id=root_event_id,
+                    status="pending",
+                    fallback_text="Agent message in the thread",
+                )
+            )
+        await session.commit()
+    message = InboundMessage(
+        channel_type="matrix",
+        account_id="account-1",
+        chat_id="!dm:example.org",
+        chat_type="direct",
+        sender_id="@participant:example.net",
+        sender_name="Participant",
+        message_id="$thread-reply",
+        thread_id=root_event_id,
+        reply_to_id=root_event_id,
+        content="Reply in the thread",
+        timestamp=datetime.now(UTC),
+        platform_data={"thread_root_event_id": root_event_id},
+    )
+    assert (
+        await pipeline._managed_channel_service.binds_participant(  # noqa: SLF001
+            message, user_email="owner@example.com"
+        )
+        is not thread_occupied
+    )
+
+    await pipeline.process(
+        message,
+        _owner_only_account("allowlist", channel_type="matrix", owner_address="@owner:example.org"),
+    )
+
+    async with factory() as session:
+        binding = await queries.get_managed_channel_binding_for_link(session, link.link_id)
+        assert binding is not None
+        if thread_occupied:
+            scheduler.submit_turn.assert_not_awaited()
+            assert binding.thread_key == ""
+        else:
+            scheduler.submit_turn.assert_awaited_once()
+            assert scheduler.submit_turn.await_args.args[1] == "Reply in the thread"
+            assert binding.thread_key == root_event_id
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["other_chat", "other_thread", "group_chat", "closed_channel", "dms_disabled"]
+)
+async def test_sender_policy_still_applies_outside_an_open_managed_channel(
+    tmp_path, case: str
+) -> None:
+    engine, factory, link, scheduler, pairing, pipeline = await _participant_pipeline(
+        tmp_path, f"outside-{case}.db"
+    )
+    if case == "closed_channel":
+        async with factory() as session:
+            stored = await queries.get_managed_conversation_link(session, link.link_id)
+            assert stored is not None
+            stored.conversation_state = "completed"
+            await session.commit()
+    message = {
+        "other_chat": _participant_message("chat-2"),
+        "other_thread": _participant_message("chat-1", thread_id="another-thread"),
+        "group_chat": _participant_message("chat-1", chat_type="group"),
+    }.get(case, _participant_message("chat-1"))
+    dm_policy = "disabled" if case == "dms_disabled" else "allowlist"
+
+    await pipeline.process(message, _owner_only_account(dm_policy))
+
+    scheduler.submit_turn.assert_not_awaited()
+    pairing.ensure_verified_sender.assert_not_awaited()
+    async with factory() as session:
+        ledger = (await session.execute(select(ChannelInboundLedgerRow))).scalars().all()
+    assert ledger == []
     await engine.dispose()

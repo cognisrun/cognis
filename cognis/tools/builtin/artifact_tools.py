@@ -1137,8 +1137,15 @@ async def handle_artifact_tool(
     comment_actor_email: str | None = None,
     content_tools: ContentTools | None = None,
     rich_actions: RichActions | None = None,
+    models_owner: str | None = None,
 ) -> ToolResult:
-    """Handle artifact inspection tools."""
+    """Handle artifact inspection tools.
+
+    ``models_owner`` is whose models an analysis runs on (the calling turn's acting
+    owner); it never decides what may be read. ``None`` is ``owner_email`` or
+    ``user_email``, as before acting owners existed.
+    """
+    models_owner = models_owner or owner_email or user_email
 
     if tool_name in {tool.name for tool in DOCUMENT_ACTION_TOOLS}:
         return await handle_document_action_tool(
@@ -1218,7 +1225,7 @@ async def handle_artifact_tool(
                 session_factory=session_factory,
                 current_model=current_model,
                 current_provider_id=current_provider_id,
-                owner_email=owner_email or user_email,
+                owner_email=models_owner,
                 output_schema=arguments.get("output_schema"),
             ),
         )
@@ -1250,6 +1257,7 @@ async def handle_artifact_tool(
             llm=llm,
             current_model=current_model,
             current_provider_id=current_provider_id,
+            models_owner=models_owner,
         )
     if (
         tool_name in _DOCUMENT_READ_TOOLS
@@ -1392,6 +1400,7 @@ async def handle_artifact_tool(
                 artifact_store=artifact_store,
                 session_factory=session_factory,
                 user_email=owner_email or user_email,
+                models_owner=models_owner,
                 llm=llm,
                 current_model=current_model,
                 current_provider_id=current_provider_id,
@@ -1415,6 +1424,7 @@ async def handle_artifact_tool(
             current_model=current_model,
             current_provider_id=current_provider_id,
             owner_email=owner_email or user_email,
+            models_owner=models_owner,
             scope_task_id=scope_task_id,
             accessor_conversation_id=accessor_conversation_id,
             accessor_agent_id=accessor_agent_id,
@@ -1482,6 +1492,7 @@ async def _handle_artifact_read(
     current_model: str | None,
     current_provider_id: str | None,
     owner_email: str | None = None,
+    models_owner: str | None = None,
     scope_task_id: str | None = None,
     accessor_conversation_id: str | None = None,
     accessor_agent_id: str | None = None,
@@ -1489,6 +1500,7 @@ async def _handle_artifact_read(
 ) -> ToolResult:
     if artifact_store is None or session_factory is None:
         return ToolResult(output="Artifact support is not available.", is_error=True)
+    models_owner = models_owner or owner_email or user_email
 
     artifact_id = str(arguments.get("artifact_id") or "").strip()
     if not artifact_id:
@@ -1540,6 +1552,7 @@ async def _handle_artifact_read(
             current_model=current_model,
             current_provider_id=current_provider_id,
             owner_email=owner_email,
+            models_owner=models_owner,
             scope_task_id=scope_task_id,
             accessor_conversation_id=accessor_conversation_id,
             accessor_agent_id=accessor_agent_id,
@@ -1596,7 +1609,7 @@ async def _handle_artifact_read(
                 artifact_store=artifact_store,
                 session_factory=session_factory,
                 llm=llm,
-                owner_email=owner_email or user_email,
+                models_owner=models_owner,
                 current_model=current_model,
                 current_provider_id=current_provider_id,
                 prompt=prompt,
@@ -1646,8 +1659,7 @@ async def _handle_artifact_read(
         row,
         artifact_store=artifact_store,
         session_factory=session_factory,
-        user_email=user_email,
-        owner_email=owner_email,
+        models_owner=models_owner,
         llm=llm,
         current_model=current_model,
         current_provider_id=current_provider_id,
@@ -1665,7 +1677,7 @@ async def _inspect_rich_deliverable(
     artifact_store: Any,
     session_factory: Any,
     llm: Any,
-    owner_email: str | None,
+    models_owner: str | None,
     current_model: str | None,
     current_provider_id: str | None,
     prompt: str | None,
@@ -1710,7 +1722,7 @@ async def _inspect_rich_deliverable(
         artifact_store=artifact_store,
         session_factory=session_factory,
         llm=llm,
-        owner_email=owner_email,
+        owner_email=models_owner,
         current_model=current_model,
         current_provider_id=current_provider_id,
         prompt=(
@@ -1798,8 +1810,7 @@ async def _read_authorized_artifact_content(
     *,
     artifact_store: Any,
     session_factory: Any,
-    user_email: str | None,
-    owner_email: str | None,
+    models_owner: str | None,
     llm: Any,
     current_model: str | None,
     current_provider_id: str | None,
@@ -1809,8 +1820,8 @@ async def _read_authorized_artifact_content(
     output_schema: dict[str, Any] | None = None,
     column: int | None = None,
 ) -> ToolResult:
+    """Read a row access was already authorized for; analyse it on ``models_owner``'s models."""
     artifact_id = row.artifact_id
-    effective_owner_email = owner_email or user_email
 
     try:
         load = artifact_store.async_load(row.namespace, row.object_id, row.filename)
@@ -1852,7 +1863,7 @@ async def _read_authorized_artifact_content(
             llm,
             current_model,
             current_provider_id,
-            acting_user_email=owner_email or user_email,
+            acting_user_email=models_owner,
         )
         # Video is analyzed once inline; chat history never carries it natively.
         if attachment.kind != ArtifactKind.VIDEO and attachment_supports_model(
@@ -1894,7 +1905,7 @@ async def _read_authorized_artifact_content(
         session_factory=session_factory,
         current_model=current_model,
         current_provider_id=current_provider_id,
-        owner_email=effective_owner_email,
+        owner_email=models_owner,
         text_offset=offset,
         text_limit=limit,
         output_schema=output_schema,
@@ -1909,6 +1920,7 @@ async def _handle_avatar_reference(
     artifact_store: Any,
     session_factory: Any,
     user_email: str | None,
+    models_owner: str | None,
     llm: Any,
     current_model: str | None,
     current_provider_id: str | None,
@@ -1919,8 +1931,7 @@ async def _handle_avatar_reference(
             avatar,
             artifact_store=artifact_store,
             session_factory=session_factory,
-            user_email=user_email,
-            owner_email=user_email,
+            models_owner=models_owner,
             llm=llm,
             current_model=current_model,
             current_provider_id=current_provider_id,
@@ -3403,6 +3414,7 @@ async def _generate_analysis(
     output_schema: dict[str, Any] | None = None,
     owner_email: str | None = None,
 ) -> Any:
+    """Run the analysis request on ``owner_email``'s models (whose models, not content)."""
     formats: list[tuple[str, dict[str, Any]]] = [("text", {})]
     if output_schema is not None:
         info = (
@@ -3418,6 +3430,7 @@ async def _generate_analysis(
                 model=model,
                 task_type=task_type,
                 provider_id=provider_id,
+                **({"acting_user_email": owner_email} if owner_email else {}),
                 **kwargs,
             )
         except Exception as exc:
@@ -3867,7 +3880,9 @@ async def materialize_tool_artifact_ref(
             metadata=metadata,
         )
 
-    fetched = await _fetch_remote_artifact_candidate(url)
+    fetched = await _fetch_own_shared_media(session_factory, artifact_store, url)
+    if fetched is None:
+        fetched = await _fetch_remote_artifact_candidate(url)
     if fetched.is_error:
         return fetched
     fetch_meta = fetched.metadata or {}
@@ -3928,6 +3943,39 @@ async def materialize_tool_artifact_ref(
     return ToolResult(
         output=f"Materialized {tool_artifact_ref} as artifact {artifact_id}.",
         metadata=metadata,
+    )
+
+
+async def _fetch_own_shared_media(
+    session_factory: Any, artifact_store: Any, url: str
+) -> ToolResult | None:
+    """Read an image of this instance's public share link in-process; None for other URLs.
+
+    The instance's own host often resolves to a private address the network fetch
+    refuses; a share token it signed identifies the content without that fetch.
+    """
+    from cognis.core.deliverable_shares import (
+        SharedMediaUnavailable,
+        load_shared_media,
+        share_media_reference,
+    )
+
+    reference = share_media_reference(url)
+    if reference is None:
+        return None
+    try:
+        media = await load_shared_media(session_factory, artifact_store, reference)
+    except SharedMediaUnavailable as exc:
+        return ToolResult(output=f"Failed to load shared document media: {exc}", is_error=True)
+    if media is None:
+        return None
+    return ToolResult(
+        output="Loaded shared document media.",
+        metadata={
+            "content": media.content,
+            "mime_type": media.mime_type,
+            "filename": media.filename,
+        },
     )
 
 

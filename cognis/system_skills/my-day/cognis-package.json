@@ -3,7 +3,7 @@
   "id": "cognis.my-day",
   "publisher": "cognis",
   "name": "My Day",
-  "version": "0.4.9",
+  "version": "0.5.0",
   "default_language": "en",
   "license": "Apache-2.0",
   "summary": "Start with an agenda and a decision. Close the day with a short recap and a first step for tomorrow.",
@@ -46,6 +46,10 @@
   "agent_brief_asset": "setup.md",
   "images":[{"name":"dawn","path":"images/dawn.svg","alt":"Sunrise"}],
   "app": {"entry": "today", "personal_only": true, "icon": {"image": "dawn"}, "accent": "amber", "category": "work"},
+  "requires": {
+    "calendar": {"operations": ["list_events"], "enabled_by": "sources.calendar", "title": "Calendar / Kalendář"},
+    "email": {"operations": ["search_messages"], "enabled_by": "sources.mail", "title": "Email / E-mail"}
+  },
   "config_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -136,8 +140,8 @@
       "workflow_id": {"$text": "my-day-{{ res.ledger.id[4:16] }}"},
       "definition": {"$asset": "publish.json", "as": "json"},
       "overrides": {
-        "/steps/5/step_profile/tool_overrides/include":{"$eval":"(['mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + (['mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else []) + (['builtin:web_search'] if config.sources.news | default(false) and config.sources.interests | default('') else [])"},
-        "/steps/7/step_profile/tool_overrides/include":{"$eval":"(['mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + (['mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else [])"},
+        "/steps/5/step_profile/tool_overrides/include":{"$eval":"([integrations.calendar.tools.list_events if integrations.calendar else 'mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + ([integrations.email.tools.search_messages if integrations.email else 'mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else []) + (['builtin:web_search'] if config.sources.news | default(false) and config.sources.interests | default('') else [])"},
+        "/steps/7/step_profile/tool_overrides/include":{"$eval":"([integrations.calendar.tools.list_events if integrations.calendar else 'mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + ([integrations.email.tools.search_messages if integrations.email else 'mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else [])"},
         "/steps/0/program/code": {"$asset": "publish.py"},
         "/steps/8/program/code":{"$asset":"stage.py"},
         "/steps/9/program/code":{"$asset":"publish.py"}
@@ -149,7 +153,7 @@
       "match": ["workflow_id", "vars.phase", "vars.ledger"],
       "timezone": {"$eval": "config.timezone"}, "cron_expr": {"$text":"{{ config.clock[3:5] }} {{ config.clock[0:2] }} * * *"},
       "enabled": {"$eval": "config.morning"}, "allow_silent_completion": true,
-      "vars": {"phase": "morning", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"$eval":"config.sources"},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"}},
+      "vars": {"phase": "morning", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"$eval":"config.sources"},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"},"tools":{"$eval":"{'calendar': integrations.calendar.names.list_events if integrations.calendar else 'get_events', 'mail': integrations.email.names.search_messages if integrations.email else 'search_gmail_messages'}"}},
       "task_title": "${t:morning}", "task_description": "Publish the morning edition to My Day."
     },
     {
@@ -158,7 +162,7 @@
       "match": ["workflow_id", "vars.phase", "vars.ledger"],
       "timezone": {"$eval": "config.timezone"}, "cron_expr": {"$text":"{{ config.evening_clock[3:5] }} {{ config.evening_clock[0:2] }} * * *"},
       "enabled": {"$eval": "config.evening"}, "allow_silent_completion": true,
-      "vars": {"phase": "evening", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"journal":{"$eval":"connections.today.journal"},"reflection":{"$eval":"config.reflection"},"feeds":{"$eval":"config.sources.feeds | default([])"},"calendar":{"$eval":"config.sources.calendar | default(false)"},"mail":{"$eval":"config.sources.mail | default(false)"}},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"}},
+      "vars": {"phase": "evening", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"journal":{"$eval":"connections.today.journal"},"reflection":{"$eval":"config.reflection"},"feeds":{"$eval":"config.sources.feeds | default([])"},"calendar":{"$eval":"config.sources.calendar | default(false)"},"mail":{"$eval":"config.sources.mail | default(false)"}},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"},"tools":{"$eval":"{'calendar': integrations.calendar.names.list_events if integrations.calendar else 'get_events', 'mail': integrations.email.names.search_messages if integrations.email else 'search_gmail_messages'}"}},
       "task_title": "${t:evening}", "task_description": "Publish the evening summary to My Day."
     }
   ]

@@ -79,7 +79,7 @@ def _google_workspace_tool(
     )
 
 
-def _alertmanager_tool(
+def _notifier_tool(
     name: str,
     raw_name: str,
     description: str,
@@ -93,7 +93,7 @@ def _alertmanager_tool(
         parameters=parameters or {"type": "object", "properties": {}},
         source=ToolSource(
             type="intaris_mcp",
-            server_name="mfg-portal",
+            server_name="demo-portal",
             raw_tool_name=raw_name,
         ),
         category="mcp",
@@ -569,24 +569,24 @@ async def test_stale_dynamic_classification_returns_pending_without_read_only(tm
     ("name", "raw_name", "description"),
     (
         (
-            "mcp_mfg-portal__alertmanager_alerts",
-            "alertmanager.alerts",
-            "List Alertmanager alerts with optional server-side filters.",
+            "mcp_demo-portal__notifier_alerts",
+            "notifier.alerts",
+            "List Notifier alerts with optional server-side filters.",
         ),
         (
-            "mcp_mfg-portal__alertmanager_silences",
-            "alertmanager.silences",
-            "List Alertmanager silences with optional state and label filters.",
+            "mcp_demo-portal__notifier_silences",
+            "notifier.silences",
+            "List Notifier silences with optional state and label filters.",
         ),
     ),
 )
-async def test_dotted_alertmanager_listing_tools_are_read_while_pending(
+async def test_dotted_notifier_listing_tools_are_read_while_pending(
     tmp_path, name: str, raw_name: str, description: str
 ):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
+    tool = _notifier_tool(
         name,
         raw_name,
         description,
@@ -621,9 +621,9 @@ async def test_dotted_alertmanager_listing_tools_are_read_while_pending(
     ("name", "raw_name", "description", "properties", "expected_capabilities"),
     (
         (
-            "mcp_mfg-portal__alertmanager_silence_create",
-            "alertmanager.silence.create",
-            "Create an Alertmanager silence.",
+            "mcp_demo-portal__notifier_silence_create",
+            "notifier.silence.create",
+            "Create an Notifier silence.",
             {
                 "matchers": {"type": "array"},
                 "startsAt": {"type": "string"},
@@ -633,15 +633,15 @@ async def test_dotted_alertmanager_listing_tools_are_read_while_pending(
             ["write"],
         ),
         (
-            "mcp_mfg-portal__alertmanager_silence_expire",
-            "alertmanager.silence.expire",
-            "Expire an Alertmanager silence.",
+            "mcp_demo-portal__notifier_silence_expire",
+            "notifier.silence.expire",
+            "Expire an Notifier silence.",
             {"silence_id": {"type": "string"}},
             ["destructive"],
         ),
     ),
 )
-async def test_alertmanager_mutation_tools_remain_not_read_only(
+async def test_notifier_mutation_tools_remain_not_read_only(
     tmp_path,
     name: str,
     raw_name: str,
@@ -652,7 +652,7 @@ async def test_alertmanager_mutation_tools_remain_not_read_only(
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
+    tool = _notifier_tool(
         name,
         raw_name,
         description,
@@ -675,14 +675,14 @@ async def test_alertmanager_mutation_tools_remain_not_read_only(
 
 
 @pytest.mark.asyncio
-async def test_alertmanager_write_name_wins_over_read_description(tmp_path):
+async def test_notifier_write_name_wins_over_read_description(tmp_path):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
-        "mcp_mfg-portal__alertmanager_silence_create",
-        "alertmanager.silence.create",
-        "List Alertmanager silences before creating a new silence.",
+    tool = _notifier_tool(
+        "mcp_demo-portal__notifier_silence_create",
+        "notifier.silence.create",
+        "List Notifier silences before creating a new silence.",
         parameters={
             "type": "object",
             "properties": {
@@ -710,10 +710,10 @@ async def test_schema_only_read_fields_do_not_make_ambiguous_tool_read_only(tmp_
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
-        "mcp_mfg-portal__alertmanager_records",
-        "alertmanager.records",
-        "Tool for Alertmanager records.",
+    tool = _notifier_tool(
+        "mcp_demo-portal__notifier_records",
+        "notifier.records",
+        "Tool for Notifier records.",
         parameters={
             "type": "object",
             "properties": {
@@ -738,14 +738,14 @@ async def test_schema_only_read_fields_do_not_make_ambiguous_tool_read_only(tmp_
 
 
 @pytest.mark.asyncio
-async def test_pending_row_preserves_alertmanager_read_fallback(tmp_path):
+async def test_pending_row_preserves_notifier_read_fallback(tmp_path):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
-        "mcp_mfg-portal__alertmanager_silences",
-        "alertmanager.silences",
-        "List Alertmanager silences with optional state and label filters.",
+    tool = _notifier_tool(
+        "mcp_demo-portal__notifier_silences",
+        "notifier.silences",
+        "List Notifier silences with optional state and label filters.",
     )
     async with session_factory() as session:
         await upsert_tool_classification(
@@ -779,14 +779,14 @@ async def test_pending_row_preserves_alertmanager_read_fallback(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_alertmanager_manual_write_override_keeps_precedence(tmp_path):
+async def test_notifier_manual_write_override_keeps_precedence(tmp_path):
     engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/classifications.db")
     await run_schema_bootstrap(engine)
     session_factory = create_session_factory(engine)
-    tool = _alertmanager_tool(
-        "mcp_mfg-portal__alertmanager_alerts",
-        "alertmanager.alerts",
-        "List Alertmanager alerts with optional server-side filters.",
+    tool = _notifier_tool(
+        "mcp_demo-portal__notifier_alerts",
+        "notifier.alerts",
+        "List Notifier alerts with optional server-side filters.",
     )
     async with session_factory() as session:
         await upsert_tool_classification_override(

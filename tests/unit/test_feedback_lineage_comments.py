@@ -27,11 +27,11 @@ from tests.unit.test_feedback_runtime import OTHER, OWNER, Harness, _running_pac
 from tests.unit.test_feedback_runtime import harness as harness
 
 THIRD = "feedback-outsider@test.invalid"
-QUOTE = "failover is not automatic"
-RISKS = "The primary link is fiber, but failover is not automatic today."
+QUOTE = "watering is not automatic"
+RISKS = "The pump runs on solar power, but watering is not automatic today."
 
 
-def payload(risks: str | None, plan: str = "Order a second uplink.") -> dict:
+def payload(risks: str | None, plan: str = "Order a second rain barrel.") -> dict:
     blocks = [{"id": "plan", "type": "markdown", "content": plan}]
     if risks is not None:
         blocks.insert(0, {"id": "risks", "type": "markdown", "content": risks})
@@ -45,7 +45,7 @@ async def revision(
         document = await create_deliverable(
             db,
             conversation_id=h.conversation_id,
-            content="Testar data path",
+            content="Orchard watering plan",
             format="rich",
             rich=rich,
             artifact_store=h.store,
@@ -114,7 +114,7 @@ async def test_unchanged_quote_is_anchored_on_the_next_revision(harness: Harness
     thread = await comment_on_quote(h, await resolve(h, first))
     second = await revision(
         h,
-        payload("A 5G uplink was added, but failover is not automatic yet."),
+        payload("A rain barrel was added, but watering is not automatic yet."),
         supersedes=first.deliverable_id,
     )
     on_second = await resolve(h, second)
@@ -128,7 +128,7 @@ async def test_unchanged_quote_is_anchored_on_the_next_revision(harness: Harness
     assert anchor is not None and anchor.source == on_second.source
     assert anchor.content_digest == on_second.content_digest
     assert isinstance(anchor.locator, dto.RichLocator) and anchor.locator.block_id == "risks"
-    text = "A 5G uplink was added, but failover is not automatic yet."
+    text = "A rain barrel was added, but watering is not automatic yet."
     assert anchor.locator.range is not None
     assert (anchor.locator.range.start, anchor.locator.range.end) == (
         text.index(QUOTE),
@@ -148,7 +148,7 @@ async def test_quote_moved_to_another_block_follows_it_once(harness: Harness) ->
     await comment_on_quote(h, await resolve(h, first))
     moved = await revision(
         h,
-        payload(None, plan=f"Today {QUOTE}; add a second uplink."),
+        payload(None, plan=f"Today {QUOTE}; add a second rain barrel."),
         supersedes=first.deliverable_id,
     )
     [shown] = await listed(h, await resolve(h, moved))
@@ -198,7 +198,7 @@ async def test_library_count_matches_panel_and_resolving_on_head_resolves_lineag
     first = await revision(h, payload(RISKS))
     on_first = await resolve(h, first)
     await comment_on_quote(h, on_first)
-    second = await revision(h, payload("Failover is automatic."), supersedes=first.deliverable_id)
+    second = await revision(h, payload("Watering is automatic."), supersedes=first.deliverable_id)
     on_second = await resolve(h, second)
     await h.thread(on_second, "Whole document note")
 
@@ -228,13 +228,13 @@ async def test_project_member_sees_lineage_comments_while_the_grant_lasts(
 ) -> None:
     h = harness
     async with h.factory() as db:
-        project = await create_project(db, owner_email=OWNER, name="Testar")
+        project = await create_project(db, owner_email=OWNER, name="Orchard")
         grant = await create_project_grant(
             db,
             project_id=project.project_id,
             granted_by=OWNER,
             grantee_user_email=OTHER,
-            permission="viewer",
+            permission="member",
         )
         await db.commit()
     member = Actor.user(OTHER)
@@ -255,7 +255,7 @@ async def test_project_member_sees_lineage_comments_while_the_grant_lasts(
     )
     second = await workflow_output(
         h,
-        content="Failover is automatic.",
+        content="Watering is automatic.",
         project_id=project.project_id,
         supersedes=first.deliverable_id,
     )

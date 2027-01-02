@@ -35,8 +35,16 @@ PERSONAL_ACCOUNT_TOOLS = frozenset(
         "federation_blocks",
         "document_people",
         "external_agents",
+        "cognis_setup",
     }
 )
+
+
+def is_personal_account_tool(tool_name: str, tool: Any | None) -> bool:
+    """Whether a tool acts on the person's own account: ``PERSONAL_ACCOUNT_TOOLS`` and
+    every tool of their private MCP servers that the controller hosts."""
+    source = getattr(tool, "source", None)
+    return tool_name in PERSONAL_ACCOUNT_TOOLS or getattr(source, "host", None) == "controller"
 
 
 MANAGED_CHANNEL_CONTROL_TOOL_IDS = (
@@ -90,7 +98,7 @@ def resolve_channel_tool_grant(
         named = by_reference.get(value)
         if not value or named is None:
             raise ChannelToolGrantError(f"Tool is not currently available: {value}")
-        if named.name in PERSONAL_ACCOUNT_TOOLS:
+        if is_personal_account_tool(named.name, named):
             raise ChannelToolGrantError(f"Tool cannot be granted to a managed channel: {value}")
         if is_external_memory_floor_excluded(named.name):
             raise ChannelToolGrantError(
@@ -103,7 +111,7 @@ def resolve_channel_tool_grant(
             stable_tool_id(tool)
             for tool in candidates
             if profile_selects(tool)
-            and tool.name not in PERSONAL_ACCOUNT_TOOLS
+            and not is_personal_account_tool(tool.name, tool)
             and not is_external_memory_floor_excluded(tool.name)
         )
     return list(dict.fromkeys(granted))
@@ -149,12 +157,13 @@ def resolve_conversation_memory_policy(
     agent: AgentDefinition,
     session: object,
     conversation: object,
+    installed: frozenset[str],
 ) -> MemoryRuntimePolicy:
     """Resolve the memory behavior of an interactive turn in this conversation."""
 
     return restrict_external_memory_policy(
         resolve_memory_policy(
-            agent, resolve_conversation_agent_profile(agent, session, conversation)
+            agent, resolve_conversation_agent_profile(agent, session, conversation), installed
         ),
         getattr(conversation, "context", None),
     )
@@ -164,6 +173,7 @@ def conversation_auto_remembers(
     agent: AgentDefinition,
     session: object,
     conversation: object,
+    installed: frozenset[str],
 ) -> bool:
     """Return whether the next turn writes memory automatically under any profile it may use.
 
@@ -171,14 +181,17 @@ def conversation_auto_remembers(
     is pending every profile it can select must remember automatically too.
     """
 
-    if not resolve_conversation_memory_policy(agent, session, conversation).auto_remember:
+    if not resolve_conversation_memory_policy(
+        agent, session, conversation, installed
+    ).auto_remember:
         return False
     context = getattr(conversation, "context", None)
     if not initial_profile_pending(getattr(context, "platform_data", None)):
         return True
     return all(
         restrict_external_memory_policy(
-            resolve_memory_policy(agent, resolve_agent_profile(agent, profile_id)), context
+            resolve_memory_policy(agent, resolve_agent_profile(agent, profile_id), installed),
+            context,
         ).auto_remember
         for profile_id, _ in agent_switch_eligible_profiles(agent)
     )
@@ -190,8 +203,13 @@ def external_tool_allowed(
     tool_id: str,
     context: Any,
     memory_backend_configured: bool,
+    tool: Any | None = None,
 ) -> bool:
-    """Apply the creation snapshot, allowlist, and non-bypassable external floor."""
+    """Apply the creation snapshot, allowlist, and non-bypassable external floor.
+
+    ``tool`` is the tool's definition when known; it tells tools of the person's own
+    accounts (``is_personal_account_tool``) apart from others of the same name.
+    """
 
     policy = external_managed_policy(context)
     if policy is None:
@@ -202,7 +220,7 @@ def external_tool_allowed(
         return False
     if tool_id not in allowlist and tool_name not in allowlist:
         return False
-    if tool_name in PERSONAL_ACCOUNT_TOOLS or is_external_memory_floor_excluded(tool_name):
+    if is_personal_account_tool(tool_name, tool) or is_external_memory_floor_excluded(tool_name):
         return False
     if tool_name in MEMORY_SEARCH_TOOLS:
         return bool(
@@ -227,6 +245,7 @@ def filter_external_tool_definitions(
             tool_id=stable_tool_id(tool),
             context=context,
             memory_backend_configured=memory_backend_configured,
+            tool=tool,
         )
     ]
 

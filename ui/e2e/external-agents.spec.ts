@@ -20,7 +20,7 @@ async function signIn(browser: Browser): Promise<{ state: State; context: Browse
   const context = await browser.newContext({ ...test.info().project.use, ignoreHTTPSErrors: true, serviceWorkers: 'block' });
   const signedIn = await context.request.post(`${state.a}/api/auth/login`, { data: { email: 'alice@example.com', password: state.password } });
   expect(signedIn.ok(), await signedIn.text()).toBe(true);
-  await context.request.put(`${state.a}/api/v1/onboarding`, { data: { status: 'dismissed' } });
+  await context.request.put(`${state.a}/api/v1/setup`, { data: { action: 'dismiss' } });
   await context.addInitScript(() => localStorage.setItem('cognis_web_push_prompt_dismissed', 'true'));
   // Whatever a test before this one left behind.
   const { agents } = await (await context.request.get(`${state.a}/api/v1/external-agents`)).json() as { agents: { external_agent_id: string }[] };

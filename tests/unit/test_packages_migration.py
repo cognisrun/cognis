@@ -11,8 +11,10 @@ from alembic.operations import Operations
 from sqlalchemy import inspect, text
 
 from cognis.store.packages_schema import (
+    CHECKS_TABLE,
     PACKAGE_TABLES,
     RELEASE_SOURCE_COLUMN,
+    ensure_package_checks,
     ensure_package_plan_callers,
     ensure_package_release_source,
     ensure_packages,
@@ -290,6 +292,70 @@ async def test_releases_published_before_sources_were_recorded_gain_the_column(
         _run(conn, "upgrade", source)
         _assert_current(conn)
         assert releases(conn) == [("local.alice.notes", "1.0.0", "h")]
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(exercise)
+    finally:
+        await engine.dispose()
+        if admin is not None:
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            await admin.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("upgrade_path", ["bootstrap", "alembic"])
+async def test_setups_made_before_checks_gain_the_check_table(tmp_path, backend, upgrade_path):
+    """A database at 258 keeps its setups and gains an empty table of check results that
+    goes with each setup."""
+    schema = f"packages_{uuid.uuid4().hex}"
+    admin, engine = await _engines(tmp_path, backend, schema)
+    checks = ("cognis.store.migrations.versions.259_package_checks",)
+
+    def exercise(conn):
+        ensure_packages(conn)
+        ensure_package_plan_callers(conn)
+        _seed(conn)
+        rows = _rows(conn)
+        for _ in range(2):
+            if upgrade_path == "bootstrap":
+                ensure_package_checks(conn)
+            else:
+                _run(conn, "upgrade", checks)
+        inspector = inspect(conn)
+        assert {
+            column["name"]: column["nullable"] for column in inspector.get_columns(CHECKS_TABLE)
+        } == {
+            "configuration_id": False,
+            "check_key": False,
+            "status": False,
+            "error_code": True,
+            "ran_at": False,
+            "duration_ms": False,
+        }
+        assert inspector.get_pk_constraint(CHECKS_TABLE)["constrained_columns"] == [
+            "configuration_id",
+            "check_key",
+        ]
+        (foreign_key,) = inspector.get_foreign_keys(CHECKS_TABLE)
+        assert foreign_key["referred_table"] == "package_configurations"
+        assert foreign_key["options"].get("ondelete") == "CASCADE"
+        assert _rows(conn) == rows
+        conn.execute(
+            text(
+                "INSERT INTO package_checks (configuration_id, check_key, status, ran_at, "
+                "duration_ms) VALUES ('pcfg_1', 'tools', 'ok', '2026-12-01 08:00:00+00:00', 12)"
+            )
+        )
+        if upgrade_path == "bootstrap":
+            return
+        _run(conn, "downgrade", checks)
+        assert CHECKS_TABLE not in inspect(conn).get_table_names()
+        assert _rows(conn) == rows
+        _run(conn, "upgrade", checks)
+        assert list(conn.execute(text("SELECT check_key FROM package_checks"))) == []
 
     try:
         async with engine.begin() as conn:

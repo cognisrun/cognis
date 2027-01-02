@@ -342,7 +342,14 @@ export type DashboardIssueKind =
   | 'getting_started';
 
 export interface DashboardIssueResource {
-  type: 'executor' | 'mcp_server' | 'schedule' | 'provider' | 'setup' | 'llm_provider' | 'app';
+  type:
+    | 'executor'
+    | 'mcp_server'
+    | 'schedule'
+    | 'provider'
+    | 'setup'
+    | 'llm_provider'
+    | 'app';
   id: string;
   label: string;
 }
@@ -510,6 +517,8 @@ export interface Conversation {
   /** A member of the project on another instance who wrote it. It is kept under the agent's owner. */
   author?: RemotePerson | null;
   can_continue?: boolean;
+  /** Agents the caller may continue a read-only conversation with, the preferred one first. */
+  continue_agent_ids?: string[];
   conversation_id: string;
   root_controller_conversation_id?: string | null;
   user_email: string;
@@ -1337,6 +1346,8 @@ export interface AgentCapabilities {
   /** Guardrails backend: "intaris" (default) | "none" */
   guardrails_backend: string;
   intaris_evaluation?: IntarisEvaluation;
+  /** Used only by the "rules" evaluation. Defaults to "balanced". */
+  guardrails_preset?: GuardrailsPreset;
   minimum_outcome?: 'deny' | 'escalate' | 'approve' | null;
   maximum_outcome?: 'deny' | 'escalate' | 'approve' | null;
   /** "unattended" denies Intaris escalations instead of asking the user. */
@@ -1365,6 +1376,24 @@ export interface MemoryBackendDescriptor {
   defaults: Record<string, unknown>;
   merge_semantics: 'shallow_field_override';
   modes: MemoryModeDescriptor[];
+}
+
+export interface MemoryBackendList {
+  /** Installed backends only. */
+  items: MemoryBackendDescriptor[];
+  /** The backend this controller writes to new agents. */
+  new_agent_default: string;
+}
+
+export type MemoryImportBackend = 'mnemory' | 'notes';
+
+export interface AgentMemoryImportResult {
+  source: MemoryImportBackend;
+  target: MemoryImportBackend;
+  copied: number;
+  already_copied: number;
+  /** Reason (over_budget, agent_notes, empty) -> count. */
+  skipped: Record<string, number>;
 }
 
 /**
@@ -1436,14 +1465,29 @@ export interface AccessKey {
   access_key_id: string;
   agent_id: string;
   name: string;
-  /** `not_shown`: nobody has seen the key yet. `unavailable`: the administrator's rules exclude the program. */
+  /** `not_shown`: nobody has seen the key yet. `unavailable`: it does not work now, for `unavailable_reason`. */
   status: 'active' | 'not_shown' | 'expired' | 'unavailable';
+  unavailable_reason?: AccessKeyRefusal | null;
   step_profile_id: string;
   returns_documents: boolean;
   origin: string | null;
   expires_at: string | null;
   last_used_at: string | null;
   created_at: string;
+}
+
+/**
+ * Why a program with a key cannot use an agent now: access keys are turned off, this instance has
+ * no public address, or the program's address is on the list of blocked instances.
+ */
+export type AccessKeyRefusal = 'access_keys_disabled' | 'no_public_address' | 'origin_blocked';
+
+/** `GET /api/v1/agents/{id}/access-keys`. */
+export interface AccessKeyPage {
+  keys: AccessKey[];
+  card_url: string | null;
+  /** Why no key works here at the moment, or null. */
+  unavailable_reason?: AccessKeyRefusal | null;
 }
 
 /** The only answer that has the key itself. Never keep it. */
@@ -1508,6 +1552,18 @@ export interface Agent {
   status: string;
   created_at: string | null;
   updated_at: string | null;
+}
+
+/** The app setup (agent template) that made an agent: GET /agents/{id}/template. */
+export interface AgentTemplateResponse {
+  configuration_id: string;
+  package_id: string;
+  package_version: string;
+  title: string;
+  /** Parts of the agent the person changed; the setup never writes over them. */
+  kept_groups: string[];
+  /** The same parts as a review names them, in the same order. */
+  kept_labels: string[];
 }
 
 export interface AgentGrant {
@@ -2018,6 +2074,7 @@ export interface MCPAuthConfig {
   issuer?: string | null;
   authorization_server?: string | null;
   resource?: string | null;
+  send_resource_indicator?: boolean;
   scopes?: string[];
   client_id?: string | null;
   client_secret_ref?: string | null;
@@ -2028,6 +2085,8 @@ export interface MCPAuthConfig {
   dynamic_client_registration?: boolean;
   client_metadata_document_url?: string | null;
   authorization_params?: Record<string, string>;
+  authorization_group?: string | null;
+  member_origins?: string[];
 }
 
 export interface MCPValueIssueResponse {
@@ -2054,6 +2113,8 @@ export interface MCPServerConfigResponse {
   shared: boolean;
   owner_email: string;
   status: string;
+  /** controller: the controller lists and calls it for its owner, with no executor. */
+  host: MCPServerHost;
   invalid_reason: string | null;
   value_issues: MCPValueIssueResponse[];
   created_at: string | null;
@@ -2073,7 +2134,10 @@ export interface MCPServerCreateRequest {
   timeout_seconds?: number;
   description?: string | null;
   shared?: boolean;
+  host?: MCPServerHost;
 }
+
+export type MCPServerHost = 'executor' | 'controller';
 
 export interface MCPServerUpdateRequest {
   name?: string;
@@ -2088,6 +2152,7 @@ export interface MCPServerUpdateRequest {
   description?: string | null;
   status?: string;
   shared?: boolean;
+  host?: MCPServerHost;
 }
 
 export interface ChannelCapabilities {
@@ -2348,6 +2413,8 @@ export interface ExecutorConfig {
   ollama_port: number;
   ollama_endpoint: string;
   local_inference_config_status: 'applying' | 'confirmed' | 'unconfirmed';
+  /** Read-only: the executor's host runs it with COGNIS_EXECUTOR_MODE=inference. */
+  inference_only: boolean;
   status: string;
   runtime_state: string;
   desired_config_version: number;
@@ -2919,7 +2986,9 @@ export interface TaskDelivery {
   target: string | null;
 }
 
-export type IntarisEvaluation = 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy';
+export type IntarisEvaluation = 'legacy' | 'strict' | 'balanced' | 'bounded_autonomy' | 'rules';
+
+export type GuardrailsPreset = 'cautious' | 'balanced' | 'autonomous';
 
 export interface SessionPolicy {
   intaris_evaluation?: IntarisEvaluation | null;
@@ -3774,6 +3843,8 @@ export type ProviderUsageSource =
   | 'chatgpt_codex_usage'
   | 'anthropic_subscription_usage'
   | 'anthropic_rate_limit_headers'
+  | 'claude_code_subscription_usage'
+  | 'claude_code_rate_limit_events'
   | 'elevenlabs_subscription_usage'
   | 'unsupported'
   | string;
@@ -3824,6 +3895,132 @@ export type CodexUsage = ProviderUsage;
 export interface ModelRoutingEntry {
   model: string | null;
   reasoning_effort: string | null;
+  /** Read-only: `auto` when Cognis chooses the model. Changing a value pins it. */
+  mode?: 'auto' | 'pinned' | null;
+}
+
+export type ModelGrade = 'fast' | 'standard' | 'smart' | 'frontier';
+
+export interface ModelTarget {
+  provider_id: string;
+  model: string;
+}
+
+export interface ModelGradeView {
+  grade: ModelGrade;
+  route_id: string | null;
+  mode: 'auto' | 'pinned' | null;
+  /** Provider-neutral family and version, e.g. `anthropic/claude-opus@5.6`. */
+  identity: string | null;
+  version_policy: 'latest' | 'pinned' | null;
+  plan: string | null;
+  targets: ModelTarget[];
+  /** `user`: the person's own grade, which their agents use instead of the instance's. */
+  owner_scope: 'global' | 'user';
+}
+
+export interface ModelPlanGrade {
+  grade: ModelGrade;
+  identity: string | null;
+  targets: ModelTarget[];
+}
+
+export interface ModelPlanView {
+  plan_id: string;
+  label: string;
+  description: string;
+  presets: string[];
+  available: boolean;
+  grades: ModelPlanGrade[];
+}
+
+/**
+ * Plans for the instance's grades (`plans`, `current`, from the shared providers) and for
+ * the caller's own (`personal_*`, from their own providers). `system_grades` names the
+ * grades the instance has; empty when a person can only add their own subscription.
+ */
+export interface ModelPlansResponse {
+  plans: ModelPlanView[];
+  recommended: string | null;
+  current: ModelGradeView[];
+  provider_presets: string[];
+  system_grades: ModelGrade[];
+  personal_plans: ModelPlanView[];
+  personal_recommended: string | null;
+  personal_provider_presets: string[];
+  personal_current: ModelGradeView[];
+}
+
+export interface ModelPlanApplyRequest {
+  plan_id: string;
+  /** `user` fills only the caller's own grades; `global` (default, administrators) the instance's. */
+  scope?: 'global' | 'user';
+  dry_run?: boolean;
+}
+
+export interface ModelChange {
+  kind:
+    | 'grade_set'
+    | 'grade_switched'
+    | 'role_set'
+    | 'role_cleared'
+    | 'retired_migrated'
+    | 'capability_added'
+    | 'offer';
+  subject: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface ModelReconcileResponse {
+  plan: string | null;
+  dry_run: boolean;
+  companions_required: boolean;
+  changes: ModelChange[];
+  grades: ModelGradeView[];
+  capabilities: Record<string, boolean>;
+}
+
+export interface ModelCapabilitiesResponse {
+  capabilities: Record<
+    | 'chat'
+    | 'image_generation'
+    | 'text_to_speech'
+    | 'speech_to_text'
+    | 'video_generation'
+    | 'embedding'
+    | 'attachment_analysis',
+    boolean
+  >;
+  roles: Record<string, boolean>;
+  companions_required: boolean;
+}
+
+export interface ModelOfferView {
+  offer_id: string;
+  kind: 'update' | 'retired';
+  status: 'open' | 'accepted' | 'dismissed' | 'superseded' | 'applied_auto' | 'unresolved';
+  subject_type: 'named_route' | 'role' | 'agent' | 'agent_profile' | 'system_agent_override';
+  subject_ref: string;
+  subject_label: string;
+  from_model: string;
+  to_model: string | null;
+  owner_scope: 'global' | 'user';
+  created_at: string | null;
+}
+
+export interface ModelOfferAcceptResponse {
+  offer: ModelOfferView;
+  changes: Record<string, unknown>;
+  preview: boolean;
+}
+
+export interface ModelDiscoveryResult {
+  provider_id: string;
+  ok: boolean;
+  added: string[];
+  retired: string[];
+  error: string | null;
 }
 
 export interface ModelRouting {
@@ -4440,6 +4637,8 @@ export interface FederationStatus {
   origin: string | null;
   trusted_instances: string[];
   blocked_instances: string[];
+  /** Whether programs may use agents with an access key, independent of `mode`. */
+  access_keys_enabled: boolean;
 }
 
 export interface SystemDiagnostics {
@@ -5680,6 +5879,28 @@ export type CognisWebSocketEvent =
   | WebSocketErrorEvent
   | WebSocketPongEvent;
 
+export type NoticeSeverity = 'info' | 'warning' | 'critical';
+
+/** Content-free references a system notice is about (cognis/core/inbox.py NoticeSubject). */
+export interface NoticeSubject {
+  agent_id?: string | null;
+  task_id?: string | null;
+  conversation_id?: string | null;
+  schedule_id?: string | null;
+  package_id?: string | null;
+  configuration_id?: string | null;
+  executor_id?: string | null;
+  provider_id?: string | null;
+  route?: string | null;
+  model?: string | null;
+  capability?: string | null;
+  hook?: string | null;
+  check_id?: string | null;
+  tool_name?: string | null;
+  rule_id?: string | null;
+  code?: string | null;
+}
+
 export interface InboxItem {
   notification_id: string;
   kind: string;
@@ -5688,6 +5909,102 @@ export interface InboxItem {
   href: string;
   created_at: string;
   read_at: string | null;
+  /** System notices only; other entries leave these empty. */
+  severity?: NoticeSeverity | null;
+  subject?: NoticeSubject | null;
+  resolved_at?: string | null;
+  occurrence?: number;
+  /** POST /api/v1/inbox/{id}/fix sends it to the main assistant. */
+  fix_available?: boolean;
+}
+
+/** POST /api/v1/inbox/{id}/fix; GET takes the occurrence as a query parameter. */
+export interface NoticeFixRequest {
+  body: string;
+  /** The occurrence the person was shown; a newer one is refused with 409 notice_changed. */
+  occurrence: number;
+}
+
+export type SetupStep = 'models' | 'executor' | 'assistant' | 'starters' | 'chat';
+
+export interface SetupState {
+  version: 1;
+  status: 'pending' | 'in_progress' | 'completed' | 'dismissed';
+  run_id: string | null;
+  current_step: SetupStep | null;
+  agent_id: string | null;
+  /** null until the person chose. */
+  starters: string[] | null;
+  timezone: string | null;
+  language: string | null;
+  kickoff_conversation_id: string | null;
+  completed_at: string | null;
+}
+
+export interface SetupAction {
+  action: 'start' | 'step' | 'update' | 'complete' | 'dismiss';
+  step?: SetupStep | null;
+  agent_id?: string | null;
+  starters?: string[] | null;
+  timezone?: string | null;
+  language?: string | null;
+}
+
+export interface MainAssistant {
+  agent_id: string;
+  name: string;
+}
+
+export interface StarterPackage {
+  package_id: string;
+  name: string;
+}
+
+export interface StarterOption {
+  starter_id: string;
+  title: string;
+  summary: string;
+  apps: StarterPackage[];
+  integrations: StarterPackage[];
+  default: boolean;
+}
+
+export interface SetupView {
+  state: SetupState;
+  main_assistant: MainAssistant | null;
+  starters: StarterOption[];
+}
+
+/** POST /api/v1/setup/chat */
+export interface SetupChat {
+  conversation_id: string;
+}
+
+export interface DoctorCheck {
+  check_id: string;
+  group: 'services' | 'executors' | 'models' | 'memory' | 'apps';
+  label: string;
+  status: 'passed' | 'failed' | 'skipped' | 'needs_update';
+  /** A stable reason from a closed list (cognis/core/doctor.py DoctorCode). */
+  code?: string | null;
+  latency_ms?: number | null;
+  /** An executor's browser check: its driver and the driver's installed version (dotted number). */
+  driver?: 'playwright' | 'patchright' | null;
+  driver_version?: string | null;
+  /** The model that answered a grade's check. */
+  model?: string | null;
+  provider_id?: string | null;
+  subject?: NoticeSubject;
+  /** Only in GET /api/v1/doctor (checked against the reader's role); POST /doctor/run leaves it null. */
+  notification_id?: string | null;
+}
+
+export interface DoctorReport {
+  run_id: string;
+  status: 'passed' | 'failed';
+  started_at: string;
+  finished_at: string | null;
+  checks: DoctorCheck[];
 }
 
 export interface InboxPage {
@@ -5879,7 +6196,9 @@ export type PackageHealthStatus = 'ok' | 'warning' | 'error';
 export type PackageHealthSeverity = 'warning' | 'error';
 export type PackageHealthCode =
   | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting' | 'needs_owner_approval' | 'data_stale'
-  | 'profile_missing';
+  | 'profile_missing' | 'hook_off' | 'grade_unavailable'
+  | 'integration_check_failed' | 'integration_needs_authorization' | 'integration_unchecked'
+  | 'requirement_missing' | 'requirement_unhealthy';
 export type PackagePlanStatus =
   | 'pending' | 'applying' | 'applied' | 'failed' | 'stale' | 'interrupted' | 'discarded' | 'expired';
 export type PackagePlanAction = 'configure' | 'adopt' | 'remove';
@@ -5896,15 +6215,21 @@ export interface PackageAppInfo {
   entry: string;
 }
 
+export type PackageKind = 'integration' | 'app' | 'skill';
+
 export interface PackageSummary {
   id: string;
   name: string;
   summary: string;
   version: string;
+  /** What the package is: an integration (a connection), an app, else skills only. */
+  kind: PackageKind;
   app: PackageAppInfo | null;
   skills: string[];
   /** The caller's configurations of the package. */
   configuration_count: number;
+  /** An agent template: its setup makes one agent. */
+  template: boolean;
 }
 
 export type PackageSchemaType = 'object' | 'array' | 'string' | 'integer' | 'number' | 'boolean' | 'null';
@@ -5924,7 +6249,9 @@ export interface PackageConfigSchema {
   minItems?: number;
   maxLength?: number;
   pattern?: string;
-  'x-cognis'?: 'agent' | 'agent_profile' | 'executor' | 'artifact' | 'timezone' | 'project' | 'credential' | 'cron';
+  'x-cognis'?: 'agent' | 'agent_profile' | 'executor' | 'artifact' | 'timezone' | 'project' | 'credential' | 'cron' | 'integration';
+  /** For an integration field: the capability of the app's requirement it fills. */
+  'x-cognis-capability'?: string;
   'x-cognis-filter'?: { mime_type?: string };
   'x-cognis-agent'?: boolean;
   'x-cognis-create-only'?: boolean;
@@ -5958,6 +6285,24 @@ export interface PackageDetail extends PackageSummary {
   /** Plain-language lines on what applying the package can do. */
   permissions: string[];
   configurations: PackageConfigurationSummary[];
+  /** An integration: the OAuth client to create for this instance. */
+  sign_in?: PackageSignIn | null;
+  /** An app's requirements: the person's integrations that can serve each one. */
+  integration_choices?: Record<string, PackageIntegrationChoice[]>;
+}
+
+/** One of the person's integration setups an app can use. */
+export interface PackageIntegrationChoice {
+  configuration_id: string;
+  title: string;
+}
+
+/** How a person's own OAuth client returns to this instance after consent. */
+export interface PackageSignIn {
+  mode: 'controller_public' | 'loopback_manual';
+  client_type: 'web' | 'desktop';
+  /** The redirect URI to enter in the client (web clients). */
+  redirect_uri: string;
 }
 
 /** The document an app tile opens. */
@@ -6090,7 +6435,7 @@ export interface StoreListing {
   tagline: string;
   category: StoreCategoryId;
   keywords: string[];
-  kind: 'app' | 'skill';
+  kind: PackageKind;
   publisher: StorePublisher;
   icon_url: string;
   banner_url: string | null;
@@ -6178,7 +6523,8 @@ export interface StoreVersion {
 
 export type StoreCapabilityCode =
   | 'creates_schedules' | 'runs_agents' | 'writes_data' | 'creates_documents'
-  | 'grants_access' | 'runs_program_tools' | 'uses_tools' | 'network' | 'credentials';
+  | 'grants_access' | 'runs_program_tools' | 'uses_tools' | 'network' | 'credentials'
+  | 'creates_agents';
 
 export interface StoreCapability {
   code: StoreCapabilityCode;
@@ -6388,6 +6734,16 @@ export interface PackageLedgerResource {
   resource_id: string;
   /** The live name (workflow, schedule, document), the agent of a grant, else the package's title, else the key. */
   title: string;
+}
+
+/** The result of one system check of an integration setup, just run. */
+export interface PackageCheckOutcome {
+  key: string;
+  /** null: the checked account runs on another controller, which judges it. */
+  status: 'ok' | 'failed' | 'needs_authorization' | null;
+  /** A fixed code, never an upstream error message. */
+  error_code: string | null;
+  duration_ms: number;
 }
 
 export interface PackageConfigurationDetail extends PackageConfigurationSummary {

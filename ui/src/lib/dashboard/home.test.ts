@@ -400,7 +400,10 @@ describe('needsYouRows', () => {
       work: [work('ask', 'waiting_for_you'), work('running', 'running')],
       conversations: [conversation({ conversation_id: 'chat', attention_actions: [action('a2')] })],
       issues: [issue('info', 'info'), issue('crit', 'critical')],
-      notifications: [note('seen', '2026-12-16T01:00:00Z'), note('fresh', null)],
+      notifications: [
+        note('seen', '2026-12-16T01:00:00Z'), note('fresh', null),
+        { ...note('passed-since', null), resolved_at: '2026-12-16T02:00:00Z' },
+      ],
     });
 
     expect(rows.map((row) => row.key)).toEqual([
@@ -569,5 +572,14 @@ describe('usageProviders', () => {
     });
 
     expect(usageProviders([headers])).toEqual([]);
+  });
+
+  it.each(['claude_code_subscription_usage', 'claude_code_rate_limit_events'])(
+    'lists the windows of a Claude Code subscription from %s', (source) => {
+    const claudeCode = provider('claude-code', 'Claude Code', window(30, 300), window(64, 10080), { source });
+
+    expect(usageProviders([claudeCode]).map((item) => [item.name, item.top.window, item.top.usedPercent])).toEqual([
+      ['Claude Code', 'Weekly', 64],
+    ]);
   });
 });

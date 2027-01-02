@@ -95,6 +95,11 @@ class AttemptBudget:
     recovery_until: float | None = None
     transport_calls: int = 0
     verify_dispatch: Any = None
+    # The route's window for one target to recover, and whether another target could
+    # serve instead; a target whose executor restarts waits no longer than that window
+    # while another one remains.
+    target_recovery_window_seconds: float = 0
+    others_remain: bool = False
 
     async def before_dispatch(self) -> None:
         if self.verify_dispatch is not None:
@@ -349,7 +354,12 @@ class InferenceRecovery:
                         continue
                 visited.add(candidate.target.reference)
                 budget = AttemptBudget(
-                    deadline, policy.max_retries_per_target + 1 if replay_safe else 1
+                    deadline,
+                    policy.max_retries_per_target + 1 if replay_safe else 1,
+                    target_recovery_window_seconds=policy.target_recovery_window_seconds,
+                    others_remain=any(
+                        item.target.reference not in visited for item in plan.candidates
+                    ),
                 )
                 budget.attempts = attempts_used.get(candidate.target.reference, 0)
                 if (

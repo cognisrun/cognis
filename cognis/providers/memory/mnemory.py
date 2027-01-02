@@ -928,6 +928,30 @@ class MnemoryProvider:
 
         return await self._call_with_retry(_do, max_retries=2, operation="mnemory list_memories")
 
+    async def browse_memories(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 200,
+        agent_id: str | None = None,
+        user_email: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """One page of the active memories of an agent/user scope, and the next cursor."""
+
+        async def _do() -> tuple[list[dict[str, Any]], str | None]:
+            params: dict[str, Any] = {"limit": limit, "sort": "storage"}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self.client.get(
+                "/api/memories/browse", params=params, headers=self._headers(agent_id, user_email)
+            )
+            response.raise_for_status()
+            data = response.json()
+            items = [item for item in data.get("results") or [] if isinstance(item, dict)]
+            return items, data.get("next_cursor") or None
+
+        return await self._call_with_retry(_do, max_retries=2, operation="mnemory browse_memories")
+
     async def delete_memory(
         self,
         memory_id: str,
@@ -1080,3 +1104,8 @@ class MnemoryProvider:
             return ProviderHealth(
                 name="mnemory", status="degraded", error=str(exc), circuit_state=self.breaker.state
             )
+
+    async def aclose(self) -> None:
+        """Close the HTTP client."""
+
+        await self.client.aclose()

@@ -68,7 +68,7 @@
         { type: 'callout', tone: 'warning', title: 'Before production', content: 'Run the recovery exercise in staging and confirm that pending messages survive a restart.' },
         ...(page.url.searchParams.has('sources') ? [
           { type: 'section', title: 'Requests & follow-ups', children: [
-            { type: 'table', columns: ['Group', 'Signal'], rows: [['Your action', 'Mimir #1019: review the recommendation.'], ['Waiting', 'Importer #6772 gates the rollout.']] },
+            { type: 'table', columns: ['Group', 'Signal'], rows: [['Your action', 'Planner #12: review the recommendation.'], ['Waiting', 'Catalogue #42 gates the rollout.']] },
             { type: 'source_list' },
           ] },
           { type: 'section', title: 'Deeper context', children: [{ type: 'markdown', content: 'More detail follows here.' }] },
@@ -79,10 +79,10 @@
       ],
       ...(page.url.searchParams.has('sources') ? {
         sources: [
-          { id: 'mimir', title: 'Mimir ask', url: 'https://github.com/acme/mimir/issues/1019', description: 'Jambu asks for a recommendation review.' },
-          { id: 'importer', title: 'Importer #6772', url: 'https://github.com/acme/importer/pull/6772', description: 'Mapping and encoding fix.' },
+          { id: 'planner', title: 'Planner question', url: 'https://github.com/acme/planner/issues/12', description: 'Tom asks for a recommendation review.' },
+          { id: 'catalogue', title: 'Catalogue #42', url: 'https://github.com/acme/catalogue/pull/42', description: 'Label and date format fix.' },
           { id: 'mail', title: 'Config answer', type: 'email', url: 'https://mail.google.com/mail/u/0/#inbox/abc' },
-          { id: 'thread', title: 'BLR/SJC', url: 'https://acme.slack.com/archives/C1/p1', date: '2026-11-14' },
+          { id: 'thread', title: 'North/South', url: 'https://acme.slack.com/archives/C1/p1', date: '2026-11-14' },
           { id: 'plain', title: 'Plain link', url: 'https://example.org/report' },
         ],
       } : {}),

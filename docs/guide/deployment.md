@@ -262,6 +262,27 @@ certificate trust store.
 This policy does not change executor MCP connections, issuer/resource checks,
 or PKCE.
 
+## Trusted internal destinations of controller-hosted MCP servers
+
+An MCP server the controller hosts (`host: controller`) must use HTTPS and
+resolve to public addresses only: no loopback (also not `localhost`), private,
+shared (`100.64.0.0/10`), link-local, site-local or metadata range, also not
+inside an IPv6 form that carries an IPv4 address (NAT64, IPv4-compatible,
+6to4, Teredo), checked again on every request. The same rule applies to the
+server's OAuth requests (discovery, registration, token and device endpoints).
+The controller never follows its redirects; a redirect fails the connection
+with `redirect_refused`. An infrastructure administrator can let one exact
+origin reach narrow private CIDRs:
+
+```bash
+COGNIS_CONTROLLER_MCP_TRUSTED_DESTINATIONS='{"mcp.internal.example.test:443":["10.73.5.20/32"]}'
+```
+
+The format and limits are the same as for
+`COGNIS_MCP_OAUTH_TRUSTED_DESTINATIONS` above, and the two lists are separate:
+an OAuth exception does not admit an MCP server or its OAuth endpoints, and the
+OAuth localhost development exception does not apply here.
+
 ## Federation
 
 Federation connects independent Cognis instances. Instances prove who they are to
@@ -686,30 +707,41 @@ These turns use no model here. The other instance limits them with
 
 ### Agents and programs outside Cognis
 
-While federation is active, people can add agents that are not on Cognis, and give programs
-outside Cognis an access key for an agent (see
-[Creating agents](creating-agents.md#agents-outside-cognis)). There is no separate switch.
-`federation.mode`, the trusted and the blocked instances hold for them by origin:
+While federation is active, people can add agents that are not on Cognis (see
+[Creating agents](creating-agents.md#agents-outside-cognis)). `federation.mode`, the trusted
+and the blocked instances hold for them by the origin of their Agent Card and of an OAuth token
+endpoint: in `allowlist` add it to the trusted instances; when it is blocked or federation is
+`off`, nothing is sent and running messages end.
 
-| | External agent | Program with an access key |
-|---|---|---|
-| Which origin counts | That of its Agent Card, and that of an OAuth token endpoint | The one that its owner registered with the key |
-| `allowlist` | Add it to the trusted instances | Add it to the trusted instances. A key without an address does not work |
-| Blocked | Nothing is sent, and running messages end | The key gets 401, and its work is stopped |
-| `off` | The same | 404 |
+Owners can give programs outside Cognis an access key for an agent. Keys do not depend on
+federation: they work in every `federation.mode`, whatever the trusted instances are, and
+without a federation key. They need only a public HTTPS address (`COGNIS_PUBLIC_BASE_URL`).
+`a2a.access_keys_enabled` (on by default) turns them off for everybody: requests with a key then
+get 404, new keys are refused, and the owners' key lists say that keys are off. A key whose
+registered address is on the blocked instances gets 401, and its work is stopped.
+
+With a public address and no federation key, Cognis still runs the background work of A2A
+tasks: it settles and checks running tasks, and it sends push notifications to the addresses
+that programs registered for their tasks with a key. These pushes go through the same HTTPS
+client as federation traffic, with the same rules for private addresses and redirects, and are
+not signed. Nothing signed goes to other instances until a federation key exists. To stop
+the pushes as well, turn off `a2a.access_keys_enabled`.
+
+**Upgrading.** Before this change, `off`, an allowlist without the key's address, or a missing
+federation key refused keys. Keys that were not revoked work again after the upgrade. If you
+relied on that, revoke those keys before you upgrade, because the setting exists only after it;
+then `a2a.access_keys_enabled` set to `false` refuses every key.
 
 A trusted origin is trusted for everything that [the settings](settings.md#federation) describe.
 An origin that does not run Cognis gets nothing else from that, because it cannot sign a request.
 
-For access keys, the lists rest on the word of the owner. The owner of a key writes down where
-the program runs, and nobody proves it: Cognis does not check from where a request with the key
-comes. Someone can name a trusted origin and give the key to a program that runs elsewhere. So
-`allowlist` and the blocked instances keep honest owners inside your rules, but they do not keep
-a key from working. Only `off` ends all keys for everybody. To end those of one person, disable
-the account.
+For access keys, the blocked instances rest on the word of the owner. The owner of a key writes
+down where the program runs, and nobody proves it: Cognis does not check from where a request
+with the key comes. So the list keeps honest owners inside your rules, but it does not keep a key
+from working. Only `a2a.access_keys_enabled` ends all keys for everybody. To end those of one
+person, disable the account.
 
-An installation without a federation key or without a public HTTPS address has neither of the
-two. Nothing changes there with this release.
+An installation without a public HTTPS address has no access keys.
 
 **Outbound.** Controllers call the hosts that people enter, over HTTPS and only at public
 addresses. The private destinations and the CA file above apply here too. An agent that answers
@@ -719,10 +751,11 @@ controller asks after 5 seconds, then less often, up to every 30 seconds.
 **Inbound.** Programs use the paths below `/a2a/v1/` as other instances do, with an
 `Authorization` header that a reverse proxy must forward. `message:send` can take 50 seconds, so
 the proxy must wait at least 60 seconds for an answer. Wrong keys are counted per client network
-(60 a minute) and per key (10 a minute) in each controller. Set `COGNIS_TRUSTED_PROXY_CIDRS`
-correctly, or all programs share the limit of the proxy. In
-`cognis_federation_rate_limited_total` the scopes are `access_key_address`, `access_key` and
-`program`.
+(60 a minute) and per key (10 a minute) in each controller. All requests with a key from one client network
+share twice `federation.inbound_requests_per_minute`, separately from signed requests. Set
+`COGNIS_TRUSTED_PROXY_CIDRS` correctly, or all programs share the limit of the proxy. In
+`cognis_federation_rate_limited_total` the scopes are `program_client`, `access_key_address`,
+`access_key` and `program`.
 
 **Push notifications** go from one controller to the registered address of a program, at public
 addresses only. It tries 12 times in about an hour. After a revoke no new one begins, but one that

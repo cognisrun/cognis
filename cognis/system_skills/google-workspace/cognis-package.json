@@ -1,0 +1,401 @@
+{
+  "schema_version": 1,
+  "id": "cognis.google-workspace",
+  "publisher": "cognis",
+  "name": "Google Workspace",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Gmail, Calendar, Drive, Tasks and Contacts for your agents, through Google's own MCP servers and one sign-in.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your Google account, one sign-in",
+    "category": "productivity",
+    "keywords": [
+      "gmail",
+      "calendar",
+      "drive",
+      "tasks",
+      "contacts",
+      "google"
+    ],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "client_id",
+      "client_secret"
+    ],
+    "properties": {
+      "client_id": {
+        "type": "string",
+        "title": "OAuth client ID",
+        "description": "The Client ID of the OAuth client you created with Google's Personal mode setup. It ends in .apps.googleusercontent.com.",
+        "pattern": "^[0-9A-Za-z-]+\\.apps\\.googleusercontent\\.com$",
+        "maxLength": 200
+      },
+      "client_secret": {
+        "type": "string",
+        "title": "OAuth client secret",
+        "description": "The Client secret of the same client, saved as a credential (kind token).",
+        "x-cognis": "credential"
+      },
+      "sign_in_executor": {
+        "type": "string",
+        "title": "Sign in on this computer",
+        "description": "Optional, for an instance without a public HTTPS address: a desktop executor on the computer where you open the browser. Google then returns to it directly and you paste nothing.",
+        "x-cognis": "executor"
+      },
+      "docs": {
+        "type": "boolean",
+        "title": "Google Docs",
+        "default": false
+      },
+      "sheets": {
+        "type": "boolean",
+        "title": "Google Sheets",
+        "default": false
+      }
+    }
+  },
+  "integration": {
+    "provides": {
+      "email": {
+        "resource": "gmail",
+        "operations": {
+          "search_messages": "search_threads",
+          "read_message": "get_message",
+          "list_labels": "list_labels",
+          "draft_message": "create_draft"
+        }
+      },
+      "calendar": {
+        "resource": "calendar",
+        "operations": {
+          "list_calendars": "list_calendars",
+          "list_events": "list_events",
+          "get_event": "get_event",
+          "create_event": "create_event",
+          "update_event": "update_event"
+        }
+      },
+      "drive": {
+        "resource": "drive",
+        "operations": {
+          "search_files": "search_files",
+          "read_file": "read_file_content",
+          "create_file": "create_file",
+          "update_file": "update_file"
+        }
+      },
+      "tasks": {
+        "resource": "tasks",
+        "operations": {
+          "list_tasks": "list_tasks",
+          "list_projects": "list_task_lists",
+          "create_task": "create_task",
+          "update_task": "update_task",
+          "complete_task": "complete_task"
+        }
+      },
+      "contacts": {
+        "resource": "people",
+        "operations": {
+          "search_contacts": "search_contacts"
+        }
+      },
+      "docs": {
+        "resource": "docs",
+        "operations": {
+          "read_document": "read_doc",
+          "update_document": "update_doc"
+        }
+      }
+    },
+    "checks": [
+      {"key": "gmail", "kind": "tools_present", "resource": "gmail"},
+      {"key": "calendar", "kind": "tools_present", "resource": "calendar"},
+      {"key": "drive", "kind": "tools_present", "resource": "drive"},
+      {"key": "tasks", "kind": "tools_present", "resource": "tasks"},
+      {"key": "people", "kind": "tools_present", "resource": "people"}
+    ]
+  },
+  "resources": [
+    {
+      "key": "gmail",
+      "kind": "mcp_server",
+      "name": "google-gmail",
+      "description": "Gmail through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://gmailmcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/gmail.readonly",
+          "https://www.googleapis.com/auth/gmail.compose",
+          "https://www.googleapis.com/auth/gmail.modify"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      }
+    },
+    {
+      "key": "calendar",
+      "kind": "mcp_server",
+      "name": "google-calendar",
+      "description": "Google Calendar through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://calendarmcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+          "https://www.googleapis.com/auth/calendar.events.freebusy",
+          "https://www.googleapis.com/auth/calendar.events.readonly",
+          "https://www.googleapis.com/auth/calendar.events"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      }
+    },
+    {
+      "key": "drive",
+      "kind": "mcp_server",
+      "name": "google-drive",
+      "description": "Google Drive through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://drivemcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://drivemcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/drive.file"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      }
+    },
+    {
+      "key": "tasks",
+      "kind": "mcp_server",
+      "name": "google-tasks",
+      "description": "Google Tasks through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://tasksmcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://tasksmcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/tasks.readonly",
+          "https://www.googleapis.com/auth/tasks"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      }
+    },
+    {
+      "key": "people",
+      "kind": "mcp_server",
+      "name": "google-people",
+      "description": "Google Contacts and profile through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://people.googleapis.com/mcp/v1",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://people.googleapis.com/mcp/v1",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/directory.readonly",
+          "https://www.googleapis.com/auth/userinfo.profile",
+          "https://www.googleapis.com/auth/contacts.readonly"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      }
+    },
+    {
+      "key": "docs",
+      "kind": "mcp_server",
+      "name": "google-docs",
+      "description": "Google Docs through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://docsmcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://docsmcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/documents.readonly",
+          "https://www.googleapis.com/auth/documents"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      },
+      "when": {
+        "$eval": "config.docs | default(false)"
+      }
+    },
+    {
+      "key": "sheets",
+      "kind": "mcp_server",
+      "name": "google-sheets",
+      "description": "Google Sheets through Google's MCP server",
+      "transport": "streamable_http",
+      "url": "https://sheetsmcp.googleapis.com/mcp/v1self",
+      "auth": {
+        "type": "oauth2",
+        "issuer": "https://accounts.google.com",
+        "authorization_server": "https://accounts.google.com",
+        "resource": "https://sheetsmcp.googleapis.com/mcp/v1self",
+        "send_resource_indicator": false,
+        "client_id": {
+          "$eval": "config.client_id"
+        },
+        "client_secret_ref": {
+          "$text": "$credential:{{ config.client_secret }}.token"
+        },
+        "scopes": [
+          "https://www.googleapis.com/auth/drive.readonly",
+          "https://www.googleapis.com/auth/drive.file",
+          "https://www.googleapis.com/auth/spreadsheets.readonly",
+          "https://www.googleapis.com/auth/spreadsheets"
+        ],
+        "authorization_group": "google",
+        "member_origins": ["https://*mcp.googleapis.com", "https://people.googleapis.com"],
+        "authorization_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        },
+        "callback_mode": {
+          "$eval": "'executor_loopback' if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else sign_in.mode"
+        },
+        "oauth_executor_id": {
+          "$eval": "config.sign_in_executor | default('') if sign_in.mode == 'loopback_manual' and config.sign_in_executor | default('') else None"
+        }
+      },
+      "when": {
+        "$eval": "config.sheets | default(false)"
+      }
+    }
+  ]
+}

@@ -5,8 +5,14 @@
   import { api } from '$lib/api/client';
   import Button from '$lib/components/ui/Button.svelte';
   import Input from '$lib/components/ui/Input.svelte';
-  import { apiUrl } from '$lib/config';
-  import { ensureFederationState, federationAvailable, type LocalPerson, type PickedPerson } from '$lib/federation';
+  import {
+    ensureFederationState,
+    federationAvailable,
+    isOwnHost,
+    parseHandle,
+    type LocalPerson,
+    type PickedPerson
+  } from '$lib/federation';
   import type { RemotePeopleResult, RemotePerson } from '$lib/types/api';
   import RemoteIdentity from './RemoteIdentity.svelte';
 
@@ -42,8 +48,6 @@
 
   let { value = $bindable(null), remote, localPeople = [], disabled = false, label = 'Person', onchange }: Props = $props();
 
-  // A finished handle: a username, and a host with a top-level domain.
-  const HANDLE = /^@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)@((?:[^\s@/:.]+\.)+[^\s@/:.]{2,}(?::\d{1,5})?)$/i;
   const USERNAME = /^@?[a-z0-9][a-z0-9._-]*$/i;
   const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   // Long enough after the last key that a half typed host is not asked for.
@@ -62,19 +66,14 @@
 
   const federated = $derived(remote && $federationAvailable);
   const text = $derived(query.trim());
-  const handle = $derived.by(() => {
-    const match = federated ? HANDLE.exec(text) : null;
-    return match ? { username: match[1].toLowerCase(), host: match[2].toLowerCase() } : null;
-  });
-  // Someone's full handle on this very instance is a person here. A native app is not
-  // served from its instance, so the address is the one of the API.
-  const isOwnHost = (host: string): boolean => host === new URL(apiUrl('/'), window.location.href).host;
+  const handle = $derived(federated ? parseHandle(text) : null);
+  // Someone's full handle on this very instance is a person here.
   const ownHandle = $derived(handle && isOwnHost(handle.host) ? handle : null);
 
   /** What to send, if anything: a finished handle, or a part of a name. Never an email. */
   const remoteQuery = (typed: string): string | null => {
-    const match = HANDLE.exec(typed);
-    if (match) return isOwnHost(match[2].toLowerCase()) ? null : typed;
+    const typedHandle = parseHandle(typed);
+    if (typedHandle) return isOwnHost(typedHandle.host) ? null : typed;
     return !typed.includes('@') && typed.length >= 3 ? typed : null;
   };
 
@@ -173,7 +172,7 @@
     if (next !== null && search?.query === next && search.state !== 'failed') return;
     generation += 1;
     search = null;
-    if (next !== null) timer = setTimeout(() => void run(next), HANDLE.test(next) ? HANDLE_PAUSE : NAME_PAUSE);
+    if (next !== null) timer = setTimeout(() => void run(next), parseHandle(next) ? HANDLE_PAUSE : NAME_PAUSE);
   }
 
   // Follows what is to be asked, not the keys: the federation state can arrive after the typing.

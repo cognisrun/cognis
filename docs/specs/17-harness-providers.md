@@ -122,8 +122,11 @@ Losing a row or a part costs a rebuild from the Intaris history, never data.
    - Only user text and notices: a new prompt.
    - Anything else (messages by another model, a settled call in a restored session):
      the messages are added to the native transcript and the process resumes.
-4. Text, thinking and tool calls stream as usual. Transcript entries stream as
-   `harness_event`.
+4. Text, thinking and tool calls stream as usual; the agent loop appends argument
+   pieces exactly. A call whose arguments have other names in the harness passes its
+   ID and name at once and its arguments whole, translated, when the answer ends;
+   each of its pieces still passes on with empty arguments, so the idle watchdog sees
+   the call progress. Transcript entries stream as `harness_event`.
 5. **Write barrier.** The executor sends the terminal chunk only after all entries up
    to this response were streamed. The service stores them and commits the anchor
    before it passes the terminal chunk on. The loop runs tools only after that, so a
@@ -145,6 +148,24 @@ Codex has no transcript file here. Its threads stay in memory; the transcript is
 of Responses items, encrypted reasoning included, that the adapter injects into a new
 thread. The prompt cache key of Codex is the ID of the thread and cannot be set, so the
 first request after a reopen or a fork may miss the prompt cache.
+
+Claude Code places its own cache markers. Left alone it writes them for one hour on a
+subscription and for five minutes with an API key. For Claude Code, `HarnessConfig.prompt_cache_ttl`
+sets the lifetime for the whole process (`CLAUDE_CODE_PROMPT_CACHE_TTL`) by Cognis's
+rule (`harness_session_cache_ttl`): one hour for a primary agent's conversation, five
+minutes for children, tasks, workflow steps and one-shot requests. The cache lifetimes in
+a model's settings are for the markers Cognis places and do not apply. `/v1` sessions keep
+Claude Code's default, and Codex gets no lifetime, because a changed config reopens a live
+process. The physical connection to the executor drops the field unless the executor
+announced `harness_prompt_cache_ttl` at `executor.ready`, and a forwarded request keeps it
+only when the owning controller negotiated the bridge capability `harness_cache_ttl_v1`
+(it applies that filter); an older executor keeps Claude Code's default.
+
+A reopened process resumes its own transcript with the same system prompt, tools and
+history bytes, so its first request reads the cache the previous process wrote while it
+lasts. A new session from Intaris history (changed model, system prompt, tools or account,
+or a stored transcript that is missing or unusable) sends a different history rendering
+and cannot reuse that cache.
 
 ## Failures
 
@@ -172,6 +193,22 @@ of the exchange, also of one that has ended. An executor that is lost takes what
 deliver with it. Claude Code tells the tokens of its own compaction only with its totals at
 the end of a turn, so they are unknown when a turn is stopped or cut before that.
 
+A harness also reports the limit windows of its account (Claude Code's `rate_limit_event`:
+status, window, utilization, reset). Claude Code sends one only when the state of a limit
+changes. The provider's usage (5-hour and weekly windows) comes from the OAuth usage
+endpoint, read with the provider's token (source `claude_code_subscription_usage`), when
+the token the provider resolves is the signed-in one and its sign-in record shows
+`user:profile` granted; the provider monitor keeps that observation for its interval, and
+its health stays the harness check. A pasted `claude setup-token` token, an older sign-in,
+an endpoint that refuses (401/403) or fails, or a report without any window falls back,
+without a failure, to the last report of each window (source
+`claude_code_rate_limit_events`). That is kept in Redis, one hash per
+provider and credential fingerprint, so every replica reads the same windows, also after a
+restart, and a late report of an earlier credential never touches the current one's; without
+Redis it stays in the replica's memory. Claude Code does not age its reports: a window or
+reached limit whose reset has passed is not shown, and the report still counts as a current
+answer, so the provider monitor replaces an observed limit. Recording never fails a request.
+
 ## Context and compaction
 
 `ModelInfo.context_owner` is `harness` for these providers, otherwise `cognis`. For
@@ -181,6 +218,21 @@ Fallback models with `cognis` keep the normal rule. Evidence they already projec
 a placeholder when a harness reads that history for the first time: the decision is part
 of the canonical history, the original stays readable with `read_tool_output`, and the
 full evidence could exceed the harness's window.
+
+The harness compacts by its own rule within the window the request's `HarnessConfig`
+names in `context_window`: the model's catalog window, lowered by the agent's or runtime
+profile's context window limit as in the Cognis prompt budget (`effective_context_window`).
+The limit travels in that existing field, so executors of every version apply it. Claude
+Code 2.1.358 takes the window as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and compacts when the reported prompt and output reach
+the window less its output reserve (the output limit, at most 20,000) and 13,000 tokens.
+It takes no auto-compact window under 100,000; for a smaller window the executor sets
+100,000 and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to the window's share of it, which Claude
+Code applies to the window less the output reserve (64,000 compacts at 51,200). An older
+executor raises such a window to 100,000 (compaction at 67,000). Codex compacts at 90% of
+the window (see below). Without a limit a 1M Claude window compacts at 967,000, as before.
+The window is part of the configuration but not of `config_fingerprint`: a session whose
+limit changes is reopened from its transcript at its next exchange, with the new window.
 
 A native compaction is reported once per occurrence with its summary. At the end of
 the turn the loop rotates the Intaris session with that summary and the events since
@@ -233,8 +285,8 @@ that the live session and a reopened one are always the same.
 `cognis_harness_compact` (a summary request, whose summary is also streamed as text).
 Both mark a request that belongs to the live session; handoffs and other one-shot
 requests of the same Cognis session send neither. The final chunk carries
-`harness: {response_id, compactions}`; `compactions` lists the summaries of this
-exchange. `rebind_harness_session(old, new)` on the LLM provider moves the row after a
+`harness: {response_id, compactions, epoch}`; `compactions` lists the summaries of this
+exchange, `epoch` is the one the exchange claimed. `rebind_harness_session(old, new)` on the LLM provider moves the row after a
 rotation. For other providers these arguments are never sent and the chunk key is absent.
 
 ## Forks
@@ -299,12 +351,17 @@ Cognis limit, so only Cognis shortens output.
 - `subscription_token`: for Claude Code the token `claude setup-token` creates, stored in
   the secret `auth_config.secret_name` names (`claude_code_token_<provider_id>` when the
   provider is saved without one). The form creates it with the Claude subscription sign-in
-  (the `oauth/anthropic` routes): only the `user:inference` scope and `expires_in` of one
-  year in the code exchange, as `claude setup-token` does; no refresh token comes back and
-  Cognis never refreshes it. A started sign-in (`llm_oauth_claude_code_pending_<id>`)
+  (the `oauth/anthropic` routes): `expires_in` of one year in the code exchange, as
+  `claude setup-token` does, and the scopes `user:inference` and `user:profile`
+  (`CLAUDE_CODE_TOKEN_SCOPES`; setup-token asks only for the first, the second lets the
+  token read the OAuth usage endpoint). No refresh token comes back and Cognis never
+  refreshes it; a token that expires within 30 days, or whose grant lists scopes without
+  `user:inference`, is refused and not stored, so an earlier token stays. Whether Claude
+  issues a one-year token for both scopes is decided by Anthropic at each sign-in. A started sign-in (`llm_oauth_claude_code_pending_<id>`)
   remembers the secret it will write; completion refuses when the provider points
   elsewhere by then. A record next to the token (`llm_oauth_claude_code_signin_<id>`, in
-  the same owner scope) holds the expiry and a digest of the token, so the status reports
+  the same owner scope) holds the expiry, a digest of the token and what the token
+  response granted (`granted_scopes`, `expires_in`), so the status reports
   `authorized` or `token_expired` only while the stored token is the signed-in one; a
   token pasted by hand stays possible and sign-out leaves it alone. A sign-in never writes
   into another sign-in's own secrets (`llm_oauth_*`). For Codex it is the ChatGPT
@@ -330,6 +387,11 @@ A request belongs to a Cognis session only when the agent loop sends
 `cognis_harness_after_compaction`, even as an empty list. A session ID alone does not
 make it one, because `/v1` clients and evaluators have one too. Titles and evaluators
 of a harness conversation therefore never touch its live session.
+
+An ephemeral exchange costs about 0.15 s on a configured host and 0.4 s with a new
+process (pinned Claude Code, scripted endpoint), so a harness provider can serve the
+`cognis/fast` grade for background roles; see
+[Model grades](model-grades.md#background-roles-on-a-harness).
 
 ### API sessions
 
@@ -397,7 +459,10 @@ Cognis image contains a harness.
 
 `max_sessions` counts live processes. A new session may close the least recently used
 one that is not answering; its transcript is stored. Idle sessions close after
-`idle_seconds`. When every session is answering, a new one waits in line up to 30 seconds
+`idle_seconds`. The session of a delegated or internal child closes as soon as the child's
+turn ends (`close_harness_session(session_id, epoch)` on the LLM provider, best effort) with
+the epoch of the child's last exchange, so a runner that another one replaced leaves the
+newer exchange alone; a follow-up resumes from the stored transcript. When every session is answering, a new one waits in line up to 30 seconds
 for the next free slot; then the controller tries the next executor, and only then refuses.
 
 ## Acceptance

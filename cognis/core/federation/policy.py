@@ -19,6 +19,7 @@ from cognis.settings_schema import get_setting_spec
 from cognis.store.models import Setting
 
 MODE_KEY = "federation.mode"
+ACCESS_KEYS_ENABLED_KEY = "a2a.access_keys_enabled"
 TRUSTED_INSTANCES_KEY = "federation.trusted_instances"
 BLOCKED_INSTANCES_KEY = "federation.blocked_instances"
 _INBOUND_LIMIT_KEY = "federation.inbound_requests_per_minute"
@@ -27,6 +28,7 @@ _A2A_AGENT_LIMIT_KEY = "federation.a2a_max_concurrent_tasks_per_agent"
 _A2A_PRINCIPAL_LIMIT_KEY = "federation.a2a_tasks_per_principal_per_hour"
 _KEYS = (
     MODE_KEY,
+    ACCESS_KEYS_ENABLED_KEY,
     TRUSTED_INSTANCES_KEY,
     BLOCKED_INSTANCES_KEY,
     _INBOUND_LIMIT_KEY,
@@ -34,6 +36,17 @@ _KEYS = (
     _A2A_AGENT_LIMIT_KEY,
     _A2A_PRINCIPAL_LIMIT_KEY,
 )
+
+
+class ProgramRefusal(StrEnum):
+    """Why a program with an access key cannot use an agent here now (spec section 11.6)."""
+
+    # The administrator turned access keys off.
+    ACCESS_KEYS_DISABLED = "access_keys_disabled"
+    # Nobody outside reaches this instance: it has no public HTTPS address.
+    NO_PUBLIC_ADDRESS = "no_public_address"
+    # The program runs at an origin on the list of blocked instances.
+    ORIGIN_BLOCKED = "origin_blocked"
 
 
 class FederationMode(StrEnum):
@@ -49,6 +62,7 @@ class FederationState:
     """The settings and the deployment state at one moment."""
 
     mode: FederationMode
+    access_keys_enabled: bool
     trusted: frozenset[InstanceOrigin]
     blocked: frozenset[InstanceOrigin]
     inbound_requests_per_minute: int
@@ -76,15 +90,20 @@ class FederationState:
             return False
         return self.mode is FederationMode.OPEN or origin in self.trusted
 
-    def admits_program(self, origin: InstanceOrigin | None) -> bool:
-        """Whether a program with an access key may use an agent here (spec section 11.6).
+    def program_refusal(self, origin: InstanceOrigin | None) -> ProgramRefusal | None:
+        """Why a program with an access key may not use an agent here, or None when it may.
 
-        ``origin`` is where its owner says that it runs. Without one it is nowhere on a list of
-        trusted instances, so it comes in only where everybody does.
+        Access keys are independent of federation (spec section 11.6): neither the mode, the
+        trusted list nor this instance's signing key matter. ``origin`` is where the key's owner
+        says that the program runs; a blocked one stays refused.
         """
-        if origin is None:
-            return self.active and self.mode is FederationMode.OPEN
-        return self.active_toward(origin)
+        if not self.access_keys_enabled:
+            return ProgramRefusal.ACCESS_KEYS_DISABLED
+        if self.deployment_problem is FederationUnavailableReason.NO_PUBLIC_HTTPS_ORIGIN:
+            return ProgramRefusal.NO_PUBLIC_ADDRESS
+        if origin is not None and origin in self.blocked:
+            return ProgramRefusal.ORIGIN_BLOCKED
+        return None
 
     def trusts(self, origin: InstanceOrigin) -> bool:
         """Whether this instance tells the one at ``origin`` more than everybody, and asks it.
@@ -138,6 +157,7 @@ class FederationPolicy:
         values.update((await session.execute(query)).tuples().all())
         return FederationState(
             mode=FederationMode(values[MODE_KEY]),
+            access_keys_enabled=values[ACCESS_KEYS_ENABLED_KEY],
             trusted=frozenset(values[TRUSTED_INSTANCES_KEY]),
             blocked=frozenset(values[BLOCKED_INSTANCES_KEY]),
             inbound_requests_per_minute=values[_INBOUND_LIMIT_KEY],

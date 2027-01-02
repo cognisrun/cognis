@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.channels.adapters.discord import (
@@ -14,14 +15,22 @@ from cognis.channels.adapters.discord import (
 )
 from cognis.channels.adapters.matrix import MatrixAdapter, MatrixRecipientResolutionError
 from cognis.channels.adapters.slack import SlackAdapter, SlackRecipientResolutionError
+from cognis.channels.manager import ChannelManager, ChannelOwnershipLost
 from cognis.channels.recipients import RecipientResolutionService
 from cognis.channels.target_refs import ChannelTargetRefCodec
+from cognis.core.events import EventBus
 from cognis.models.channel import (
     ChannelAccountConfig,
     ChannelRecipient,
     OutboundMessage,
 )
+from cognis.store.coordination import DatabaseLeaseStore
 from cognis.store.database import create_engine, create_session_factory
+from cognis.store.models import (
+    ChannelAccountRow,
+    ChannelDeliveryOutboxRow,
+    ChannelRecipientIntentRow,
+)
 from cognis.store.queries import create_agent, create_channel_account, create_user
 
 
@@ -643,6 +652,9 @@ async def test_core_reconstruction_does_not_retry_uncertain_matrix_creation(tmp_
                 assert account_id == "matrix-account"
                 return self.adapter
 
+            def owned_account_ids(self) -> list[str]:
+                return ["matrix-account"]
+
         service = RecipientResolutionService(
             factory,
             codec=ChannelTargetRefCodec("uncertain-recovery-secret"),
@@ -690,4 +702,386 @@ async def test_core_reconstruction_does_not_retry_uncertain_matrix_creation(tmp_
         assert create_calls == 0
         await second_adapter._client.aclose()  # noqa: SLF001
     finally:
+        await engine.dispose()
+
+
+async def _matrix_account_database(tmp_path: Any, name: str) -> Any:
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path / name}")
+    factory = create_session_factory(engine)
+    await run_schema_bootstrap(engine)
+    async with factory() as session:
+        await create_user(session, "owner@example.com", "Owner", "hash")
+        await create_agent(
+            session,
+            agent_id="agent-owner",
+            owner_email="owner@example.com",
+            name="Owner",
+            status="active",
+        )
+        await create_channel_account(
+            session,
+            account_id="matrix-account",
+            channel_type="matrix",
+            display_name="Matrix",
+            agent_id="agent-owner",
+            user_email="owner@example.com",
+        )
+        await session.commit()
+    return engine, factory
+
+
+def _controller_without_the_account(factory: Any) -> ChannelManager:
+    """A controller replica on which the Matrix account's adapter does not run."""
+    return ChannelManager(
+        session_factory=factory,
+        inbound_pipeline=None,  # type: ignore[arg-type]
+        secrets_provider=None,
+        artifact_store=None,
+        event_bus=EventBus(),
+        controller_owner_id="controller-a",
+    )
+
+
+class _AccountOwner:
+    """The controller replica that runs the Matrix account's adapter."""
+
+    def __init__(self, adapter: Any) -> None:
+        self.adapter = adapter
+
+    def get_adapter(self, account_id: str) -> Any:
+        return self.adapter if account_id == "matrix-account" else None
+
+    def owned_account_ids(self) -> list[str]:
+        return ["matrix-account"]
+
+    async def account_runs_elsewhere(self, _session: Any, _account_id: str) -> bool:
+        return False
+
+
+class _AdapterAfterHandover:
+    """An owned adapter view whose lease moved: it refuses before the provider is called."""
+
+    capabilities = MatrixAdapter.capabilities
+
+    async def resolve_recipient(self, recipient: ChannelRecipient, *, resolution_key: str) -> Any:
+        raise ChannelOwnershipLost("matrix-account")
+
+
+@pytest.mark.asyncio
+async def test_matrix_direct_recipient_from_another_controller_is_resolved_by_the_owner(
+    tmp_path,
+) -> None:
+    engine, factory = await _matrix_account_database(tmp_path, "cross-controller.db")
+    created_rooms: list[dict[str, Any]] = []
+
+    def homeserver(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            existing_direct_rooms = {"@friend:example.org": ["!friend-dm:example.org"]}
+            return httpx.Response(200, json=existing_direct_rooms, request=request)
+        if request.url.path.endswith("/createRoom"):
+            created_rooms.append(json.loads(request.content))
+            return httpx.Response(200, json={"room_id": "!new-dm:example.org"}, request=request)
+        return httpx.Response(200, json={}, request=request)
+
+    adapter = MatrixAdapter()
+    adapter._config = _config("matrix", "matrix-account")  # noqa: SLF001
+    adapter._user_id = "@bot:example.org"  # noqa: SLF001
+    adapter._client = httpx.AsyncClient(  # noqa: SLF001
+        base_url="https://matrix.example",
+        transport=httpx.MockTransport(homeserver),
+    )
+    codec = ChannelTargetRefCodec("cross-controller-secret")
+    try:
+        assert await DatabaseLeaseStore(factory).acquire(
+            "channel-account:matrix-account", "controller-b", ttl_seconds=45
+        )
+        elsewhere = _controller_without_the_account(factory)
+        api_service = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: elsewhere
+        )
+        owner_service = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: _AccountOwner(adapter)
+        )
+        recipient = _recipient(
+            "matrix",
+            "@remote:other.example",
+            "matrix_user_id",
+            "direct",
+            allow_resolution=True,
+            allow_creation=True,
+        )
+        earlier = await owner_service.send(
+            user_email="owner@example.com",
+            recipient=_recipient(
+                "matrix", "@friend:example.org", "matrix_user_id", "direct", allow_resolution=True
+            ),
+            content="Earlier",
+            artifact_metadata=[],
+            idempotency_key="earlier",
+            conversation_id="conversation-1",
+        )
+        assert earlier.status == "queued"
+        # Another person's account accepted a send and then stopped running anywhere.
+        async with factory() as session:
+            await create_user(session, "other@example.com", "Other", "hash")
+            await create_agent(
+                session,
+                agent_id="agent-other",
+                owner_email="other@example.com",
+                name="Other",
+                status="active",
+            )
+            await create_channel_account(
+                session,
+                account_id="matrix-down",
+                channel_type="matrix",
+                display_name="Matrix",
+                agent_id="agent-other",
+                user_email="other@example.com",
+            )
+            await session.commit()
+        leases = DatabaseLeaseStore(factory)
+        assert await leases.acquire("channel-account:matrix-down", "controller-c", ttl_seconds=45)
+        stalled = await api_service.send(
+            user_email="other@example.com",
+            recipient=_recipient(
+                "matrix", "@stalled:other.example", "matrix_user_id", "direct", allow_creation=True
+            ),
+            content="Stalled",
+            artifact_metadata=[],
+            idempotency_key="stalled",
+            conversation_id="conversation-2",
+        )
+        assert stalled.status == "resolving"
+        assert await leases.revoke("channel-account:matrix-down")
+
+        admitted = await api_service.send(
+            user_email="owner@example.com",
+            recipient=recipient,
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="first-contact",
+            conversation_id="conversation-1",
+        )
+
+        assert admitted.error is None
+        assert admitted.status == "resolving"
+        assert admitted.delivery_id == f"cdel_recipient_{admitted.intent_id}"
+        assert created_rooms == []
+        # Every replica runs the recovery loop; the one without the account leaves it alone.
+        assert await api_service.recover_pending() == 0
+
+        # Neither the earlier delivered intent nor the stalled one of an account that runs
+        # nowhere takes the only place in the batch.
+        assert await owner_service.recover_pending(limit=1) == 1
+
+        assert created_rooms == [
+            {
+                "invite": ["@remote:other.example"],
+                "is_direct": True,
+                "preset": "trusted_private_chat",
+            }
+        ]
+        async with factory() as session:
+            outbox = await session.get(ChannelDeliveryOutboxRow, admitted.delivery_id)
+            assert outbox is not None
+            assert (outbox.account_id, outbox.chat_id) == ("matrix-account", "!new-dm:example.org")
+            assert outbox.fallback_text == "Hello"
+        replay = await api_service.send(
+            user_email="owner@example.com",
+            recipient=recipient,
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="first-contact",
+            conversation_id="conversation-1",
+        )
+        assert (replay.status, replay.delivery_id) == ("queued", admitted.delivery_id)
+    finally:
+        await adapter._client.aclose()  # noqa: SLF001
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_matrix_direct_recipient_is_refused_when_no_controller_runs_the_account(
+    tmp_path,
+) -> None:
+    engine, factory = await _matrix_account_database(tmp_path, "no-controller.db")
+    try:
+        elsewhere = _controller_without_the_account(factory)
+        service = RecipientResolutionService(
+            factory,
+            codec=ChannelTargetRefCodec("no-controller-secret"),
+            channel_manager_ref=lambda: elsewhere,
+        )
+
+        result = await service.send(
+            user_email="owner@example.com",
+            recipient=_recipient(
+                "matrix",
+                "@remote:other.example",
+                "matrix_user_id",
+                "direct",
+                allow_resolution=True,
+                allow_creation=True,
+            ),
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="nobody-runs-it",
+            conversation_id="conversation-1",
+        )
+
+        assert result.status == "failed"
+        assert result.error is not None
+        assert result.error.code == "account_unavailable"
+        async with factory() as session:
+            intents = (await session.execute(select(ChannelRecipientIntentRow))).scalars().all()
+        assert intents == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recipient_the_account_cannot_take_settles_instead_of_staying_pending(
+    tmp_path,
+) -> None:
+    engine, factory = await _matrix_account_database(tmp_path, "owner-refuses.db")
+    adapter = MatrixAdapter()
+    adapter._config = _config("matrix", "matrix-account")  # noqa: SLF001
+    codec = ChannelTargetRefCodec("owner-refuses-secret")
+    try:
+        assert await DatabaseLeaseStore(factory).acquire(
+            "channel-account:matrix-account", "controller-b", ttl_seconds=45
+        )
+        elsewhere = _controller_without_the_account(factory)
+        api_service = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: elsewhere
+        )
+        owner_service = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: _AccountOwner(adapter)
+        )
+        # Neither resolution nor creation is allowed, which the account's adapter refuses.
+        recipient = _recipient("matrix", "@remote:other.example", "matrix_user_id", "direct")
+        admitted = await api_service.send(
+            user_email="owner@example.com",
+            recipient=recipient,
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="not-authorized",
+            conversation_id="conversation-1",
+        )
+        assert admitted.status == "resolving"
+
+        await owner_service.recover_pending()
+
+        replay = await api_service.send(
+            user_email="owner@example.com",
+            recipient=recipient,
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="not-authorized",
+            conversation_id="conversation-1",
+        )
+        assert replay.status == "failed"
+        assert replay.error is not None
+        assert replay.error.code == "resolution_not_authorized"
+        async with factory() as session:
+            intent = await session.get(ChannelRecipientIntentRow, admitted.intent_id)
+            assert intent is not None
+            assert intent.resolution_state == "failed"
+
+        # An account switched off after another controller admitted the intent.
+        admitted_before_disable = await api_service.send(
+            user_email="owner@example.com",
+            recipient=_recipient(
+                "matrix", "@later:other.example", "matrix_user_id", "direct", allow_creation=True
+            ),
+            content="Later",
+            artifact_metadata=[],
+            idempotency_key="before-disable",
+            conversation_id="conversation-1",
+        )
+        assert admitted_before_disable.status == "resolving"
+        async with factory() as session:
+            account = await session.get(ChannelAccountRow, "matrix-account")
+            assert account is not None
+            account.enabled = False
+            await session.commit()
+
+        await api_service.recover_pending()
+
+        async with factory() as session:
+            intent = await session.get(ChannelRecipientIntentRow, admitted_before_disable.intent_id)
+            assert intent is not None
+            assert intent.resolution_state == "blocked"
+            assert intent.safe_error_json["code"] == "account_route_blocked"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recipient_claimed_by_a_controller_that_lost_the_account_is_resolved_later(
+    tmp_path,
+) -> None:
+    engine, factory = await _matrix_account_database(tmp_path, "handover.db")
+    created_rooms: list[dict[str, Any]] = []
+
+    def homeserver(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={}, request=request)
+        if request.url.path.endswith("/createRoom"):
+            created_rooms.append(json.loads(request.content))
+            return httpx.Response(200, json={"room_id": "!new-dm:example.org"}, request=request)
+        return httpx.Response(200, json={}, request=request)
+
+    adapter = MatrixAdapter()
+    adapter._config = _config("matrix", "matrix-account")  # noqa: SLF001
+    adapter._user_id = "@bot:example.org"  # noqa: SLF001
+    adapter._client = httpx.AsyncClient(  # noqa: SLF001
+        base_url="https://matrix.example",
+        transport=httpx.MockTransport(homeserver),
+    )
+    codec = ChannelTargetRefCodec("handover-secret")
+    try:
+        assert await DatabaseLeaseStore(factory).acquire(
+            "channel-account:matrix-account", "controller-b", ttl_seconds=45
+        )
+        elsewhere = _controller_without_the_account(factory)
+        api_service = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: elsewhere
+        )
+        admitted = await api_service.send(
+            user_email="owner@example.com",
+            recipient=_recipient(
+                "matrix",
+                "@remote:other.example",
+                "matrix_user_id",
+                "direct",
+                allow_resolution=True,
+                allow_creation=True,
+            ),
+            content="Hello",
+            artifact_metadata=[],
+            idempotency_key="handover",
+            conversation_id="conversation-1",
+        )
+        assert admitted.status == "resolving"
+
+        former_owner = RecipientResolutionService(
+            factory,
+            codec=codec,
+            channel_manager_ref=lambda: _AccountOwner(_AdapterAfterHandover()),
+        )
+        assert await former_owner.recover_pending() == 0
+        new_owner = RecipientResolutionService(
+            factory, codec=codec, channel_manager_ref=lambda: _AccountOwner(adapter)
+        )
+        assert await new_owner.recover_pending() == 1
+
+        assert [room["invite"] for room in created_rooms] == [["@remote:other.example"]]
+        async with factory() as session:
+            outbox = await session.get(ChannelDeliveryOutboxRow, admitted.delivery_id)
+            assert outbox is not None
+            assert outbox.chat_id == "!new-dm:example.org"
+    finally:
+        await adapter._client.aclose()  # noqa: SLF001
         await engine.dispose()

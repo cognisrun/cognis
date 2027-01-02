@@ -5,9 +5,9 @@ acting agent may read or write documents in. A document's project is stored on
 the document itself (shared by every revision of a lineage), so access does not
 depend on the chat or task that happened to produce a revision.
 
-Project-wide access requires agent assignment and current human permission,
-and holds from any work context. Human membership alone never grants access to
-an unrelated agent. The content policy separately lets the owning agent read
+Project-wide access requires current human permission and either the person's
+own primary agent or an agent assigned to the project, and holds from any work
+context. Membership never grants access to another person's agent. The content policy separately lets the owning agent read
 and revise its own documents from any work context, and retains specific
 descendant outputs; descendant reads still respect the acting work's project
 context.
@@ -21,9 +21,11 @@ from typing import Any, Literal, cast
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.a2a_policy import is_a2a_project_conversation
+from cognis.core.a2a_policy import is_a2a_conversation, is_a2a_project_conversation
+from cognis.core.executor_rules import work_audience
 from cognis.core.project_access import (
     agent_usable_in_project,
+    is_own_primary_agent,
     resolve_effective_project_id,
     resolve_project_role_by_id,
     role_satisfies,
@@ -56,6 +58,9 @@ class WorkProject:
     # Work for a member of the project on another instance, on the account of the agent's owner:
     # what the project has counts, and nothing else that the owner can use.
     only: bool = False
+    # Work for a person on another instance or a program with a key outside a project: of the
+    # owner's skills only those attached to the agent itself count.
+    agent_skills_only: bool = False
 
 
 async def _task_for_session(
@@ -119,6 +124,8 @@ async def work_project(
     if conversation is None or conversation.user_email != user_email:
         return WorkProject(project_id=None, shared=False)
     only = is_a2a_project_conversation(conversation)
+    # By the stored conversation, whatever project a fallback resolves below.
+    agent_skills_only = is_a2a_conversation(conversation) and not conversation.project_id
     acting = await acting_agent_id(
         session, user_email=user_email, agent_id=agent_id, session_id=session_id
     )
@@ -126,11 +133,46 @@ async def work_project(
         session, conversation=conversation, agent_id=acting, user_email=user_email
     )
     if not project_id:
-        return WorkProject(project_id=None, shared=False, only=only)
+        return WorkProject(
+            project_id=None, shared=False, only=only, agent_skills_only=agent_skills_only
+        )
     # A stored project is shared only when the chat is project-visible; the
     # agent-default fallback classifies the whole chat as that project's work.
     shared = conversation.project_id != project_id or conversation.visibility == "project"
-    return WorkProject(project_id=project_id, shared=shared, only=only)
+    return WorkProject(
+        project_id=project_id, shared=shared, only=only, agent_skills_only=agent_skills_only
+    )
+
+
+async def _is_own_work(
+    session: AsyncSession,
+    *,
+    user_email: str,
+    agent_id: str,
+    conversation: Conversation | None,
+    session_id: str | None,
+) -> bool:
+    """Whether the work is the person's own, which is what membership is for.
+
+    Work that serves people outside this instance is not (see ``work_audience``): a chat
+    with a person elsewhere, a managed channel chat with contacts, and what such work
+    starts. Without a conversation, the session says which one it is.
+    """
+    if conversation is None and session_id:
+        current = await session.get(Session, session_id)
+        if current is None or current.user_email != user_email or current.agent_id != agent_id:
+            return False
+        conversation = await session.get(Conversation, current.conversation_id)
+        if (
+            conversation is None
+            or conversation.user_email != user_email
+            or conversation.agent_id != agent_id
+        ):
+            return False
+    # A person's own management operation has neither and no audience.
+    return conversation is None or not await work_audience(
+        session, user_email=user_email, conversation_id=conversation.conversation_id
+    )
 
 
 async def content_project_ids(
@@ -145,11 +187,13 @@ async def content_project_ids(
 ) -> list[str]:
     """Return projects whose documents this agent session may read or write.
 
-    Assignment to an active project grants both, from any work context of the
-    person, while the person holds the project role (view to read, use to
-    write) and may use the agent in that project (its owner, or a direct or
-    project-derived use grant). The acting conversation must be the agent's
-    own. Specialist (``system:``) sessions keep
+    The person's own primary agents get every active project the person belongs
+    to, except in work that serves people outside this instance; any other
+    agent gets the active projects it is assigned to. Both hold
+    from any work context of the person, while the person holds the project
+    role (view to read, use to write) and may use the agent in that project
+    (its owner, or a direct or project-derived use grant). The acting
+    conversation must be the agent's own. Specialist (``system:``) sessions keep
     their earlier scope: their parent agent's assignment to their work's
     project, or all of the parent's assignments when the work has no project.
     ``listing`` narrows the result to the acting work's project for default
@@ -163,8 +207,8 @@ async def content_project_ids(
     )
     if not acting:
         return []
+    conversation = await session.get(Conversation, conversation_id) if conversation_id else None
     if conversation_id:
-        conversation = await session.get(Conversation, conversation_id)
         if conversation is None or conversation.user_email != user_email:
             return []
         if not agent_id.startswith("system:") and conversation.agent_id != agent_id:
@@ -177,6 +221,28 @@ async def content_project_ids(
         .join(ProjectRow, ProjectRow.project_id == ProjectAgentRow.project_id)
         .where(ProjectAgentRow.agent_id == acting, ProjectRow.status == "active")
     )
+    candidates = [str(project_id) for project_id in (await session.scalars(stmt)).all()]
+    # Membership lets a person work in a project with any of their own agents; assignment
+    # only shares an agent with the other members. Work for outside people runs on the
+    # owner's account but is not the owner's own work, so membership adds nothing to it.
+    # Specialists keep their parent's assignments.
+    if (
+        not agent_id.startswith("system:")
+        and is_own_primary_agent(agent, user_email)
+        and await _is_own_work(
+            session,
+            user_email=user_email,
+            agent_id=agent_id,
+            conversation=conversation,
+            session_id=session_id,
+        )
+    ):
+        from cognis.store.queries import list_projects_for_user
+
+        candidates += [
+            str(project.project_id)
+            for project in await list_projects_for_user(session, user_email, status="active")
+        ]
     if listing or agent_id.startswith("system:"):
         context = await work_project(
             session,
@@ -186,9 +252,9 @@ async def content_project_ids(
             session_id=session_id,
         )
         if context.project_id:
-            stmt = stmt.where(ProjectAgentRow.project_id == context.project_id)
+            candidates = [pid for pid in candidates if pid == context.project_id]
     allowed: list[str] = []
-    for project_id in (await session.scalars(stmt)).all():
+    for project_id in dict.fromkeys(candidates):
         _project, role = await resolve_project_role_by_id(session, project_id, user_email)
         if not role_satisfies(role.role, _ROLE_FOR[access]):
             continue

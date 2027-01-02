@@ -75,6 +75,7 @@ export function shouldOpenWindow(item: PaletteItem, scope: { projectId: string |
 
 const settingTabs: readonly (readonly [SettingsTab, string, string])[] = [
   ['providers', 'Providers', 'models llm api'],
+  ['setup', 'Setup', 'doctor check onboarding main assistant getting started'],
   ['routing', 'Routes', 'routing inference models defaults'],
   ['display', 'Display', 'appearance theme dark light'],
   ['notifications', 'Notifications', 'alerts push sounds'],

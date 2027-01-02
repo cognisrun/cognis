@@ -46,9 +46,17 @@ from cognis.executor.call_journal import (
 from cognis.executor.component_registry import component_available, load_component
 from cognis.executor.config import get_config_paths
 from cognis.executor.inference_types import json_safe_inference_payload
+from cognis.executor.isolation import detect_isolation
+from cognis.executor.mode import (
+    INFERENCE_ONLY_RPC_ERROR_CODE,
+    ExecutorMode,
+    executor_mode_from_environment,
+    inference_only_configure_params,
+)
 from cognis.executor.program_runtime import ProgramRuntime, ProgramRuntimeError
 from cognis.executor.resources import ExecutorResourceCollector
 from cognis.executor.runtime_capability_probe import collect_runtime_capabilities
+from cognis.executor.self_test import run_self_test
 from cognis.executor.speech_streams import ExecutorSpeechStreams
 from cognis.executor.tool_definitions_runtime import (
     executor_tool_definitions,
@@ -68,6 +76,7 @@ from cognis.executor_transport import (
     JSONMessageReceiver,
     JSONMessageSender,
 )
+from cognis.json_stream import TOOL_ARGUMENT_STREAM_PROTOCOL
 from cognis.login_binding import CREDENTIAL_SITE_BINDING_PROTOCOL
 from cognis.models.captcha import (
     CAPTCHA_BINDING_KEY,
@@ -94,14 +103,18 @@ from cognis.models.runtime_capabilities import RuntimeCapabilityReport
 from cognis.models.tool import (
     BACKGROUND_SHELL_STOP_PROTOCOL,
     CREDENTIAL_MASKING_PROTOCOL,
+    INFERENCE_ONLY_EXECUTOR_CODE,
+    INFERENCE_ONLY_EXECUTOR_MESSAGE,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
     MCP_SERVER_REPLACE_PROTOCOL,
+    SELF_TEST_PROTOCOL,
     ExecutorConfig,
     MCPServerConfig,
     ToolCall,
     ToolDefinition,
     ToolResult,
     ToolSource,
+    inference_only_allows,
 )
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.providers.llm.harness_contracts import (
@@ -210,6 +223,16 @@ async def _invoke_with_timeout(
     if tool_name == "python_execute" or not timeout_seconds:
         return await invoke()
     return await asyncio.wait_for(invoke(), timeout=timeout_seconds)
+
+
+def _program_rpc_not_sent() -> ProgramRuntimeError:
+    """A child call that never reached the socket; the controller cannot have run it."""
+    return ProgramRuntimeError(
+        "program_rpc_not_sent",
+        "The controller connection was lost before this tool call was sent; it did not run.",
+        retryable=True,
+        outcome_certainty="known",
+    )
 
 
 @dataclass(slots=True)
@@ -642,6 +665,7 @@ def _build_environment_payload() -> dict[str, str]:
         "home": str(Path.home()),
         "cwd": os.getcwd(),
         "hostname": platform.node(),
+        "isolation": detect_isolation(),
         "source": "executor_runtime",
         "observed_at": datetime.now(UTC).isoformat(),
     }
@@ -779,6 +803,9 @@ class _ConnectionSender:
 
         def mark_started() -> None:
             nonlocal send_started
+            # A sender retired while this message waited for the frame lock sends nothing.
+            if self.retired:
+                raise RuntimeError("executor connection sender retired")
             send_started = True
             if started is not None:
                 started.set()
@@ -803,6 +830,8 @@ class ExecutorRunner:
 
     def __init__(self, config: ExecutorConfig, *, call_journal: CallJournal | None = None) -> None:
         self.config = config
+        # Set on the host only; the controller cannot change it.
+        self._mode = executor_mode_from_environment()
         self._call_journal = call_journal
         self.executor_instance_id = uuid.uuid4().hex
         self._call_snapshot_seq = 0
@@ -1270,6 +1299,15 @@ class ExecutorRunner:
                         )
                     else:
                         captcha_future.set_result(result)
+                continue
+            if (
+                self._mode is ExecutorMode.INFERENCE
+                and isinstance(method, str)
+                and method
+                and not inference_only_allows(method)
+            ):
+                # Before any dedup claim, journal admission or handler: nothing runs.
+                await self._refuse_in_inference_mode(ws, msg_id, method, params)
                 continue
             replay_owner = False
             replay_call_id = ""
@@ -1813,6 +1851,12 @@ class ExecutorRunner:
                     "shell.background_stop",
                     msg_id=msg_id,
                 )
+            elif method == "executor.self_test":
+                self._create_background_handler_task(
+                    self._handle_self_test(ws, msg_id),
+                    "executor.self_test",
+                    msg_id=msg_id,
+                )
             elif method == "oauth.loopback_start":
                 self._create_background_handler_task(
                     self._handle_oauth_loopback_start(ws, msg_id, params),
@@ -2213,6 +2257,10 @@ class ExecutorRunner:
     async def _handle_configure_unlocked(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
     ) -> None:
+        inference_only = self._mode is ExecutorMode.INFERENCE
+        if inference_only:
+            # Whatever the controller sends, only the inference settings apply.
+            params = inference_only_configure_params(params)
         requested_version = int(params.get("config_version") or (self._config_version + 1))
         mcp_servers_raw = params.get("mcp_servers") or []
         logger.info(
@@ -2349,10 +2397,16 @@ class ExecutorRunner:
         web_fetch_backends = _web_backend_order(web_config_raw, "fetch")
         browser_config = config.get("browser") if isinstance(config, dict) else {}
         web_modules = load_component("web")
-        if web_modules:
-            web_defs = web_modules[0].web_tool_definitions(web_search_backends, web_fetch_backends)
-        else:
-            web_defs = []
+        # Web tools obey the executor's tool list like every other native tool.
+        web_defs = (
+            filter_tools_by_executor(
+                web_modules[0].web_tool_definitions(web_search_backends, web_fetch_backends),
+                enabled_tools,
+                enabled_tool_groups,
+            )
+            if web_modules
+            else []
+        )
         browser_config_dict = browser_config if isinstance(browser_config, dict) else {}
 
         # Store web runtime metadata for handler context
@@ -2489,11 +2543,14 @@ class ExecutorRunner:
                 for name, handler in native_handlers.items()
                 if name in allowed_native or name in allowed_web
             }
-            self._tool_handlers[INTERNAL_PROJECT_CONTEXT_PROBE_TOOL] = handle_project_context_probe
-            from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
-            from cognis.tools.executor.data_sql import handle_data_sql
+            if not inference_only:
+                self._tool_handlers[INTERNAL_PROJECT_CONTEXT_PROBE_TOOL] = (
+                    handle_project_context_probe
+                )
+                from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
+                from cognis.tools.executor.data_sql import handle_data_sql
 
-            self._tool_handlers[INTERNAL_DATA_SQL_TOOL] = handle_data_sql
+                self._tool_handlers[INTERNAL_DATA_SQL_TOOL] = handle_data_sql
             for tool in discovered_tools:
                 if tool.source.server_name is not None:
                     self._tool_handlers[tool.name] = self._build_mcp_handler(tool)
@@ -2533,7 +2590,11 @@ class ExecutorRunner:
             self._local_inference_enabled = (
                 inference_config.local_inference_enabled and component_available("inference")
             )
-            if self._channel_handler is None and component_available("channels"):
+            if (
+                self._channel_handler is None
+                and not inference_only
+                and component_available("channels")
+            ):
                 from cognis.executor.channel_handler import ChannelHandler
 
                 self._channel_handler = ChannelHandler()
@@ -2657,7 +2718,7 @@ class ExecutorRunner:
                         "local_inference": self._local_inference_enabled,
                         "inference_models": [],
                         "inference_type": "litellm_proxy",
-                        "channels": True,
+                        "channels": not inference_only,
                         "local_model_runtime": self._ollama_runtime_handler.capability()
                         if self._ollama_runtime_handler is not None
                         and self._local_inference_enabled
@@ -3426,6 +3487,10 @@ class ExecutorRunner:
         )
         await self._send_rpc_result(ws, msg_id, report.model_dump(mode="json"))
 
+    async def _handle_self_test(self, ws: Any, msg_id: str | None) -> None:
+        result = await run_self_test(self._runtime_metadata)
+        await self._send_rpc_result(ws, msg_id, result.model_dump(mode="json", exclude_none=True))
+
     async def _handle_background_shell_status(
         self, ws: Any, msg_id: str | None, params: dict[str, Any]
     ) -> None:
@@ -3511,6 +3576,41 @@ class ExecutorRunner:
         await self._send_ws(
             ws,
             json.dumps({"jsonrpc": "2.0", "method": "executor.tools_changed", "params": {}}),
+        )
+
+    async def _refuse_in_inference_mode(
+        self, ws: Any, msg_id: str | None, method: str, params: Any
+    ) -> None:
+        """Answer a request an inference-only executor does not serve, without running it."""
+
+        logger.warning(
+            "Refused request in inference-only mode",
+            extra={"extra_data": {"method": method, "msg_id": msg_id}},
+        )
+        if msg_id is None:
+            return  # A notification gets no reply.
+        if method == "tool.execute":
+            call_id = params.get("call_id") if isinstance(params, dict) else None
+            await self._send_rpc_result(
+                ws,
+                msg_id,
+                {
+                    "call_id": str(call_id or msg_id or ""),
+                    "is_error": True,
+                    "output": f"Tool was not executed. {INFERENCE_ONLY_EXECUTOR_MESSAGE}",
+                    "metadata": {
+                        "code": INFERENCE_ONLY_EXECUTOR_CODE,
+                        "delivery_state": "not_sent",
+                    },
+                },
+            )
+            return
+        await self._send_rpc_error(
+            ws,
+            msg_id,
+            INFERENCE_ONLY_RPC_ERROR_CODE,
+            INFERENCE_ONLY_EXECUTOR_MESSAGE,
+            data={"method": method, "code": INFERENCE_ONLY_EXECUTOR_CODE},
         )
 
     async def _handle_tool_list(self, ws: Any, msg_id: str | None) -> None:
@@ -4807,10 +4907,12 @@ class ExecutorRunner:
         if _harness_available():
             harness["harness_protocol"] = HARNESS_PROTOCOL
             harness["harness_without_local_inference"] = True
+            harness["harness_prompt_cache_ttl"] = True
         if self._harness_host is not None:
             harness[HARNESS_RUNTIMES_KEY] = self._harness_host.status()
         return {
             **harness,
+            "executor_mode": self._mode.value,
             "message_transport": CHUNKED_JSON_PROTOCOL,
             "durable_tool_receipts": self._call_journal is not None,
             "binary_transfer_protocol": "http-binary-v1",
@@ -4820,9 +4922,11 @@ class ExecutorRunner:
             "background_shell_stop_protocol": BACKGROUND_SHELL_STOP_PROTOCOL,
             "mcp_server_replace_protocol": MCP_SERVER_REPLACE_PROTOCOL,
             "credential_masking_protocol": CREDENTIAL_MASKING_PROTOCOL,
+            "self_test_protocol": SELF_TEST_PROTOCOL,
             "credential_site_binding_protocol": CREDENTIAL_SITE_BINDING_PROTOCOL,
             "stt_protocol": STT_SEGMENTS_PROTOCOL,
             "environment_reference_protocol": ENVIRONMENT_REFERENCES_PROTOCOL,
+            "tool_argument_stream_protocol": TOOL_ARGUMENT_STREAM_PROTOCOL,
             "token": self.config.controller_token,
             "environment": _build_environment_payload(),
             "platform": _build_platform_payload(),
@@ -5438,9 +5542,7 @@ class ExecutorRunner:
         """Await one reverse RPC while the executor message loop stays live."""
         ws = self._current_ws
         if ws is None or id(ws) in self._retired_sender_ids:
-            raise ConnectionError(
-                "No validated controller connection is available for program RPC."
-            )
+            raise _program_rpc_not_sent()
         request_id = uuid.uuid4().hex
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending_program_rpcs[request_id] = future
@@ -5451,18 +5553,26 @@ class ExecutorRunner:
             execution_id=str(params.get("execution_id") or ""),
             sequence=int(params.get("sequence") or 0),
         )
+        started = asyncio.Event()
         try:
-            await self._send_ws(
-                ws,
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "program.tool_call",
-                        "params": params,
-                        "id": request_id,
-                    }
-                ),
-            )
+            try:
+                await self._send_ws(
+                    ws,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "program.tool_call",
+                            "params": params,
+                            "id": request_id,
+                        }
+                    ),
+                    started=started,
+                )
+            except Exception as exc:
+                # Once a frame went to the socket the controller may have run the call.
+                if started.is_set():
+                    raise
+                raise _program_rpc_not_sent() from exc
             return await self._wait_program_rpc(self._program_rpc_waiters[request_id])
         except (asyncio.CancelledError, TimeoutError):
             cancel_task = asyncio.create_task(

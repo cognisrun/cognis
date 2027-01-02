@@ -326,6 +326,77 @@ def test_release_only_rules(release: dict[str, bytes], kind: str, message: str) 
     assert any(issue.path == MANIFEST and message in issue.message for issue in report.errors)
 
 
+def _with_agent(release: dict[str, bytes], **fields: Any) -> dict[str, bytes]:
+    manifest = json.loads(release[MANIFEST])
+    manifest["resources"].append({"key": "agent", "kind": "agent", "name": "Notes", **fields})
+    return {**release, MANIFEST: _json(manifest)}
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"capabilities": {"maximum_outcome": "allow"}}, "may not set maximum_outcome"),
+        ({"capabilities": {"guardrails_backend": "none"}}, "may not set guardrails_backend"),
+        (
+            {"capabilities": {"approval_mode": {"$eval": "'ask'"}}},
+            "approval_mode to a computed value",
+        ),
+        ({"capabilities": {"guardrails_preset": "cautious"}}, "may not set guardrails_preset"),
+        ({"skills": [{"skill_id": "pkg.local.bob.other.tool"}]}, "come with Cognis or"),
+        ({"skills": [{"skill_id": "cognis-journal"}]}, "skill with tools"),
+    ],
+)
+def test_a_release_agent_gets_only_allowlisted_settings_and_skills(
+    release: dict[str, bytes], fields: dict[str, Any], message: str
+) -> None:
+    report = validate_archive(_archive(_with_agent(release, **fields)))
+    assert any(issue.path == MANIFEST and message in issue.message for issue in report.errors), (
+        _issues(report.errors)
+    )
+
+
+def test_a_release_agent_cannot_manage_cognis_even_through_a_form_field(
+    release: dict[str, bytes],
+) -> None:
+    manifest = json.loads(release[MANIFEST])
+    manifest["config_schema"].setdefault("properties", {})["manage"] = {
+        "type": "boolean",
+        "default": False,
+    }
+    with_field = {**release, MANIFEST: _json(manifest)}
+    report = validate_archive(
+        _archive(_with_agent(with_field, instance_management={"$eval": "config.manage"}))
+    )
+    assert any(
+        issue.path == MANIFEST and "instance_management" in issue.message for issue in report.errors
+    ), _issues(report.errors)
+
+
+def test_a_release_agent_may_use_its_own_skill_and_allowlisted_settings(
+    release: dict[str, bytes],
+) -> None:
+    report = validate_archive(
+        _archive(
+            _with_agent(
+                release,
+                capabilities={
+                    "guardrails_backend": "intaris",
+                    "approval_mode": "ask",
+                    "intaris_evaluation": {"$eval": "'rules'"},
+                    "analytics_enabled": False,
+                },
+                skills=[
+                    {"skill_id": "pkg.local.alice.notes.notes"},
+                    {"skill_id": "cognis-coding"},
+                ],
+            )
+        )
+    )
+    assert not [issue for issue in report.errors if "agent" in issue.message], _issues(
+        report.errors
+    )
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize(
     ("kind", "message"),

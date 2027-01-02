@@ -44,6 +44,19 @@ async def test_inbox_schema_upgrade_is_idempotent(tmp_path, backend, upgrade_pat
             with Operations.context(MigrationContext.configure(conn)):
                 migration.upgrade()
                 migration.upgrade()
+        # Bootstrap creates the current table, including the system notice columns.
+        current = upgrade_path != "alembic"
+        notice_columns = {
+            "severity",
+            "dedupe_key",
+            "subject",
+            "resolved_at",
+            "occurrence",
+            "audience",
+            "fix_admitted_occurrence",
+            "fix_turn_id",
+            "fix_agent_id",
+        }
         assert {column["name"] for column in inspect(conn).get_columns("inbox_notifications")} == {
             "notification_id",
             "user_email",
@@ -53,11 +66,11 @@ async def test_inbox_schema_upgrade_is_idempotent(tmp_path, backend, upgrade_pat
             "href",
             "created_at",
             "read_at",
-        }
+        } | (notice_columns if current else set())
         assert {index["name"] for index in inspect(conn).get_indexes("inbox_notifications")} == {
             "ix_inbox_user_created",
             "ix_inbox_user_read",
-        }
+        } | ({"ux_inbox_user_dedupe"} if current else set())
         assert conn.execute(text("SELECT email FROM users")).scalar_one() == "existing@example.com"
         if upgrade_path != "bootstrap":
             with Operations.context(MigrationContext.configure(conn)):

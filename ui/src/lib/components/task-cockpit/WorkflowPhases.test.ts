@@ -46,7 +46,7 @@ describe('Task Cockpit workflow phases', () => {
             deliverables_url: null,
             metadata: {
               execution_kind: 'deterministic',
-              tool_name: 'alertmanager.alerts',
+              tool_name: 'notifier.alerts',
               selected_branch: 'investigate',
               deterministic_substate: 'dispatched',
               recovery_state: 'safe'
@@ -63,7 +63,7 @@ describe('Task Cockpit workflow phases', () => {
     expect(screen.getByText('Investigate')).toBeTruthy();
     expect(screen.getByText(/Tool call · In progress · 1.2 s/)).toBeTruthy();
     expect(screen.getByTestId('task-cockpit-action-inspect')).toBeTruthy();
-    expect(screen.getByTestId('task-cockpit-evidence-inspect')).toHaveTextContent(/Tool:\s*alertmanager\.alerts/);
+    expect(screen.getByTestId('task-cockpit-evidence-inspect')).toHaveTextContent(/Tool:\s*notifier\.alerts/);
     expect(screen.getByTestId('task-cockpit-evidence-inspect')).toHaveTextContent(/Branch:\s*investigate/);
     expect(screen.getByTestId('task-cockpit-evidence-inspect')).toHaveTextContent(/Recovery:\s*safe/);
     expect(onStepOutputOpen).not.toHaveBeenCalled();

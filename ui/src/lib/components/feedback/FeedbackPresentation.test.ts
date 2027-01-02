@@ -31,6 +31,20 @@ it('shows author avatars and agent identity in both full threads and folded repl
   expect(screen.getByText('Rollback is documented.')).toBeVisible();
 });
 
+it('lets a non-moderator send only their own comments', () => {
+  const f = fixture(), first = f.thread.entries[0];
+  const theirs = { ...first, entry_id: crypto.randomUUID(), entry_version_id: crypto.randomUUID(), body: 'Owner note.',
+    author: { kind: 'verified_user' as const, label: 'Owner', is_self: false }, delivery: [] };
+  f.thread.entries.push(theirs);
+  const member = render(FeedbackThreadItem, { thread: f.thread, port: f.port, selected: [], onSelect: vi.fn(), selectable: true });
+  expect(screen.getByRole('checkbox', { name: `Include in message: ${first.body}` })).toBeVisible();
+  expect(screen.queryByRole('checkbox', { name: 'Include in message: Owner note.' })).toBeNull();
+  member.unmount();
+  f.state.update(value => ({ ...value, source: { ...f.source, capabilities: { ...f.source.capabilities, moderate: true } } }));
+  render(FeedbackThreadItem, { thread: f.thread, port: f.port, selected: [], onSelect: vi.fn(), selectable: true });
+  expect(screen.getByRole('checkbox', { name: 'Include in message: Owner note.' })).toBeVisible();
+});
+
 it('names each inclusion checkbox by author and specific body without changing exact-version selection', async () => {
   const f = fixture(), select = vi.fn();
   const first = f.thread.entries[0];

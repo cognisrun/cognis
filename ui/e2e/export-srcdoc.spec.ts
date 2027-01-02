@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { expect, test, type Page } from '@playwright/test';
-import { longReport, testarReport } from './fixtures/rich-pages-fixtures';
+import { longReport, orchardReport } from './fixtures/rich-pages-fixtures';
 
 // Teams shows a page that raises a window `error` as broken. The single-page HTML export is rendered
 // there inside an `about:srcdoc` iframe, so this spec loads the real export the same way.
@@ -35,7 +35,7 @@ const proposal = {
 };
 const noToc = { ...proposal, metadata: { toc: false } };
 
-const fixtures = { 'section document': proposal, 'paged report with diagrams': testarReport, 'paged report': longReport, 'no contents': noToc };
+const fixtures = { 'section document': proposal, 'paged report with diagrams': orchardReport, 'paged report': longReport, 'no contents': noToc };
 
 function exportHtml(payload: object): string {
   return execFileSync('uv', ['run', '--no-sync', 'python', '-c', renderScript], {

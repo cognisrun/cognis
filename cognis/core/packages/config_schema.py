@@ -37,6 +37,9 @@ _KEYWORDS = frozenset(
         "x-cognis-create-only",
         "x-cognis-profile-of",
         "x-cognis-readers",
+        # The capability of an ``integration`` field, which only the platform adds
+        # (``requirements.with_field``).
+        "x-cognis-capability",
     }
 )
 _TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})
@@ -50,6 +53,7 @@ WIDGETS = frozenset(
         "project",
         "credential",
         "cron",
+        "integration",
     }
 )
 

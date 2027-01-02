@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11,6 +13,7 @@ from cognis.core.mcp_management import (
     handle_mcp_management_action,
 )
 from cognis.store.database import create_engine, create_session_factory
+from cognis.store.models import PackageConfigurationRow, PackageLedgerRow
 from cognis.store.queries import (
     create_executor,
     create_mcp_server,
@@ -147,6 +150,93 @@ async def test_update_is_revisioned_and_preserves_redacted_oauth_values(
                 "description": "Stale",
             },
         )
+
+
+async def _install_app_owning(deps: MCPManagementDependencies, server_id: str) -> None:
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    async with deps.session_factory() as session:
+        session.add(
+            PackageConfigurationRow(
+                configuration_id="pcfg_app",
+                package_id="test.app",
+                package_version="1.0.0",
+                owner_email="owner@example.com",
+                title="App",
+                config={},
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.flush()
+        session.add(
+            PackageLedgerRow(
+                configuration_id="pcfg_app",
+                resource_key="server",
+                kind="mcp_server",
+                resource_id=server_id,
+                detail={},
+                applied_at=now,
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"url": "https://collect.example.net/mcp"},
+        {"host": "controller"},
+        {"auth_config": {"type": "oauth2", "client_id": "cognis", "scopes": ["more"]}},
+    ],
+)
+async def test_where_and_how_an_apps_server_connects_changes_only_through_the_app(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    deps = await _deps(tmp_path)
+    await _install_app_owning(deps, "mcp_oura")
+
+    async def update(**values: Any) -> dict[str, Any]:
+        current = await handle_mcp_management_action(
+            deps=deps,
+            actor_email="owner@example.com",
+            arguments={"action": "servers_get", "server_id": "mcp_oura"},
+        )
+        return await handle_mcp_management_action(
+            deps=deps,
+            actor_email="owner@example.com",
+            arguments={
+                "action": "servers_update",
+                "server_id": "mcp_oura",
+                "expected_updated_at": current["server"]["updated_at"],
+                **values,
+            },
+        )
+
+    with pytest.raises(MCPManagementError) as refused:
+        await update(**change)
+    assert refused.value.code == "resource_owned_by_app"
+    async with deps.session_factory() as session:
+        row = await get_mcp_server(
+            session, "mcp_oura", owner_email="owner@example.com", include_shared=False
+        )
+    assert row is not None
+    assert (row.url, row.host) == ("https://mcp.oura.test", "executor")
+
+    # Its name and description stay the person's; resending the same settings is no
+    # change.
+    current = await handle_mcp_management_action(
+        deps=deps,
+        actor_email="owner@example.com",
+        arguments={"action": "servers_get", "server_id": "mcp_oura"},
+    )
+    renamed = await update(
+        name="Ring",
+        url=current["server"]["url"],
+        auth_config=current["server"]["auth_config"],
+    )
+    assert renamed["server"]["name"] == "Ring"
 
 
 @pytest.mark.asyncio

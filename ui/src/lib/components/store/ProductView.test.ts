@@ -42,14 +42,14 @@ describe('product page', () => {
     expect(within(screen.getByTestId('product-header')).getByLabelText('Verified publisher')).toBeInTheDocument();
     const facts = within(screen.getByTestId('product-facts'));
     expect(facts.getAllByRole('term').map((term) => term.textContent)).toEqual(['Category', 'Version', 'Needs Cognis', 'License']);
-    expect(facts.getAllByRole('definition').map((value) => value.textContent)).toEqual(['Productivity', '1.4.4', 'Any', 'Apache-2.0']);
+    expect(facts.getAllByRole('definition').map((value) => value.textContent)).toEqual(['Productivity', '1.5.0', 'Any', 'Apache-2.0']);
     // The bundled Journal manifest lists four screenshots (three pages and the Garden).
     expect(screen.getByTestId('screenshots').querySelectorAll('li')).toHaveLength(4);
     const order = ['Screenshots', 'About', 'What’s New', 'Information'].map((name) => screen.getByRole('region', { name }));
     for (let index = 1; index < order.length; index += 1) {
       expect(order[index - 1].compareDocumentPosition(order[index]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
-    expect(screen.getByTestId('whats-new')).toHaveTextContent('Following up costs less per run');
+    expect(screen.getByTestId('whats-new')).toHaveTextContent('The Journal brings a hook, "Capture open loops"');
     // The capabilities sit in the information box, where the decision to get the app is made.
     expect(within(screen.getByRole('region', { name: 'Information' })).getByRole('region', { name: 'What it can do' })).toBeInTheDocument();
     const abilities = screen.getByRole('list', { name: 'What it can do' });
@@ -61,7 +61,7 @@ describe('product page', () => {
     expect(information.getByText('License').nextElementSibling).toHaveTextContent('Apache-2.0');
     expect(information.getByText('Source').nextElementSibling).toHaveTextContent('Included with Cognis');
     expect(information.getByText('Category').nextElementSibling).toHaveTextContent('Productivity');
-    expect(information.getByText('Version').nextElementSibling).toHaveTextContent('1.4.4');
+    expect(information.getByText('Version').nextElementSibling).toHaveTextContent('1.5.0');
     expect(information.getByText('Size').nextElementSibling).toHaveTextContent('—');
     expect(screen.queryByText(/ratings/i)).not.toBeInTheDocument();
     // The README repeats the name as its own heading; the page shows it once.
@@ -113,6 +113,12 @@ describe('product page', () => {
     expect(await screen.findByTestId('product-open')).toHaveAttribute('href', `/apps/${followupSummary.id}`);
     expect(screen.getByRole('button', { name: 'Set up another' })).toBeInTheDocument();
     expect(screen.getByRole('list', { name: 'Your apps' })).toHaveTextContent('Follow-up Journal');
+  });
+
+  it('offers Set up for an integration that comes with Cognis', async () => {
+    product.mockResolvedValueOnce({ ...productOf(journal, []), kind: 'integration' });
+    render(ProductView, { packageId: journal.package_id });
+    expect(await screen.findByRole('button', { name: 'Set up' })).toBeInTheDocument();
   });
 
   it('opens the version history, and lists other apps of the publisher', async () => {
@@ -172,7 +178,7 @@ describe('product page', () => {
     render(ProductView, { packageId: journal.package_id });
     expect(await screen.findByTestId('whats-new')).toBeInTheDocument();
     // The recorded latest release is dated 2026-12-28.
-    expect(screen.getByText(/Dec 28, 2026/)).toBeInTheDocument();
+    expect(screen.getByText(/Dec 31, 2026/)).toBeInTheDocument();
     const information = within(screen.getByTestId('product-information'));
     // The accessible name ends with the external-link mark's "(opens external site)".
     expect(information.getByRole('link', { name: /^https:\/\/example\.org\/journal/ })).toHaveAttribute('rel', 'noopener noreferrer');

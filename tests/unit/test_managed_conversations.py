@@ -19,7 +19,7 @@ from cognis.tools.builtin.orchestration import (
 
 def test_managed_conversation_allows_primary_agent_targets() -> None:
     assert is_allowed_managed_conversation_target("laforge")
-    assert is_allowed_managed_conversation_target("lumi")
+    assert is_allowed_managed_conversation_target("mara")
 
 
 def test_managed_conversation_syntactic_check_does_not_infer_agent_type_from_id() -> None:

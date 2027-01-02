@@ -616,8 +616,14 @@ async def read_draft_tool(
     llm: Any,
     current_model: str | None,
     current_provider_id: str | None,
+    models_owner: str | None = None,
 ) -> ToolResult:
-    """Read or visually inspect a draft, never mint a share/download URL."""
+    """Read or visually inspect a draft, never mint a share/download URL.
+
+    An inspection runs on ``models_owner``'s models (the calling turn's acting
+    owner, ``None`` is ``user_email``); the draft is read as ``user_email``'s.
+    """
+    models_owner = models_owner or user_email
     from types import SimpleNamespace
 
     from cognis.core.content_refs import get_private_draft_ref
@@ -693,7 +699,7 @@ async def read_draft_tool(
                     artifact_store=artifact_store,
                     session_factory=session_factory,
                     llm=llm,
-                    owner_email=user_email,
+                    models_owner=models_owner,
                     current_model=current_model,
                     current_provider_id=current_provider_id,
                     prompt=arguments.get("prompt"),
@@ -721,7 +727,7 @@ async def read_draft_tool(
                     llm=llm,
                     artifact_store=artifact_store,
                     session_factory=session_factory,
-                    owner_email=user_email,
+                    owner_email=models_owner,
                     current_model=current_model,
                     current_provider_id=current_provider_id,
                     prompt=arguments.get("prompt"),

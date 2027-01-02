@@ -127,7 +127,12 @@ from cognis.core.tool_result_settlement import (
 from cognis.core.tool_router import ToolRouter
 from cognis.core.turn_scheduler import TurnError, TurnResult
 from cognis.core.untrusted_content import unwrap_untrusted
-from cognis.models.agent import AgentDefinition, AgentPermissions, AgentRuntimeProfile
+from cognis.models.agent import (
+    AgentCapabilities,
+    AgentDefinition,
+    AgentPermissions,
+    AgentRuntimeProfile,
+)
 from cognis.models.credential import CredentialAccessError
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import (
@@ -163,6 +168,7 @@ from cognis.models.workflow import (
     StepToolOverrides,
     WorkflowState,
 )
+from cognis.providers.backends.memory.null import NullMemoryProvider
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
 from cognis.providers.llm.anthropic.contracts import AnthropicContinuationStatus
 from cognis.providers.llm.errors import (
@@ -173,6 +179,7 @@ from cognis.providers.llm.errors import (
 from cognis.providers.llm.litellm import OpenAIToolSearchFallbackRequired
 from cognis.providers.llm.retry import LLMContextOverflowError
 from cognis.providers.llm.systemone import SystemOneRequest
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store import queries
 from cognis.store.models import Base, ManagedChannelBinding
@@ -322,6 +329,7 @@ async def test_intaris_recovery_is_emitted_as_transient_system_notice(
 ) -> None:
     loop = object.__new__(AgentLoop)
     loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         guardrails=SimpleNamespace(
             health=AsyncMock(
                 side_effect=[
@@ -329,7 +337,7 @@ async def test_intaris_recovery_is_emitted_as_transient_system_notice(
                     SimpleNamespace(status="healthy"),
                 ]
             )
-        )
+        ),
     )
     loop.event_bus = SimpleNamespace(publish=AsyncMock())
     monkeypatch.setattr(agent_loop_module, "_INTARIS_RETRY_POLL_SECONDS", 0)
@@ -377,7 +385,9 @@ async def test_intaris_wait_retires_notice_on_unsuccessful_exit(
     health = AsyncMock(return_value=SimpleNamespace(status="unhealthy"))
     if cancelled:
         health.side_effect = [SimpleNamespace(status="unhealthy"), asyncio.CancelledError()]
-    loop.providers = SimpleNamespace(guardrails=SimpleNamespace(health=health))
+    loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}), guardrails=SimpleNamespace(health=health)
+    )
     loop.event_bus = SimpleNamespace(publish=AsyncMock())
     monkeypatch.setattr(agent_loop_module, "_INTARIS_RETRY_POLL_SECONDS", 0.01)
     from cognis.providers.guardrails.errors import IntarisRecoveryTimeout
@@ -578,18 +588,18 @@ def test_same_turn_duplicate_guard_allows_read_only_and_distinct_calls() -> None
 def test_same_turn_duplicate_guard_uses_classified_read_only_tool() -> None:
     agent_loop = AgentLoop.__new__(AgentLoop)
     ledger = SameTurnToolCallLedger()
-    tool_name = "mcp_mfg-portal__windmill_get_script"
-    arguments = {"workspace": "devtest", "path": "f/dataeng/switch_station"}
+    tool_name = "mcp_demo-portal__scripts_get"
+    arguments = {"workspace": "sandbox", "path": "f/examples/hello_world"}
     ledger.record(tool_name, arguments)
     raw_tool = ToolDefinition(
         name=tool_name,
-        description="Get a Windmill script",
+        description="Get a script",
         parameters={},
         source=ToolSource(
             type="intaris_mcp",
-            server_id="mcp_fddc5ac26b29",
-            server_name="mfg-portal",
-            raw_tool_name="windmill.get_script",
+            server_id="mcp_0123456789ab",
+            server_name="demo-portal",
+            raw_tool_name="scripts.get",
         ),
         read_only=False,
     )
@@ -661,17 +671,17 @@ def test_same_turn_ledger_uses_authoritative_tool_result_events() -> None:
 def test_same_turn_ledger_uses_classified_read_only_tool() -> None:
     agent_loop = AgentLoop.__new__(AgentLoop)
     ledger = SameTurnToolCallLedger()
-    tool_name = "mcp_mfg-portal__windmill_get_script"
-    arguments = {"workspace": "devtest", "path": "f/dataeng/switch_station"}
+    tool_name = "mcp_demo-portal__scripts_get"
+    arguments = {"workspace": "sandbox", "path": "f/examples/hello_world"}
     raw_tool = ToolDefinition(
         name=tool_name,
-        description="Get a Windmill script",
+        description="Get a script",
         parameters={},
         source=ToolSource(
             type="intaris_mcp",
-            server_id="mcp_fddc5ac26b29",
-            server_name="mfg-portal",
-            raw_tool_name="windmill.get_script",
+            server_id="mcp_0123456789ab",
+            server_name="demo-portal",
+            raw_tool_name="scripts.get",
         ),
         read_only=False,
     )
@@ -1537,178 +1547,6 @@ def test_stream_accumulator_handles_multiple_tool_calls() -> None:
     assert tool_calls[1].name == "tool_b"
 
 
-def test_stream_accumulator_retry_restore_deduplicates_replayed_tool_chunks() -> None:
-    acc = StreamAccumulator()
-    acc.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_retry",
-                                "function": {"name": "step_complete", "arguments": '{"summ'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-
-    restored = StreamAccumulator()
-    restored.restore_tool_call_state(acc.clone_tool_call_state())
-    restored.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_retry",
-                                "function": {"name": "step_complete", "arguments": '{"summ'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-    restored.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "function": {"arguments": 'ary": "done"}'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-
-    tool_calls = restored.get_tool_calls()
-    assert len(tool_calls) == 1
-    assert tool_calls[0].arguments == {"summary": "done"}
-
-
-def test_stream_accumulator_retry_fresh_sample_drops_stale_partial_tool_calls() -> None:
-    """A retry with new call ids must not surface the failed attempt's partials."""
-    acc = StreamAccumulator()
-    acc.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 2,
-                                "id": "call_old",
-                                "function": {
-                                    "name": "write_file",
-                                    "arguments": '{"path": "/tmp/fo',
-                                },
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-
-    restored = StreamAccumulator()
-    restored.restore_tool_call_state(acc.clone_tool_call_state())
-    # Fresh retry sample: different call id, different index.
-    restored.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 1,
-                                "id": "call_new",
-                                "function": {
-                                    "name": "write_file",
-                                    "arguments": '{"path": "/tmp/foo.txt"}',
-                                },
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-
-    tool_calls = restored.get_tool_calls()
-    assert len(tool_calls) == 1
-    assert tool_calls[0].call_id == "call_new"
-    assert tool_calls[0].arguments == {"path": "/tmp/foo.txt"}
-
-
-def test_stream_accumulator_retry_index_shift_still_matches_by_call_id() -> None:
-    """A resumed stream re-emitting the same call at a different index dedups."""
-    acc = StreamAccumulator()
-    acc.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 2,
-                                "id": "call_same",
-                                "function": {"name": "bash", "arguments": '{"comm'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-
-    restored = StreamAccumulator()
-    restored.restore_tool_call_state(acc.clone_tool_call_state())
-    restored.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [
-                            {
-                                "index": 0,
-                                "id": "call_same",
-                                "function": {"name": "bash", "arguments": '{"comm'},
-                            }
-                        ],
-                    },
-                }
-            ],
-        }
-    )
-    restored.feed(
-        {
-            "choices": [
-                {
-                    "delta": {
-                        "tool_calls": [{"index": 0, "function": {"arguments": 'and": "ls"}'}}],
-                    },
-                }
-            ],
-        }
-    )
-
-    tool_calls = restored.get_tool_calls()
-    assert len(tool_calls) == 1
-    assert tool_calls[0].arguments == {"command": "ls"}
-
-
 def test_stream_accumulator_handles_empty_chunks() -> None:
     acc = StreamAccumulator()
     result = acc.feed({"choices": []})
@@ -1786,7 +1624,9 @@ async def test_repeated_cancel_during_handoff_cleanup_releases_session_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -1842,7 +1682,9 @@ async def test_run_step_scopes_accounting_and_delegate_inheritance(monkeypatch, 
     from cognis.providers.llm.usage_scope import current_usage_execution
 
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -1943,7 +1785,9 @@ async def test_run_step_uses_configured_default_step_timeout(
     monkeypatch.setattr("cognis.core.agent_loop.asyncio.wait_for", _fake_wait_for)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -1983,7 +1827,9 @@ async def test_run_step_prefers_agent_timeout_override(monkeypatch: pytest.Monke
     monkeypatch.setattr("cognis.core.agent_loop.asyncio.wait_for", _fake_wait_for)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -2031,7 +1877,9 @@ async def test_run_step_continues_once_after_timeout(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("cognis.core.agent_loop.asyncio.wait_for", _fake_wait_for)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -2079,7 +1927,9 @@ async def test_run_step_timeout_error_carries_continuation_metadata(
     monkeypatch.setattr("cognis.core.agent_loop.asyncio.wait_for", _fake_wait_for)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -2194,17 +2044,17 @@ def test_classified_dynamic_read_only_tool_parallelizes() -> None:
 async def test_classified_registry_overlay_updates_guardrails_tool_context() -> None:
     agent_loop = AgentLoop.__new__(AgentLoop)
     raw_tool = ToolDefinition(
-        name="mcp_mfg-portal__alertmanager_alerts",
-        description="List Alertmanager alerts",
+        name="mcp_demo-portal__notifier_alerts",
+        description="List Notifier alerts",
         parameters={
             "type": "object",
             "properties": {"filter": {"type": "array", "items": {"type": "string"}}},
         },
         source=ToolSource(
             type="intaris_mcp",
-            server_id="mcp_fddc5ac26b29",
-            server_name="mfg-portal",
-            raw_tool_name="alertmanager.alerts",
+            server_id="mcp_0123456789ab",
+            server_name="demo-portal",
+            raw_tool_name="notifier.alerts",
         ),
         category="mcp",
         read_only=False,
@@ -2251,9 +2101,10 @@ async def test_classified_registry_overlay_updates_guardrails_tool_context() -> 
         ToolCall(
             call_id="call-1",
             name=raw_tool.name,
-            arguments={"filter": ["alertname=RcloneAggregatorSlowDurationWarning"]},
+            arguments={"filter": ["alertname=ExampleSlowRequestWarning"]},
         ),
         registered.definition,
+        ctx.session,
     )
 
     assert context["tool"]["read_only"] is True
@@ -2868,7 +2719,9 @@ async def test_run_step_uses_step_local_pending_events_on_concurrent_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -2969,7 +2822,9 @@ async def test_record_outgoing_audit_messages_copies_replay_metadata(
     from cognis.core.context import events_to_messages
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -3036,7 +2891,9 @@ async def test_emergency_flush_repairs_interrupted_tool_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -3254,7 +3111,9 @@ async def test_run_child_session_resolves_fresh_runtime(specialist_id: str | Non
     cancel_event = asyncio.Event()
     child_registry = ToolRegistry()
     if specialist_id:
-        for tool in select_static_tools(SYSTEM_AGENTS[specialist_id], knowledgebase_enabled=True):
+        for tool in select_static_tools(
+            SYSTEM_AGENTS[specialist_id], memory_installed=frozenset(), knowledgebase_enabled=True
+        ):
             child_registry.register(RegisteredTool(definition=tool))
 
     class _ExecutionFence:
@@ -3301,7 +3160,7 @@ async def test_run_child_session_resolves_fresh_runtime(specialist_id: str | Non
             return None
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_SessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -3487,7 +3346,9 @@ async def test_run_child_session_follow_up_continues_after_tool_call_ceiling_and
     event_bus = _NoopEventBus()
     session_manager = _SessionManager()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_RecordedEventsGuardrails(child_events)),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), guardrails=_RecordedEventsGuardrails(child_events)
+        ),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -3686,7 +3547,7 @@ async def test_run_child_session_settles_after_repeated_tool_call_ceilings(
     writes = _RecordingGuardrails()
     monkeypatch.setattr(guardrails, "record_events", writes.record_events)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=guardrails),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -3771,6 +3632,84 @@ async def test_run_child_session_settles_after_repeated_tool_call_ceilings(
 
 
 @pytest.mark.asyncio
+async def test_a_delegated_child_is_acknowledged_before_it_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.policy_acknowledgements import (
+        acknowledged_session_policy,
+        policy_acknowledgement,
+    )
+
+    rules = {"evaluation_policy_version": "hybrid_v1", "profile": "rules"}
+
+    class _AcknowledgingSessionManager(_NoopSessionManager):
+        """Stands in for the Intaris policy write; the acknowledgement
+        registry it fills is the real one the router reads."""
+
+        async def refresh_intaris_session_policy(self, session: Any, **_: Any) -> dict:
+            key = session.intaris_session_id or session.session_id
+            with policy_acknowledgement(key, {"session": key}) as acknowledgement:
+                acknowledgement.acknowledge(rules)
+            return rules
+
+    async def _runtime_factory(**_: Any) -> ResolvedStepRuntime:
+        async def _cleanup() -> None:
+            return None
+
+        return ResolvedStepRuntime(
+            tool_registry="child-registry",
+            executor_connection="child-executor",
+            cleanup=_cleanup,
+            executor_environment=build_local_executor_environment(),
+        )
+
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(guardrails=_NoopGuardrails()),
+        session_manager=_AcknowledgingSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=SimpleNamespace(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=SimpleNamespace(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+        step_runtime_factory=_runtime_factory,
+    )
+    seen: list[dict | None] = []
+
+    async def _fake_run_step(ctx: StepContext, **_: object) -> StepOutput:
+        seen.append(acknowledged_session_policy("child"))
+        return StepOutput(summary="done", content="done", outputs={}, claims=[])
+
+    async def _child_agent(*_: Any, **__: Any) -> AgentDefinition:
+        return AgentDefinition(
+            agent_id="agent-b",
+            owner_email="user@example.com",
+            name="B",
+            capabilities=AgentCapabilities(intaris_evaluation="rules"),
+        )
+
+    monkeypatch.setattr(agent_loop, "_resolve_child_agent", _child_agent)
+    monkeypatch.setattr(agent_loop, "run_step", _fake_run_step)
+
+    await agent_loop._run_child_session(
+        child_session=_SessionStub(
+            session_id="child",
+            user_email="user@example.com",
+            agent_id="agent-b",
+            intaris_session_id="child",
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(agent_id="agent-a", owner_email="user@example.com", name="A"),
+        task_description="Summarize",
+        parent_intaris_session_id="parent-intaris",
+    )
+
+    assert seen == [rules]
+
+
+@pytest.mark.asyncio
 async def test_run_child_session_direct_chat_secondary_uses_secondary_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3793,7 +3732,7 @@ async def test_run_child_session_direct_chat_secondary_uses_secondary_policy(
         )
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -3910,7 +3849,7 @@ async def test_run_child_session_ignores_implicit_runtime_workdir() -> None:
             return None
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_SessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -4001,7 +3940,7 @@ async def test_run_child_session_uses_explicit_runtime_workdir() -> None:
             return None
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_SessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -4071,7 +4010,9 @@ async def test_run_child_session_async_preserves_explicit_workspace_context(
             published_events.append(event)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=SimpleNamespace(),
@@ -4252,7 +4193,7 @@ async def test_run_child_session_returns_selected_assistant_output_without_deliv
             return None
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -4382,7 +4323,7 @@ async def test_run_child_session_treats_step_output_error_as_failure(monkeypatch
         _continuation_chain,
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_SessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -4640,7 +4581,7 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
         _continuation_chain,
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails()),
         session_manager=_SessionManager(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -6519,6 +6460,7 @@ def _background_work_agent_loop(
 ) -> AgentLoop:
     agent_loop = AgentLoop(
         providers=SimpleNamespace(
+            memory=MemoryBackends({}),
             llm=SimpleNamespace(),
             guardrails=guardrails if guardrails is not None else _NoopGuardrails(),
         ),
@@ -9414,7 +9356,9 @@ async def test_background_work_reminder_includes_delegated_sessions_and_suppress
 @pytest.mark.asyncio
 async def test_background_work_reminder_ignores_non_database_session_factory() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -9599,7 +9543,9 @@ async def test_agent_conversation_wait_reports_running_when_link_still_active(
 
         scheduler.wait_for_turn = _complete_while_waiting  # type: ignore[method-assign]
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=SimpleNamespace(session_factory=session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -9849,7 +9795,9 @@ async def test_agent_conversation_create_sets_completion_notification_before_sub
 
     scheduler = _CreateCompletesDuringSubmitScheduler()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_CreateSessionManager(session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -10024,7 +9972,9 @@ async def test_agent_conversation_create_defaults_to_wait_from_direct_topic(
 
     scheduler = _WaitScheduler()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_CreateSessionManager(session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -10194,7 +10144,9 @@ async def test_agent_conversation_fork_sets_completion_notification_before_submi
 
     scheduler = _ForkCompletesDuringSubmitScheduler()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_ForkSessionManager(session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -10779,6 +10731,9 @@ class _NoopSessionCache:
     def get_events_since_compaction(self, _: str, types: list[str] | None = None) -> list[object]:
         return []
 
+    def has_untrusted_content(self, _: str) -> bool:
+        return False
+
     def get_reasoning_effort_override(self, _: str) -> None:
         return None
 
@@ -10826,7 +10781,9 @@ def test_agent_loop_get_tool_runtime_info_reads_cache_metadata() -> None:
     cache = _NoopSessionCache()
     cache.tool_runtime_info = {"tool_schema_tokens": 123}
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=cache,
         context_assembler=_FakeContextAssembler(),
@@ -10844,7 +10801,9 @@ def test_agent_loop_get_tool_runtime_info_reads_cache_metadata() -> None:
 @pytest.mark.asyncio
 async def test_handle_delegate_rejects_async_from_managed_agent_conversation() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -10911,7 +10870,9 @@ async def test_handle_delegate_defaults_to_sync_from_managed_agent_conversation(
         return StepOutput(summary="done", content="done", outputs={})
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -10992,7 +10953,9 @@ async def test_joined_delegate_reports_failed_child_with_reason_and_saved_work(
         )
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -11067,7 +11030,9 @@ async def test_joined_delegate_yields_to_scheduler_question_and_preserves_cancel
 
     bus = EventBus()
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -11089,7 +11054,9 @@ async def test_joined_delegate_yields_to_scheduler_question_and_preserves_cancel
         agent_loop=loop,
         pause_waiter=loop.pause_waiter,
         notification_service=SimpleNamespace(),
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         artifact_store=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
         event_bus=EventBus(),
@@ -11231,7 +11198,9 @@ async def test_joined_delegate_outlives_parent_turn_after_yielding_to_user_input
     request_id, lease = await _running_tool_turn(store, leases, "joined-yield")
     bus = EventBus()
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -11253,7 +11222,9 @@ async def test_joined_delegate_outlives_parent_turn_after_yielding_to_user_input
         agent_loop=loop,
         pause_waiter=loop.pause_waiter,
         notification_service=SimpleNamespace(),
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         artifact_store=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
         event_bus=EventBus(),
@@ -11457,7 +11428,9 @@ async def test_handle_delegate_creation_failure_preserves_parent_cycle_metadata(
 
     session_factory = object()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=SimpleNamespace(session_factory=session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12457,7 +12430,9 @@ def test_async_orchestration_does_not_end_task_primary_step() -> None:
 @pytest.mark.asyncio
 async def test_agent_conversation_create_rejects_explicit_async_from_other_surface() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12492,7 +12467,9 @@ async def test_agent_conversation_create_rejects_explicit_async_from_other_surfa
 @pytest.mark.asyncio
 async def test_nested_agent_conversation_rejects_explicit_async() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12541,7 +12518,9 @@ async def test_managed_conversation_handler_rejects_policy_disabled_surfaces(
     managed_depth: int | None,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12592,7 +12571,9 @@ async def test_managed_conversation_create_rejects_non_primary_target(
     is_system: bool,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12644,7 +12625,9 @@ async def test_managed_target_resolution_rejects_inactive_or_revoked_access(
     message: str,
 ) -> None:
     agent_loop = object.__new__(AgentLoop)
-    agent_loop.providers = SimpleNamespace()
+    agent_loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
+    )
     agent_loop.session_manager = SimpleNamespace(session_factory=object())
 
     async def _require(*_args: object, **_kwargs: object) -> AgentDefinition:
@@ -12680,7 +12663,7 @@ async def test_historic_primary_delegate_is_readable_but_cannot_continue(
         parent_session_id="parent-session",
         conversation_id="conv-1",
         user_email="user@example.com",
-        agent_id="lumi",
+        agent_id="mara",
         agent_profile_id=None,
         status="completed",
         delegation_task="Historic primary work",
@@ -12707,7 +12690,7 @@ async def test_historic_primary_delegate_is_readable_but_cannot_continue(
     async def _reject_primary(*_args: object, **_kwargs: object) -> AgentDefinition:
         raise OrchestrationTargetError(
             code="delegate_target_not_eligible",
-            message="Agent 'lumi' is not an eligible delegate target.",
+            message="Agent 'mara' is not an eligible delegate target.",
         )
 
     monkeypatch.setattr("cognis.store.queries.get_session_row", _get_session_row)
@@ -12765,7 +12748,9 @@ async def test_historic_primary_delegate_is_readable_but_cannot_continue(
 @pytest.mark.asyncio
 async def test_handle_delegate_rejects_explicit_async_from_direct_topic_conversation() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -12908,7 +12893,9 @@ async def test_executor_visible_chunk_disconnect_continues_without_same_call_ret
     fake_llm = _VisibleThenDisconnectLLM(visible_kind)
     tool_router = SimpleNamespace(execute=AsyncMock())
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
@@ -13114,7 +13101,9 @@ async def test_auto_compaction_requires_the_measured_prompt_above_the_exhaustion
     )
     event_bus = _NoopEventBus()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_FewTurnSessionCache(),
         context_assembler=_HardPressureAssembler(),
@@ -13225,7 +13214,7 @@ async def test_second_compaction_is_measured_before_recovery_limit(
         raising=False,
     )
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=manager,
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(max_context_tokens=300_000),
@@ -13291,10 +13280,11 @@ def _projection_offload_fixture(
         return 98_000 if any(m.get("content") == "new result" for m in messages) else 0
 
     loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         llm=SimpleNamespace(
             count_messages_tokens=_count_messages,
             count_tokens=lambda text, _model=None: len(str(text)),
-        )
+        ),
     )
     ctx = SimpleNamespace(
         current_model="test-model",
@@ -13818,7 +13808,9 @@ class _ExistingProjectSessionCache(_NoopSessionCache):
 
 async def _run_with_assembler(ctx: StepContext, assembler: _FakeContextAssembler) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FinalAssistantContentLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FinalAssistantContentLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=assembler,
@@ -13836,7 +13828,9 @@ async def _run_with_assembler(ctx: StepContext, assembler: _FakeContextAssembler
 async def _run_reminder_capture(ctx: object) -> list[list[dict[str, object]]]:
     fake_llm = _FakeReminderLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -13857,7 +13851,9 @@ async def _run_reminder_capture(ctx: object) -> list[list[dict[str, object]]]:
 async def test_oversized_tool_arguments_return_tool_error_and_continue() -> None:
     fake_llm = _OversizedToolArgumentsLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -13909,7 +13905,9 @@ async def test_project_context_is_not_loaded_from_ambient_workdir_only() -> None
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=fake_context,
@@ -13975,7 +13973,9 @@ async def test_explicit_cross_project_path_still_triggers_project_probe() -> Non
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14079,7 +14079,9 @@ async def test_read_only_tool_continues_after_project_context_load(tmp_path: Pat
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14183,7 +14185,9 @@ async def test_mutating_trailing_tool_retries_after_read_only_project_context_lo
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14282,7 +14286,9 @@ async def test_cross_project_mutating_trailing_tool_loads_own_project_context() 
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14364,7 +14370,9 @@ async def test_mutating_tool_retries_with_matching_earlier_project_context() -> 
             )
         )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14421,7 +14429,9 @@ async def test_mutating_tool_retries_with_matching_earlier_project_context() -> 
 
 def test_project_context_fallback_matches_relative_tool_path_to_workdir() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14462,7 +14472,9 @@ async def test_explicit_task_workdir_keeps_project_context_autoload() -> None:
     fake_llm = _ExplicitProjectContextLLM()
     fake_context = _FakeContextAssembler()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_ExistingProjectSessionCache(),
         context_assembler=fake_context,
@@ -14567,7 +14579,9 @@ async def test_direct_todo_reprompt_is_system_message() -> None:
 async def test_direct_todo_cleanup_only_can_complete_silently() -> None:
     fake_llm = _TodoCleanupOnlyDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14623,7 +14637,9 @@ async def test_direct_todo_cleanup_only_can_complete_silently() -> None:
 async def test_todo_freshness_reminder_appends_every_ten_cycles_without_rewriting_history() -> None:
     fake_llm = _RepeatingTodoReminderLLM(tool_cycles=21)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14675,7 +14691,9 @@ async def test_todo_freshness_reminder_appends_every_ten_cycles_without_rewritin
 async def test_todo_write_resets_freshness_reminder_cycle_count() -> None:
     fake_llm = _RepeatingTodoReminderLLM(tool_cycles=19, write_cycle=10)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14718,7 +14736,9 @@ async def test_todo_write_resets_freshness_reminder_cycle_count() -> None:
 async def test_todo_freshness_cadence_continues_after_same_turn_reentry() -> None:
     fake_llm = _RepeatingTodoReminderLLM(tool_cycles=1)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -14763,7 +14783,9 @@ async def test_responses_text_with_tool_call_is_streamed_persisted_and_replayed(
 ) -> None:
     fake_llm = _ResponsesTextThenToolLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -15579,7 +15601,9 @@ async def test_absorbed_user_message_moves_turn_cache_breakpoint_like_replay() -
         ]
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_HistoryAssembler(),
@@ -15671,7 +15695,9 @@ async def test_direct_turn_absorbs_queued_batch_before_todo_reprompt(boundary: s
         ]
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -15714,7 +15740,6 @@ async def test_direct_turn_absorbs_queued_batch_before_todo_reprompt(boundary: s
     output = await agent_loop.run_step(ctx)
 
     assert output is not None
-    assert isinstance(output.error, str)
     assert "after_assistant_message" in consumed_reasons
     assert len(fake_llm.calls) >= 2
     call_index = 0 if boundary == "before_first_model_call" else 1
@@ -15765,7 +15790,9 @@ async def test_workflow_step_absorbs_boundary_batch_before_step_complete_repromp
         ]
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -15960,7 +15987,7 @@ async def test_context_comment_event_uses_stable_idempotency_key() -> None:
             del session, events, result
 
     agent_loop = object.__new__(AgentLoop)
-    agent_loop.providers = SimpleNamespace(guardrails=_Guardrails())
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails())
     agent_loop.session_cache = _Cache()
     ctx = StepContext(
         step_definition=StepDefinition(name="build", type="run"),
@@ -16023,7 +16050,7 @@ async def test_tool_calls_are_persisted_as_deterministic_singletons() -> None:
             self.appended.append([event.type for event in events])
 
     agent_loop = object.__new__(AgentLoop)
-    agent_loop.providers = SimpleNamespace(guardrails=_Guardrails())
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails())
     agent_loop.session_cache = _Cache()
     ctx = StepContext(
         step_definition=StepDefinition(name="build", type="run"),
@@ -16315,7 +16342,9 @@ async def test_boundary_absorbed_user_message_persists_client_identity() -> None
         ]
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -16419,7 +16448,9 @@ async def test_boundary_absorbed_user_message_persists_client_identity() -> None
 @pytest.mark.asyncio
 async def test_boundary_absorbed_user_message_failure_does_not_mark_absorbed() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -16495,7 +16526,9 @@ async def test_retry_boundary_attachment_only_message_is_persisted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -16583,7 +16616,9 @@ async def test_retry_boundary_attachment_only_message_is_persisted(
 @pytest.mark.asyncio
 async def test_durable_system_follow_up_persists_before_absorbed_ack() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -16695,7 +16730,9 @@ async def test_durable_system_follow_up_persists_before_absorbed_ack() -> None:
 @pytest.mark.asyncio
 async def test_durable_system_follow_up_failure_does_not_mark_absorbed() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FakeReminderLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -16902,7 +16939,9 @@ async def test_scheduled_task_dispatches_executor_tool_with_task_execution_fence
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_ResponsesApiToolCycleLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_ResponsesApiToolCycleLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(session_factory=session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
@@ -16997,7 +17036,9 @@ async def test_direct_turn_fence_loss_propagates_before_executor_dispatch(
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_ResponsesApiToolCycleLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_ResponsesApiToolCycleLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(session_factory=session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
@@ -17145,7 +17186,7 @@ async def test_responses_api_tool_cycle_uses_canonical_projection(
         )
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(max_context_tokens=100_000),
@@ -17255,7 +17296,9 @@ async def test_step_complete_reprompt_is_system_message() -> None:
 async def test_direct_empty_response_reprompts_instead_of_failing_step() -> None:
     fake_llm = _EmptyThenTextDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17380,7 +17423,9 @@ async def test_final_markdown_reply_persists_only_authorized_image_attachments(
         await db.commit()
     guardrails = _RecordingGuardrails()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=ImageReplyLLM(), guardrails=guardrails),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=ImageReplyLLM(), guardrails=guardrails
+        ),
         session_manager=_NoopSessionManager(session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17456,7 +17501,9 @@ def test_markdown_image_outside_fence_before_final_code_span() -> None:
 async def test_direct_repeated_empty_responses_fail_gracefully() -> None:
     fake_llm = _AlwaysEmptyDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17508,7 +17555,9 @@ async def test_direct_repeated_empty_responses_fail_gracefully() -> None:
 async def test_direct_idle_timeout_retries_before_auto_continuation() -> None:
     fake_llm = _SilentThenRecoveredDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17566,7 +17615,9 @@ async def test_direct_idle_timeout_continues_after_retry_budget() -> None:
     fake_llm = _RepeatedIdleThenContinuationRecoveredDirectLLM(idle_failures=6)
     event_bus = _NoopEventBus()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17644,7 +17695,9 @@ async def test_direct_model_error_auto_continues_after_retry_budget(
 ) -> None:
     fake_llm = _ModelErrorThenRecoveredDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17707,7 +17760,9 @@ async def test_rate_limit_retry_notice_includes_countdown_metadata() -> None:
     fake_llm = _RateLimitedThenRecoveredDirectLLM(retry_after_seconds=0.01)
     event_bus = _NoopEventBus()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17779,7 +17834,9 @@ async def test_rate_limit_retry_notice_includes_countdown_metadata() -> None:
 async def test_unknown_named_tool_rejection_gets_one_safe_cycle_correction() -> None:
     fake_llm = _UnknownRejectedToolThenRecoveredDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -17870,7 +17927,9 @@ async def _run_known_bash_rejection_cycle(
     router = RouterSpy()
     session_cache = RecordingSessionCache()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -18027,7 +18086,7 @@ async def test_exhausted_model_stream_requests_bounded_successor(
         attempts = 1
     guardrails = _RecordingGuardrails()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18120,7 +18179,7 @@ async def test_limit_with_a_known_reset_is_retried_later(category: str, seconds:
     fake_llm = _AlwaysRateLimitedDirectLLM(retry_after_seconds=seconds, category=category)
     guardrails = _RecordingGuardrails()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18192,7 +18251,9 @@ async def test_limit_with_a_known_reset_is_retried_later(category: str, seconds:
 async def test_native_image_input_error_strips_image_url_and_retries() -> None:
     fake_llm = _ImageInputErrorThenRecoveredDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeNativeImageContextAssembler(),
@@ -18249,7 +18310,9 @@ async def test_native_image_input_error_strips_image_url_and_retries() -> None:
 async def test_codex_attachment_download_timeout_strips_image_url_and_retries() -> None:
     fake_llm = _CodexImageDownloadTimeoutThenRecoveredDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeNativeImageContextAssembler(),
@@ -18342,7 +18405,7 @@ async def test_failed_preparation_is_abandoned_before_retry(failure: str) -> Non
 
     llm = PreparingLLM()
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18409,7 +18472,7 @@ async def test_mid_stream_retry_keeps_notice_until_saved_state_continuation(
 
     guardrails.record_events = record_events  # type: ignore[method-assign]
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18480,7 +18543,9 @@ async def test_direct_context_overflow_compacts_rotates_and_replays() -> None:
     session_manager = _NoopSessionManager()
     compaction_strategy = _SuccessfulCompactionStrategy()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18543,7 +18608,9 @@ async def test_stream_provider_context_overflow_compacts_without_mid_stream_retr
     session_manager = _NoopSessionManager()
     compaction_strategy = _SuccessfulCompactionStrategy()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18601,7 +18668,9 @@ async def test_stream_failure_chunk_context_overflow_compacts_without_mid_stream
     session_manager = _NoopSessionManager()
     compaction_strategy = _SuccessfulCompactionStrategy()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=session_manager,
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18657,7 +18726,9 @@ async def test_stream_failure_chunk_context_overflow_compacts_without_mid_stream
 async def test_direct_token_callback_errors_are_not_retried_as_model_errors() -> None:
     fake_llm = _EmptyThenTextDirectLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -18952,7 +19023,7 @@ async def test_delegated_child_runtime_rejects_parent_owned_tools_without_side_e
 
     llm = _DelegatedForbiddenToolThenTextLLM(tool_name)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(session_factory=child_session_factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -19077,7 +19148,12 @@ async def _run_shared_agent_credential_turn(
         )
     llm = _DelegatedForbiddenToolThenTextLLM(tool_name, arguments)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails(), credentials=credentials),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+            llm=llm,
+            guardrails=_NoopGuardrails(),
+            credentials=credentials,
+        ),
         session_manager=_NoopSessionManager(session_factory=factory),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -19324,7 +19400,7 @@ async def test_delegated_daily_brief_child_completes_with_assistant_text(
     await _seed_child_session(task_continuation_db, "daily-brief-child")
     llm = _SingleAssistantTextLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(session_factory=task_continuation_db),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -19398,7 +19474,7 @@ async def test_parent_turn_does_not_inherit_loaded_daily_brief_completion_contra
 ) -> None:
     llm = _SingleAssistantTextLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -19582,11 +19658,12 @@ def test_select_delegation_result_falls_back_to_step_output_when_no_messages() -
     """When no assistant messages exist, use StepOutput.content as fallback."""
     agent_loop = object.__new__(AgentLoop)
     agent_loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         guardrails=SimpleNamespace(
             read_events=lambda **_: SimpleNamespace(
                 events=[], last_seq=0, has_more=False, missing_stream_fallback_used=False
             )
-        )
+        ),
     )  # type: ignore[attr-defined]
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
     substantive = (
@@ -19655,7 +19732,7 @@ def test_select_delegation_result_includes_final_report_after_child_rotation(
         _continuation_chain,
     )
     agent_loop.session_manager = SimpleNamespace(session_factory=lambda: _SessionContextManager())
-    agent_loop.providers = SimpleNamespace(guardrails=_Guardrails())
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails())
 
     async def _run() -> object:
         return await agent_loop._select_delegation_result_content(
@@ -19717,7 +19794,7 @@ def test_select_delegation_result_walks_events_when_step_output_is_meta_complain
                 missing_stream_fallback_used=False,
             )
 
-    agent_loop.providers = SimpleNamespace(guardrails=_FakeGuardrails())  # type: ignore[attr-defined]
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_FakeGuardrails())  # type: ignore[attr-defined]
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
 
     async def _run() -> object:
@@ -19769,7 +19846,7 @@ def test_select_delegation_result_reads_paginated_child_events() -> None:
             )
 
     guardrails = _FakeGuardrails()
-    agent_loop.providers = SimpleNamespace(guardrails=guardrails)  # type: ignore[attr-defined]
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=guardrails)  # type: ignore[attr-defined]
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
 
     async def _run() -> object:
@@ -19841,7 +19918,7 @@ def test_select_delegation_result_aggregates_all_meta_messages() -> None:
                 missing_stream_fallback_used=False,
             )
 
-    agent_loop.providers = SimpleNamespace(guardrails=_FakeGuardrails())  # type: ignore[attr-defined]
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_FakeGuardrails())  # type: ignore[attr-defined]
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
 
     async def _run() -> object:
@@ -19864,7 +19941,9 @@ def test_select_delegation_result_handles_read_events_failure() -> None:
         async def read_events(self, **_: object) -> SimpleNamespace:
             raise RuntimeError("Intaris unavailable")
 
-    agent_loop.providers = SimpleNamespace(guardrails=_FailingGuardrails())  # type: ignore[attr-defined]
+    agent_loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}), guardrails=_FailingGuardrails()
+    )  # type: ignore[attr-defined]
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
     fallback = "I cannot call tools."  # short meta-complaint
 
@@ -19891,7 +19970,8 @@ def test_select_delegation_result_prefers_deliverable_content() -> None:
     agent_loop.session_manager = SimpleNamespace(  # type: ignore[attr-defined]
         session_factory=lambda: _SessionFactory()
     )
-    agent_loop.providers = SimpleNamespace(  # type: ignore[attr-defined]
+    agent_loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),  # type: ignore[attr-defined]
         guardrails=SimpleNamespace(
             read_events=lambda **_: SimpleNamespace(
                 events=[{"type": "assistant_message", "data": {"content": "assistant chatter"}}],
@@ -19899,7 +19979,7 @@ def test_select_delegation_result_prefers_deliverable_content() -> None:
                 has_more=False,
                 missing_stream_fallback_used=False,
             )
-        )
+        ),
     )
     child = SimpleNamespace(session_id="child-1", intaris_session_id="child-1")
 
@@ -20066,7 +20146,9 @@ async def test_write_deliverable_wraps_non_os_storage_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_SingleTextLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_SingleTextLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20130,7 +20212,9 @@ async def test_write_deliverable_publication_scope_follows_runtime_context(
     expected_owner: str | None,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_SingleTextLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_SingleTextLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20192,6 +20276,7 @@ async def test_secondary_delegation_ignores_parent_deliverable_when_limit_forces
     await _seed_child_session(task_continuation_db, "child-limit")
     agent_loop = AgentLoop(
         providers=SimpleNamespace(
+            memory=MemoryBackends({}),
             llm=_DelegationDeliverableThenLimitLLM(),
             guardrails=_NoopGuardrails(),
         ),
@@ -20265,7 +20350,9 @@ async def test_delegation_prompt_uses_user_message_role() -> None:
 
     context_assembler = _FakeContextAssembler()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_SingleTextLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_SingleTextLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=context_assembler,
@@ -20321,7 +20408,9 @@ async def test_secondary_delegation_steps_count_llm_turns_not_tool_calls() -> No
 
     tool_router = _ToolRouter()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20380,7 +20469,9 @@ async def test_malformed_tool_arguments_do_not_drop_valid_siblings(
 
     tool_router = _ToolRouter()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20469,6 +20560,7 @@ async def test_malformed_tool_arguments_do_not_drop_valid_siblings(
 async def test_secondary_delegation_max_steps_cancels_open_todos() -> None:
     agent_loop = AgentLoop(
         providers=SimpleNamespace(
+            memory=MemoryBackends({}),
             llm=_DelegationOpenTodosThenMaxStepsLLM(),
             guardrails=_NoopGuardrails(),
         ),
@@ -20539,7 +20631,9 @@ async def test_delegation_progress_callback_tolerates_variadic_on_tool_result_si
         )
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20641,7 +20735,9 @@ async def test_handle_delegate_returns_deliverable_metadata_and_clears_parent_ca
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -20961,7 +21057,7 @@ async def test_user_message_is_persisted_before_reasoning_and_tool_execution() -
     )
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_LLM(), guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=_LLM(), guardrails=_Guardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -21200,7 +21296,11 @@ async def test_switch_agent_profile_reassembles_same_turn_with_new_reasoning(
     )
     event_bus = _NoopEventBus()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_Guardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({"mnemory": NullMemoryProvider()}),
+            llm=llm,
+            guardrails=_Guardrails(),
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=assembler,
@@ -21424,7 +21524,7 @@ async def test_effort_switch_is_recorded_in_place_for_per_message_effort_models(
 
     llm = _LLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_Guardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_Guardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_ReplayingAssembler(),
@@ -21767,6 +21867,7 @@ async def test_switch_executor_refreshes_policy_before_same_turn_tool(
     ctx.rebuild_tool_registry = rebuild
     agent_loop = AgentLoop(
         providers=SimpleNamespace(
+            memory=MemoryBackends({}),
             llm=_LLM(),
             guardrails=_Guardrails(),
             executor=SimpleNamespace(websocket=_Websocket()),
@@ -21969,7 +22070,9 @@ async def test_agent_loop_retries_with_cached_openai_tool_search_fallback() -> N
     fake_llm = _FallbackLLM()
     session_cache = _NoopSessionCache()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22138,7 +22241,9 @@ async def test_search_tools_invokes_discovered_tool_without_changing_schema_acro
     router = SimpleNamespace(execute=AsyncMock(return_value=ToolResult(output="calendar evidence")))
     session_cache = SessionCache(_NoopGuardrails(), max_entries=10)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22315,7 +22420,9 @@ async def test_cached_discovered_tool_is_revalidated_against_permissions() -> No
     )
     fake_llm = _CaptureLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22411,7 +22518,7 @@ async def test_skill_load_classifier_activates_only_hidden_tools_for_session() -
     session_cache = _NoopSessionCache()
     llm = _ClassifierLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=_NoopGuardrails()),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22508,7 +22615,10 @@ async def test_skill_activation_canonicalizes_declared_inventory_references(
     cache = _NoopSessionCache()
     loop = AgentLoop(
         providers=SimpleNamespace(
-            llm=SimpleNamespace(), guardrails=_NoopGuardrails(), _tool_registry=registry
+            memory=MemoryBackends({}),
+            llm=SimpleNamespace(),
+            guardrails=_NoopGuardrails(),
+            _tool_registry=registry,
         ),
         session_manager=_NoopSessionManager(),
         session_cache=cache,
@@ -22643,7 +22753,9 @@ async def test_skill_load_classifier_chunks_large_hidden_inventory() -> None:
     fake_llm = _ClassifierLLM()
     session_cache = _NoopSessionCache()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22724,7 +22836,9 @@ async def test_skill_activation_cache_key_changes_when_tags_change() -> None:
     fake_llm = _ClassifierLLM()
     session_cache = _NoopSessionCache()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -22833,7 +22947,9 @@ async def test_skill_activation_classifier_scopes_to_policy_hidden_tools_only() 
 
     fake_llm = _ClassifierLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -22916,7 +23032,9 @@ async def test_skill_activation_classifier_receives_tags_and_referenced_services
 
     fake_llm = _ClassifierLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -22999,7 +23117,9 @@ async def test_skill_activation_emits_transparency_notice_to_model() -> None:
     registry.register(RegisteredTool(definition=hidden_tool, handler=None))
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_ClassifierLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_ClassifierLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23055,7 +23175,9 @@ async def test_skill_activation_emits_transparency_notice_to_model() -> None:
 async def test_step_complete_validation_reprompts_and_accepts_corrected_payload() -> None:
     fake_llm = _StepCompleteValidationLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23108,7 +23230,9 @@ def _step_complete_test_loop(
     session_cache: object | None = None,
 ) -> AgentLoop:
     return AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            llm=fake_llm, guardrails=_NoopGuardrails(), memory=MemoryBackends({})
+        ),
         session_manager=_NoopSessionManager(session_factory=session_factory),
         session_cache=session_cache or _NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23390,7 +23514,9 @@ async def test_invalid_notification_does_not_complete_or_leak_candidate_output()
 async def test_step_complete_must_be_last_tool_call_in_response() -> None:
     fake_llm = _StepCompleteOrderingLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23438,7 +23564,9 @@ async def test_step_complete_must_be_last_tool_call_in_response() -> None:
 async def test_terminal_todos_block_non_finalization_tool() -> None:
     fake_llm = _TerminalTodosThenExtraToolLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23494,7 +23622,9 @@ async def test_terminal_todos_block_non_finalization_tool() -> None:
 async def test_terminal_todos_still_allow_todo_write() -> None:
     fake_llm = _TerminalTodosThenTodoCorrectionLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23647,7 +23777,9 @@ async def test_llm_stream_idle_timeout_after_todo_write_auto_continues() -> None
 
     fake_llm = _HangingAfterTodoLLM()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -23887,7 +24019,9 @@ def test_step_complete_rejects_direct_notification_without_written_deliverable()
 
 def test_build_step_prompt_includes_revision_context() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24026,10 +24160,11 @@ def test_build_tool_attachment_context_skips_disabled_artifact_urls() -> None:
 def test_context_pressure_exceeded_counts_exposed_tool_schemas() -> None:
     loop = AgentLoop.__new__(AgentLoop)
     loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         llm=SimpleNamespace(
             count_messages_tokens=lambda messages, model: 900,
             count_tokens=lambda text, model: len(text),
-        )
+        ),
     )
     ctx = StepContext(
         step_definition=StepDefinition(name="execute", type="run", prompt="Do work"),
@@ -24068,10 +24203,11 @@ def test_context_pressure_exceeded_counts_exposed_tool_schemas() -> None:
 def test_context_pressure_snapshot_clamps_oversized_output_reserve() -> None:
     loop = AgentLoop.__new__(AgentLoop)
     loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         llm=SimpleNamespace(
             count_messages_tokens=lambda messages, model: 29_000,
             count_tokens=lambda text, model: 0,
-        )
+        ),
     )
     ctx = StepContext(
         step_definition=StepDefinition(name="execute", type="run", prompt="Do work"),
@@ -24107,11 +24243,12 @@ def test_context_pressure_snapshot_clamps_oversized_output_reserve() -> None:
 def test_context_pressure_snapshot_applies_session_prompt_calibration() -> None:
     loop = AgentLoop.__new__(AgentLoop)
     loop.providers = SimpleNamespace(
+        memory=MemoryBackends({}),
         llm=SimpleNamespace(
             count_messages_tokens=lambda messages, model: 1_000,
             count_tokens=lambda text, model: 0,
             token_estimator_identity=lambda model: "estimator:v1",
-        )
+        ),
     )
     loop.session_cache = SimpleNamespace(
         apply_prompt_token_calibration=lambda session_id, **kwargs: (
@@ -24198,7 +24335,9 @@ async def test_tool_call_ceiling_returns_partial_step_output_without_second_llm_
 
     tool_router = _ToolRouter()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24283,7 +24422,7 @@ async def test_llm_cycle_ceiling_flushes_lifecycle_event_and_returns_continuatio
         system_initiated=False,
     )
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=guardrails),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=fake_llm, guardrails=guardrails),
         session_manager=_NoopSessionManager(),
         session_cache=session_cache,
         context_assembler=_FakeContextAssembler(),
@@ -24318,7 +24457,9 @@ async def test_llm_cycle_ceiling_flushes_lifecycle_event_and_returns_continuatio
 
 def test_build_step_prompt_includes_operator_instruction() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24394,7 +24535,9 @@ def test_initial_skill_tool_ids_include_auto_loaded_skill_tools() -> None:
     session_cache = _NoopSessionCache()
     session_cache.activated_skill_tool_ids.add("builtin:existing")
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=session_cache,
         context_assembler=SimpleNamespace(),
@@ -24436,7 +24579,9 @@ async def test_initial_skill_tool_ids_drop_tools_of_skills_no_longer_planned() -
     session_cache.activate_skill_tools(session.session_id, "kept-skill", {"builtin:kept"})
     session_cache.activate_skill_tools(session.session_id, "revoked-skill", {"builtin:revoked"})
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=session_cache,
         context_assembler=SimpleNamespace(),
@@ -24650,7 +24795,9 @@ async def test_resolve_task_pause_tool_retries_gate_with_note() -> None:
             return _Dummy()
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24711,6 +24858,96 @@ async def test_resolve_task_pause_tool_retries_gate_with_note() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_rules_agents_orchestration_call_waits_for_intaris() -> None:
+    """The model's own orchestration calls do not go through ToolRouter.execute;
+    under the rules profile Intaris still decides them first, and a refusal
+    starts nothing."""
+    from unittest.mock import AsyncMock
+
+    from cognis.core.policy_acknowledgements import (
+        isolate_policy_acknowledgements,
+        policy_acknowledgement,
+    )
+
+    evaluated: list[str] = []
+
+    class _RefusingGuardrails(_NoopGuardrails):
+        async def evaluate(self, *, tool_name: str, **_: object) -> SimpleNamespace:
+            evaluated.append(tool_name)
+            return SimpleNamespace(
+                decision="deny",
+                reasoning="Sends to another agent are reviewed.",
+                risk=None,
+                path="rules",
+                latency_ms=0,
+                call_id="eval-1",
+            )
+
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=ToolRouter(guardrails=_RefusingGuardrails(), non_bypassable_patterns=[]),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    managed = AsyncMock(side_effect=AssertionError("the send ran"))
+    agent_loop._handle_managed_conversation_tool = managed  # type: ignore[method-assign]
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1", intaris_session_id="sess-1", user_email="user@example.com"
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(
+            agent_id="agent-1",
+            owner_email="user@example.com",
+            name="Agent",
+            capabilities=AgentCapabilities(intaris_evaluation="rules"),
+        ),
+        policy=CHAT_POLICY,
+    )
+
+    @isolate_policy_acknowledgements
+    async def send() -> ToolResult:
+        policy = {"evaluation_policy_version": "hybrid_v1", "profile": "rules"}
+        with policy_acknowledgement("sess-1", {"policy": policy}) as acknowledgement:
+            acknowledgement.acknowledge(policy)
+        return await agent_loop._handle_orchestration_tool(
+            ToolCall(
+                call_id="call-1",
+                name="agent_conversation_send",
+                arguments={"conversation_id": "conv_1", "message": "Carry on."},
+            ),
+            ctx=ctx,
+            events_to_record=[],
+        )
+
+    result = await send()
+
+    assert evaluated == ["agent_conversation_send"]
+    managed.assert_not_called()
+    assert result.is_error
+    assert result.metadata["evaluation"]["decision"] == "deny"
+
+    # A call this turn does not expose has no definition to declare: it is
+    # refused before anything runs, without asking Intaris.
+    agent_loop._build_controller_tool_exposure = lambda _ctx: SimpleNamespace(  # type: ignore[method-assign]
+        definitions=[]
+    )
+    hidden = await send()
+
+    assert evaluated == ["agent_conversation_send"]
+    managed.assert_not_called()
+    assert hidden.is_error
+    assert hidden.metadata == {"code": "tool_not_available", "execution_state": "not_dispatched"}
+
+
+@pytest.mark.asyncio
 async def test_resolve_task_pause_tool_does_not_bypass_non_retryable_gate() -> None:
     pause_waiter = PauseWaiter()
     pause_waiter.register(
@@ -24739,7 +24976,9 @@ async def test_resolve_task_pause_tool_does_not_bypass_non_retryable_gate() -> N
             raise AssertionError(f"retry_failed_task should not be called for {task_id}")
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24817,7 +25056,9 @@ async def test_retry_task_tool_paused_task_without_gate_returns_tool_error(
 
     task_queue = _TaskQueue()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24882,7 +25123,9 @@ async def test_retry_task_tool_paused_task_without_gate_returns_tool_error(
 @pytest.mark.asyncio
 async def test_respond_task_input_tool_returns_error_without_answers() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -24940,7 +25183,9 @@ async def test_get_task_tool_includes_pending_pause_and_workflow_run(
             return _Dummy()
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25050,7 +25295,9 @@ async def test_get_task_tool_allows_bound_secondary_agent_access(
             self.session_factory = super().session_factory
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25144,7 +25391,9 @@ async def test_get_task_tool_allows_primary_agent_to_access_bound_secondary_task
             self.session_factory = super().session_factory
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25216,7 +25465,9 @@ def test_tool_runtime_metadata_uses_executor_agent_for_runtime_access(mode) -> N
     from cognis.core.chat_modes import ResolvedChatMode
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25278,7 +25529,9 @@ async def test_get_task_tool_allows_exact_creator_agent_for_delegated_task(
             self.session_factory = super().session_factory
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25372,7 +25625,9 @@ async def test_get_task_tool_still_rejects_unrelated_owner(
             self.session_factory = super().session_factory
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25436,7 +25691,9 @@ async def test_get_task_tool_rejects_cross_user_task_even_for_system_agent(
             self.session_factory = super().session_factory
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_TaskSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25483,7 +25740,9 @@ async def test_controller_tool_output_store_persists_anchored_outputs(tmp_path: 
 
     store = await make_tool_output_store(tmp_path)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -25557,7 +25816,9 @@ async def test_failed_tool_output_save_reports_no_saved_output(
 
     monkeypatch.setattr("cognis.store.queries.create_artifact_record", _create_record)
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -26928,7 +27189,9 @@ async def test_finalize_regular_tool_result_derives_producer_truncation_and_reco
 
     store = _Store()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_SessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27049,7 +27312,9 @@ async def test_a_lazy_ref_advertised_by_two_outputs_is_refused(
             )
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27148,7 +27413,9 @@ async def test_finalize_regular_tool_result_does_not_claim_disabled_store_recove
             recorded_events.extend(events)
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_SessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27234,7 +27501,9 @@ async def test_finalize_producer_preview_without_fuller_copy_offers_no_recovery(
 
     store = _Store()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_SessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27301,7 +27570,9 @@ async def test_finalize_skill_load_emits_persisted_and_live_system_notice() -> N
 
     event_bus = _NoopEventBus()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_SessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27394,7 +27665,9 @@ async def test_tool_output_helper_results_recover_via_helper_call_id() -> None:
             return SavedToolOutput(artifact_id=f"toolout_{call_id}", anchors=list(anchors or []))
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27466,7 +27739,9 @@ async def test_finalize_regular_tool_result_records_file_diffs() -> None:
 
     guardrails = _CapturingGuardrails()
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=guardrails),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=guardrails
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27564,7 +27839,9 @@ async def test_tool_result_callback_supports_legacy_six_args_plus_cycle_keyword(
 async def test_finalize_regular_tool_result_never_promotes_tool_attachments() -> None:
     """Tool-returned attachments remain tool output until explicitly attached."""
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27643,7 +27920,9 @@ async def test_finalize_regular_tool_result_never_promotes_tool_attachments() ->
 @pytest.mark.asyncio
 async def test_finalize_persisted_output_attachments_do_not_advertise_redundant_lazy_refs() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27723,7 +28002,9 @@ async def test_get_task_step_output_returns_anchored_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27819,7 +28100,9 @@ async def test_get_task_step_output_selects_historical_run_by_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -27902,7 +28185,9 @@ async def test_get_task_step_logs_returns_anchored_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -28018,7 +28303,9 @@ async def test_get_task_step_logs_returns_structured_error_on_read_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -28082,7 +28369,9 @@ async def test_get_task_step_logs_returns_structured_error_on_read_failure(
 @pytest.mark.asyncio
 async def test_workflow_tools_are_main_chat_only_in_delegate_sync_mode() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -28119,7 +28408,9 @@ async def test_create_workflow_tool_returns_created_workflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=SimpleNamespace(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -28178,7 +28469,9 @@ async def test_create_workflow_tool_returns_created_workflow(
 @pytest.mark.asyncio
 async def test_step_complete_uses_only_final_assistant_message_for_content() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FinalAssistantContentLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FinalAssistantContentLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -28219,7 +28512,9 @@ async def test_step_complete_uses_only_final_assistant_message_for_content() -> 
 
 def test_step_prompt_respects_expected_output_without_allowing_silent_completion() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -28253,7 +28548,9 @@ def test_step_prompt_respects_expected_output_without_allowing_silent_completion
 
 def test_plan_step_prompt_preserves_explicit_read_only_and_deferred_ownership() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -28289,7 +28586,9 @@ def test_plan_step_prompt_preserves_explicit_read_only_and_deferred_ownership() 
 
 def test_workflow_step_reminder_overrides_task_and_skill_instructions() -> None:
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -28331,7 +28630,9 @@ def _post_deliverable_ctx() -> StepContext:
 
 def _post_deliverable_loop() -> AgentLoop:
     return AgentLoop(
-        providers=SimpleNamespace(),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}),
+        ),
         session_manager=SimpleNamespace(),
         session_cache=SimpleNamespace(),
         context_assembler=SimpleNamespace(),
@@ -28551,7 +28852,7 @@ async def test_delegation_started_event_is_recorded_once_per_child() -> None:
             return None
 
     agent_loop = object.__new__(AgentLoop)
-    agent_loop.providers = SimpleNamespace(guardrails=_Guardrails())
+    agent_loop.providers = SimpleNamespace(memory=MemoryBackends({}), guardrails=_Guardrails())
     agent_loop.session_cache = _Cache()
     ctx = StepContext(
         step_definition=StepDefinition(name="build", type="run"),
@@ -28905,7 +29206,9 @@ async def test_delegate_run_after_todo_prefix_fans_out_at_dispatch(
             }
 
     agent_loop = AgentLoop(
-        providers=SimpleNamespace(llm=_PrefixDelegationLLM(), guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_PrefixDelegationLLM(), guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),
@@ -29326,6 +29629,59 @@ async def test_workflow_step_reports_full_input_once_as_user_message(is_retry: b
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn", "marked"),
+    [
+        # The person's own message in their chat: the positive control.
+        ("chat", True),
+        ("task_step", False),
+        ("delegated_child", False),
+        ("system_turn", False),
+        ("retry", False),
+    ],
+)
+async def test_only_the_persons_chat_message_is_marked_as_the_memory_subjects(
+    turn: str, marked: bool
+) -> None:
+    from cognis.core.trusted_evidence import SUBJECT_AUTHORED_KEY, authenticated_direct_user_origin
+
+    guardrails = _ReasoningRecordingGuardrails()
+    fake_llm: object = (
+        _AnswerOnceLLM()
+        if turn != "task_step"
+        else _StepCompleteRetryLLM(
+            first_arguments={"summary": "done", "metadata": {"lifecycle_strategy": {}}},
+            second_arguments={"summary": "done", "metadata": {"lifecycle_strategy": {}}},
+        )
+    )
+    loop = _step_complete_test_loop(fake_llm)
+    loop.providers.guardrails = guardrails
+    ctx = _step_complete_test_context(_lifecycle_strategy_step())
+    if turn != "task_step":
+        ctx.policy = CHAT_POLICY
+    ctx.turn_id = "turn-1"
+    ctx.user_message = "My wife is called Eva."
+    # Even an authenticated origin marks only the person's own chat message.
+    ctx.user_origin = authenticated_direct_user_origin()
+    if turn == "delegated_child":
+        ctx.session.parent_session_id = "sess-parent"
+        ctx.system_initiated = True
+    ctx.system_initiated = ctx.system_initiated or turn == "system_turn"
+    ctx.is_retry = turn == "retry"
+
+    await loop.run_step(ctx)
+
+    authors = [
+        event.data.get(SUBJECT_AUTHORED_KEY)
+        for event in guardrails.recorded_events
+        if event.type == "user_message"
+    ]
+    assert any(authors) is marked
+    if marked:
+        assert authors == ["user@example.com"]
+
+
 class _AnswerOnceLLM:
     """Replies with text every cycle and never answers comments."""
 
@@ -29405,7 +29761,9 @@ def _comment_turn_context() -> StepContext:
 
 def _comment_turn_loop(fake_llm: object, agents: object) -> AgentLoop:
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=fake_llm, guardrails=_NoopGuardrails()
+        ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),

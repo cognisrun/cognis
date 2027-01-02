@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core.harness_executors import harness_host_refusal
+from cognis.core.redis_service import RedisService
 from cognis.executor.harness.host import HarnessHost
 from cognis.executor.runner import ExecutorConfig, ExecutorRunner
 from cognis.ownership import SYSTEM_USER_EMAIL
@@ -72,8 +73,10 @@ class _RunnerSocket:
 class Executor:
     """One executor process. It is also the controller's end of its socket."""
 
-    def __init__(self, executor_id: str) -> None:
+    def __init__(self, executor_id: str, *, prompt_cache_ttl: bool = True) -> None:
         self.executor_id = executor_id
+        # False imitates an executor from before ``HarnessConfig.prompt_cache_ttl``.
+        self.prompt_cache_ttl = prompt_cache_ttl
         self.runner = ExecutorRunner(
             ExecutorConfig(executor_id=executor_id, controller_token=executor_id)
         )
@@ -118,6 +121,7 @@ class Executor:
             "platform": {"os": "linux"},
             "harness_protocol": HARNESS_PROTOCOL,
             HARNESS_RUNTIMES_KEY: {},
+            **({"harness_prompt_cache_ttl": True} if self.prompt_cache_ttl else {}),
         }
         self.socket.outgoing.put_nowait(
             {"jsonrpc": "2.0", "id": "ready", "method": "executor.ready", "params": params}
@@ -146,8 +150,13 @@ class Executor:
 class Stack:
     """Everything behind one database."""
 
-    def __init__(self, factory: Any, directory: Path, usage_capture: Any) -> None:
+    def __init__(
+        self, factory: Any, directory: Path, usage_capture: Any, redis_url: str = ""
+    ) -> None:
         self.factory = factory
+        # Replicas share Redis only when a test names one.
+        self.redis_url = redis_url
+        self.redis: list[RedisService] = []
         self.directory = directory
         self.usage_capture = usage_capture
         self.monkeypatch = pytest.MonkeyPatch()
@@ -171,6 +180,7 @@ class Stack:
     def controller(self, name: str = "controller-a") -> Controller:
         """Start a replica with empty memory."""
         controller = Controller(self.factory, name)
+        self.redis.append(redis := RedisService(self.redis_url))
         controller.websocket.get_executor = self._bridge(controller.websocket)  # type: ignore[method-assign]
         controller.llm = LLMService(  # type: ignore[attr-defined]
             self.factory,
@@ -179,6 +189,7 @@ class Stack:
             EncryptedDBCredentialsProvider(self.factory, str(self.key_path)),
             self.artifacts,
             usage_capture=self.usage_capture,
+            redis_service=redis,
         )
         self.controllers.append(controller)
         return controller
@@ -202,6 +213,7 @@ class Stack:
         executor_id: str = "exec-1",
         *,
         harness: HarnessKind = HarnessKind.CLAUDE_CODE,
+        prompt_cache_ttl: bool = True,
         **row: Any,
     ) -> Executor:
         """Start an executor with one harness and connect it to one controller."""
@@ -214,7 +226,7 @@ class Stack:
         }
         if row.pop("add", True):
             await add_executor(self.factory, executor_id, config=config, **row)
-        executor = Executor(executor_id)
+        executor = Executor(executor_id, prompt_cache_ttl=prompt_cache_ttl)
         self.executors.append(executor)
         await controller.connect(executor)  # type: ignore[arg-type]
         async with asyncio.timeout(30):
@@ -288,6 +300,8 @@ class Stack:
             await executor.stop()
         for controller in self.controllers:
             await controller.close()
+        for redis in self.redis:
+            await redis.aclose()
         self.monkeypatch.undo()
 
 

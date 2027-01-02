@@ -5,14 +5,14 @@ import { expect, test } from '@playwright/test';
 const build = resolve('standalone-build');
 const entry = JSON.parse(readFileSync(resolve(build, '.vite/manifest.json'), 'utf8'))['src/standalone.ts'];
 const fixture = {
-  title: 'Station operations via SCC and AWS SSM — Design proposal',
+  title: 'Library operations across town branches — Design proposal',
   content: '',
   instanceId: '',
   payload: { blocks: [
     { type: 'markdown', content: 'Draft design proposal.\n\n' + Array.from({ length: 11 }, (_, i) =>
       `## ${i + 1}. Section\n\n${'Design details and acceptance evidence. '.repeat(15)}`
     ).join('\n\n') },
-    { type: 'figure', src: '/authorized-diagram.svg', alt: 'Station architecture', title: 'Architecture' },
+    { type: 'figure', src: '/authorized-diagram.svg', alt: 'Branch architecture', title: 'Architecture' },
   ] },
 };
 
@@ -21,7 +21,7 @@ for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.route('**/authorized-diagram.svg', route => route.fulfill({
       contentType: 'image/svg+xml',
-      body: '<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="900"><rect width="1800" height="900" fill="white"/><text x="40" y="60">Station architecture</text></svg>',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="900"><rect width="1800" height="900" fill="white"/><text x="40" y="60">Branch architecture</text></svg>',
     }));
     await page.route('**/standalone-assets/assets/*', route => {
       const file = basename(new URL(route.request().url()).pathname);
@@ -68,7 +68,7 @@ for (const width of [390, 1440]) {
     const section = page.getByRole('heading', { name: '11. Section', exact: true });
     await expect(section).toBeFocused();
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
-    const trigger = page.getByRole('button', { name: 'Enlarge image: Station architecture' });
+    const trigger = page.getByRole('button', { name: 'Enlarge image: Branch architecture' });
     await trigger.focus();
     await page.keyboard.press('Enter');
     const dialog = page.getByRole('dialog', { name: 'Architecture' });

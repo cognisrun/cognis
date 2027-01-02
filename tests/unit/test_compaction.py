@@ -304,7 +304,9 @@ async def test_compaction_preview_summary_does_not_record_or_update_cache() -> N
         preserve_turns=2,
     )
 
-    result = await strategy.preview_summary_from_events(_session(), events=list(cache.entry.events))
+    result = await strategy.preview_summary_from_events(
+        _session(), acting_owner="owner@example.com", events=list(cache.entry.events)
+    )
 
     assert result.compacted is True
     assert result.method == "llm"
@@ -327,7 +329,9 @@ async def test_compaction_preview_mechanical_fallback_does_not_record_or_update_
         preserve_turns=2,
     )
 
-    result = await strategy.preview_summary_from_events(_session(), events=list(cache.entry.events))
+    result = await strategy.preview_summary_from_events(
+        _session(), acting_owner="owner@example.com", events=list(cache.entry.events)
+    )
 
     assert result.compacted is True
     assert result.method == "mechanical_sliding_window"
@@ -748,6 +752,7 @@ async def test_summary_preview_updates_previous_summary_anchor() -> None:
 
     result = await strategy.preview_summary_from_events(
         _session(),
+        acting_owner="owner@example.com",
         events=list(cache.entry.events),
         last_compaction_summary="## Goal\n- old goal",
     )
@@ -790,7 +795,7 @@ async def test_summary_preview_runs_on_auxiliary_generation_route() -> None:
     )
 
     result = await strategy.preview_summary_from_events(
-        _session(), events=list(_Cache().entry.events)
+        _session(), acting_owner="owner@example.com", events=list(_Cache().entry.events)
     )
 
     assert result.compacted is True
@@ -798,6 +803,8 @@ async def test_summary_preview_runs_on_auxiliary_generation_route() -> None:
     assert llm.model_info_models == ["aux-model"]
     assert llm.kwargs[0]["task_type"] == "auxiliary_generation"
     assert llm.kwargs[0]["model"] is None
+    # The calling turn's acting owner, not the session's user, runs the summary.
+    assert llm.kwargs[0]["acting_user_email"] == "owner@example.com"
 
 
 @pytest.mark.asyncio
@@ -815,7 +822,7 @@ async def test_summary_preview_route_resolution_failure_still_uses_route() -> No
     )
 
     result = await strategy.preview_summary_from_events(
-        _session(), events=list(_Cache().entry.events)
+        _session(), acting_owner="owner@example.com", events=list(_Cache().entry.events)
     )
 
     assert result.compacted is True

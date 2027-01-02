@@ -194,8 +194,10 @@ async def share(env, kind, ref, readers, writers=()):
         await db.commit()
 
 
+# Inside a project every agent of a member works through the membership, so explicit
+# agent shares are observable only on documents outside projects.
 @pytest.mark.parametrize("kind", ["artifact", "deliverable"])
-@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("project", [False])
 async def test_explicit_write_is_lineage_scoped_and_revoked_live(lineage_env, kind, project):
     env = lineage_env
     first = await publish(env, kind, "author", project_id=env.project_id if project else None)
@@ -501,13 +503,17 @@ async def test_owner_agent_revises_own_document_after_person_share_and_project_m
         head = await db.get(model, third)
         assert (head.lineage_id, head.revision, head.project_id) == (first, 3, env.project_id)
         assert (head.owner_agent_id, head.author_agent_id) == ("writer", "writer")
-    # Another unassigned agent of the same person, working in the same project
-    # with a read grant, still cannot revise a document it does not own.
-    await share(env, kind, third, ["reader"])
+    # Another agent of the same person revises it through the person's membership;
+    # ownership stays with the writer.
     await open_topic_chat(env, "reader", "topic-reader", project_id=env.project_id)
-    with pytest.raises(DeliverableRevisionError) as denied:
-        await publish(env, kind, "reader", third)
-    assert denied.value.code == "supersedes_access_denied"
+    fourth = await publish(env, kind, "reader", third)
+    async with env.factory() as db:
+        head = await db.get(model, fourth)
+        assert (head.revision, head.owner_agent_id, head.author_agent_id) == (
+            4,
+            "writer",
+            "reader",
+        )
 
 
 async def read_content(env, agent, ref, *, user_email=OWNER):
@@ -596,29 +602,11 @@ async def test_document_access_matrix_is_independent_of_the_work_context(lineage
     assert head not in await list_recent(env, "author")
     assert {own, head} <= await list_recent(env, "author", project_id=env.project_id)
 
-    # 3. An unassigned agent of the same person is denied, and told why.
+    # 3. Any other agent of the same person reads and revises it through the person's
+    #    membership, from another project too.
     await open_topic_chat(env, "reader", "reader-other", project_id=other.project_id)
-    denied_read = await read_content(env, "reader", head)
-    assert denied_read.is_error
-    assert denied_read.output == (
-        f"Access denied: {head} is owned by agent 'writer' in project {env.project_id} and "
-        "agent 'reader' has no read access to it. Only its owner agent, an agent it is "
-        f"shared with, or an agent assigned to project {env.project_id} can read it."
-    )
-    with pytest.raises(DeliverableRevisionError) as denied_write:
-        await publish(env, kind, "reader", head)
-    assert denied_write.value.code == "supersedes_access_denied"
-    assert "has no revise access" in str(denied_write.value)
-
-    # 4. An explicit read share reads but does not write; a write share does both.
-    await share(env, kind, head, ["reader"])
     read = await read_content(env, "reader", head)
     assert not read.is_error, read.output
-    with pytest.raises(DeliverableRevisionError) as read_only:
-        await publish(env, kind, "reader", head)
-    assert read_only.value.code == "supersedes_access_denied"
-    assert "has a read-only share of it" in str(read_only.value)
-    await share(env, kind, head, ["reader"], ["reader"])
     head = await publish(env, kind, "reader", head)
     assert await head_of(head) == (5, env.project_id, "writer")
 
@@ -724,16 +712,14 @@ async def test_data_sql_access_matrix(lineage_env):
             error, result = await run(agent, commit=True)
             assert not error, result
             assert result["revisions"]["state"]["revision"] == amount - 8
-        error, denied = await run("reader")
-        assert error and denied["code"] == "access_denied"
-        assert "has no read access" in denied["message"]
-        await share(env, "artifact", source.artifact_id, ["reader"])
-        for agent, reason in (
-            ("reader", "has a read-only share"),
-            ("member-agent", "the acting person has no write role"),
-        ):
+        # Another agent of the owner works through the owner's membership.
+        error, read = await run("reader")
+        assert not error and read["rows"] == [{"amount": "12"}]
+        error, result = await run("reader", commit=True)
+        assert not error, result
+        for agent, reason in (("member-agent", "the acting person has no write role"),):
             error, read = await run(agent)
-            assert not error and read["rows"] == [{"amount": "12"}]
+            assert not error and read["rows"] == [{"amount": "13"}]
             error, denied = await run(agent, commit=True)
             assert error and denied["code"] == "access_denied"
             assert denied["message"].startswith("Access denied:") and reason in denied["message"]
@@ -993,7 +979,8 @@ async def test_project_chat_names_its_own_project_without_assignment(lineage_env
     async with env.factory() as db:
         assert (await db.get(model, named)).project_id == env.project_id
         assert (await db.get(model, implicit)).project_id == env.project_id
-        other = await create_project(db, owner_email=OWNER, name="Other")
+        await create_user(db, "other-owner@cognis.test", name="Other", password_hash="test")
+        other = await create_project(db, owner_email="other-owner@cognis.test", name="Other")
         await db.commit()
     with pytest.raises(DeliverableRevisionError) as denied:
         await publish(env, kind, "writer", project_id=other.project_id)

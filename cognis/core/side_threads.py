@@ -52,6 +52,7 @@ from cognis.core.turn_attachments import (
 )
 from cognis.models.artifact import AttachmentRef
 from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
+from cognis.ownership import acting_owner
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.coordination import database_now_expression
 from cognis.store.models import Agent, Conversation, CoordinationLeaseRow, Session
@@ -1364,7 +1365,8 @@ class SideThreadService:
             session=child,
             agent=agent,
             attachments=attachments,
-            acting_user_email=child.user_email,
+            # The side thread's turn runs for the owner of the agent it forks.
+            acting_user_email=acting_owner(child.user_email, agent.owner_email),
             recording_text=recording,
             transcribe_audio=transcribe,
             extract_pdf_text=pdf,

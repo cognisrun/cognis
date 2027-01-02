@@ -56,6 +56,7 @@ from cognis.core.managed_conversations import (
 from cognis.core.message_envelope import render_user_message
 from cognis.core.runtime import ExecutorConfigurationError, TransientExecutorUnavailable
 from cognis.core.trusted_evidence import (
+    SUBJECT_AUTHORED_KEY,
     TRUSTED_EVIDENCE_ADMISSION_KEY,
     TRUSTED_EVIDENCE_MARKER_KEY,
     authenticated_direct_user_origin,
@@ -97,6 +98,8 @@ from cognis.models.session import (
     SessionStatus,
 )
 from cognis.models.workflow import StepOutput
+from cognis.providers.backends.memory.null import NullMemoryProvider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.runtime_context import (
     current_agent_id,
     current_agent_owner_email,
@@ -350,7 +353,7 @@ async def test_permanent_direct_turn_failure_loads_runtime_without_user_email_ar
 ) -> None:
     scheduler = object.__new__(TurnScheduler)
     session = SimpleNamespace(session_id="sess-1")
-    agent = SimpleNamespace()
+    agent = SimpleNamespace(owner_email="user@example.com")
     scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
         return_value=(SimpleNamespace(), session, agent, False)
     )
@@ -2228,7 +2231,7 @@ async def test_submit_turn_uses_configurable_per_user_limit() -> None:
                 conversation_id=conversation_id, user_email="user@example.com", status="active"
             ),
             SimpleNamespace(session_id=f"sess-{conversation_id}", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -2282,7 +2285,7 @@ async def test_submit_turn_uses_fenced_materialized_attachments_without_reresolv
                 conversation_id=conversation_id, user_email="user@example.com", status="active"
             ),
             SimpleNamespace(session_id=f"sess-{conversation_id}", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -4292,6 +4295,60 @@ async def test_build_attachment_context_transcribes_audio_and_preserves_untruste
 
 
 @pytest.mark.asyncio
+async def test_a_guest_s_voice_message_is_transcribed_on_the_agent_owner_s_models() -> None:
+    """Bob sends audio to Alice's shared agent; admission prepares it for Alice's models."""
+    alice, bob = "alice@example.com", "bob@example.com"
+    scheduler = _idle_scheduler(_IdleAgentLoop())
+    # The real attachment preparation runs; only the model and speech-to-text are faked.
+    del scheduler._build_attachment_support_messages
+    llm = SimpleNamespace(
+        resolve_model_target=AsyncMock(return_value=("model-a", "provider-a")),
+        get_model_info=AsyncMock(
+            return_value=SimpleNamespace(
+                supports_vision=False,
+                supports_pdf_input=False,
+                supports_audio_input=False,
+                supports_file_input=False,
+            )
+        ),
+    )
+    scheduler._providers = SimpleNamespace(llm=llm)
+    scheduler._transcribe_audio_attachment = AsyncMock(return_value="hello")  # type: ignore[method-assign]
+    voice = AttachmentRef(
+        artifact_id="art-voice",
+        kind=ArtifactKind.AUDIO,
+        mime_type="audio/mp4",
+        filename="voice.m4a",
+        size_bytes=123,
+    )
+    scheduler._resolve_attachments_for_turn = AsyncMock(return_value=([voice], None))  # type: ignore[method-assign]
+    conversation, session, _agent, restored = _idle_runtime(
+        context=ConversationContext(type="web", platform_data={"kind": "agent_direct"}),
+        last_message_at=datetime.now(UTC),
+    )
+    shared = AgentDefinition(agent_id="agent-1", name="Alice's", owner_email=alice)
+    scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
+        return_value=(
+            conversation.model_copy(update={"user_email": bob}),
+            session.model_copy(update={"user_email": bob}),
+            shared,
+            restored,
+        )
+    )
+
+    error = await scheduler.submit_turn(
+        "conv-1",
+        "listen",
+        user_email=bob,
+        attachments=[{"artifact_id": "art-voice"}],
+    )
+
+    assert error is None
+    scheduler._transcribe_audio_attachment.assert_awaited_once_with(voice, acting_user_email=alice)
+    assert llm.get_model_info.await_args.kwargs["acting_user_email"] == alice
+
+
+@pytest.mark.asyncio
 async def test_attachment_context_from_many_recordings_stays_within_one_user_event() -> None:
     """The context is recorded on the user message event, which Intaris caps at
     1 MiB; forty long recordings must not push the event over it."""
@@ -4485,7 +4542,7 @@ async def test_submit_turn_only_notifies_once_per_pending_escalation() -> None:
                 conversation_id="conv-1", user_email="user@example.com", status="active"
             ),
             SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -4548,7 +4605,7 @@ async def test_pending_escalation_durable_admission_reloads_session_after_lifecy
                     status="active",
                 ),
                 SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-                SimpleNamespace(agent_id="agent-1"),
+                SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
                 False,
             ),
             (
@@ -4558,7 +4615,7 @@ async def test_pending_escalation_durable_admission_reloads_session_after_lifecy
                     status="active",
                 ),
                 SimpleNamespace(session_id="sess-2", status=SessionStatus.ACTIVE),
-                SimpleNamespace(agent_id="agent-1"),
+                SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
                 False,
             ),
         ]
@@ -4623,24 +4680,59 @@ async def test_pending_escalation_durable_admission_reloads_session_after_lifecy
         "profile_switchable",
         "startup_pending",
         "channel_profile",
+        "write",
         "expected_admitted",
     ),
     [
-        pytest.param("full_auto", None, False, False, None, True, id="full-auto"),
-        pytest.param("proactive", None, False, False, None, False, id="proactive"),
-        pytest.param("on_demand", None, False, False, None, False, id="on-demand"),
+        pytest.param("full_auto", None, False, False, None, "extract", True, id="full-auto"),
+        pytest.param("proactive", None, False, False, None, "extract", False, id="proactive"),
+        pytest.param("on_demand", None, False, False, None, "extract", False, id="on-demand"),
         pytest.param(
-            "full_auto", "proactive", True, True, None, False, id="startup-may-pick-proactive"
+            "full_auto",
+            "proactive",
+            True,
+            True,
+            None,
+            "extract",
+            False,
+            id="startup-may-pick-proactive",
         ),
-        pytest.param("full_auto", "full_auto", True, True, None, True, id="startup-only-full-auto"),
         pytest.param(
-            "full_auto", "proactive", True, False, None, True, id="startup-already-resolved"
+            "full_auto", "full_auto", True, True, None, "extract", True, id="startup-only-full-auto"
         ),
         pytest.param(
-            "full_auto", "proactive", False, False, "quiet", False, id="channel-default-proactive"
+            "full_auto",
+            "proactive",
+            True,
+            False,
+            None,
+            "extract",
+            True,
+            id="startup-already-resolved",
         ),
         pytest.param(
-            "proactive", "full_auto", False, False, "quiet", True, id="channel-default-full-auto"
+            "full_auto",
+            "proactive",
+            False,
+            False,
+            "quiet",
+            "extract",
+            False,
+            id="channel-default-proactive",
+        ),
+        pytest.param(
+            "proactive",
+            "full_auto",
+            False,
+            False,
+            "quiet",
+            "extract",
+            True,
+            id="channel-default-full-auto",
+        ),
+        # Verbatim Mnemory writes never remember turns, so they admit no evidence.
+        pytest.param(
+            "full_auto", None, False, False, None, "verbatim", False, id="full-auto-verbatim"
         ),
     ],
 )
@@ -4650,6 +4742,7 @@ async def test_trusted_evidence_admission_follows_agent_memory_mode(
     profile_switchable: bool,
     startup_pending: bool,
     channel_profile: str | None,
+    write: str,
     expected_admitted: bool,
 ) -> None:
     pause_waiter = PauseWaiter()
@@ -4674,6 +4767,10 @@ async def test_trusted_evidence_admission_follows_agent_memory_mode(
             trusted_evidence_owner_allowlist=("owner@example.com",),
             trusted_evidence_admission_key=b"k" * 32,
             trusted_evidence_policy_fingerprint="0123456789abcdef",
+            # An explicit write mode settles without resolving a model.
+            providers=SimpleNamespace(
+                memory=MemoryBackends({"mnemory": NullMemoryProvider()}), llm=SimpleNamespace()
+            ),
         ),
         pause_waiter=pause_waiter,
         notification_service=SimpleNamespace(),
@@ -4688,13 +4785,13 @@ async def test_trusted_evidence_admission_follows_agent_memory_mode(
         name="Agent",
         capabilities=AgentCapabilities(
             memory_backend="mnemory",
-            memory_backend_options={"mode": memory_mode},
+            memory_backend_options={"mode": memory_mode, "write": write},
         ),
         agent_profiles=(
             {
                 "quiet": AgentRuntimeProfile(
                     description="Quiet profile for routine work.",
-                    memory_backend_options={"mode": profile_mode},
+                    memory_backend_options={"mode": profile_mode, "write": write},
                     agent_switchable=profile_switchable,
                 )
             }
@@ -4789,7 +4886,7 @@ async def test_replacement_admission_commits_once_while_local_scheduler_drains()
                 status="active",
             ),
             SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
     )
@@ -4865,7 +4962,7 @@ async def test_durable_post_commit_observer_failure_does_not_fail_admission() ->
                 status="active",
             ),
             SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
     )
@@ -4942,7 +5039,7 @@ async def test_escalation_admission_loses_race_to_drain_after_blocked_persistenc
                 status="active",
             ),
             SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
     )
@@ -4999,7 +5096,7 @@ async def test_submit_turn_uses_configurable_queue_limit() -> None:
         status="active",
     )
     session = SimpleNamespace(status=SessionStatus.ACTIVE)
-    agent = SimpleNamespace()
+    agent = SimpleNamespace(owner_email="user@example.com")
     scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
         return_value=(conversation, session, agent, False)
     )
@@ -5044,7 +5141,7 @@ async def test_submit_turn_admits_reserved_identity_under_queue_lock() -> None:
     )
     session = SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE)
     scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
-        return_value=(conversation, session, SimpleNamespace(), False)
+        return_value=(conversation, session, SimpleNamespace(owner_email="user@example.com"), False)
     )
     scheduler._build_attachment_support_messages = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     scheduler._load_turn_limits = AsyncMock(return_value=(20, 2))  # type: ignore[method-assign]
@@ -5101,7 +5198,7 @@ async def test_escalation_queue_serializes_managed_admission_callback() -> None:
     )
     session = SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE)
     scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
-        return_value=(conversation, session, SimpleNamespace(), False)
+        return_value=(conversation, session, SimpleNamespace(owner_email="user@example.com"), False)
     )
     scheduler._build_attachment_support_messages = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     scheduler._touch_conversation = AsyncMock()  # type: ignore[method-assign]
@@ -5172,7 +5269,7 @@ async def test_escalation_queue_compensates_failed_managed_admission() -> None:
     )
     session = SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE)
     scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
-        return_value=(conversation, session, SimpleNamespace(), False)
+        return_value=(conversation, session, SimpleNamespace(owner_email="user@example.com"), False)
     )
     scheduler._build_attachment_support_messages = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     scheduler._touch_conversation = AsyncMock(side_effect=RuntimeError("touch failed"))  # type: ignore[method-assign]
@@ -5537,7 +5634,7 @@ async def test_duplicate_client_message_id_is_not_enqueued_twice() -> None:
         status="active",
     )
     session = SimpleNamespace(status=SessionStatus.ACTIVE)
-    agent = SimpleNamespace()
+    agent = SimpleNamespace(owner_email="user@example.com")
     scheduler._load_conversation_runtime = AsyncMock(
         return_value=(conversation, session, agent, False)
     )  # type: ignore[method-assign]
@@ -5907,7 +6004,7 @@ async def test_submit_turn_reactivates_idle_session_before_launch() -> None:
                 conversation_id="conv-1", user_email="user@example.com", status="active"
             ),
             idle_session,
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -5983,7 +6080,7 @@ async def test_submit_turn_waits_for_locked_session_and_reloads_runtime(
                 conversation_id="conv-1", user_email="user@example.com", status="active"
             ),
             old_session if runtime_calls == 1 else new_session,
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -6109,7 +6206,9 @@ async def test_managed_submit_refreshes_profile_after_concurrent_switch_complete
                 status=SessionStatus.ACTIVE,
                 agent_profile_id=profile_id,
             ),
-            SimpleNamespace(agent_id="agent-1", effective_profile_id=profile_id),
+            SimpleNamespace(
+                agent_id="agent-1", owner_email="user@example.com", effective_profile_id=profile_id
+            ),
             False,
         )
 
@@ -6187,7 +6286,7 @@ async def test_submit_turn_reloads_runtime_when_compaction_lock_already_cleared(
                 conversation_id="conv-1", user_email="user@example.com", status="active"
             ),
             old_session if runtime_calls == 1 else new_session,
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
 
@@ -10765,6 +10864,89 @@ async def test_message_admitted_before_session_rotation_records_evidence_in_new_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [True, False])
+async def test_only_a_verified_message_is_marked_as_written_by_the_memory_subject(
+    verified: bool,
+) -> None:
+    """Notes memory quotes only messages the controller marked as the subject's own.
+
+    An unverified channel sender's message runs as the agent owner but is admitted
+    without an authenticated origin, so it never carries the mark.
+    """
+    guardrails = _RecordingGuardrails()
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(
+            run_direct_turn=AsyncMock(
+                return_value=SimpleNamespace(
+                    error="stop after admission", summary="failed", metadata={}, attachments=[]
+                )
+            )
+        ),
+        decision_engine=SimpleNamespace(
+            decide=AsyncMock(return_value=SimpleNamespace(decision="inline"))
+        ),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(refresh_intaris_session_policy=AsyncMock()),
+        session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(trusted_evidence_admission_key=b"k"),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(guardrails=guardrails),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    scheduler._prepare_tool_call_ledger_for_turn = AsyncMock(return_value={})  # type: ignore[method-assign]
+    scheduler._publish_turn_error = AsyncMock()  # type: ignore[method-assign]
+
+    await scheduler._run_turn(
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            title="Conversation",
+            user_email="owner@example.com",
+            agent_id="agent-1",
+            context=ConversationContext(type="web"),
+            status="active",
+        ),
+        session=SessionModel(
+            session_id="sess-1",
+            conversation_id="conv-1",
+            user_email="owner@example.com",
+            agent_id="agent-1",
+        ),
+        agent=AgentDefinition(
+            agent_id="agent-1", owner_email="owner@example.com", name="Agent", execution={}
+        ),
+        content="My wife is called Jana.",
+        user_email="owner@example.com",
+        attachments=[],
+        outbound_attachments=None,
+        attachment_notice=None,
+        attachment_context=None,
+        system_initiated=False,
+        follow_up=None,
+        channel_deliverable=False,
+        delivery_id=None,
+        delivery_fallback_text=None,
+        bootstrap_wait_for_intention=False,
+        cancel_event=asyncio.Event(),
+        turn_id="turn-1",
+        # As channels/inbound.py admits a trusted and an unverified sender.
+        admission_origin=authenticated_direct_user_origin() if verified else None,
+    )
+
+    (user_event,) = [
+        event
+        for call in guardrails.calls
+        for event in cast(list[Any], call["events"])
+        if event.type == "user_message"
+    ]
+    assert user_event.data.get(SUBJECT_AUTHORED_KEY) == ("owner@example.com" if verified else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure_kind", "attempt_count", "retry_pending", "cancel_stage"),
     [
@@ -11534,7 +11716,7 @@ async def test_retry_notice_uses_safe_reason_and_stable_lineage_id(
     await scheduler._persist_retry_turn_notice(
         conversation_id="conv-1",
         session=SimpleNamespace(session_id="sess-1", intaris_session_id="isess-1"),
-        agent=SimpleNamespace(agent_id="agent-1"),
+        agent=SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
         user_email="user@example.com",
         turn_id="turn-retry",
         retry_source_turn_id="turn-source",
@@ -11593,7 +11775,7 @@ async def test_retry_notice_uses_safe_reason_and_stable_lineage_id(
     await scheduler._persist_retry_turn_notice(
         conversation_id="conv-1",
         session=SimpleNamespace(session_id="sess-1", intaris_session_id="isess-1"),
-        agent=SimpleNamespace(agent_id="agent-1"),
+        agent=SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
         user_email="user@example.com",
         turn_id="turn-other-runtime",
         retry_source_turn_id="turn-source",
@@ -11706,7 +11888,7 @@ async def test_retry_notice_fails_closed_without_source_turn() -> None:
         await scheduler._persist_retry_turn_notice(
             conversation_id="conv-1",
             session=SimpleNamespace(session_id="sess-1", intaris_session_id="isess-1"),
-            agent=SimpleNamespace(agent_id="agent-1"),
+            agent=SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             user_email="user@example.com",
             turn_id="turn-retry",
             retry_source_turn_id=None,
@@ -15605,7 +15787,7 @@ async def test_run_turn_clears_pending_follow_up_when_queued_relaunch_fails() ->
             conversation_id="conv-1", title="", user_email="user@example.com"
         ),
         session=SimpleNamespace(session_id="sess-1"),
-        agent=SimpleNamespace(agent_id="agent-1"),
+        agent=SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
         content="hello",
         user_email="user@example.com",
         attachments=[],
@@ -15699,7 +15881,7 @@ async def test_submit_turn_queues_while_active_turn_is_cancelling() -> None:
                 status="active",
             ),
             SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
-            SimpleNamespace(agent_id="agent-1"),
+            SimpleNamespace(agent_id="agent-1", owner_email="user@example.com"),
             False,
         )
     )

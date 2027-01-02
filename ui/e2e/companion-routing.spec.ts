@@ -44,6 +44,11 @@ for (const width of [390, 1440]) {
       }
       await route.fulfill({ json: saved });
     });
+    await page.route('**/api/v1/model-capabilities', (route) => route.fulfill({
+      json: { capabilities: {}, roles: { default: true }, companions_required: true }
+    }));
+    await page.route('**/api/v1/model-grades', (route) => route.fulfill({ json: { grades: [] } }));
+    await page.route('**/api/v1/model-offers*', (route) => route.fulfill({ json: { offers: [] } }));
     await page.goto('/settings?tab=routing');
     const classifier = page.getByText('classifier', { exact: true }).locator('..').locator('select');
     const auxiliary = page.getByText('auxiliary_generation', { exact: true }).locator('..').locator('select');

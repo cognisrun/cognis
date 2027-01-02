@@ -6,6 +6,7 @@ import { api } from '$lib/api/client';
 import type { Agent } from '$lib/types/api';
 import AgentDetail from './+page.svelte';
 import { addToast } from '$lib/stores/toasts';
+import { workspaceHealth } from '$lib/system';
 
 const navigation = vi.hoisted(() => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 vi.mock('$app/navigation', () => navigation);
@@ -49,16 +50,25 @@ beforeEach(() => {
   vi.spyOn(api.agents, 'listBindings').mockResolvedValue([]);
   vi.spyOn(api.executor, 'list').mockResolvedValue([]);
   vi.spyOn(api.llmProviders, 'list').mockResolvedValue({ items: [], cursor: null, has_more: false });
-  vi.spyOn(api.agents, 'memoryBackends').mockResolvedValue({ items: [] });
+  vi.spyOn(api.agents, 'memoryBackends').mockResolvedValue({ items: [], new_agent_default: 'none' });
   vi.spyOn(api.agents, 'previewEffectiveTools').mockResolvedValue({
     configured_state: { tools: [] },
   } as never);
   vi.spyOn(api.agents, 'listShares').mockResolvedValue([]);
+  vi.spyOn(api.agents, 'template').mockResolvedValue(null);
   vi.spyOn(api.projects, 'agentProjects').mockResolvedValue([]);
   vi.spyOn(api.hooks, 'list').mockResolvedValue({ items: [] });
   vi.spyOn(api.hooks, 'assignments').mockResolvedValue({ items: [] });
   vi.spyOn(api.inferenceRoutes, 'list').mockResolvedValue({ routes: [] });
+  vi.spyOn(api.agents, 'accessKeys').mockResolvedValue({ keys: [], card_url: null, unavailable_reason: null });
 });
+
+async function federation(active: boolean): Promise<void> {
+  vi.spyOn(api.system, 'health').mockResolvedValue({
+    status: 'healthy', providers: {}, federation: { active, reason: active ? null : 'federation_disabled' }
+  });
+  await workspaceHealth.refresh();
+}
 
 async function open() {
   const view = render(AgentDetail);
@@ -114,7 +124,7 @@ describe('agent detail tabs and save boundaries', () => {
     expect(api.agents.listShares).toHaveBeenCalledOnce();
     expect(container.querySelector('form form')).toBeNull();
     await fireEvent.click(screen.getByRole('tab', { name: 'Hooks' }));
-    await screen.findByText('No hooks assigned. Choose a bundled hook or create your own.');
+    await screen.findByText('No hooks yet. Create your own under Manage hook definitions.');
     expect(api.hooks.list).toHaveBeenCalledOnce();
     await fireEvent.click(screen.getByRole('tab', { name: 'Identity' }));
     await fireEvent.click(screen.getByRole('tab', { name: 'Hooks' }));
@@ -135,7 +145,7 @@ describe('agent detail tabs and save boundaries', () => {
     await screen.findByRole('button', { name: 'Activate' });
     expect(input).toHaveValue('Unsaved identity');
     await fireEvent.click(screen.getByRole('tab', { name: 'Hooks' }));
-    await screen.findByText('No hooks assigned. Choose a bundled hook or create your own.');
+    await screen.findByText('No hooks yet. Create your own under Manage hook definitions.');
     await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled());
     expect(api.agents.update).toHaveBeenCalledWith('editor-agent', expect.objectContaining({ name: 'Unsaved identity' }));
@@ -255,10 +265,77 @@ describe('agent detail tabs and save boundaries', () => {
     expect(api.agents.update).not.toHaveBeenCalled();
   });
 
+  it('names the template that made the agent and the parts its updates keep', async () => {
+    vi.mocked(api.agents.template).mockResolvedValue({
+      configuration_id: 'cfg-1', package_id: 'cognis.assistant', package_version: '1.0.0',
+      title: 'Assistant', kept_groups: ['identity', 'profile:smart'],
+      kept_labels: ['name and description', 'profile smart'],
+    });
+    await open();
+    const row = screen.getByTestId('agent-template-row');
+    expect(row).toHaveTextContent('Made from Assistant');
+    expect(row).toHaveTextContent('Its updates keep what you changed: name and description, profile smart.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Open setup' }));
+    expect(navigation.goto).toHaveBeenCalledWith('/apps/cfg-1');
+  });
+
+  it('saves who can give the agent work and hides the controller list unless chosen', async () => {
+    await open();
+    await fireEvent.click(screen.getByRole('tab', { name: 'Access & delegation' }));
+    expect(screen.getByRole('radio', { name: 'Chosen' })).toBeChecked();
+    await fireEvent.click(screen.getByRole('radio', { name: 'Main assistant' }));
+    expect(screen.queryByText('Restrict agents allowed to target this primary agent')).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.agents.update).toHaveBeenCalledOnce());
+    const payload = vi.mocked(api.agents.update).mock.calls[0][1] as { permissions: { delegation: { primary: Record<string, unknown> } } };
+    expect(payload.permissions.delegation.primary).toMatchObject({ directed_by: 'main' });
+  });
+
+  it('shares with a person on another Cognis without asking where the agent runs', async () => {
+    await federation(true);
+    vi.spyOn(api.agents, 'createShare').mockResolvedValue({} as never);
+    vi.mocked(api.agents.listShares).mockResolvedValue([
+      { grant_id: 'g1', grantee_type: 'remote_person', grantee_handle: '@bob@other.example.org', permission: 'use', executor_scope: 'owner_executor', note: null },
+      { grant_id: 'g2', grantee_type: 'user', grantee_user_email: 'carol@example.org', permission: 'use', executor_scope: 'owner_executor', note: null },
+    ] as never);
+    await open();
+    await fireEvent.click(screen.getByRole('tab', { name: 'Collaboration' }));
+    const person = await screen.findByLabelText('Email, username or handle on another Cognis');
+    expect(person).toHaveAttribute('placeholder', 'user@example.com or @name@their-cognis.example');
+    expect(screen.getByText(/accepts the share there and uses the agent in their own Cognis, with no key/)).toBeVisible();
+    expect(screen.getByLabelText('Executor access')).toBeVisible();
+    // In the list, the remote person's row says where it runs; only the local person has a choice.
+    const remoteRow = await screen.findByText('It runs on your executors, as chosen under “When working for others”.');
+    expect(remoteRow.closest('form')).toBeNull();
+    expect(screen.getAllByRole('combobox').filter((one) => one.closest('form') === null)).toHaveLength(1);
+
+    await fireEvent.input(person, { target: { value: '@bob@other.example.org' } });
+    expect(screen.queryByLabelText('Executor access')).not.toBeInTheDocument();
+    expect(screen.getByTestId('share-remote-executors')).toHaveTextContent('It runs on your executors, as chosen under “When working for others”.');
+    await fireEvent.click(screen.getByRole('button', { name: 'Share agent' }));
+    await waitFor(() => expect(api.agents.createShare).toHaveBeenCalledWith('editor-agent', expect.objectContaining({
+      grantee_email: '@bob@other.example.org', executor_scope: 'owner_executor',
+    })));
+
+    await fireEvent.input(person, { target: { value: 'carol@example.org' } });
+    expect(screen.getByLabelText('Executor access')).toBeVisible();
+  });
+
+  it('keeps the share form to people here while federation is off', async () => {
+    await federation(false);
+    await open();
+    await fireEvent.click(screen.getByRole('tab', { name: 'Collaboration' }));
+    const person = await screen.findByLabelText('Email or username');
+    await fireEvent.input(person, { target: { value: '@bob@other.example.org' } });
+    expect(screen.getByLabelText('Executor access')).toBeVisible();
+    // Access keys do not depend on federation.
+    expect(await screen.findByRole('heading', { name: 'Programs outside Cognis (A2A)' })).toBeVisible();
+  });
+
   it('resets tab state when client navigation selects another agent', async () => {
     await open();
     await fireEvent.click(screen.getByRole('tab', { name: 'Hooks' }));
-    await screen.findByText('No hooks assigned. Choose a bundled hook or create your own.');
+    await screen.findByText('No hooks yet. Create your own under Manage hook definitions.');
     current = definition({ agent_id: 'other-agent', name: 'Other agent' });
     (page as unknown as ReturnType<typeof writable>).set({ params: { agentId: 'other-agent' } });
     await screen.findByRole('heading', { name: 'Other agent' });

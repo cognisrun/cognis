@@ -5,6 +5,7 @@ import pytest
 from cognis.core.context import ContextAssembler
 from cognis.core.initial_profile_selection import SELECTION_KEY
 from cognis.models.agent import AgentRuntimeProfile
+from cognis.providers.memory.backends import MemoryBackends
 from tests.unit.test_context_assembler import (
     _LLM,
     _agent,
@@ -61,7 +62,7 @@ async def test_startup_estimate_in_system_context(
         "confidence": confidence,
     }
     assembler = ContextAssembler(
-        memory=_Memory(),
+        memory=MemoryBackends({"mnemory": _Memory()}),
         guardrails=_Guardrails(),
         llm=_LLM(),
         session_manager=_SessionManager(),

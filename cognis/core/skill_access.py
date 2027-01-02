@@ -8,6 +8,8 @@ grants read and use, never edit.
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import ColumnElement, or_, select
@@ -120,24 +122,18 @@ async def list_readable_skills_in_work_project(
 
     Work for a member of the project on another instance reads only the skills of the
     project, and ``own_skill_ids``, which the agent loads as a part of its instructions.
+    Work for others outside a project reads only the skills attached to the agent (see
+    ``a2a_skill_limit``).
     """
     from cognis.tools.skills import extract_agent_skill_refs, is_agent_assignable_skill
 
-    context = access_context or current_runtime_access_context.get()
-    if context is not None and context.user_email != actor_email:
-        context = None
-    if agent_id is None and context is not None:
-        agent_id = context.agent_id
-    if project_id is not None:
-        scope = WorkProject(project_id=project_id, shared=True)
-    else:
-        scope = await work_project(
-            session,
-            user_email=actor_email,
-            agent_id=agent_id,
-            conversation_id=context.conversation_id if context else None,
-            session_id=context.session_id if context else None,
-        )
+    context, agent_id, scope = await _work_scope(
+        session,
+        actor_email=actor_email,
+        agent_id=agent_id,
+        access_context=access_context,
+        project_id=project_id,
+    )
     shared_agent_owner: str | None = None
     shared_agent_skill_ids: list[str] = []
     agent = (
@@ -225,4 +221,75 @@ async def list_readable_skills_in_work_project(
     if scope.only:
         allowed = project_skill_ids.union(own_skill_ids)
         rows = [row for row in rows if row.skill_id in allowed]
+    elif scope.agent_skills_only:
+        limit = await _attached_skills(session, agent_id)
+        rows = [row for row in rows if limit.admits(row)]
     return rows, project_skill_ids, pins
+
+
+@dataclass(frozen=True)
+class AttachedSkills:
+    """The skills attached explicitly to one agent, for work done for others."""
+
+    agent_skills: dict[str, Any] | None
+
+    def admits(self, row: SkillRow) -> bool:
+        """Whether ``row`` is attached to the agent itself, not to all agents."""
+        from cognis.tools.skills import agent_skill_assignment
+
+        assignment = agent_skill_assignment(
+            self.agent_skills, row.skill_id, attach_to_all_agents=bool(row.auto_load)
+        )
+        return assignment in {"attached", "auto_loaded"}
+
+
+async def a2a_skill_limit(
+    session: AsyncSession,
+    *,
+    actor_email: str,
+    access_context: RuntimeAccessContext | None = None,
+) -> AttachedSkills | None:
+    """The skills that work for others outside a project may use, or None for other work.
+
+    Such work (a person on another instance, a program with an access key) runs on the
+    account of the agent's owner, who can read many more skills. It gets only those attached
+    to the agent itself: not those attached to all agents, not any other one of the owner. The
+    stored conversation decides, never the arguments of a call. The readers in this module
+    apply it by themselves; this is for callers that resolve a skill past them.
+    """
+    _, agent_id, scope = await _work_scope(
+        session, actor_email=actor_email, agent_id=None, access_context=access_context
+    )
+    if not scope.agent_skills_only:
+        return None
+    return await _attached_skills(session, agent_id)
+
+
+async def _work_scope(
+    session: AsyncSession,
+    *,
+    actor_email: str,
+    agent_id: str | None,
+    access_context: RuntimeAccessContext | None,
+    project_id: str | None = None,
+) -> tuple[RuntimeAccessContext | None, str | None, WorkProject]:
+    context = access_context or current_runtime_access_context.get()
+    if context is not None and context.user_email != actor_email:
+        context = None
+    if agent_id is None and context is not None:
+        agent_id = context.agent_id
+    if project_id is not None:
+        return context, agent_id, WorkProject(project_id=project_id, shared=True)
+    scope = await work_project(
+        session,
+        user_email=actor_email,
+        agent_id=agent_id,
+        conversation_id=context.conversation_id if context else None,
+        session_id=context.session_id if context else None,
+    )
+    return context, agent_id, scope
+
+
+async def _attached_skills(session: AsyncSession, agent_id: str | None) -> AttachedSkills:
+    agent = await get_agent(session, agent_id) if agent_id else None
+    return AttachedSkills(agent.skills if agent is not None else None)

@@ -85,6 +85,7 @@ class _ModelClient:
         self._controller = controller
         self.set_artifact_store = lambda store: None
         self.set_reauthorization_observer = lambda observer: None
+        self.set_executor_recovery_notices = lambda dispatcher: None
         self.close = AsyncMock()
         self.aclose = AsyncMock()
         self.clear_inference_limits = AsyncMock(return_value=0)

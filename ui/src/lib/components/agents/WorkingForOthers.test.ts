@@ -15,21 +15,10 @@ const elsewhere = () => screen.queryByRole('combobox', { name: 'Executor for peo
 describe('where an agent runs when it works for others', () => {
   beforeEach(() => vi.restoreAllMocks());
 
-  it('offers people on other instances only where they can use it', async () => {
+  it('offers the choice for programs with a key also without federation', async () => {
     await federation(false);
-    const { unmount } = render(WorkingForOthers, { rules: [], choices: {}, executors: [] });
-    expect(screen.getAllByRole('combobox')).toHaveLength(2);
-    expect(elsewhere()).toBeNull();
-    unmount();
-    await federation(true);
     render(WorkingForOthers, { rules: [], choices: {}, executors: [] });
-    expect(elsewhere()).not.toBeNull();
-  });
-
-  it('keeps showing a rule for them that was made before federation was turned off', async () => {
-    await federation(false);
-    const rules = [{ when: { audience: ['federated'] }, executor_id: 'isolated' }];
-    render(WorkingForOthers, { rules, choices: {}, executors: [] });
+    expect(screen.getAllByRole('combobox')).toHaveLength(3);
     expect(elsewhere()).not.toBeNull();
   });
 });

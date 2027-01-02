@@ -2,7 +2,7 @@ import { writable } from 'svelte/store';
 
 import type { Agent, Conversation, DeliverableIcon, PackageConfigurationSummary, TaskBoardItem } from '$lib/types/api';
 import { DOCK_CAPS, type DockLauncher } from './dock';
-import { dockAppEntries } from './dock-entries';
+import { dockAgentEntry, dockAppEntries } from './dock-entries';
 import type { RecentItem } from './recent-items';
 import { appLaunchHref } from '$lib/packages';
 import { openQuickChat } from '$lib/chat/quick-chat';
@@ -69,11 +69,14 @@ export function appsLauncher(
   apps: readonly PackageConfigurationSummary[],
   recent: readonly RecentItem[],
   pins: string[],
-  actions: Pick<DockLauncher, 'setPinned' | 'movePin'> & { navigate(href: string): void },
+  actions: Pick<DockLauncher, 'setPinned' | 'movePin'> & { navigate(href: string): void; openAgent(agent: Agent): void },
+  /** The main assistant, which the bar shows without the dashboard's data. */
+  main: Agent | null = null,
 ): DockLauncher {
+  const lead = main && dockAgentEntry({ agent: main, directActivity: 0, chats: [], topics: [], work: [], openConversationIds: [] }, Date.now());
   return {
-    agents: [], apps: dockAppEntries(apps, recent, Date.now()), projects: [], chats: [], pins, caps: DOCK_CAPS.desktop,
-    openAgent: () => undefined, newTopicChat: () => undefined, showRunningWork: () => undefined, openProject: () => undefined,
+    agents: lead ? [lead] : [], lead: lead?.key, apps: dockAppEntries(apps, recent, Date.now()), projects: [], chats: [], pins, caps: DOCK_CAPS.desktop,
+    openAgent: actions.openAgent, newTopicChat: () => undefined, showRunningWork: () => undefined, openProject: () => undefined,
     openApp: (app) => actions.navigate(appLaunchHref(app)),
     openChat: (conversation) => actions.navigate(`/chat/${encodeURIComponent(conversation.conversation_id)}`),
     setPinned: actions.setPinned, movePin: actions.movePin,

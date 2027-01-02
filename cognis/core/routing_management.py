@@ -33,6 +33,22 @@ from cognis.store.queries import (
 _REVISION_KEY = "internal.system_routing_revision"
 
 
+async def bump_routing_revision(session: Any, updated_by: str | None) -> None:
+    """Advance the binding revision after any write of system role rows.
+
+    ``updated_by`` is None for Cognis's own automatic changes.
+    """
+    generation = await get_setting_value(session, _REVISION_KEY, 0)
+    assert isinstance(generation, int)
+    await upsert_setting(
+        session,
+        key=_REVISION_KEY,
+        value=generation + 1,
+        category="internal",
+        updated_by=updated_by,
+    )
+
+
 def route_model_is_eligible(task_type: str, *, model_id: str, model_info: Any) -> bool:
     """Apply the same modality constraints for bindings and custom-route candidates."""
     mode = getattr(model_info, "model_mode", None)
@@ -87,7 +103,7 @@ def route_model_is_eligible(task_type: str, *, model_id: str, model_info: Any) -
 def routing_entry_from_row(task_type: str, row: Any | None) -> dict[str, str | None]:
     """Preserve qualified model references and companion effort inheritance."""
     if row is None:
-        return {"model": None, "reasoning_effort": None}
+        return {"model": None, "reasoning_effort": None, "mode": "auto"}
     effort = None
     if task_type in TEXT_ROUTING_TASK_TYPES and isinstance(getattr(row, "config", None), dict):
         effort = normalize_reasoning_level(row.config.get("reasoning_effort"))
@@ -99,7 +115,9 @@ def routing_entry_from_row(task_type: str, row: Any | None) -> dict[str, str | N
     provider_id = getattr(row, "provider_id", None)
     if model and provider_id:
         model = f"{provider_id}/{model}"
-    return {"model": model, "reasoning_effort": effort}
+    selection = getattr(row, "selection", None)
+    mode = "auto" if isinstance(selection, dict) and selection.get("mode") == "auto" else "pinned"
+    return {"model": model, "reasoning_effort": effort, "mode": mode}
 
 
 def binding_revision(rows: list[Any], generation: int = 0) -> str:
@@ -281,14 +299,16 @@ async def put_bindings(
             )
         if preview:
             return {"preview": True, "bindings": payload.model_dump(mode="json")}
+        before = {row.task_type: (row.model, row.provider_id, row.config) for row in rows}
         for row in rows:
             if row.task_type not in ROUTING_TASK_TYPES:
                 await delete_model_routing(session, row.task_type, owner_email=SYSTEM_USER_EMAIL)
         for task_type, (model, provider_id, config) in prepared.items():
             if model is None:
+                # No row: Cognis chooses the role's model (docs/specs/model-grades.md).
                 await delete_model_routing(session, task_type, owner_email=SYSTEM_USER_EMAIL)
             else:
-                await upsert_model_routing(
+                row = await upsert_model_routing(
                     session,
                     task_type=task_type,
                     provider_id=provider_id,
@@ -296,6 +316,9 @@ async def put_bindings(
                     owner_email=SYSTEM_USER_EMAIL,
                     config=config,
                 )
+                # A value the person changed is theirs; an unchanged one keeps its mode.
+                if before.get(task_type) != (model, provider_id, config):
+                    row.selection = None
         await upsert_setting(
             session,
             key=_REVISION_KEY,

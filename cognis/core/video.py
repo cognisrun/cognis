@@ -52,7 +52,7 @@ from cognis.store.queries import (
 )
 from cognis.store.usage.codec import terminal_event
 from cognis.store.usage.models import UsageAttemptRow
-from cognis.store.video_jobs import VideoJobStore, job_view, microusd
+from cognis.store.video_jobs import PAYER_KEY, VideoJobStore, job_view, microusd, video_payer
 
 if TYPE_CHECKING:
     from cognis.core.turn_scheduler import TurnScheduler
@@ -70,7 +70,9 @@ def video_input_ids(request: VideoRequest) -> list[str]:
 
 def _connection_binding(binding: dict[str, Any]) -> dict[str, Any]:
     return {
-        key: value for key, value in binding.items() if key not in {"usage_origin", "usage_settled"}
+        key: value
+        for key, value in binding.items()
+        if key not in {"usage_origin", "usage_settled", PAYER_KEY}
     }
 
 
@@ -121,15 +123,18 @@ class VideoService:
         capture = self.llm.usage_capture
         if capture is None:
             return None
+        # The render is the payer's (the turn's acting owner), started by the job's
+        # owner, whose conversation holds its sources and outputs.
+        payer = video_payer(row)
         try:
             request = capture.request(
                 request_id=row.attempt_id or row.job_id,
                 attribution=UsageAttribution(
                     identity=UsageIdentity(
                         principal_type="user",
-                        principal_subject=row.owner_email,
+                        principal_subject=payer,
                         usage_subject_kind="user",
-                        usage_subject_id=row.owner_email,
+                        usage_subject_id=payer,
                         resource_owner=row.owner_email,
                         initiating_actor=row.owner_email,
                         provider_payer=binding["provider_owner"],
@@ -241,10 +246,15 @@ class VideoService:
         return bound
 
     async def models(
-        self, owner: str, model: str | None, provider_id: str | None
+        self, owner: str, model: str | None, provider_id: str | None, *, payer: str | None = None
     ) -> dict[str, Any]:
+        """Capabilities of the video model a render for ``owner`` would use.
+
+        ``payer`` is the acting owner of the calling turn, whose providers serve it;
+        ``None`` is ``owner``.
+        """
         connection, binding = await self.llm.resolve_video_connection(
-            model=model, provider_id=provider_id, owner=owner, role="video_generation"
+            model=model, provider_id=provider_id, owner=payer or owner, role="video_generation"
         )
         async with httpx.AsyncClient() as client:
             capabilities = await self.adapter(connection, client, binding).capabilities()
@@ -259,9 +269,19 @@ class VideoService:
             return {ref: await current_revision_ref(session, ref) for ref in refs}
 
     async def analyze(
-        self, owner: str, conversation_id: str, request: VideoAnalysis
+        self,
+        owner: str,
+        conversation_id: str,
+        request: VideoAnalysis,
+        *,
+        payer: str | None = None,
     ) -> dict[str, Any]:
-        """Reuse normal inference billing/runtime; never extract frames locally."""
+        """Reuse normal inference billing/runtime; never extract frames locally.
+
+        The source is read as ``owner``'s; the analysis runs on the models of
+        ``payer``, the calling turn's acting owner (``None`` is ``owner``).
+        """
+        payer = payer or owner
         conversation = await self.context(owner, conversation_id)
         async with self.sessions() as session:
             readable = await readable_artifact_ids(
@@ -279,7 +299,7 @@ class VideoService:
         model, provider_id = await self.llm.resolve_video_analysis(
             model=request.model,
             provider_id=request.provider_id,
-            owner=owner,
+            owner=payer,
         )
         if (error := video_size_error(source.size_bytes)) is not None:
             raise ValueError(error)
@@ -306,7 +326,7 @@ class VideoService:
                 model=model,
                 provider_id=provider_id,
                 task_type="video_analysis",
-                acting_user_email=owner,
+                acting_user_email=payer,
                 max_tokens=4096,
             )
             del video_block
@@ -394,7 +414,17 @@ class VideoService:
                 )
             return result
 
-    async def create(self, owner: str, create: VideoJobCreate) -> dict[str, Any]:
+    async def create(
+        self, owner: str, create: VideoJobCreate, *, payer: str | None = None
+    ) -> dict[str, Any]:
+        """Admit a render in ``owner``'s conversation.
+
+        ``payer`` is the acting owner of the calling turn (``None`` is ``owner``): the
+        render runs on their video provider, under their spending policy, budget and
+        concurrency limit, and its usage is theirs with ``owner`` as initiator. The job,
+        its sources and its outputs stay ``owner``'s.
+        """
+        payer = payer or owner
         conversation = await self.context(owner, create.conversation_id)
         request = create.request
         # Existing persisted hashes predate this default-off option.
@@ -407,8 +437,8 @@ class VideoService:
             if existing.request_hash != request_hash:
                 raise ValueError("Idempotency key already used with different video input")
             return job_view(existing).model_dump(mode="json")
-        policy = await self.policy(owner)
-        connection, binding = await self.connection(request, owner)
+        policy = await self.policy(payer)
+        connection, binding = await self.connection(request, payer)
         if request.inspect_provider_error and not await self.diagnostic_context(
             owner, create.conversation_id, binding
         ):
@@ -447,11 +477,15 @@ class VideoService:
         execution = current_usage_execution.get()
         if (
             execution is not None
-            and execution.actor == owner
+            and execution.actor == payer
             and execution.conversation_id == create.conversation_id
         ):
             origin = UsageResourceBinding(provenance="controller", **execution.request_values())
-        binding = {**binding, "usage_origin": origin.model_dump(mode="json", exclude_none=True)}
+        binding = {
+            **binding,
+            "usage_origin": origin.model_dump(mode="json", exclude_none=True),
+            PAYER_KEY: payer,
+        }
         job_id = "vjob_" + uuid.uuid4().hex
         request_id = "art_" + uuid.uuid4().hex
         pinned = request.model_copy(
@@ -831,10 +865,11 @@ class VideoService:
                 "video_requests", row.request_artifact_id, "request.json"
             )
             request = VideoRequest.model_validate_json(data)
-            connection, binding = await self.connection(request, row.owner_email)
+            # The payer's provider and policy render it; the sources are the owner's.
+            connection, binding = await self.connection(request, video_payer(row))
             if binding != _connection_binding(row.binding):
                 raise ValueError("Provider binding changed")
-            policy = await self.policy(row.owner_email)
+            policy = await self.policy(video_payer(row))
             inputs = await self.inputs(request, row.owner_email, conversation, binding)
             if request.inspect_provider_error and not await self.diagnostic_context(
                 row.owner_email, row.conversation_id, binding

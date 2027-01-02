@@ -185,7 +185,13 @@ call and writes nothing.
 | `todoist-activity` | Todoist `find-activity` | Sweep: one triage item per task with new comments, or completed with comments. One check per `object_type` and `event_type`. |
 | `matrix-chats` | Matrix `list_rooms` | Sweep: one triage item per direct or group chat with new messages in the last day, respecting journal source rules. |
 
-The Google Workspace recipes read that MCP's text listings. Do not select
+The Google Workspace recipes read the text listings of an MCP server named
+`googleworkspace`. They do not yet work through a Google Workspace
+*integration* (Google's official MCP servers, set up from the Store): its
+responses have another format, and recipes for it come with a later version,
+written against a recorded real response. Until then, with only the
+integration, add a custom check against its tools (see "A check for any tool").
+Do not select
 `snapshot` for a custom check unless the response is a complete, reliable
 current set: an incomplete snapshot can close items that are still relevant.
 

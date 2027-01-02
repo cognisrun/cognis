@@ -13,7 +13,10 @@ import time
 from typing import Any
 
 from cognis import json_codec as json
-from cognis.providers.llm.anthropic_subscription import ANTHROPIC_SUBSCRIPTION_SECRET_PREFIX
+from cognis.providers.llm.anthropic_subscription import (
+    ANTHROPIC_SUBSCRIPTION_SECRET_PREFIX,
+    CLAUDE_CODE_USAGE_SCOPE,
+)
 from cognis.providers.llm.chatgpt_oauth import CHATGPT_OAUTH_SECRET_PREFIX
 
 # The sign-in record and a started sign-in; Cognis owns both, agents may not change them.
@@ -69,7 +72,7 @@ def token_digest(token: str) -> str:
 
 
 def sign_in_record(token_record: dict[str, Any], secret_name: str) -> dict[str, Any]:
-    """Describe the token a sign-in stored in ``secret_name``."""
+    """Describe the token a sign-in stored in ``secret_name``, and what Anthropic granted."""
 
     expires_at = token_record.get("expires_at")
     return {
@@ -77,7 +80,19 @@ def sign_in_record(token_record: dict[str, Any], secret_name: str) -> dict[str, 
         "token_sha256": token_digest(str(token_record["access_token"])),
         "expires_at": float(expires_at) if isinstance(expires_at, int | float) else None,
         "signed_in_at": time.time(),
+        "granted_scopes": token_record.get("granted_scopes"),
+        "expires_in": token_record.get("expires_in"),
     }
+
+
+def can_read_usage(record: dict[str, Any]) -> bool:
+    """Whether Anthropic granted the signed-in token the scope the usage endpoint needs.
+
+    Records of sign-ins that did not ask for it, or whose response named no scope, cannot.
+    """
+
+    scopes = record.get("granted_scopes")
+    return isinstance(scopes, list) and CLAUDE_CODE_USAGE_SCOPE in scopes
 
 
 def parse_sign_in_record(raw: str) -> dict[str, Any] | None:

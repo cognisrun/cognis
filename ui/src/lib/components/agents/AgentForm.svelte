@@ -11,9 +11,11 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   import Input from '$lib/components/ui/Input.svelte';
   import Select from '$lib/components/ui/Select.svelte';
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
+  import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import AvatarField from '$lib/components/AvatarField.svelte';
   import AvatarGenerateModal from '$lib/components/agents/AvatarGenerateModal.svelte';
   import AgentSpeechVoice from './AgentSpeechVoice.svelte';
+  import AgentMemoryImport from './AgentMemoryImport.svelte';
   import WorkingForOthers from './WorkingForOthers.svelte';
   import ContextWindowLimitControl from './ContextWindowLimitControl.svelte';
   import SkillDetailSheet from '$lib/components/skills/SkillDetailSheet.svelte';
@@ -30,9 +32,25 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     slugify,
     type AdditionalExecutorEntry,
     type AgentRuntimeProfileFormState,
-    type AgentFormState
+    type AgentFormState,
+    type DirectedByChoice
   } from '$lib/agents';
+  import { GUARDRAILS_PRESET_HINTS } from '$lib/session-policy';
+  import type { GuardrailsPreset } from '$lib/types/api';
   import type { Agent, AgentSkillUsage, CredentialMetadata, EffectiveToolItem, ExecutorConfig, IntarisMCPServer, KnowledgebaseModel, LLMProvider, MemoryBackendDescriptor, MemoryModeDescriptor, ModelEntry, SecretMetadata, Skill, StepProfileDefinition, ToolDefinitionSummary, Workflow } from '$lib/types/api';
+
+  const DIRECTED_BY_OPTIONS: { value: DirectedByChoice; label: string }[] = [
+    { value: 'main', label: 'Main assistant' },
+    { value: 'own', label: 'My agents' },
+    { value: 'nobody', label: 'Nobody' },
+    { value: 'list', label: 'Chosen' },
+  ];
+  const DIRECTED_BY_HINTS: Record<DirectedByChoice, string> = {
+    main: 'Only your main assistant can hand this agent work in a managed conversation.',
+    own: 'Any of your own agents can hand this agent work in a managed conversation.',
+    nobody: 'No other agent can hand this agent work. It can still give work to itself, and you still chat with it.',
+    list: 'Agents that can see it, or only the agents you choose.',
+  };
 
   type AgentToolOption = (ToolDefinitionSummary & { tool_id?: string; permission?: string }) | EffectiveToolItem;
   type McpServerToolGroup = {
@@ -49,6 +67,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     workflows,
     providers,
     memoryBackends = [],
+    savedMemoryBackend = '',
     executors = [],
     secrets = [],
     credentials = [],
@@ -83,6 +102,8 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
     workflows: Workflow[];
     providers: LLMProvider[];
     memoryBackends?: MemoryBackendDescriptor[];
+    /** The stored backend of an existing agent; memories are imported into it. */
+    savedMemoryBackend?: string;
     executors?: ExecutorConfig[];
     secrets?: SecretMetadata[];
     credentials?: CredentialMetadata[];
@@ -946,6 +967,14 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
               This mode expects memory tools, but the current tool allowlist excludes them.
             </p>
           {/if}
+          {#if mode === 'edit' && savedMemoryBackend && !isSystemAsset}
+            <AgentMemoryImport
+              agentId={form.agentId}
+              backend={savedMemoryBackend}
+              installed={memoryBackends.map((backend: MemoryBackendDescriptor) => backend.id)}
+              disabled={readonly || form.memoryBackend !== savedMemoryBackend}
+            />
+          {/if}
         </Card>
         <Card class="min-w-0 p-5">
           <h2 class="mb-4 text-sm font-semibold text-foreground">Guardrails</h2>
@@ -969,13 +998,25 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Intaris evaluation</span>
               <select bind:value={form.intarisEvaluation} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={readonly || isSystemAsset}>
+                <option value="rules">Rules</option>
                 <option value="legacy">Legacy</option>
                 <option value="bounded_autonomy">Bounded autonomy</option>
                 <option value="balanced">Balanced</option>
                 <option value="strict">Strict</option>
               </select>
-              <span class="block text-xs text-muted">Tasks inherit this evaluation unless overridden.</span>
+              <span class="block text-xs text-muted">{form.intarisEvaluation === 'rules' ? 'Fixed rules decide each call without a model; written task policies only guide the Judge. Tasks inherit this unless overridden.' : 'Tasks inherit this evaluation unless overridden.'}</span>
             </label>
+            {#if form.intarisEvaluation === 'rules'}
+            <label class="space-y-2 text-sm font-medium text-foreground">
+              <span>Preset</span>
+              <select bind:value={form.guardrailsPreset} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={readonly || isSystemAsset}>
+                <option value="cautious">Cautious</option>
+                <option value="balanced">Balanced</option>
+                <option value="autonomous">Autonomous</option>
+              </select>
+              <span class="block text-xs text-muted">{GUARDRAILS_PRESET_HINTS[form.guardrailsPreset as GuardrailsPreset]}</span>
+            </label>
+            {/if}
             <label class="space-y-2 text-sm font-medium text-foreground">
               <span>Approvals</span>
               <select bind:value={form.approvalMode} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground" disabled={readonly || isSystemAsset}>
@@ -1221,11 +1262,19 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
               {/if}
             </div>
           {/if}
+          <div class="space-y-2" data-testid="directed-by">
+            <p class="text-sm font-medium text-foreground">Who can give this agent work</p>
+            <SegmentedControl label="Who can give this agent work" value={form.directedBy} disabled={readonly}
+              options={DIRECTED_BY_OPTIONS} onchange={(value: DirectedByChoice) => { form.directedBy = value; }} />
+            <p class="text-xs text-muted">{DIRECTED_BY_HINTS[form.directedBy as DirectedByChoice]}</p>
+          </div>
+          {#if form.directedBy === 'list'}
           <label class="flex items-center gap-3 text-sm font-medium text-foreground">
             <input bind:checked={form.restrictControllers} class="h-4 w-4 rounded border-control-border bg-canvas" type="checkbox" disabled={readonly} />
             Restrict agents allowed to target this primary agent
           </label>
-          {#if form.restrictControllers}
+          {/if}
+          {#if form.directedBy === 'list' && form.restrictControllers}
             <div class="space-y-3">
               <p class="text-sm font-medium text-foreground">Allowed controller agents</p>
               <p class="text-xs text-muted">Self is always allowed. An empty selection prevents every other agent from targeting this agent.</p>

@@ -35,6 +35,7 @@ from cognis.models.workflow import StepDefinition
 from cognis.providers.guardrails.errors import IntarisHTTPError
 from cognis.providers.llm.errors import FastModeFallbackRequired
 from cognis.providers.llm.message_projection import project_messages_for_provider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
     _FakeContextAssembler,
@@ -193,7 +194,10 @@ async def _run_turn(
     assembler = _Assembler(window, turn_start_projection)
     loop = AgentLoop(
         providers=SimpleNamespace(
-            llm=llm, guardrails=guardrails or _NoopGuardrails(), _tool_registry=tool_registry
+            llm=llm,
+            guardrails=guardrails or _NoopGuardrails(),
+            _tool_registry=tool_registry,
+            memory=MemoryBackends({}),
         ),
         session_manager=_NoopSessionManager(),
         session_cache=_NoopSessionCache(),
@@ -657,11 +661,11 @@ async def _run_replica_turn(
         session = session.model_copy(update={"parent_session_id": "sess-parent"})
     cache = SessionCache(intaris)
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=intaris),
+        providers=SimpleNamespace(llm=llm, guardrails=intaris, memory=MemoryBackends({})),
         session_manager=_NoopSessionManager(),
         session_cache=cache,
         context_assembler=ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=intaris,
             llm=llm,
             session_cache=cache,

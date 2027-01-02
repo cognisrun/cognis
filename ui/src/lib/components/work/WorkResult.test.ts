@@ -2,7 +2,7 @@ import { render } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WorkResult from './WorkResult.svelte';
 
-const MESSAGE = '**FCB-DR8P-BI-STD-02 is at 90.5%.** Two things add up:\n\n- **Baseline:** 72–77%\n- **This cycle:** higher than usual\n';
+const MESSAGE = '**render-node-02 is at 90.5%.** Two things add up:\n\n- **Baseline:** 72–77%\n- **This cycle:** higher than usual\n';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -11,7 +11,7 @@ describe('WorkResult', () => {
     const { getByTestId } = render(WorkResult, { result: { summary: MESSAGE } });
     const box = getByTestId('work-result-text');
     expect(box.textContent).not.toContain('**');
-    expect(box.querySelector('strong')?.textContent).toBe('FCB-DR8P-BI-STD-02 is at 90.5%.');
+    expect(box.querySelector('strong')?.textContent).toBe('render-node-02 is at 90.5%.');
     expect([...box.querySelectorAll('li')].map((li) => li.textContent?.trim())).toEqual(['Baseline: 72–77%', 'This cycle: higher than usual']);
   });
 

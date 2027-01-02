@@ -187,6 +187,21 @@ def loop_iteration_identity(follow_up: FollowUpMetadata | None) -> tuple[str, in
     return None
 
 
+def follow_up_brings_external_content(follow_up: FollowUpMetadata | None) -> bool:
+    """Whether the follow-up hands the turn text written outside this session.
+
+    Results of children, tasks and background commands can repeat what they read
+    on the web or in a message; guardrails treat the turn as untrusted.
+    """
+    if isinstance(follow_up, DelegationResultFollowUp | TaskResultFollowUp):
+        return bool(follow_up.result_summary)
+    if isinstance(follow_up, BackgroundToolResultFollowUp):
+        return bool(follow_up.output_summary)
+    if isinstance(follow_up, OtherFollowUp):
+        return bool(follow_up.summary or follow_up.description)
+    return False
+
+
 def follow_up_origin_kind(follow_up: FollowUpMetadata | None) -> str | None:
     """Origin kind a turn reports in its lifecycle events; ``None`` for user turns.
 

@@ -609,6 +609,19 @@ async def test_summarize_conversation_generates_read_only_preview(
     assert len(strategy.preview_calls) == 1
     assert strategy.preview_calls[0]["session"].session_id == "sess-1"
     assert strategy.preview_calls[0]["trigger"] == "tool_preview"
+    # Alice's own agent: the summary runs on her models.
+    assert strategy.preview_calls[0]["acting_owner"] == "alice@example.com"
+
+    # Alice talks to Bob's shared agent: that turn, and the summary it asks for, run
+    # on Bob's models.
+    shared = _context()
+    shared.runtime_metadata["runtime_access"] = {
+        "user_email": "alice@example.com",
+        "agent_id": "bobs-agent",
+        "agent_owner_email": "bob@example.com",
+    }
+    await handlers["summarize_conversation"]({"use_cached": False}, shared)
+    assert strategy.preview_calls[-1]["acting_owner"] == "bob@example.com"
 
 
 @pytest.mark.asyncio

@@ -52,7 +52,7 @@ def add_check(
     tool: str,
     transform: str,
     args: dict[str, Any] | None = None,
-    agent: str = "lumi",
+    agent: str = "mara",
     snapshot: bool = False,
     recipe_id: str | None = None,
 ) -> None:
@@ -92,7 +92,7 @@ def schedule(**fields: Any) -> dict[str, Any]:
     return {
         "schedule_id": "sched_1",
         "name": "Inbox triage",
-        "agent_id": "lumi",
+        "agent_id": "mara",
         "enabled": True,
         "disabled_reason": None,
         "consecutive_errors": 0,
@@ -154,7 +154,7 @@ async def test_collect_adds_items_and_an_unchanged_tick_publishes_nothing(
         {
             "kind": "crew_health",
             "title": "Schedule keeps failing: Backup",
-            "agent_id": "lumi",
+            "agent_id": "mara",
             "owner": "user:alice@example.org",
             "source": "check:crew-health",
             "source_ref": "sched_2:failing",
@@ -187,9 +187,9 @@ async def test_retention_keeps_old_notices_of_open_items(store: JournalStore) ->
     # Without its notice an open item would count as new again for that channel.
     store.sql(
         [
-            "INSERT INTO j.items SELECT id, 'decision', id, 'lumi', 'agent:lumi', 'chat', NULL, "
+            "INSERT INTO j.items SELECT id, 'decision', id, 'mara', 'agent:mara', 'chat', NULL, "
             "NULL, state, 'digest', NULL, NULL, NULL, NULL, NULL, TIMESTAMPTZ '2025-01-01', "
-            "'lumi', TIMESTAMPTZ '2025-01-01', 'lumi', closed FROM (VALUES "
+            "'mara', TIMESTAMPTZ '2025-01-01', 'mara', closed FROM (VALUES "
             "('dec:open', 'open', NULL), ('dec:closed', 'done', now() - INTERVAL 30 DAY)) "
             "v(id, state, closed)",
             "INSERT INTO j.notify_log VALUES (now() - INTERVAL 400 DAY, 'dec:open', 'brief', "
@@ -454,7 +454,7 @@ async def test_material_change_reopens_a_delivered_item(store: JournalStore) -> 
             "updated_by = current_actor() WHERE id = 'cal:e1'",
             "INSERT INTO j.events VALUES (now(), 'cal:e1', current_actor(), 'notify', NULL)",
         ],
-        actor="lumi",
+        actor="mara",
         commit="deliver",
     )
 
@@ -478,7 +478,7 @@ async def test_collect_reruns_its_batch_once_after_a_concurrent_write(
             # Another agent publishes first; this attempt loses the race.
             store.sql(
                 "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'note', NULL)",
-                actor="lumi",
+                actor="mara",
                 commit="other writer",
             )
             conflicts.append(arguments)

@@ -33,6 +33,7 @@ from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationModel, SessionModel
+from cognis.providers.llm.usage_scope import started_by
 from cognis.providers.memory.policy import resolve_memory_policy
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ async def prepare_detached_inference(
     answers with its own compaction.
     """
 
+    executor_agent = await _starting_agent(agent_loop, session, agent)
     runtime = await runtime_factory(
         agent,
         conversation.user_email,
@@ -71,6 +73,7 @@ async def prepare_detached_inference(
             session=session.model_copy(deep=True),
             conversation=conversation.model_copy(deep=True),
             agent=agent.model_copy(deep=True),
+            executor_agent=executor_agent,
             user_message="",
             tool_registry=runtime.tool_registry,
             executor_environment=runtime.executor_environment,
@@ -78,7 +81,7 @@ async def prepare_detached_inference(
             refresh_executor_pool=runtime.refresh_executor_pool,
             active_executor_id=runtime.active_executor_id,
             memory_policy=restrict_external_memory_policy(
-                resolve_memory_policy(agent, profile),
+                resolve_memory_policy(agent, profile, agent_loop.providers.memory.installed),
                 conversation.context,
             ),
         )
@@ -88,6 +91,39 @@ async def prepare_detached_inference(
         return prepared
     finally:
         await asyncio.shield(runtime.cleanup())
+
+
+async def _starting_agent(
+    agent_loop: AgentLoop, session: SessionModel, agent: AgentDefinition
+) -> AgentDefinition | None:
+    """The agent whose turn started ``session``'s system or secondary agent, if any.
+
+    A live child turn carries it as ``StepContext.executor_agent``, which decides
+    whose models the child uses; a detached request over the child session finds it
+    again from the session's lineage (controller records, never a name lookup).
+    """
+    from cognis.core.agent_registry import AgentRegistry
+    from cognis.store.queries import get_session_row
+
+    if not (agent.is_system or agent.agent_type == "secondary"):
+        return None
+    registry = AgentRegistry(agent_loop.session_manager.session_factory)
+    parent_id = session.parent_session_id
+    # A nested specialist works for the person's agent that started the chain.
+    for _ in range(8):
+        if parent_id is None:
+            return None
+        async with agent_loop.session_manager.session_factory() as db:
+            parent = await get_session_row(db, parent_id)
+        if parent is None:
+            return None
+        parent_agent = await registry.get(parent.agent_id)
+        if parent_agent is None:
+            return None
+        if not (parent_agent.is_system or parent_agent.agent_type == "secondary"):
+            return parent_agent
+        parent_id = parent.parent_session_id
+    return None
 
 
 def detached_summary_request(
@@ -138,17 +174,29 @@ def detached_summary_request(
                 "model": model,
                 "provider_id": provider_id,
                 "task_type": "compaction",
-                "acting_user_email": session.user_email,
+                "acting_user_email": prepared.acting_owner,
+                "cognis_content_owner_email": session.user_email,
                 "cognis_session_id": session.session_id,
                 "cognis_conversation_id": session.conversation_id,
                 "cognis_agent_id": session.agent_id,
                 **request_kwargs,
             }
-            if HARNESS_COMPACT_KWARG in request_kwargs:
-                return await request_harness_summary(
-                    providers.llm, prepared.messages, **call_kwargs
-                )
-            response = await providers.llm.generate(prepared.messages, **call_kwargs)
+            # The conversation's person started it (/compact, or the idle renewal
+            # of their chat); a guest's runs on, and is accounted to, the owner.
+            # Outside a turn nothing else binds the request to the conversation's profile.
+            with started_by(
+                session.user_email,
+                actor=prepared.acting_owner,
+                session_id=session.session_id,
+                conversation_id=session.conversation_id,
+                agent_id=session.agent_id,
+                agent_profile_id=prepared.agent_profile_id,
+            ):
+                if HARNESS_COMPACT_KWARG in request_kwargs:
+                    return await request_harness_summary(
+                        providers.llm, prepared.messages, **call_kwargs
+                    )
+                response = await providers.llm.generate(prepared.messages, **call_kwargs)
             return extract_visible_text_from_response(response)
 
         return LiveSummaryRequest(

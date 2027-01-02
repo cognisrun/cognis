@@ -31,6 +31,7 @@ from cognis.models.tool import (
 )
 from cognis.providers.executor.composite import CompositeExecutorProvider
 from cognis.providers.executor.in_process import InProcessExecutorProvider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.security import create_password_hasher
 from cognis.tools.builtin.datetime_tools import GET_CURRENT_DATETIME_TOOL
 from cognis.tools.executor.definitions import ALL_EXECUTOR_TOOLS
@@ -395,6 +396,7 @@ async def test_runtime_factory_retains_program_state_across_turn_cleanup(
         providers=SimpleNamespace(
             _session_factory=session_factory,
             executor=composite,
+            memory=MemoryBackends({}),
             secrets=SimpleNamespace(resolve_for_execution=_secrets),
         ),
         shared_registry=shared_registry,

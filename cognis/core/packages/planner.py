@@ -30,6 +30,24 @@ from cognis.core.packages.adoption import (
     adopted_write,
     in_place,
 )
+from cognis.core.packages.agent_resources import (
+    BASELINE_GROUPS,
+    after_writes,
+    assignment_digest,
+    assignment_value,
+    blank_agent,
+    created_agent,
+    desired_groups,
+    group_digest,
+    group_label,
+    hook_definition_digest,
+    live_digests,
+    platform_context,
+    removable,
+    template_capability_issue,
+    template_skill_issue,
+    written_digest,
+)
 from cognis.core.packages.config_schema import pointer_get, widget_values
 from cognis.core.packages.expressions import (
     COMPUTED_AT_APPLY,
@@ -62,10 +80,14 @@ from cognis.core.packages.locales import (
 )
 from cognis.core.packages.manifest import (
     AdoptedSpec,
+    AgentSpec,
     ArtifactGrantSpec,
+    ChannelAccountSpec,
     DuckDBArtifactSpec,
     DuckDBRowsSpec,
+    HookAssignmentSpec,
     LoadedPackage,
+    McpServerSpec,
     PackageImageSpec,
     RichDocumentSpec,
     ScheduleSpec,
@@ -73,8 +95,8 @@ from cognis.core.packages.manifest import (
     image_resource_key,
     read_package_image,
 )
-from cognis.core.packages.naming import document_title, grant_title, schedule_title
-from cognis.core.packages.ownership import CONTENT_KINDS, AppRelease
+from cognis.core.packages.naming import document_title, grant_title, hook_title, schedule_title
+from cognis.core.packages.ownership import CONTENT_KINDS, LEDGER_KINDS, AppRelease
 from cognis.core.packages.references import (
     document_paths,
     foreign_paths,
@@ -87,6 +109,7 @@ from cognis.core.packages.references import (
 from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
 from cognis.models.rich_items import ITEM_SLOTS
 from cognis.models.schedule import describe_cron
+from cognis.store.hook_opt_outs import hook_opt_outs
 from cognis.store.models import (
     PackageConfigurationRow,
     PackageLedgerRow,
@@ -113,7 +136,15 @@ _WORKFLOW_FIELDS = (
     "presentation",
     "work",
 )
-_DELETE_ORDER = {"schedule": 0, "workflow": 1, "artifact_grant": 2}
+# Channel accounts and MCP servers first: the agents that use them stop using them.
+_DELETE_ORDER = {
+    "channel_account": -2,
+    "mcp_server": -1,
+    "schedule": 0,
+    "workflow": 1,
+    "hook_assignment": 2,
+    "artifact_grant": 2,
+}
 # What an uninstall that deletes the app's data moves to Trash: its documents, data
 # files and pictures, after everything else, so the schedules and workflows it deletes
 # no longer use them.
@@ -520,6 +551,12 @@ class PlanContext:
     # pending_updates``): their binding check warns but does not block the plan, so
     # the rest of the setup stays changeable while the document waits for a fix.
     pending_resources: frozenset[str] = frozenset()
+    # How an OAuth client returns to this instance (``mcp_oauth.oauth_callback_setup``):
+    # ``sign_in`` in the resources' context, so an integration sets its callback mode.
+    sign_in: dict[str, str] = field(default_factory=dict)
+    # The owner's integration setups an app's ``requires`` can bind to
+    # (``requirements.offers``); empty for a project's setup, which binds none yet.
+    integration_offers: tuple[Any, ...] = ()
 
     @property
     def grants(self) -> bool:
@@ -547,8 +584,11 @@ class Planner:
         package: LoadedPackage,
         context: PlanContext,
         lifecycle: Any = None,
+        memory: Any = None,
     ) -> None:
         self.package = package
+        # The controller's memory backends, which decide what a new agent is made with.
+        self.memory = memory
         self.manifest = package.manifest
         self.context = context
         # Trash, which previews what an uninstall with the app's data may move there.
@@ -590,6 +630,8 @@ class Planner:
         # Objects the plan adopts in place: the app's own to name, never to write.
         self.adopted: set[str] = set()
         self.agent_names: dict[str, str] = {}
+        # Agents this plan's agent resources make or keep: ID to resource key.
+        self.planned_agents: dict[str, str] = {}
         self.adopt_slots: dict[str, Schedule] = {}
         self.kept_schedules: list[tuple[str, Schedule]] = []
         # Schedules a published package's ledger names but the setup did not make.
@@ -632,11 +674,13 @@ class Planner:
         return {
             "config": config,
             "owner_email": self.owner,
-            "configuration_id": self._configuration_identity(),
+            "configuration_id": self.configuration_identity(),
             "res": self.res,
             "connections": self.connections,
             "matched": self.matched,
             "input": self.inputs,
+            "platform": platform_context(self.memory),
+            "sign_in": self.context.sign_in,
         }
 
     def evaluate(self, value: Any, context: dict[str, Any], path: str) -> Any:
@@ -665,7 +709,7 @@ class Planner:
             )
         return result
 
-    def _configuration_identity(self) -> str:
+    def configuration_identity(self) -> str:
         configuration = self.context.configuration
         if configuration is not None:
             return configuration.configuration_id
@@ -914,6 +958,14 @@ class Planner:
         ):
             raise PackageError(422, "invalid_config", "Set up this app for yourself only.")
         context = self.base_context(config)
+        # Binds before any resource reads it; fills the one fitting choice into config.
+        # (``requirements`` raises this module's PackageError, so it is imported here.)
+        from cognis.core.packages import requirements
+
+        context["integrations"], unbound = requirements.bind(
+            self.manifest, config, self.context.integration_offers
+        )
+        self.warnings += unbound
         self.picked = set(picked) & set(
             widget_values(self.manifest.config_schema, config, "artifact")
         )
@@ -934,7 +986,7 @@ class Planner:
             self._check_final_workflows()
         owned = self.context.ledger
         for key in sorted(
-            set(owned) - desired,
+            {key for key, row in owned.items() if row.kind in LEDGER_KINDS} - desired,
             key=lambda name: (_DELETE_ORDER.get(owned[name].kind, 3), name),
         ):
             self._append(await self._removal(key, owned))
@@ -1138,7 +1190,11 @@ class Planner:
             if (documents := self.held_workflows.get(row.resource_id)) and row.kind == "workflow"
         }
         for key in sorted(
-            (name for name in owned if name not in self.trashing and name not in held),
+            (
+                name
+                for name, row in owned.items()
+                if row.kind in LEDGER_KINDS and name not in self.trashing and name not in held
+            ),
             key=lambda name: (_DELETE_ORDER.get(owned[name].kind, 3), name),
         ):
             self._append(await self._removal(key, owned))
@@ -1536,6 +1592,14 @@ class Planner:
                 return await self._plan_schedule(spec, key, context)
             if isinstance(spec, RichDocumentSpec):
                 return await self._plan_document(spec, key, context)
+            if isinstance(spec, AgentSpec):
+                return await self._plan_agent(spec, key, context)
+            if isinstance(spec, HookAssignmentSpec):
+                return await self._plan_hook(spec, key, context)
+            if isinstance(spec, McpServerSpec | ChannelAccountSpec):
+                from cognis.core.packages import integrations
+
+                return await integrations.plan_resource(self, spec, key, context)
             assert isinstance(spec, DuckDBRowsSpec)
             return await self._plan_rows(spec, key, context)
         except LiveReadError as exc:
@@ -1564,7 +1628,7 @@ class Planner:
                     spec.kind,
                     spec.adopt,
                     project_id=self.context.project_id,
-                    configuration_id=self._configuration_identity(),
+                    configuration_id=self.configuration_identity(),
                 )
             except NotAdoptable as exc:
                 raise PackageError(422, "adopt_invalid", exc.message) from exc
@@ -2008,6 +2072,382 @@ class Planner:
             "expect": expect,
         }
 
+    # -- agent ------------------------------------------------------------------------
+
+    def _render_agent(self, spec: AgentSpec, key: str, context: dict[str, Any]) -> dict[str, Any]:
+        rendered: dict[str, Any] = {
+            name: self.evaluate(getattr(spec, name), context, f"{key}.{name}")
+            for name in (
+                "name",
+                "description",
+                "instructions",
+                "personality",
+                "executor",
+                "capabilities",
+                "directed_by",
+            )
+        }
+        if not isinstance(rendered["name"], str) or not rendered["name"].strip():
+            raise PackageError(422, "invalid_manifest_value", f"{key}: the agent needs a name.")
+        rendered["profiles"] = {
+            profile_id: {
+                **profile.model_dump(exclude={"instructions"}),
+                "instructions": self.evaluate(
+                    profile.instructions, context, f"{key}.profiles.{profile_id}.instructions"
+                ),
+            }
+            for profile_id, profile in spec.profiles.items()
+        }
+        rendered["default_profile"] = spec.default_profile
+        rendered["skills"] = [skill.model_dump() for skill in spec.skills]
+        self._check_template(rendered, key)
+        return rendered
+
+    def _check_template(self, rendered: dict[str, Any], key: str) -> None:
+        """An app's agent gets only the settings and skills the allowlist names
+        (``agent_resources``), whichever source the app comes from."""
+        from cognis.core.packages.audiences import package_skill_id
+
+        bundled = self.package.source == "bundled"
+        capabilities = rendered["capabilities"]
+        issues = (
+            ["must list its capabilities one by one"]
+            if capabilities is not None and not isinstance(capabilities, dict)
+            else [
+                issue
+                for name, value in sorted((capabilities or {}).items())
+                if value is not None and (issue := template_capability_issue(name, value))
+            ]
+        )
+        release_skills = (
+            set(self.manifest.skills)
+            if bundled
+            else {package_skill_id(self.manifest.id, local) for local in self.manifest.skills}
+        )
+        issues += [
+            issue
+            for skill in rendered["skills"]
+            if (issue := template_skill_issue(skill["skill_id"], release_skills=release_skills))
+        ]
+        if issues:
+            raise PackageError(
+                422, "template_not_allowed", f"{self.manifest.name} ({key}): {issues[0]}."
+            )
+
+    async def _new_agent_id(self, name: str, key: str) -> str:
+        """An ID for the agent this setup makes: its name, unless another agent has it."""
+        from cognis.api.common import slugify
+
+        base = slugify(name) or "agent"
+        if await self.reader.agent(base) is None and base not in self.planned_agents:
+            return base
+        return f"{base}-{sha256_12(self.configuration_identity() + key)[:6]}"
+
+    async def _plan_agent(
+        self, spec: AgentSpec, key: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Bring the agent's groups to the manifest, leaving every group the person
+        changed (``agent_resources``)."""
+        rendered = self._render_agent(spec, key, context)
+        desired = desired_groups(rendered)
+        ledger = self.context.ledger.get(key)
+        recorded: dict[str, str] = dict((ledger.detail or {}).get("groups") or {}) if ledger else {}
+        # Groups the person changed at some point: theirs for good, whatever a later
+        # release asks for (``kept_groups`` on the ledger row).
+        theirs = set((ledger.detail or {}).get("kept_groups") or []) if ledger else set()
+        row = await self.reader.agent(ledger.resource_id) if ledger is not None else None
+        if row is not None and (
+            row.owner_email != self.owner
+            or row.agent_id.startswith("system:")
+            or row.agent_type != "primary"
+        ):
+            raise PackageError(
+                422, "resource_invalid", f"{self.manifest.name}: the agent is no longer yours."
+            )
+        agent_id = row.agent_id if row is not None else None
+        if agent_id is None:
+            agent_id = await self._new_agent_id(rendered["name"], key)
+        self.planned_agents[agent_id] = key
+        self.agent_names[agent_id] = rendered["name"]
+        self._set_res(key, agent_id)
+        title = rendered["name"]
+        if row is None:
+            if not desired.get("executor"):
+                raise PackageError(
+                    422, "invalid_config", f"{title}: choose the computer this agent works on."
+                )
+            blank = blank_agent()
+            groups = {
+                group: digest
+                for group, value in desired.items()
+                if (digest := written_digest(blank, group, value)) is not None
+            }
+            # The settings the agent is made with, declared or not (``BASELINE_GROUPS``).
+            created = live_digests(created_agent(desired, self.memory), list(BASELINE_GROUPS))
+            groups.update(
+                {
+                    group: digest
+                    for group, digest in created.items()
+                    if group not in groups and digest is not None
+                }
+            )
+            return {
+                "resource_key": key,
+                "kind": "agent",
+                "action": "create",
+                "resource_id": agent_id,
+                "title": title,
+                "summary": "Create this agent. It becomes your main assistant unless you chose one."
+                if spec.main_assistant
+                else "Create this agent.",
+                "payload": {
+                    "agent_id": agent_id,
+                    "writes": desired,
+                    "groups": groups,
+                    "kept": [],
+                    "main_assistant": spec.main_assistant,
+                },
+                "risk": None,
+                "detail": None,
+                "expect": {"absent": True},
+            }
+        examined = sorted(set(desired) | set(recorded) | set(BASELINE_GROUPS))
+        live = live_digests(row, examined)
+        stored_theirs = set(theirs)
+        # Drift first, for every group the app wrote or recorded a baseline of, whether
+        # this release declares it or not: a group the person changed since is theirs
+        # for good, also when this release leaves it out and a later one asks for it.
+        theirs |= {group for group in recorded if live[group] != recorded[group]}
+        writes: dict[str, Any] = {}
+        kept: list[str] = []
+        final: dict[str, str] = {}
+        for group, value in desired.items():
+            want = written_digest(row, group, value)
+            have = live[group]
+            if group in theirs:
+                # Even when the app now asks for the person's value.
+                kept.append(group)
+                continue
+            unchanged = recorded[group] == have if group in recorded else have is None
+            if have == want:
+                if want is not None:
+                    final[group] = want
+            elif unchanged:
+                writes[group] = value
+                if want is not None:
+                    final[group] = want
+            else:
+                # The person set it before the app did: theirs.
+                kept.append(group)
+        for group in sorted(set(recorded) - set(desired)):
+            if group in theirs or not removable(group):
+                continue
+            if group.startswith("profile:") and (
+                row.default_agent_profile_id == group.removeprefix("profile:")
+                and "default_profile" not in writes
+            ):
+                continue
+            writes[group] = None
+        # Baselines of the settings this release leaves alone, as they are once the
+        # writes are written, so a later release that sets one sees whether the person
+        # changed it. Nothing is written for them.
+        after = live_digests(after_writes(row, writes), list(BASELINE_GROUPS))
+        final.update(
+            {
+                group: digest
+                for group, digest in after.items()
+                if group not in desired and group not in theirs and digest is not None
+            }
+        )
+        changed = [group_label(group) for group in writes]
+        summary = f"Update {', '.join(changed)}." if changed else "Already as the app sets it up."
+        if kept:
+            summary += (
+                f" You changed {', '.join(group_label(group) for group in kept)}; "
+                "that stays as you set it."
+            )
+        op: dict[str, Any] = {
+            "resource_key": key,
+            "kind": "agent",
+            "action": "update" if writes else "noop",
+            "resource_id": agent_id,
+            "title": title,
+            "summary": summary,
+            "payload": {
+                "agent_id": agent_id,
+                "writes": writes,
+                "groups": final,
+                "kept": kept,
+                # Persisted as the ledger's ``kept_groups``; a group once kept stays kept
+                # even while the manifest no longer declares it.
+                "kept_groups": sorted(theirs | set(kept)),
+                # Whether the ledger row changes: a write bumps the setup's ledger
+                # version and so every other plan reviewed meanwhile.
+                "record": ledger is None
+                or recorded != final
+                or stored_theirs != theirs | set(kept),
+            },
+            "risk": None,
+            # A group the person changed stays theirs.
+            "detail": "changed_locally" if kept else None,
+            "expect": {"groups": live},
+        }
+        if writes:
+            op["diff"] = [
+                {"path": f"/{group}", "from": "set", "to": "removed" if value is None else "set"}
+                for group, value in writes.items()
+            ]
+        return op
+
+    # -- hook assignment --------------------------------------------------------------
+
+    async def _plan_hook(
+        self, spec: HookAssignmentSpec, key: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Turn one hook on for an agent; a person who turned it off keeps it off."""
+        agent_id = self.evaluate(spec.agent_id, context, f"{key}.agent_id")
+        if not isinstance(agent_id, str) or not agent_id:
+            raise PackageError(422, "invalid_config", f"{key}: choose an agent for this hook.")
+        if agent_id not in self.planned_agents:
+            if self.context.published:
+                # A published package turns hooks on only for the agents it made.
+                raise self._out_of_scope()
+            row = await self.reader.agent(agent_id)
+            if row is None or row.owner_email != self.owner or agent_id.startswith("system:"):
+                raise PackageError(422, "invalid_config", f"{key}: the agent is not yours.")
+            self.agent_names.setdefault(agent_id, row.name)
+        hook_id = spec.hook
+        agent = await self.reader.agent(agent_id)
+        opted = hook_opt_outs(agent.tools if agent is not None else None)
+        want = assignment_value(True, spec.parameters, spec.run_separately)
+        want_digest = group_digest(want)
+        live = await self.reader.hook_assignment(agent_id, hook_id)
+        have = assignment_digest(live)
+        ledger = self.context.ledger.get(key)
+        resource_id = f"{hook_id}@{agent_id}"
+        agent_name = self.agent_names.get(agent_id) or agent_id
+        # What the hook does now and once this release is applied: an upgrade can
+        # change it for the agent while its assignment stays (``plan_changes_agents``).
+        from cognis.core.hooks import app_hook_id
+
+        running = await self.reader.running_hook_digest(hook_id)
+        released = next(
+            (
+                hook_definition_digest(own.definition)
+                for own in self.manifest.hooks
+                if app_hook_id(self.manifest.id, own.name) == hook_id
+            ),
+            running,
+        )
+        common: dict[str, Any] = {
+            "resource_key": key,
+            "kind": "hook_assignment",
+            "resource_id": resource_id,
+            "title": hook_title(self.manifest, hook_id, agent_name),
+            "payload": {
+                "agent_id": agent_id,
+                "hook_id": hook_id,
+                "assignment": want,
+                "on_remove": spec.on_remove,
+                "definition_digest": released,
+                "running_definition_digest": running,
+            },
+            "expect": {"assignment": have},
+        }
+        if ledger is not None and ledger.resource_id != resource_id:
+            ledger = None
+        recorded = (ledger.detail or {}) if ledger is not None else {}
+        if hook_id in opted or (ledger is not None and live is None):
+            # The person turned it off or removed it after an app set it: it stays so,
+            # also when the agent left the setup and came back (the agent's opt-outs,
+            # ``hooks.HOOK_OPT_OUTS``).
+            common["payload"]["record"] = False
+            return {
+                **common,
+                "action": "noop",
+                "summary": f"You turned this hook off for {agent_name}; it stays off.",
+                "detail": "opted_out",
+            }
+        if have == want_digest:
+            # A ledger write bumps the setup's ledger version and so every other plan
+            # reviewed meanwhile: write only what changes.
+            common["payload"]["record"] = (
+                ledger is None
+                or ledger.payload_digest != want_digest
+                or recorded.get("on_remove", "off") != spec.on_remove
+            )
+            return {
+                **common,
+                "action": "noop" if ledger is not None else "adopt",
+                "summary": f"Already on for {agent_name}.",
+                "detail": recorded.get("hook") if ledger else "observed",
+            }
+        if live is not None and (ledger is None or have != ledger.payload_digest):
+            # The person set this hook for the agent themselves (before the app did, or
+            # since then): it stays as they set it.
+            return {
+                **common,
+                "action": "noop",
+                "summary": f"You changed this hook for {agent_name}; it stays as you set it.",
+                "detail": "changed_locally",
+            }
+        # What to restore on removal: the assignment before the app first changed it.
+        prior = (
+            recorded["prior"]
+            if "prior" in recorded
+            else (
+                None
+                if live is None
+                else assignment_value(live.enabled, live.parameters, live.run_separately)
+            )
+        )
+        common["payload"]["prior"] = prior
+        return {
+            **common,
+            "action": "create" if live is None else "update",
+            "summary": f"Turn this hook on for {agent_name}.",
+            # Where it came from stays: a hook that was on before the app is never
+            # turned off by it.
+            "detail": recorded.get("hook") or ("created" if live is None else "enabled"),
+        }
+
+    async def _hook_removal(self, ledger: Any, common: dict[str, Any]) -> dict[str, Any]:
+        hook_id, _, agent_id = ledger.resource_id.rpartition("@")
+        live = await self.reader.hook_assignment(agent_id, hook_id)
+        have = assignment_digest(live)
+        title = hook_title(self.manifest, hook_id, self.agent_names.get(agent_id) or agent_id)
+        recorded = ledger.detail or {}
+        agent = await self.reader.agent(agent_id)
+        # Only an assignment the app changed itself (``prior``: what was there before)
+        # and nobody changed since is restored; anything else stays as it is.
+        if (
+            recorded.get("on_remove", "off") == "keep"
+            or hook_id in hook_opt_outs(agent.tools if agent is not None else None)
+            or "prior" not in recorded
+            or live is None
+            or have != ledger.payload_digest
+        ):
+            return {
+                **common,
+                "action": "kept",
+                "title": title,
+                "summary": "Stays as it is. The app lets it go.",
+                "payload": {},
+                "detail": "detached",
+            }
+        prior = recorded["prior"]
+        return {
+            **common,
+            "action": "delete",
+            "title": title,
+            "summary": "Turn this hook off."
+            if prior is None or not prior["enabled"]
+            else "Set this hook back to how it was before the app.",
+            "payload": {"agent_id": agent_id, "hook_id": hook_id, "assignment": prior},
+            "detail": None,
+            "expect": {"assignment": have},
+        }
+
     # -- workflow ---------------------------------------------------------------------
 
     async def _plan_workflow(
@@ -2016,9 +2456,7 @@ class Planner:
         workflow_id = self.evaluate(spec.workflow_id, context, f"{key}.workflow_id")
         if self.context.release_executable is not None:
             # Instance setups never share a workflow: each gets its own ID.
-            workflow_id = (
-                f"pkg-{sha256_12(self.manifest.id + self._configuration_identity())}-{key}"
-            )
+            workflow_id = f"pkg-{sha256_12(self.manifest.id + self.configuration_identity())}-{key}"
         elif spec.shared and self.context.project_id:
             # A workflow the owner's setups share is bound to one project, so each project
             # (and the owner's personal setups) gets its own; the personal ID is unchanged.
@@ -2985,6 +3423,10 @@ class Planner:
                 "payload": {},
                 "detail": "detached",
             }
+        if ledger.kind in {"mcp_server", "channel_account"}:
+            from cognis.core.packages import integrations
+
+            return await integrations.removal(self, key, ledger)
         if ledger.kind == "schedule":
             row = await self.reader.schedule(ledger.resource_id)
             if self.context.published and ledger.resource_id not in await self._made_schedules():
@@ -3021,6 +3463,20 @@ class Planner:
             return await self._workflow_removal(ledger, common)
         if ledger.kind == "artifact_grant":
             return await self._grant_removal(ledger, common, owned)
+        if ledger.kind == "hook_assignment":
+            return await self._hook_removal(ledger, common)
+        if ledger.kind == "agent":
+            row = await self.reader.agent(ledger.resource_id)
+            if row is not None:
+                self.agent_names.setdefault(row.agent_id, row.name)
+            return {
+                **common,
+                "action": "kept",
+                "title": row.name if row is not None else "Missing agent",
+                "summary": "The agent stays, with everything it has. The app lets it go.",
+                "payload": {},
+                "detail": "detached",
+            }
         return {
             **common,
             "action": "kept",

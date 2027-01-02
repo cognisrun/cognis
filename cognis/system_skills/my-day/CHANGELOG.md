@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2027-01-01
+
+### Added
+
+- Calendar and email come from your connections: when you have one connection that provides a calendar or email (for example Google Workspace), My Day uses it; with several you choose one in the settings. Setups without such a connection keep reading through a `googleworkspace` server as before.
+
 ## [0.4.9] - 2026-12-30
 
 ### Fixed

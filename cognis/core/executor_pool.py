@@ -31,6 +31,7 @@ from typing import Any
 from cognis.core.executor_availability import unavailable_executor_reason
 from cognis.core.executor_policy import (
     ExecutorPolicy,
+    executor_is_inference_only,
     is_executor_type_allowed,
 )
 from cognis.core.executor_resolution import labels_match
@@ -58,6 +59,8 @@ class ExecutorAvailability(StrEnum):
     BLOCKED = "blocked"  # status != active
     RECONFIGURING = "reconfiguring"  # desired != applied
     POLICY_DENIED = "policy_denied"
+    # Its host runs it in inference-only mode; it never runs tools.
+    INFERENCE_ONLY = "inference_only"
     NOT_FOUND = "not_found"  # executor row missing
     UNAUTHORIZED = "unauthorized"  # row exists but not visible to user
     UNAVAILABLE = "unavailable"  # local executor package is absent
@@ -297,6 +300,9 @@ def _classify_state(
 
     if not is_executor_type_allowed(getattr(row, "executor_type", ""), policy):
         return ExecutorAvailability.POLICY_DENIED
+
+    if executor_is_inference_only(row):
+        return ExecutorAvailability.INFERENCE_ONLY
 
     desired = int(getattr(row, "desired_config_version", 0) or 0)
     applied = int(getattr(row, "applied_config_version", 0) or 0)

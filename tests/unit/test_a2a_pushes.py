@@ -51,7 +51,12 @@ from tests.unit.external_agents_env import (
     outside,
     part,
 )
-from tests.unit.test_a2a_access_keys import issue, set_policy
+from tests.unit.test_a2a_access_keys import (
+    issue,
+    set_keys_enabled,
+    set_policy,
+    without_signing_key,
+)
 
 both_databases = pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 sqlite = pytest.mark.parametrize("backend", ["sqlite"])
@@ -266,6 +271,35 @@ async def test_a_push_goes_to_the_registered_origin_and_nowhere_else(setup: Setu
     assert error(answer) == (400, "PUSH_NOTIFICATION_NOT_SUPPORTED")
 
 
+@pytest.fixture
+def no_signing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An instance that has never had a federation key."""
+    without_signing_key(monkeypatch)
+
+
+@both_databases
+async def test_pushes_work_without_a_federation_key(no_signing_key: None, setup: Setup) -> None:
+    assert setup.app.app.state.federation.runtime is None
+    listener = Listener(setup.agent)
+    here = setup.agent.origin
+    program = Program(setup.app, "gardener", (await issue(setup, origin=here))[1])
+    async with TokenServer(setup.authority).running() as elsewhere:
+        # The transport without a key keeps the rules: an answer that leads elsewhere fails.
+        listener.answers = [RedirectResponse(f"{elsewhere.origin}/stolen", 307)]
+        task = await ask_for_pushes(program, f"{here}{HOOK}", token="synthetic-token")
+
+        async def told() -> bool:
+            return not await rows(setup.app, A2APushRow)
+
+        await settled(told)
+        assert listener.states[-1] == "TASK_STATE_COMPLETED"
+        assert elsewhere.asked == []
+    for path, headers, body in listener.got:
+        assert (path, headers["x-a2a-notification-token"]) == (HOOK, "synthetic-token")
+        assert body["statusUpdate"]["taskId"] == task.id
+        assert not {"authorization", "signature", "signature-input"} & set(headers)
+
+
 @sqlite
 async def test_an_address_that_leads_into_this_network_later(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
@@ -298,7 +332,7 @@ async def test_an_address_that_leads_into_this_network_later(
 
 
 @sqlite
-@pytest.mark.parametrize("way", ["revoke", "off", "block", "disabled"])
+@pytest.mark.parametrize("way", ["revoke", "keys_off", "block", "disabled"])
 async def test_the_end_of_the_access_ends_the_pushes(setup: Setup, way: str) -> None:
     listener = Listener(setup.agent)
     key_id, secret = await issue(setup, origin=setup.agent.origin)
@@ -318,9 +352,10 @@ async def test_the_end_of_the_access_ends_the_pushes(setup: Setup, way: str) -> 
         async with setup.app.app.state.session_factory() as session:
             await disable_user(session, setup.app.email, None)
             await session.commit()
+    elif way == "keys_off":
+        await set_keys_enabled(setup, False)
     else:
-        value = {"mode": "off"} if way == "off" else {"blocked_instances": [setup.agent.origin]}
-        await set_policy(setup, **value)
+        await set_policy(setup, blocked_instances=[setup.agent.origin])
     gate.opened.set()
     before = len(listener.got)
 

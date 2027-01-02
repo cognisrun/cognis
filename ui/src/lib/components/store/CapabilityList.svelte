@@ -10,6 +10,7 @@
   import Globe from 'lucide-svelte/icons/globe';
   import KeyRound from 'lucide-svelte/icons/key-round';
   import ShieldCheck from 'lucide-svelte/icons/shield-check';
+  import UserPlus from 'lucide-svelte/icons/user-plus';
   import Wrench from 'lucide-svelte/icons/wrench';
 
   /**
@@ -21,6 +22,7 @@
   const icons: Record<StoreCapabilityCode, typeof Clock> = {
     creates_schedules: Clock, runs_agents: Bot, writes_data: Database, creates_documents: FileText, grants_access: ShieldCheck,
     runs_program_tools: Code, uses_tools: Wrench, network: Globe, credentials: KeyRound,
+    creates_agents: UserPlus,
   };
   const items = $derived<CapabilityLine[]>(lines ?? capabilities.map((capability) => ({ capability, isNew: false, newDetails: [], changed: false })));
 </script>

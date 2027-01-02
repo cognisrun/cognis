@@ -34,7 +34,8 @@ describe('agent payload mapping', () => {
   });
   it.each(['intaris', 'none'] as const)('round-trips analytics independently of %s', (backend) => {
     expect(createEmptyAgentForm().analyticsEnabled).toBe(false);
-    expect(agentToFormState({ agent_id: 'legacy-agent', name: 'Legacy' } as never).analyticsEnabled).toBe(true);
+    // A missing stored value means analytics off, the same as the controller reads it.
+    expect(agentToFormState({ agent_id: 'legacy-agent', name: 'Legacy' } as never).analyticsEnabled).toBe(false);
     for (const enabled of [true, false]) {
       const form = agentToFormState({
         agent_id: 'analytics-agent', name: 'Analytics',
@@ -100,7 +101,17 @@ describe('agent payload mapping', () => {
       });
     }
   });
-  it.each(['legacy', 'strict', 'balanced', 'bounded_autonomy'] as const)('round-trips Intaris evaluation %s', (mode) => {
+  it('round-trips the guardrails preset and defaults it to Balanced', () => {
+    const form = agentToFormState({
+      agent_id: 'agent-rules', name: 'Agent', agent_type: 'primary',
+      capabilities: { intaris_evaluation: 'rules', guardrails_preset: 'cautious' }
+    } as never);
+    expect(formStateToPayload(form).capabilities).toMatchObject({ intaris_evaluation: 'rules', guardrails_preset: 'cautious' });
+    expect(agentToFormState({ agent_id: 'a', name: 'A', agent_type: 'primary', capabilities: {} } as never).guardrailsPreset).toBe('balanced');
+    expect(createEmptyAgentForm().guardrailsPreset).toBe('balanced');
+  });
+
+  it.each(['legacy', 'strict', 'balanced', 'bounded_autonomy', 'rules'] as const)('round-trips Intaris evaluation %s', (mode) => {
     const form = agentToFormState({
       agent_id: 'agent-evaluation', name: 'Agent', agent_type: 'primary',
       capabilities: { intaris_evaluation: mode }
@@ -394,9 +405,10 @@ describe('agent payload mapping', () => {
     const payload = formStateToPayload(form);
     expect(payload.capabilities).toEqual({
       memory_backend: 'none',
-      analytics_enabled: true,
+      analytics_enabled: false,
       memory_backend_options: {},
       intaris_evaluation: 'balanced',
+      guardrails_preset: 'balanced',
       approval_mode: 'ask',
       guardrails_backend: 'none'
     });
@@ -464,7 +476,8 @@ describe('agent payload mapping', () => {
           primary: {
             enabled: true,
             max_managed_depth: 1,
-            allowed_controller_agent_ids: null
+            allowed_controller_agent_ids: null,
+            directed_by: null
           },
           system: {
             enabled: true
@@ -676,9 +689,10 @@ describe('agent payload mapping', () => {
     expect(form.memoryMode).toBe('future-mode');
     expect(formStateToPayload(form).capabilities).toEqual({
       memory_backend: 'future-memory',
-      analytics_enabled: true,
+      analytics_enabled: false,
       memory_backend_options: { mode: 'future-mode', future_flag: true },
       intaris_evaluation: 'balanced',
+      guardrails_preset: 'balanced',
       approval_mode: 'ask',
       guardrails_backend: 'intaris'
     });
@@ -706,9 +720,10 @@ describe('agent payload mapping', () => {
     const payload = formStateToPayload(form);
     expect(payload.capabilities).toEqual({
       memory_backend: 'future-memory',
-      analytics_enabled: true,
+      analytics_enabled: false,
       memory_backend_options: { strategy: 'compact', future_flag: true },
       intaris_evaluation: 'balanced',
+      guardrails_preset: 'balanced',
       approval_mode: 'ask',
       guardrails_backend: 'intaris'
     });

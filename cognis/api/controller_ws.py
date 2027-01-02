@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import uuid
 from dataclasses import dataclass, field
 from functools import partial
@@ -42,6 +43,7 @@ from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_k
 from cognis.providers.executor.websocket import EXECUTOR_BRIDGE_FAILURES, ExecutorRPCError
 
 logger = get_logger(__name__)
+_RPC_METHOD_NAME = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){0,4}")
 
 BRIDGE_MAX_FRAME_BYTES = 1024 * 1024
 BRIDGE_MAX_TIMEOUT_SECONDS = 600.0
@@ -54,6 +56,8 @@ BRIDGE_CAPABILITIES = (
     "request_chunks_v1",
     "program_rpc_chunks_v1",
     "event_chunks_v1",
+    # Forwarded inference passes the physical connection's harness cache filter.
+    "harness_cache_ttl_v1",
 )
 _REQUEST_LABEL = "forwarded request"
 _RESULT_LABEL = "bridge result"
@@ -140,6 +144,7 @@ def _bridge_failure_log_data(
     reason: str,
     code: str | None = None,
     executor_instance_id: str | None = None,
+    method: str | None = None,
 ) -> dict[str, Any]:
     """Build redaction-safe log fields for one failed bridged operation.
 
@@ -153,6 +158,7 @@ def _bridge_failure_log_data(
         "bridge_call_id": bridge_call_id,
         "requester_owner_id": requester_owner_id,
         "operation": operation,
+        "method": method,
         "delivery_state": delivery_state,
         "code": code,
         "reason": reason,
@@ -406,6 +412,7 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                 ("request_chunks_v1", 2),
                 ("program_rpc_chunks_v1", 2),
                 ("event_chunks_v1", 2),
+                ("harness_cache_ttl_v1", 2),
             )
             # Only what both ends offer: this end sends program calls and
             # events chunked on its own.
@@ -581,6 +588,8 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
             operation = (
                 raw_operation if raw_operation in {"rpc", "tool", "inference"} else "unknown"
             )
+            # A protocol method name, never its parameters; set once the payload is read.
+            rpc_method: str | None = None
 
             def record_failure(
                 *,
@@ -615,6 +624,7 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                             reason=reason,
                             code=code,
                             executor_instance_id=executor_instance_id,
+                            method=rpc_method,
                         )
                     },
                 )
@@ -797,6 +807,12 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                 )
                 if operation == "rpc":
                     method = str(payload.get("method") or "")
+                    # Only the shape of a protocol method name is logged.
+                    rpc_method = (
+                        method
+                        if len(method) <= 80 and _RPC_METHOD_NAME.fullmatch(method)
+                        else "malformed"
+                    )
                     params = payload.get("params")
                     if not method or not isinstance(params, dict):
                         raise ValueError("Invalid rpc bridge payload")

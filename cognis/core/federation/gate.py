@@ -29,7 +29,7 @@ RATE_LIMITED = Counter(
 
 # One address usually serves one instance, and everyone behind a proxy that this
 # installation does not trust shares one. So an address gets more than an instance does.
-_CLIENT_FACTOR = 2
+CLIENT_FACTOR = 2
 
 
 class FederationInactiveError(Exception):
@@ -113,7 +113,7 @@ class FederationGate:
         if not state.active:
             raise FederationInactiveError
         await self._clients.check(
-            client_network(client_ip), _CLIENT_FACTOR * state.inbound_requests_per_minute
+            client_network(client_ip), CLIENT_FACTOR * state.inbound_requests_per_minute
         )
         return state
 
@@ -144,7 +144,7 @@ class FederationGate:
         if not state.active:
             raise FederationInactiveError
         await self._login_clients.check(
-            client_network(client_ip), _CLIENT_FACTOR * state.inbound_requests_per_minute
+            client_network(client_ip), CLIENT_FACTOR * state.inbound_requests_per_minute
         )
         proven = await self._login_verifier.verify_token(
             assertion, token_type=CLIENT_TOKEN_TYPE, claims=("sub",), client_ip=client_ip

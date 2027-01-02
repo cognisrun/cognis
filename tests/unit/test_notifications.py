@@ -288,7 +288,7 @@ def test_canonical_pending_question_exposes_question_set_and_context() -> None:
         ],
         "context": {"context": "Choose the implementation scope."},
         "managed_conversation_title": "Research helper",
-        "managed_target_agent_id": "lumi",
+        "managed_target_agent_id": "mara",
         "managed_origin_conversation_id": "conv-child",
     }
 
@@ -297,7 +297,7 @@ def test_canonical_pending_question_exposes_question_set_and_context() -> None:
     assert summary.questions[0]["id"] == "scope"
     assert summary.context == {"context": "Choose the implementation scope."}
     assert summary.managed_conversation_title == "Research helper"
-    assert summary.managed_target_agent_id == "lumi"
+    assert summary.managed_target_agent_id == "mara"
     assert summary.managed_origin_conversation_id == "conv-child"
 
 

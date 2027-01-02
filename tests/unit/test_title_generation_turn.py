@@ -13,6 +13,7 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.session import EventAppendResult, ReasoningReportResult, SessionEvent
 from cognis.models.workflow import StepDefinition
 from cognis.providers.backends.guardrails.null import NoGuardrailsProvider
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.models import Conversation, Session
 from tests.unit.test_agent_loop import (
     _FakeContextAssembler,
@@ -93,7 +94,9 @@ async def test_real_direct_turn_records_user_evidence_for_independent_title(
 
     loop_events = SimpleNamespace(publish=AsyncMock())
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=_FinalAssistantContentLLM(), guardrails=guardrails),
+        providers=SimpleNamespace(
+            memory=MemoryBackends({}), llm=_FinalAssistantContentLLM(), guardrails=guardrails
+        ),
         session_manager=SessionManager(),
         session_cache=_NoopSessionCache(),
         context_assembler=_FakeContextAssembler(),

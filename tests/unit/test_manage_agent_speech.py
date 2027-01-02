@@ -98,6 +98,8 @@ async def call(
             user_email=actor, agent_id="manager", agent_owner_email=actor, agent_type="primary"
         ),
         arguments=arguments,
+        # A person approved it: an agent's change to an agent needs that.
+        self_mutation_approved=True,
     )
 
 

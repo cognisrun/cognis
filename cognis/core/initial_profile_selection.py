@@ -18,6 +18,7 @@ from cognis.core.runtime_selection import RuntimeSelectionPlan, persist_runtime_
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition, auto_profile_selection_settings
 from cognis.models.session import ConversationModel, SessionModel
+from cognis.ownership import acting_owner
 from cognis.providers.llm.systemone import (
     ChoiceQuestion,
     SystemOneRequest,
@@ -206,7 +207,8 @@ async def classify_initial_profile(
         alternatives={key: f"{key}: {text}" for key, text in alternatives.items()},
         min_confidence=settings.min_confidence,
         log_context={"agent_id": agent.agent_id},
-        acting_user_email=user_email,
+        # The classifier of a turn runs for whoever the turn runs for.
+        acting_user_email=acting_owner(user_email, agent.owner_email),
         cognis_session_id=session_id,
         instructions=(
             "Classify only the work or intent in state.user_request, not the act of "

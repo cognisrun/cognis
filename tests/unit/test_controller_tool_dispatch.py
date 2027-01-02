@@ -55,6 +55,7 @@ async def test_program_target_checks_actual_connection_before_prepare() -> None:
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
     loop.session_cache = SimpleNamespace(
+        has_untrusted_content=lambda _session_id: False,
         get_loaded_skill_snapshots=lambda _: {},
         get_events_since_compaction=lambda *_, **__: [],
     )
@@ -127,6 +128,7 @@ async def test_program_children_bind_to_the_kernel_the_executor_started() -> Non
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
     loop.session_cache = SimpleNamespace(
+        has_untrusted_content=lambda _session_id: False,
         get_loaded_skill_snapshots=lambda _: {},
         get_events_since_compaction=lambda *_, **__: [],
     )
@@ -288,6 +290,7 @@ async def test_regular_agent_tool_uses_shared_dispatch_and_strips_target_executo
     loop.providers = SimpleNamespace(executor=None)
     loop.session_manager = SimpleNamespace(session_factory=None)
     loop.session_cache = SimpleNamespace(
+        has_untrusted_content=lambda _session_id: False,
         get_loaded_skill_snapshots=lambda _: {},
         get_events_since_compaction=lambda *_, **__: [],
     )

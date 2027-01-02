@@ -128,6 +128,7 @@ class _ModelClient:
         self._controller = controller
         self.set_artifact_store = lambda store: None
         self.set_reauthorization_observer = lambda observer: None
+        self.set_executor_recovery_notices = lambda dispatcher: None
         self.close = AsyncMock()
         self.aclose = AsyncMock()
         self.clear_inference_limits = AsyncMock(return_value=0)
@@ -327,10 +328,8 @@ class World:
             registry.llm = _ModelClient(self.model, config.controller_id)
             for provider, service in (
                 (registry.guardrails, self.intaris),
-                (registry.memory, self.mnemory),
+                (registry.memory.provider("mnemory"), self.mnemory),
             ):
-                while not hasattr(provider, "client"):
-                    provider = provider._intaris
                 provider.client = httpx.AsyncClient(
                     base_url="http://service.example.org",
                     transport=httpx.MockTransport(service.answer),

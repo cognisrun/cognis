@@ -26,6 +26,8 @@ from cognis.providers.memory.policy import (
     resolve_memory_policy,
 )
 
+INSTALLED = frozenset({"mnemory", "none"})
+
 
 def _agent(
     *,
@@ -47,7 +49,7 @@ def _agent(
 
 def test_missing_options_preserve_full_auto_behavior() -> None:
     agent = _agent()
-    policy = resolve_memory_policy(agent, resolve_agent_profile(agent))
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent), INSTALLED)
 
     assert policy.mode_id == "full_auto"
     assert policy.enabled is True
@@ -74,7 +76,7 @@ def test_mnemory_modes_resolve_to_generic_policy(
     auto_remember: bool,
 ) -> None:
     agent = _agent(options={"mode": mode})
-    policy = resolve_memory_policy(agent, resolve_agent_profile(agent))
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent), INSTALLED)
 
     assert policy.mode_id == mode
     assert policy.bootstrap_core is bootstrap_core
@@ -99,7 +101,7 @@ def test_profile_shallow_override_and_availability_veto() -> None:
         ),
     )
     profile = resolve_agent_profile(agent, "specialist")
-    assert resolve_memory_policy(agent, profile).mode_id == "proactive"
+    assert resolve_memory_policy(agent, profile, INSTALLED).mode_id == "proactive"
 
     disabled_agent = _agent(
         profile=AgentRuntimeProfile(
@@ -111,6 +113,7 @@ def test_profile_shallow_override_and_availability_veto() -> None:
     disabled = resolve_memory_policy(
         disabled_agent,
         resolve_agent_profile(disabled_agent, "specialist"),
+        INSTALLED,
     )
     assert disabled.enabled is False
     assert disabled.tools_enabled is False
@@ -121,7 +124,7 @@ def test_backend_none_vetoes_profile_enablement() -> None:
         backend="none",
         profile=AgentRuntimeProfile(profile_id="specialist", memory_enabled=True),
     )
-    policy = resolve_memory_policy(agent, resolve_agent_profile(agent, "specialist"))
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent, "specialist"), INSTALLED)
     assert policy.enabled is False
     assert policy.auto_recall is False
     assert policy.auto_remember is False
@@ -138,7 +141,7 @@ def test_unavailable_backend_fails_closed_without_losing_configuration() -> None
         ),
     )
 
-    policy = resolve_memory_policy(agent, resolve_agent_profile(agent, "specialist"))
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent, "specialist"), INSTALLED)
 
     assert policy.backend_id == "future-memory"
     assert policy.enabled is False
@@ -152,8 +155,20 @@ def test_unavailable_backend_fails_closed_without_losing_configuration() -> None
     }
 
 
+def test_registered_backend_this_application_did_not_install_disables_memory() -> None:
+    agent = _agent()
+
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent), frozenset({"none"}))
+
+    assert policy.backend_id == "mnemory"
+    assert policy.enabled is False
+    assert policy.auto_remember is False
+    assert policy.tools_enabled is False
+    assert [item["id"] for item in memory_backend_descriptors(frozenset({"none"}))] == ["none"]
+
+
 def test_descriptor_contains_authoritative_modes_and_behavior() -> None:
-    descriptors = {item["id"]: item for item in memory_backend_descriptors()}
+    descriptors = {item["id"]: item for item in memory_backend_descriptors(INSTALLED)}
     assert descriptors["none"]["modes"] == []
     mnemory = descriptors["mnemory"]
     assert mnemory["merge_semantics"] == "shallow_field_override"
@@ -173,7 +188,7 @@ def test_management_backend_and_options_transition_is_atomic() -> None:
         "guardrails_backend": "intaris",
     }
 
-    disabled = _validated_memory_capabilities(current, {"memory_backend": "none"})
+    disabled = _validated_memory_capabilities(current, {"memory_backend": "none"}, INSTALLED)
     assert disabled["memory_backend"] == "none"
     assert disabled["memory_backend_options"] == {}
 
@@ -183,6 +198,7 @@ def test_management_backend_and_options_transition_is_atomic() -> None:
             "memory_backend": "mnemory",
             "memory_backend_options": {"mode": "on_demand"},
         },
+        INSTALLED,
     )
     assert enabled["memory_backend_options"] == {"mode": "on_demand"}
 
@@ -200,9 +216,11 @@ def test_management_rejects_new_or_changed_unavailable_backend_configuration() -
             "memory_backend": "future-memory",
             "memory_backend_options": {"future_option": True},
         },
+        INSTALLED,
     ) == {
         **current,
-        "analytics_enabled": True,
+        "analytics_enabled": False,
+        "guardrails_preset": "balanced",
         "intaris_evaluation": "balanced",
         "approval_mode": "ask",
         "minimum_outcome": None,
@@ -211,11 +229,12 @@ def test_management_rejects_new_or_changed_unavailable_backend_configuration() -
     }
 
     with pytest.raises(AgentManagementError, match="Unknown memory_backend 'typo-memory'"):
-        _validated_memory_capabilities(current, {"memory_backend": "typo-memory"})
+        _validated_memory_capabilities(current, {"memory_backend": "typo-memory"}, INSTALLED)
     with pytest.raises(AgentManagementError, match="Unknown memory_backend 'future-memory'"):
         _validated_memory_capabilities(
             current,
             {"memory_backend_options": {"future_option": False}},
+            INSTALLED,
         )
 
 
@@ -285,7 +304,9 @@ async def test_remember_jobs_are_gated_and_record_safe_origin_metadata() -> None
     }
 
     proactive_agent = _agent(options={"mode": "proactive"})
-    proactive = resolve_memory_policy(proactive_agent, resolve_agent_profile(proactive_agent))
+    proactive = resolve_memory_policy(
+        proactive_agent, resolve_agent_profile(proactive_agent), INSTALLED
+    )
     await loop._dispatch_remember(
         SimpleNamespace(**base_context, memory_policy=proactive),
         ["done"],
@@ -293,7 +314,9 @@ async def test_remember_jobs_are_gated_and_record_safe_origin_metadata() -> None
     loop.remember_queue.enqueue.assert_not_awaited()
 
     full_auto_agent = _agent()
-    full_auto = resolve_memory_policy(full_auto_agent, resolve_agent_profile(full_auto_agent))
+    full_auto = resolve_memory_policy(
+        full_auto_agent, resolve_agent_profile(full_auto_agent), INSTALLED
+    )
     await loop._dispatch_remember(
         SimpleNamespace(**base_context, memory_policy=full_auto),
         ["done"],
@@ -328,7 +351,7 @@ async def test_compaction_remember_obeys_frozen_policy(
     loop.event_bus = SimpleNamespace(publish=AsyncMock())
 
     agent = _agent(options={"mode": mode})
-    policy = resolve_memory_policy(agent, resolve_agent_profile(agent))
+    policy = resolve_memory_policy(agent, resolve_agent_profile(agent), INSTALLED)
     session = SimpleNamespace(
         mnemory_session_id="memory-session",
         session_id="cognis-session",

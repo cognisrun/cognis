@@ -28,6 +28,7 @@ describe('Library browsing', () => {
     expect(query.has('cursor')).toBe(false);
     expect(originLabel('user')).toBe('User upload');
     expect(originLabel('agent')).toBe('Agent output');
+    expect(originLabel('memory')).toBe('Memory');
   });
 
   it('loads folders before their contents and scopes unassigned children', async () => {

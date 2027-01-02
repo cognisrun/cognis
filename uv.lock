@@ -650,7 +650,7 @@ wheels = [
 
 [[package]]
 name = "cognis-common"
-version = "0.28.0"
+version = "0.29.0"
 source = { editable = "packages/common" }
 dependencies = [
     { name = "babel" },
@@ -685,7 +685,7 @@ requires-dist = [
 
 [[package]]
 name = "cognis-controller"
-version = "0.28.0"
+version = "0.29.0"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -861,7 +861,7 @@ dev = [{ name = "pytest-xdist", specifier = ">=3.8.0" }]
 
 [[package]]
 name = "cognis-executor"
-version = "0.28.0"
+version = "0.29.0"
 source = { editable = "packages/executor" }
 dependencies = [
     { name = "cognis-common" },

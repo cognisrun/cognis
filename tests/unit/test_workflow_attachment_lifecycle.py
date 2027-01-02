@@ -61,6 +61,7 @@ async def _publication_runtime(tmp_path, monkeypatch, database, *, staged=False)
     )
     cache = SimpleNamespace(
         get_loaded_skill_snapshots=lambda _: {},
+        has_untrusted_content=lambda _session_id: False,
         get_events_since_compaction=lambda *a, **kw: [],
     )
     router = ToolRouter(guardrails, session_factory=factory, artifact_store=store)

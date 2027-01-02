@@ -96,6 +96,7 @@ async def test_invalid_video_cost_never_reaches_service(cost: str | int) -> None
         },
         service=service,
         owner="owner@test",
+        acting_owner="owner@test",
         conversation_id="video-conversation",
     )
     assert result.is_error
@@ -113,11 +114,13 @@ async def test_tool_dispatch_binds_conversation_and_owner():
         },
         service=service,
         owner="owner@test",
+        acting_owner="agent-owner@test",
         conversation_id="video-conversation",
     )
     assert json.loads(result.output)["status"] == "queued"
     owner, request = service.create.call_args.args
     assert owner == "owner@test" and request.conversation_id == "video-conversation"
+    assert service.create.call_args.kwargs == {"payer": "agent-owner@test"}
 
 
 @pytest.mark.asyncio
@@ -131,6 +134,7 @@ async def test_edit_cannot_sneak_generation():
         },
         service=service,
         owner="owner@test",
+        acting_owner="owner@test",
         conversation_id="video-conversation",
     )
     assert result.is_error

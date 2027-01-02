@@ -153,6 +153,9 @@ class AuxiliaryInference:
     model: str
     provider_id: str | None
     request_kwargs: dict[str, Any]
+    # Whose models the request was prepared for (``StepContext.acting_owner``); it is
+    # sent, and its usage recorded, for that person too.
+    acting_owner: str
     # Prompt budget of the target's window, when measured.
     prompt_budget_tokens: int | None = None
     # The session's own selection and a per-target preparer: sent through them,
@@ -160,3 +163,5 @@ class AuxiliaryInference:
     selection_model: str | None = None
     selection_provider_id: str | None = None
     prepare_candidate: Callable[[Any], Awaitable[Any]] | None = None
+    # The runtime profile the request was prepared for, recorded in Usage.
+    agent_profile_id: str | None = None

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Request
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
 from cognis.api.package_models import (
+    PackageCheckOutcome,
     PackageConfigurationDetail,
     PackageConfigurationSummary,
     PackageDetail,
@@ -86,6 +87,26 @@ async def get_configuration(request: Request, configuration_id: str) -> PackageC
     """One configuration the caller can read, with its resources."""
     user = require_current_user(request)
     return await _call(_service(request).get_configuration(user.email, configuration_id))
+
+
+@router.post(
+    "/package-configurations/{configuration_id}/checks",
+    response_model=list[PackageCheckOutcome],
+)
+async def run_checks(request: Request, configuration_id: str) -> list[PackageCheckOutcome]:
+    """Run the system checks of one of the caller's integration setups now."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    results = await _call(_service(request).run_checks(user.email, configuration_id))
+    return [
+        PackageCheckOutcome(
+            key=item.key,
+            status=item.status,
+            error_code=item.error_code,
+            duration_ms=item.duration_ms,
+        )
+        for item in results
+    ]
 
 
 @router.post("/package-plans", response_model=PackagePlan)

@@ -37,6 +37,7 @@ import regex  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cognis.core.content_labels import LABEL_KEY_PATTERN
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 
 RuleLevel = Literal["user", "instance"]
 RuleMode = Literal["enforced", "default"]
@@ -669,7 +670,14 @@ class RuleSpec:
         return self.action.type
 
     def covers(self, facts: ContentFacts) -> bool:
-        """Instance rules cover everyone's content, a person's rule only theirs."""
+        """Instance rules cover everyone's content, a person's rule only theirs.
+
+        Memory stores are outside every person's rules, which agents can write,
+        and no rule trashes them whole: only instance revision rules thin their
+        history. The person trashes a store in the Library.
+        """
+        if facts.purpose in MEMORY_STORE_PURPOSES:
+            return self.level == "instance" and self.action_type != "trash_documents"
         return self.level == "instance" or (
             self.owner_email is not None and self.owner_email == facts.owner_email
         )

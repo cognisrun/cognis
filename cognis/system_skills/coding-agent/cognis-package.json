@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "id": "cognis.coding-agent",
+  "name": "Coding agent",
+  "version": "1.0.0",
+  "publisher": "cognis",
+  "license": "Apache-2.0",
+  "summary": "A software engineer that implements, tests and reviews changes in your repositories.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "template": true,
+  "requires_cognis": null,
+  "agent_brief_asset": "setup.md",
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name", "executor_id"],
+    "properties": {
+      "name": {
+        "type": "string",
+        "title": "Name",
+        "pattern": "\\S",
+        "maxLength": 80,
+        "default": "Coding agent"
+      },
+      "executor_id": {
+        "type": "string",
+        "title": "Computer",
+        "description": "The computer with your repositories, where the agent edits, builds and tests.",
+        "x-cognis": "executor"
+      },
+      "memory": {
+        "type": "boolean",
+        "title": "Remember things between chats",
+        "default": true
+      }
+    }
+  },
+  "resources": [
+    {
+      "key": "agent",
+      "kind": "agent",
+      "name": {"$eval": "config.name"},
+      "description": "A software engineer for your repositories.",
+      "instructions": {"$asset": "instructions.md"},
+      "executor": {"$eval": "config.executor_id"},
+      "capabilities": {
+        "memory_backend": {"$eval": "('notes' if 'notes' in platform.memory_backends else ('mnemory' if 'mnemory' in platform.memory_backends else 'none')) if config.memory else 'none'"},
+        "intaris_evaluation": {"$eval": "'rules' if 'rules' in platform.intaris_evaluations else 'balanced'"}
+      },
+      "profiles": {
+        "worker": {"grade": "fast", "effort": "high", "description": "Small, fully specified changes."},
+        "developer": {"grade": "standard", "effort": "medium", "description": "Everyday implementation and fixes."},
+        "senior": {"grade": "smart", "effort": "medium", "description": "Changes across several parts that must fit together."},
+        "deep": {"grade": "smart", "effort": "xhigh", "description": "Hard bugs, races and migrations with an open question."},
+        "architect": {"grade": "smart", "effort": "high", "description": "Design, planning and review of larger work.", "instructions": "Plan and review; do not edit files unless asked."},
+        "critical": {"grade": "frontier", "effort": "high", "description": "Second opinion on a risky decision."}
+      },
+      "default_profile": "developer",
+      "skills": [
+        {"skill_id": "cognis-coding", "auto_load": true},
+        {"skill_id": "cognis-frontend-engineering"}
+      ],
+      "directed_by": "main"
+    },
+    {
+      "key": "hook.memory",
+      "kind": "hook_assignment",
+      "when": {"$eval": "config.memory and ('notes' in platform.memory_backends or 'mnemory' in platform.memory_backends)"},
+      "agent_id": {"$eval": "res.agent.id"},
+      "hook": "system:memory-consolidation",
+      "on_remove": "keep"
+    },
+    {
+      "key": "hook.learning",
+      "kind": "hook_assignment",
+      "agent_id": {"$eval": "res.agent.id"},
+      "hook": "system:self-improvement",
+      "on_remove": "keep"
+    }
+  ]
+}

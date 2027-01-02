@@ -300,7 +300,7 @@ describe('data_table expandable list rows', () => {
     ],
     rows: [
       { id: 'a', text: 'Renew the hosting contract?', marker: 'overdue 3 d', tone: 'critical', kind: 'Decide', kind_icon: 'scale', kind_hue: 'violet', due: '11. 12.', by: 'riker', notes: longText },
-      { id: 'b', text: 'Pick the garden furniture', marker: '', kind: 'Decide', kind_icon: 'scale', kind_hue: 'violet', due: '', by: 'lumi', notes: '' },
+      { id: 'b', text: 'Pick the garden furniture', marker: '', kind: 'Decide', kind_icon: 'scale', kind_hue: 'violet', due: '', by: 'mara', notes: '' },
     ],
     ...changes,
   });

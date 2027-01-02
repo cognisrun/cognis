@@ -12,6 +12,8 @@ from cognis.api.models import (
     ExecutorUpdateRequest,
     LLMProviderRequest,
     LLMProviderUpdateRequest,
+    ModelModeRequest,
+    ModelPlanApplyRequest,
     ModelRoutingUpdateRequest,
     StepProfileCreateRequest,
     StepProfileUpdateRequest,
@@ -24,6 +26,7 @@ from cognis.models.tool import (
     ToolSource,
     ToolValueSemantics,
 )
+from cognis.providers.llm.model_plans import GRADES
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
 from cognis.tools.builtin.credential_management import MANAGE_CREDENTIALS_TOOL
 
@@ -262,6 +265,20 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                     )
                 ],
                 _operation(
+                    "discovery_refresh",
+                    _EXECUTE,
+                    "Ask one provider (or every active one when provider_id is omitted) for its "
+                    "models now, save new ones, retire missing ones and recompute the grades. "
+                    "Cognis also does this every few hours.",
+                    _PROVIDER,
+                ),
+                _operation(
+                    "capabilities_get",
+                    _READ,
+                    "Which features (chat, images, speech, video, embedding, attachments) have "
+                    "a model, and whether memory or guardrails need companion models.",
+                ),
+                _operation(
                     "enrich_models",
                     _EXECUTE,
                     "Resolve model metadata without saving overrides.",
@@ -309,7 +326,8 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
         ),
         _definition(
             "manage_routes",
-            "Manage custom named inference routes and global task-to-model bindings.",
+            "Manage model grades (cognis/fast|standard|smart|frontier) and plans, custom named "
+            "inference routes, global task-to-model bindings, and model update offers.",
             [
                 _operation("named_list", _READ, "List visible custom routes."),
                 _operation(
@@ -374,6 +392,79 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                     "Explain the real inference plan without making an inference request.",
                     {"model": _ID, "task_type": _ID},
                     ("model",),
+                ),
+                _operation(
+                    "grades_get",
+                    _READ,
+                    "Read the grades the person's agents use: their own (owner_scope user) "
+                    "first, else the instance's; model family and version, targets, auto or "
+                    "pinned, and the plan that filled them.",
+                ),
+                _operation(
+                    "plans_list",
+                    _READ,
+                    "List plans: what each would fill from the shared providers (the "
+                    "instance's grades, system_grades names the ones it has) and from the "
+                    "person's own providers (personal_plans).",
+                ),
+                _operation(
+                    "plan_apply",
+                    _UPDATE,
+                    "Fill grades from a plan. scope user fills only the person's own "
+                    "grades from their own providers, e.g. their Claude subscription; the "
+                    "default global fills the instance's grades from the shared providers "
+                    "(administrators). Pinned grades keep their models; preview shows the "
+                    "changes.",
+                    {
+                        key: value
+                        for key, value in _model_schema(ModelPlanApplyRequest)["properties"].items()
+                        # preview is the tool's dry run.
+                        if key != "dry_run"
+                    },
+                    ("plan_id",),
+                ),
+                _operation(
+                    "mode_set",
+                    _UPDATE,
+                    "Set a grade or a task binding to auto (Cognis chooses and updates it) or "
+                    "pinned (it changes only when its model is retired). Name exactly one of "
+                    "grade or task_type. version_policy latest moves a grade to new versions "
+                    "of its family; pinned offers them instead. scope user sets the person's "
+                    "own grade; the default global sets the instance's (administrators).",
+                    {
+                        "grade": {"type": "string", "enum": list(GRADES)},
+                        "task_type": _ID,
+                        "scope": {"type": "string", "enum": ["global", "user"]},
+                        **_model_schema(ModelModeRequest)["properties"],
+                    },
+                    ("mode",),
+                ),
+                _operation(
+                    "reconcile",
+                    _EXECUTE,
+                    "Recompute grades and automatic bindings from the providers now.",
+                ),
+                _operation(
+                    "offers_list",
+                    _READ,
+                    "List model offers: newer versions for pinned subjects and retired models "
+                    "without a replacement.",
+                    {"status": {"type": "string", "enum": ["open", "unresolved", "all"]}},
+                ),
+                _operation(
+                    "offer_accept",
+                    _UPDATE,
+                    "Move the offer's subject to the offered model; fails if the subject "
+                    "changed since the offer.",
+                    {"offer_id": _ID},
+                    ("offer_id",),
+                ),
+                _operation(
+                    "offer_dismiss",
+                    _UPDATE,
+                    "Keep the current model; this version is not offered again.",
+                    {"offer_id": _ID},
+                    ("offer_id",),
                 ),
             ],
         ),

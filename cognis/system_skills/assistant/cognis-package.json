@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "id": "cognis.assistant",
+  "name": "Assistant",
+  "version": "1.0.0",
+  "publisher": "cognis",
+  "license": "Apache-2.0",
+  "summary": "A personal assistant for everyday work: answers, plans, writes and follows up.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "template": true,
+  "requires_cognis": null,
+  "agent_brief_asset": "setup.md",
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["name", "executor_id"],
+    "properties": {
+      "name": {
+        "type": "string",
+        "title": "Name",
+        "pattern": "\\S",
+        "maxLength": 80,
+        "default": "Assistant"
+      },
+      "executor_id": {
+        "type": "string",
+        "title": "Computer",
+        "description": "The computer where the assistant runs its tools.",
+        "x-cognis": "executor"
+      },
+      "memory": {
+        "type": "boolean",
+        "title": "Remember things between chats",
+        "default": true
+      }
+    }
+  },
+  "resources": [
+    {
+      "key": "agent",
+      "kind": "agent",
+      "name": {"$eval": "config.name"},
+      "description": "A personal assistant for everyday work.",
+      "instructions": {"$asset": "instructions.md"},
+      "executor": {"$eval": "config.executor_id"},
+      "capabilities": {
+        "memory_backend": {"$eval": "('notes' if 'notes' in platform.memory_backends else ('mnemory' if 'mnemory' in platform.memory_backends else 'none')) if config.memory else 'none'"},
+        "intaris_evaluation": {"$eval": "'rules' if 'rules' in platform.intaris_evaluations else 'balanced'"}
+      },
+      "profiles": {
+        "chat": {"grade": "smart", "effort": "low", "description": "Quick answers and conversation."},
+        "default": {"grade": "smart", "effort": "medium", "description": "Everyday work."},
+        "smart": {"grade": "smart", "effort": "high", "description": "Harder questions and careful writing."},
+        "critical": {"grade": "frontier", "effort": "high", "description": "Decisions where mistakes are costly."},
+        "worker": {"grade": "standard", "effort": "medium", "description": "Routine background work and scheduled tasks."}
+      },
+      "default_profile": "default",
+      "directed_by": "own",
+      "main_assistant": true
+    },
+    {
+      "key": "hook.memory",
+      "kind": "hook_assignment",
+      "when": {"$eval": "config.memory and ('notes' in platform.memory_backends or 'mnemory' in platform.memory_backends)"},
+      "agent_id": {"$eval": "res.agent.id"},
+      "hook": "system:memory-consolidation",
+      "on_remove": "keep"
+    },
+    {
+      "key": "hook.learning",
+      "kind": "hook_assignment",
+      "agent_id": {"$eval": "res.agent.id"},
+      "hook": "system:self-improvement",
+      "on_remove": "keep"
+    }
+  ]
+}

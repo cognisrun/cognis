@@ -80,13 +80,13 @@ test.describe('sources, borders and contents', () => {
     await open(page, 'chat card');
     const sources = page.locator('[data-rich-block-type="source_list"]');
     await expect(sources.getByRole('heading', { name: 'Sources' })).toBeVisible();
-    const pr = sources.locator('li', { hasText: 'Importer #6772' });
+    const pr = sources.locator('li', { hasText: 'Catalogue #42' });
     await expect(pr).toContainText('GitHub PR · github.com');
-    await expect(pr).toContainText('Mapping and encoding fix.');
+    await expect(pr).toContainText('Label and date format fix.');
     await expect(sources.locator('li', { hasText: 'Config answer' })).toContainText('Email · mail.google.com');
-    await expect(sources.locator('li', { hasText: 'BLR/SJC' })).toContainText('Slack · acme.slack.com');
+    await expect(sources.locator('li', { hasText: 'North/South' })).toContainText('Slack · acme.slack.com');
     await expect(sources.locator('li', { hasText: 'Plain link' })).toContainText('Web · example.org');
-    await expect(pr.getByRole('link')).toHaveAttribute('title', 'https://github.com/acme/importer/pull/6772');
+    await expect(pr.getByRole('link')).toHaveAttribute('title', 'https://github.com/acme/catalogue/pull/42');
     await sources.scrollIntoViewIfNeeded();
     await testInfo.attach('sources.png', { body: await page.screenshot(), contentType: 'image/png' });
   });

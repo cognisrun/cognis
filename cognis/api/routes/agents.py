@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import Awaitable, Collection, Mapping
+from collections.abc import Awaitable, Collection, Iterator, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from cognis.api.common import (
@@ -33,10 +33,13 @@ from cognis.api.models import (
     AgentGrantOverrideUpdateRequest,
     AgentGrantResponse,
     AgentGrantUpdateRequest,
+    AgentMemoryImportRequest,
+    AgentMemoryImportResponse,
     AgentProjectAssignmentResponse,
     AgentProjectConsentRequest,
     AgentResponse,
     AgentSkillUsageResponse,
+    AgentTemplateResponse,
     AgentUpdateRequest,
     ContextWindowOptionResponse,
     ContextWindowPreviewRequest,
@@ -46,9 +49,19 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import agent_to_response, project_agent_to_response
 from cognis.core.a2a.agents import is_remote_grant
-from cognis.core.agent_management import live_agent_profile_references
-from cognis.core.agent_profiles import resolve_agent_profile, validate_agent_profile_configuration
-from cognis.core.agent_registry import SYSTEM_AGENTS, validate_agent_id
+from cognis.core.agent_registry import SYSTEM_AGENTS
+from cognis.core.agent_writes import (
+    AGENT_ROW_FIELDS,
+    AgentWriteError,
+    identity_changed,
+    insert_agent,
+    new_agent_capabilities,
+    new_agent_definition,
+    prepare_agent_update,
+    refuse_inference_only_bindings,
+    sync_agent_identity,
+    sync_metadata,
+)
 from cognis.core.avatar_access import delete_removed_agent_avatar
 from cognis.core.context_window_preview import (
     CONTEXT_WINDOW_LIMIT_ANCHORS,
@@ -57,13 +70,7 @@ from cognis.core.context_window_preview import (
     context_window_options,
     no_effect_from_limit,
 )
-from cognis.core.executor_rules import (
-    ExecutorRulesError,
-    executor_rules_of,
-    keep_executor_rules,
-    validate_executor_rules,
-    without_executor_rules,
-)
+from cognis.core.executor_rules import without_executor_rules
 from cognis.core.federation.errors import FederationSharingError
 from cognis.core.federation.grants import FederationGrant
 from cognis.core.image_variants import avatar_image_url
@@ -82,18 +89,24 @@ from cognis.core.system_agent_overrides import (
 from cognis.logging import get_logger
 from cognis.models.agent import (
     MIN_CONTEXT_WINDOW_LIMIT,
-    NEW_AGENT_CAPABILITIES,
     AgentDefinition,
 )
 from cognis.ownership import normalize_executor_scope
-from cognis.providers.backends import get_backend
+from cognis.providers.memory.migration import (
+    copy_mnemory_to_notes,
+    copy_notes_to_mnemory,
+    import_lease_key,
+    person_import_lease_key,
+)
 from cognis.providers.memory.policy import memory_backend_descriptors
+from cognis.store.coordination import DatabaseLeaseStore
 from cognis.store.models import Schedule, Task
 from cognis.store.project_queries import (
     list_agent_project_assignments,
     list_project_shared_agents_for_user,
 )
 from cognis.store.queries import (
+    AgentWriteConflict,
     add_secondary_binding,
     create_agent,
     create_agent_grant,
@@ -126,52 +139,27 @@ router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 
 
 @router.get("/memory-backends")
-async def list_memory_backends(request: Request) -> dict[str, list[dict[str, Any]]]:
-    """Return authoritative provider-owned memory configuration metadata."""
+async def list_memory_backends(request: Request) -> dict[str, Any]:
+    """Return the installed memory backends and the one new agents get."""
 
     require_current_user(request)
-    return {"items": memory_backend_descriptors()}
-
-
-def _sync_metadata(synced: bool, error_detail: str | None = None) -> dict[str, object]:
+    memory = request.app.state.providers.memory
     return {
-        "personality_synced": synced,
-        "personality_sync_error": error_detail,
-        "personality_sync_checked_at": datetime.now(UTC).isoformat(),
+        "items": memory_backend_descriptors(memory.installed),
+        "new_agent_default": memory.new_agent_backend,
     }
 
 
-def _validate_agent_definition_payload(
-    payload: dict[str, object],
-    *,
-    allowed_unavailable_memory_backend: str | None = None,
-    allowed_unavailable_memory_options: dict[str, object] | None = None,
-    allowed_unavailable_profile_memory_options: dict[str, dict[str, object]] | None = None,
-) -> AgentDefinition:
+@contextlib.contextmanager
+def _agent_write_errors() -> Iterator[None]:
     try:
-        definition = AgentDefinition.model_validate(payload)
-        try:
-            get_backend("memory", definition.capabilities.memory_backend)
-        except ValueError:
-            if (
-                definition.capabilities.memory_backend != allowed_unavailable_memory_backend
-                or definition.capabilities.memory_backend_options
-                != (allowed_unavailable_memory_options or {})
-                or {
-                    profile_id: dict(profile.memory_backend_options)
-                    for profile_id, profile in definition.agent_profiles.items()
-                    if profile.memory_backend_options
-                }
-                != (allowed_unavailable_profile_memory_options or {})
-            ):
-                raise ValueError(
-                    f"Unknown memory_backend {definition.capabilities.memory_backend!r}"
-                ) from None
-        validate_agent_profile_configuration(definition)
-        resolve_agent_profile(definition, None, source="agent_default")
-    except (ValidationError, ValueError) as exc:
-        raise api_exception(400, "validation_error", str(exc)) from exc
-    return definition
+        yield
+    except AgentWriteError as exc:
+        raise api_exception(exc.status, exc.code, exc.message) from exc
+    except AgentWriteConflict as exc:
+        raise api_exception(
+            409, "conflict", "The agent changed meanwhile; reload it and try again."
+        ) from exc
 
 
 def _grant_to_response(
@@ -223,96 +211,6 @@ async def _remote[T](operation: Awaitable[T]) -> T:
         raise api_exception(exc.status, exc.code, str(exc)) from exc
 
 
-def _validate_agent_execution(execution: object) -> None:
-    """Validate ``execution`` field on agent create/update payloads.
-
-    Stage 36: validates ``additional_executors`` if present. Each entry must
-    be a dict with exactly one of ``executor_id`` (non-empty string) or
-    ``executor_selector`` (non-empty mapping). Optional ``description`` (str).
-    """
-
-    if execution is None:
-        return
-    if not isinstance(execution, dict):
-        raise api_exception(400, "validation_error", "execution must be an object")
-
-    primary_id = execution.get("executor_id")
-    if primary_id is not None and not (isinstance(primary_id, str) and primary_id.strip()):
-        raise api_exception(
-            400, "validation_error", "execution.executor_id must be a non-empty string"
-        )
-    primary_selector = execution.get("executor_selector")
-    if primary_selector is not None and (
-        not isinstance(primary_selector, dict) or not primary_selector
-    ):
-        raise api_exception(
-            400,
-            "validation_error",
-            "execution.executor_selector must be a non-empty object",
-        )
-
-    rules = executor_rules_of(execution)
-    if rules is not None:
-        try:
-            validate_executor_rules(rules)
-        except ExecutorRulesError as exc:
-            raise api_exception(400, "validation_error", f"execution.{exc}") from exc
-
-    raw_additional = execution.get("additional_executors")
-    if raw_additional is None:
-        return
-    if not isinstance(raw_additional, list):
-        raise api_exception(
-            400,
-            "validation_error",
-            "execution.additional_executors must be a list",
-        )
-    seen_ids: set[str] = set()
-    if isinstance(primary_id, str) and primary_id.strip():
-        seen_ids.add(primary_id.strip())
-    for index, entry in enumerate(raw_additional):
-        path = f"execution.additional_executors[{index}]"
-        if not isinstance(entry, dict):
-            raise api_exception(400, "validation_error", f"{path} must be an object")
-        entry_id = entry.get("executor_id")
-        entry_selector = entry.get("executor_selector")
-        has_id = isinstance(entry_id, str) and bool(entry_id.strip())
-        has_selector = isinstance(entry_selector, dict) and bool(entry_selector)
-        if has_id == has_selector:
-            raise api_exception(
-                400,
-                "validation_error",
-                f"{path} must specify exactly one of executor_id or executor_selector",
-            )
-        if isinstance(entry_id, str) and has_id:
-            normalized_id = entry_id.strip()
-            if normalized_id in seen_ids:
-                raise api_exception(
-                    400,
-                    "validation_error",
-                    f"{path} duplicates executor_id '{normalized_id}' "
-                    "(also a primary or earlier additional binding)",
-                )
-            seen_ids.add(normalized_id)
-        if isinstance(entry_selector, dict) and has_selector:
-            for k, v in entry_selector.items():
-                if not isinstance(k, str) or not k.strip():
-                    raise api_exception(
-                        400,
-                        "validation_error",
-                        f"{path}.executor_selector keys must be non-empty strings",
-                    )
-                if not isinstance(v, (str, int, bool)):
-                    raise api_exception(
-                        400,
-                        "validation_error",
-                        f"{path}.executor_selector values must be strings, ints, or bools",
-                    )
-        description = entry.get("description")
-        if description is not None and not isinstance(description, str):
-            raise api_exception(400, "validation_error", f"{path}.description must be a string")
-
-
 def _normalized_grantee_execution(payload: dict[str, object] | None) -> dict[str, object]:
     if not isinstance(payload, dict):
         return {}
@@ -340,7 +238,7 @@ async def _persist_sync_metadata(
         row = await get_agent(session, agent_id)
         if row is None:
             return
-        row.sync_metadata = _sync_metadata(synced, error_detail)
+        row.sync_metadata = sync_metadata(synced, error_detail)
         await session.commit()
 
 
@@ -398,102 +296,31 @@ async def create_agent_route(request: Request, payload: AgentCreateRequest) -> A
     if not agent_id:
         agent_id = slugify(payload.name)
 
-    # Validate agent_id — system: prefix is reserved
-    try:
-        validate_agent_id(agent_id)
-    except ValueError as exc:
-        raise api_exception(400, "validation_error", str(exc)) from exc
-
-    # Stage 36: validate execution.additional_executors structure (if any)
-    _validate_agent_execution(payload.execution)
-    await require_agent_tools_step_profile(request.app.state.step_profile_registry, payload.tools)
-
     # Use display_name as alias for name (backward compat)
     name = payload.name or payload.display_name or agent_id
-    definition_payload = {
-        "agent_id": agent_id,
-        "owner_email": user.email,
-        "name": name,
-        "display_name": name,
-        "description": payload.description,
-        "system_prompt": payload.system_prompt,
-        "personality": payload.personality,
-        "skills": payload.skills,
-        "tools": payload.tools,
-        "permissions": payload.permissions,
-        "llm_config": payload.llm_config,
-        "capabilities": {**NEW_AGENT_CAPABILITIES, **(payload.capabilities or {})},
-        "agent_profiles": payload.agent_profiles or {},
-        "default_agent_profile_id": payload.default_agent_profile_id,
-        "execution": payload.execution,
-        "avatar_image_id": payload.avatar_image_id,
-        "agent_type": payload.agent_type,
-        "status": payload.status,
-    }
-    definition = _validate_agent_definition_payload(dict(definition_payload))
-    if definition.agent_type == "primary" and definition.status == "active":
-        from cognis.core.runtime import ExecutorConfigurationError, require_explicit_executor
-
-        try:
-            require_explicit_executor(definition.execution)
-        except ExecutorConfigurationError as exc:
-            raise api_exception(400, "executor_configuration_invalid", str(exc)) from exc
-
-    async with request.app.state.session_factory() as session:
-        existing = await get_agent(session, agent_id)
-        if existing is not None:
-            raise api_exception(409, "conflict", "Agent already exists")
-        row = await create_agent(
-            session,
+    fields = {key: getattr(payload, key) for key in AGENT_ROW_FIELDS}
+    with _agent_write_errors():
+        definition = new_agent_definition(
             agent_id=agent_id,
             owner_email=user.email,
             name=name,
-            display_name=name,  # keep display_name = name for backward compat
-            description=payload.description,
-            system_prompt=payload.system_prompt,
-            personality=payload.personality,
-            skills=payload.skills,
-            tools=payload.tools,
-            permissions=payload.permissions,
-            llm_config=payload.llm_config,
-            capabilities=definition.capabilities.model_dump(mode="json"),
-            agent_profiles=payload.agent_profiles,
-            default_agent_profile_id=payload.default_agent_profile_id,
-            execution=payload.execution,
-            avatar_image_id=payload.avatar_image_id,
-            agent_type=payload.agent_type,
-            status=payload.status,
+            fields=fields,
+            memory=request.app.state.providers.memory,
         )
+    await require_agent_tools_step_profile(request.app.state.step_profile_registry, payload.tools)
+
+    async with request.app.state.session_factory() as session:
+        with _agent_write_errors():
+            row = await insert_agent(session, definition, fields)
         await session.commit()
         await session.refresh(row)
 
-    try:
-        replace_identity = getattr(
-            request.app.state.providers.memory,
-            "replace_bootstrap_identity",
-            None,
-        )
-        if callable(replace_identity):
-            await asyncio.wait_for(
-                replace_identity(definition, previous_content=None, allow_legacy_cleanup=True),
-                timeout=60.0,
-            )
-        else:
-            await asyncio.wait_for(
-                request.app.state.providers.memory.bootstrap_agent(definition),
-                timeout=60.0,
-            )
-        await _persist_sync_metadata(request, agent_id, True)
-        row.sync_metadata = _sync_metadata(True)
-    except Exception as exc:
-        safe_detail = sanitize_client_error_detail(exc, fallback="Mnemory bootstrap failed")
-        logger.warning(
-            "Mnemory personality bootstrap failed for agent (retry via sync-personality)",
-            extra={"extra_data": {"agent_id": agent_id}},
-            exc_info=True,
-        )
-        await _persist_sync_metadata(request, agent_id, False, safe_detail)
-        row.sync_metadata = _sync_metadata(False, safe_detail)
+    row.sync_metadata = await sync_agent_identity(
+        request.app.state.session_factory,
+        request.app.state.providers.memory,
+        row,
+        previous_content=None,
+    )
     return agent_to_response(row, viewer_email=user.email)
 
 
@@ -612,9 +439,6 @@ async def update_agent_route(
     forbid_mutation_for_viewer(request)
     if agent_id in SYSTEM_AGENTS:
         return await _update_system_agent_route(request, agent_id, payload)
-    # Stage 36: validate execution.additional_executors structure (if any)
-    if "execution" in payload.model_fields_set:
-        _validate_agent_execution(payload.execution)
     if "tools" in payload.model_fields_set:
         await require_agent_tools_step_profile(
             request.app.state.step_profile_registry, payload.tools
@@ -624,118 +448,35 @@ async def update_agent_route(
         if row is None:
             raise api_exception(404, "not_found", "Agent not found")
         await check_agent_access(request, row, required="edit")
-        previous_definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
-        updates = payload.model_dump(exclude_unset=True)
-        if "execution" in updates:
-            updates["execution"] = keep_executor_rules(updates["execution"], row.execution)
-        if isinstance(updates.get("capabilities"), dict):
-            updates["capabilities"].setdefault(
-                "intaris_evaluation", previous_definition.capabilities.intaris_evaluation
+        with _agent_write_errors():
+            updates, previous_definition = await prepare_agent_update(
+                session,
+                row,
+                payload.model_dump(exclude_unset=True),
+                memory=request.app.state.providers.memory,
             )
-            updates["capabilities"].setdefault(
-                "approval_mode", previous_definition.capabilities.approval_mode
+        profile_changed = bool({"name", "display_name", "avatar_image_id"} & updates.keys())
+        sync_identity = identity_changed(row, updates)
+        with _agent_write_errors():
+            ok = await update_agent(
+                session,
+                agent_id,
+                updates=updates,
             )
-            updates["capabilities"].setdefault(
-                "analytics_enabled", previous_definition.capabilities.analytics_enabled
-            )
-        profile_fields = {"name", "display_name", "avatar_image_id"}
-        identity_fields = {"system_prompt", "personality"}
-        profile_changed = bool(profile_fields & updates.keys())
-        identity_changed = any(
-            field in updates and getattr(row, field) != updates[field] for field in identity_fields
-        )
-        if row.agent_type == "primary" and updates.get("status") == "active":
-            from cognis.core.runtime import ExecutorConfigurationError, require_explicit_executor
-
-            try:
-                require_explicit_executor(updates.get("execution", row.execution))
-            except ExecutorConfigurationError as exc:
-                raise api_exception(400, "executor_configuration_invalid", str(exc)) from exc
-        if {
-            "agent_profiles",
-            "default_agent_profile_id",
-            "llm_config",
-            "capabilities",
-        } & updates.keys():
-            candidate = agent_to_response(row).model_dump()
-            candidate.update(updates)
-            candidate_definition = _validate_agent_definition_payload(
-                candidate,
-                allowed_unavailable_memory_backend=(
-                    previous_definition.capabilities.memory_backend
-                ),
-                allowed_unavailable_memory_options=(
-                    previous_definition.capabilities.memory_backend_options
-                ),
-                allowed_unavailable_profile_memory_options={
-                    profile_id: dict(profile.memory_backend_options)
-                    for profile_id, profile in previous_definition.agent_profiles.items()
-                    if profile.memory_backend_options
-                },
-            )
-            if "agent_profiles" in updates:
-                for profile_id, previous_profile in previous_definition.agent_profiles.items():
-                    candidate_profile = candidate_definition.agent_profiles.get(profile_id)
-                    if previous_profile.enabled and (
-                        candidate_profile is None or not candidate_profile.enabled
-                    ):
-                        references = await live_agent_profile_references(
-                            session, agent_id, profile_id
-                        )
-                        if references:
-                            details = ", ".join(
-                                f"{kind}={count}" for kind, count in sorted(references.items())
-                            )
-                            raise api_exception(
-                                409,
-                                "profile_in_use",
-                                f"Runtime profile is in use: {details}",
-                            )
-            if "capabilities" in updates:
-                updates["capabilities"] = candidate_definition.capabilities.model_dump(mode="json")
-        ok = await update_agent(
-            session,
-            agent_id,
-            updates=updates,
-        )
         if not ok:
             raise api_exception(400, "validation_error", "Agent update failed")
         await session.commit()
         await session.refresh(row)
 
-    if identity_changed:
-        definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
-        previous_content = (
-            previous_definition.compose_personality() or previous_definition.system_prompt
+    if sync_identity:
+        row.sync_metadata = await sync_agent_identity(
+            request.app.state.session_factory,
+            request.app.state.providers.memory,
+            row,
+            previous_content=(
+                previous_definition.compose_personality() or previous_definition.system_prompt
+            ),
         )
-        try:
-            replace_identity = getattr(
-                request.app.state.providers.memory, "replace_bootstrap_identity", None
-            )
-            if callable(replace_identity):
-                await asyncio.wait_for(
-                    replace_identity(
-                        definition,
-                        previous_content=previous_content,
-                        allow_legacy_cleanup=True,
-                    ),
-                    timeout=60.0,
-                )
-            else:
-                await asyncio.wait_for(
-                    request.app.state.providers.memory.bootstrap_agent(definition),
-                    timeout=60.0,
-                )
-            await _persist_sync_metadata(request, agent_id, True)
-            row.sync_metadata = _sync_metadata(True)
-        except Exception as exc:
-            safe_detail = sanitize_client_error_detail(exc, fallback="Mnemory bootstrap failed")
-            logger.warning(
-                "Mnemory personality bootstrap failed during agent update",
-                extra={"extra_data": {"agent_id": agent_id, "error_detail": safe_detail}},
-            )
-            await _persist_sync_metadata(request, agent_id, False, safe_detail)
-            row.sync_metadata = _sync_metadata(False, safe_detail)
 
     if profile_changed:
         from cognis.core.events import Event, EventType
@@ -821,6 +562,8 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
         assert definition is not None
         new_agent_id = f"{slugify(definition.name)}-{uuid.uuid4().hex[:6]}"
         async with request.app.state.session_factory() as session:
+            with _agent_write_errors():
+                await refuse_inference_only_bindings(session, user.email, definition.execution)
             row = await create_agent(
                 session,
                 agent_id=new_agent_id,
@@ -840,7 +583,8 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
                 else None,
                 capabilities={
                     **definition.capabilities.model_dump(mode="json"),
-                    **NEW_AGENT_CAPABILITIES,
+                    "memory_backend_options": {},
+                    **new_agent_capabilities(None, request.app.state.providers.memory),
                 },
                 agent_profiles={
                     profile_id: profile.model_dump(mode="json", exclude_none=True)
@@ -867,6 +611,13 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
         new_agent_id = (
             f"{slugify(source_row.display_name or source_row.name)}-{uuid.uuid4().hex[:6]}"
         )
+        execution = (
+            source_row.execution
+            if source_row.owner_email == user.email
+            else without_executor_rules(source_row.execution)
+        )
+        with _agent_write_errors():
+            await refuse_inference_only_bindings(session, user.email, execution)
         new_row = await create_agent(
             session,
             agent_id=new_agent_id,
@@ -886,9 +637,7 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
                 for profile_id, profile in source_definition.agent_profiles.items()
             },
             default_agent_profile_id=source_definition.default_agent_profile_id,
-            execution=source_row.execution
-            if source_row.owner_email == user.email
-            else without_executor_rules(source_row.execution),
+            execution=execution,
             avatar_image_id=source_row.avatar_image_id,
             agent_type=source_row.agent_type,
             status="draft",
@@ -960,11 +709,11 @@ async def activate_agent(request: Request, agent_id: str) -> AgentResponse:
     definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
     try:
         await asyncio.wait_for(
-            request.app.state.providers.memory.bootstrap_agent(definition),
+            request.app.state.providers.memory.for_agent(definition).bootstrap_agent(definition),
             timeout=60.0,
         )
         await _persist_sync_metadata(request, agent_id, True)
-        row.sync_metadata = _sync_metadata(True)
+        row.sync_metadata = sync_metadata(True)
     except Exception as exc:
         safe_detail = sanitize_client_error_detail(exc, fallback="Mnemory bootstrap failed")
         logger.warning(
@@ -973,7 +722,7 @@ async def activate_agent(request: Request, agent_id: str) -> AgentResponse:
             exc_info=True,
         )
         await _persist_sync_metadata(request, agent_id, False, safe_detail)
-        row.sync_metadata = _sync_metadata(False, safe_detail)
+        row.sync_metadata = sync_metadata(False, safe_detail)
     return agent_to_response(row, viewer_email=require_current_user(request).email)
 
 
@@ -991,6 +740,83 @@ async def suspend_agent(request: Request, agent_id: str) -> AgentResponse:
     return agent_to_response(row, viewer_email=require_current_user(request).email)
 
 
+# Longer than any import takes; a replica that dies mid-import frees it after this.
+MEMORY_IMPORT_LEASE_SECONDS = 600
+
+
+@router.post("/{agent_id}/memory/import", response_model=AgentMemoryImportResponse)
+async def import_agent_memories(
+    request: Request, agent_id: str, body: AgentMemoryImportRequest
+) -> AgentMemoryImportResponse:
+    """Copy the caller's memories with this agent from ``source`` into its current backend.
+
+    Running it again copies only what is new; imports into one agent's memory of
+    one person run one at a time (409 ``memory_import_running`` otherwise). Only
+    the agent's owner can import, and both backends must be installed.
+    """
+    forbid_mutation_for_viewer(request)
+    async with request.app.state.session_factory() as session:
+        row = await get_agent(session, agent_id)
+    if row is None:
+        raise api_exception(404, "not_found", "Agent not found")
+    access = await check_agent_access(request, row, required="edit")
+    definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
+    target = definition.capabilities.memory_backend
+    memory = request.app.state.providers.memory
+    if {body.source, target} != {"mnemory", "notes"}:
+        raise api_exception(
+            409,
+            "memory_import_unsupported",
+            "Memories can be copied between Mnemory and notes only, into the agent's current "
+            "memory backend.",
+        )
+    missing = sorted({body.source, target} - set(memory.installed))
+    if missing:
+        raise api_exception(
+            409,
+            "memory_backend_unavailable",
+            f"Memory backend not installed: {', '.join(missing)}",
+        )
+    user_email = access.user.email
+    leases = DatabaseLeaseStore(request.app.state.session_factory)
+    run_id = uuid.uuid4().hex
+    held = []
+    try:
+        # The agent's memory of the person, then the person's memory that all
+        # their agents share; acquired in this order everywhere.
+        for key in (import_lease_key(agent_id, user_email), person_import_lease_key(user_email)):
+            lease = await leases.acquire(
+                key, f"memory_import:{run_id}", ttl_seconds=MEMORY_IMPORT_LEASE_SECONDS
+            )
+            if lease is None:
+                raise api_exception(
+                    409,
+                    "memory_import_running",
+                    "An import into this agent's memory or the person's shared memory is "
+                    "already running. Try again when it ends.",
+                )
+            held.append(lease)
+        if body.source == "mnemory":
+            result = await copy_mnemory_to_notes(
+                memory.provider("mnemory"),
+                memory.provider("notes"),
+                agent_id=agent_id,
+                user_email=user_email,
+                run_id=run_id,
+            )
+        else:
+            result = await copy_notes_to_mnemory(
+                memory.provider("notes"),
+                memory.provider("mnemory"),
+                agent_id=agent_id,
+                user_email=user_email,
+            )
+    finally:
+        for lease in held:
+            await leases.release(lease)
+    return AgentMemoryImportResponse(source=body.source, target=target, **result.as_dict())
+
+
 @router.post("/{agent_id}/sync-personality", response_model=dict)
 async def sync_personality(request: Request, agent_id: str) -> dict[str, bool]:
     forbid_mutation_for_viewer(request)
@@ -1002,17 +828,11 @@ async def sync_personality(request: Request, agent_id: str) -> dict[str, bool]:
     definition = AgentDefinition.model_validate(agent_to_response(row).model_dump())
     current_content = definition.compose_personality() or definition.system_prompt
     try:
-        replace_identity = getattr(
-            request.app.state.providers.memory, "replace_bootstrap_identity", None
+        await request.app.state.providers.memory.for_agent(definition).replace_bootstrap_identity(
+            definition,
+            previous_content=current_content,
+            allow_legacy_cleanup=True,
         )
-        if callable(replace_identity):
-            await replace_identity(
-                definition,
-                previous_content=current_content,
-                allow_legacy_cleanup=True,
-            )
-        else:
-            await request.app.state.providers.memory.bootstrap_agent(definition)
     except Exception as exc:
         safe_detail = sanitize_client_error_detail(exc, fallback="Mnemory bootstrap failed")
         await _persist_sync_metadata(request, agent_id, False, safe_detail)
@@ -1285,6 +1105,20 @@ async def remove_agent_binding(
     return {"ok": ok}
 
 
+@router.get("/{agent_id}/template", response_model=AgentTemplateResponse | None)
+async def get_agent_template(request: Request, agent_id: str) -> AgentTemplateResponse | None:
+    """The app setup (agent template) that made the agent, or null."""
+    from cognis.core.packages.agent_template import agent_template
+
+    async with request.app.state.session_factory() as session:
+        row = await get_agent(session, agent_id)
+        if row is None:
+            raise api_exception(404, "not_found", "Agent not found")
+        require_resource_owner(request, row.owner_email)
+        found = await agent_template(session, row.owner_email, agent_id)
+    return None if found is None else AgentTemplateResponse.model_validate(found)
+
+
 @router.get("/{agent_id}/shares", response_model=list[AgentGrantResponse])
 async def list_agent_shares(request: Request, agent_id: str) -> list[AgentGrantResponse]:
     async with request.app.state.session_factory() as session:
@@ -1355,6 +1189,8 @@ async def update_my_agent_share(
     user = require_current_user(request)
     execution = _normalized_grantee_execution(payload.execution)
     async with request.app.state.session_factory() as session:
+        with _agent_write_errors():
+            await refuse_inference_only_bindings(session, user.email, execution)
         row = await get_agent(session, agent_id)
         if row is None:
             raise api_exception(404, "not_found", "Agent not found")

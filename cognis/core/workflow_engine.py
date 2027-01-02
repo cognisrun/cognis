@@ -70,6 +70,7 @@ from cognis.core.initial_profile_selection import (
     classify_initial_profile,
 )
 from cognis.core.memory_subject import memory_subject_for
+from cognis.core.policy_acknowledgements import isolate_policy_acknowledgements
 from cognis.core.program_guidance import PYTHON_EXECUTE_TOOL_NAME
 from cognis.core.project_runtime import build_project_context_message
 from cognis.core.runtime import ResolvedStepRuntime, TransientExecutorUnavailable
@@ -2650,6 +2651,9 @@ class WorkflowEngine:
             action_override=on_timeout if outcome == "timeout" else None,
         )
 
+    # A task step is not a scheduler turn; it owns the acknowledgement of its own
+    # policy refresh so evaluation knows the step's effective profile.
+    @isolate_policy_acknowledgements
     async def _execute_tool_call_step(
         self,
         task: TaskModel,
@@ -4280,6 +4284,7 @@ class WorkflowEngine:
         )
         return True
 
+    @isolate_policy_acknowledgements
     async def _execute_run_step(
         self,
         task: TaskModel,

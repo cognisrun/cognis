@@ -7,7 +7,7 @@ import contextlib
 import hashlib
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -152,6 +152,10 @@ class _MemorySubjectConflictError(RuntimeError):
     """A queued item names another memory subject than its conversation; never sent."""
 
 
+class _MemoryVetoedError(RuntimeError):
+    """The agent's current memory backend or profile vetoes sending this item."""
+
+
 class RememberRetryQueue:
     """Retry queue with durable DB-backed mode and in-memory fallback.
 
@@ -164,6 +168,8 @@ class RememberRetryQueue:
         self,
         worker: Any,
         session_factory: Callable[[], Any] | None = None,
+        *,
+        backend_id: str = "mnemory",
         event_reader: Any | None = None,
         event_bus: EventBus | None = None,
         max_depth: int = 100,
@@ -175,8 +181,16 @@ class RememberRetryQueue:
         trusted_evidence_max_age_seconds: int = 3600,
         trusted_evidence_policy_fingerprint: str = "",
         trusted_evidence_admission_key: bytes = b"",
+        extraction_available: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.worker = worker
+        # Every send of this queue asks Mnemory to extract. Without a model for its
+        # extraction route (``mnemory.extraction_available``) items are vetoed
+        # at dispatch, as a verbatim turn would not have queued them.
+        self._extraction_available = extraction_available
+        # The memory backend ``worker`` belongs to; an agent on any other
+        # backend has its queued items vetoed.
+        self.backend_id = backend_id
         self._session_factory = session_factory
         self._event_reader = event_reader
         self._event_bus = event_bus
@@ -931,41 +945,10 @@ class RememberRetryQueue:
                     await self._process_evidence_item(item)
                     return
                 if await self._hard_memory_disable_applies(item.payload):
-                    QUEUE_SUCCESS.inc()
-                    if self._session_factory is not None and item.item_id is not None:
-                        async with self._session_factory() as session:
-                            now = await database_now(session)
-                            if item.payload.get("queue_kind") in {
-                                ORDINARY_USER_QUEUE_KIND,
-                                ORDINARY_ASSISTANT_QUEUE_KIND,
-                            }:
-                                await session.execute(
-                                    sa.update(RememberQueueRow)
-                                    .where(
-                                        RememberQueueRow.item_id == item.item_id,
-                                        RememberQueueRow.lease_token == item.lease_token,
-                                        RememberQueueRow.status == "leased",
-                                    )
-                                    .values(
-                                        status="completed",
-                                        lease_token=None,
-                                        lease_expires_at=None,
-                                        updated_at=now,
-                                    )
-                                )
-                            else:
-                                await session.execute(
-                                    sa.delete(RememberQueueRow)
-                                    .where(
-                                        RememberQueueRow.item_id == item.item_id,
-                                        RememberQueueRow.lease_token == item.lease_token,
-                                        RememberQueueRow.status == "leased",
-                                        RememberQueueRow.lease_expires_at > now,
-                                    )
-                                    .execution_options(synchronize_session=False)
-                                )
-                            await session.commit()
-                            await self._update_durable_depth_metric(session)
+                    await self._settle_vetoed(item)
+                    return
+                if await self._waits_for_extraction(item.payload):
+                    await self._release_pending(item, delay=self.backoff_max)
                     return
                 if item.payload.get("queue_kind") in {
                     ORDINARY_USER_QUEUE_KIND,
@@ -994,28 +977,45 @@ class RememberRetryQueue:
                     await self._assert_memory_subject(item.payload)
                     resolved_payload = await self._resolve_payload(item.payload)
                 if self._session_factory is not None and item.item_id is not None:
+                    # Dispatch fence: the agent may have changed its memory
+                    # backend or profile while the Intaris reads above ran. The
+                    # session and agent rows stay locked until `dispatching`
+                    # commits, so a change commits either before this check
+                    # (the item is vetoed) or after the item is `dispatching`.
+                    # An item committed as `dispatching` before the change may
+                    # still be sent, like a call already in flight when a turn
+                    # is cancelled. No lock is held across the send below.
                     async with self._session_factory() as session:
-                        now = await database_now(session)
-                        dispatched = await session.execute(
-                            sa.update(RememberQueueRow)
-                            .execution_options(synchronize_session=False)
-                            .where(
-                                RememberQueueRow.item_id == item.item_id,
-                                RememberQueueRow.lease_token == item.lease_token,
-                                RememberQueueRow.status == "leased",
-                                RememberQueueRow.lease_expires_at > now,
+                        vetoed = await self._memory_veto_in(session, item.payload, lock=True)
+                        if not vetoed:
+                            now = await database_now(session)
+                            dispatched = await session.execute(
+                                sa.update(RememberQueueRow)
+                                .execution_options(synchronize_session=False)
+                                .where(
+                                    RememberQueueRow.item_id == item.item_id,
+                                    RememberQueueRow.lease_token == item.lease_token,
+                                    RememberQueueRow.status == "leased",
+                                    RememberQueueRow.lease_expires_at > now,
+                                )
+                                .values(status="dispatching", updated_at=now)
                             )
-                            .values(status="dispatching", updated_at=now)
-                        )
-                        await session.commit()
+                            await session.commit()
+                    if vetoed:
+                        await self._settle_vetoed(item)
+                        return
                     if not dispatched.rowcount:
                         return
                 if user_event_body is not None:
-                    signing_inputs = await self._revalidate_evidence_signing_inputs(
-                        item,
-                        user_event_body,
-                        token_kind="user_event",
-                    )
+                    try:
+                        signing_inputs = await self._revalidate_evidence_signing_inputs(
+                            item,
+                            user_event_body,
+                            token_kind="user_event",
+                        )
+                    except _MemoryVetoedError:
+                        await self._settle_vetoed(item)
+                        return
                     await self.worker.remember_user_event(
                         signing_inputs.body,
                         signing_inputs.token,
@@ -1200,7 +1200,8 @@ class RememberRetryQueue:
             row = await session.get(RememberQueueRow, item_id)
         return row is not None and row.status in TERMINAL_EVIDENCE_OUTCOMES
 
-    async def _release_pending(self, item: RememberQueueItem) -> None:
+    async def _release_pending(self, item: RememberQueueItem, *, delay: float = 1.0) -> None:
+        """Give the item back, unsent and without counting an attempt, for ``delay`` seconds."""
         if self._session_factory is None or item.item_id is None:
             return
         async with self._session_factory() as session:
@@ -1216,13 +1217,13 @@ class RememberRetryQueue:
                     status="pending",
                     lease_token=None,
                     lease_expires_at=None,
-                    next_retry_at=now + timedelta(seconds=1),
+                    next_retry_at=now + timedelta(seconds=delay),
                     updated_at=now,
                 )
             )
             await session.commit()
             await self._update_durable_depth_metric(session)
-        asyncio.get_running_loop().call_later(1.0, self._signal_wake)
+        asyncio.get_running_loop().call_later(delay, self._signal_wake)
 
     def _validate_evidence_item(self, item: RememberQueueItem) -> bool:
         payload = item.payload
@@ -1612,6 +1613,9 @@ class RememberRetryQueue:
 
             try:
                 signing_inputs = await self._revalidate_evidence_signing_inputs(item, body)
+            except _MemoryVetoedError:
+                await self._terminalize_evidence(item, "skipped", None, ordinary_work_needed=True)
+                return
             except _EvidenceUnavailableError:
                 await self._terminalize_evidence(
                     item, "unavailable", None, ordinary_work_needed=True
@@ -1800,6 +1804,8 @@ class RememberRetryQueue:
             )
             if cognis_session is None or conversation is None or agent is None:
                 raise ValueError("Trusted evidence authority is missing")
+            if self._memory_vetoed_by(agent, cognis_session):
+                raise _MemoryVetoedError("The agent's memory backend or profile changed")
             if (
                 agent.owner_email != body.actor.owner_id
                 or agent.owner_email != str(payload.get("owner_email") or "")
@@ -2057,36 +2063,116 @@ class RememberRetryQueue:
     async def _hard_memory_disable_applies(self, payload: dict[str, Any]) -> bool:
         """Recheck current hard backend/profile vetoes before queued execution."""
 
+        if self.worker is None:
+            # No installed backend remembers turns (Mnemory is not installed).
+            return True
         if self._session_factory is None:
             return False
+        async with self._session_factory() as session:
+            return await self._memory_veto_in(session, payload)
+
+    async def _memory_veto_in(
+        self, session: Any, payload: dict[str, Any], *, lock: bool = False
+    ) -> bool:
+        """Read the agent's current memory veto for ``payload`` in ``session``.
+
+        ``lock`` holds the session and agent rows (in that order, as the signed
+        path does) until ``session`` commits, so no backend or profile change can
+        commit between this check and the caller's write in the same transaction.
+        """
+
         agent_id = payload.get("agent_id")
         if not isinstance(agent_id, str) or not agent_id:
             return False
-        async with self._session_factory() as session:
-            cognis_session = await session.get(Session, str(payload.get("cognis_session_id") or ""))
-            row = (
-                await session.execute(sa.select(Agent).where(Agent.agent_id == agent_id).limit(1))
-            ).scalar_one_or_none()
+        session_query = sa.select(Session).where(
+            Session.session_id == str(payload.get("cognis_session_id") or "")
+        )
+        agent_query = sa.select(Agent).where(Agent.agent_id == agent_id).limit(1)
+        if lock:
+            session_query = session_query.with_for_update()
+            agent_query = agent_query.with_for_update()
+        cognis_session = (await session.execute(session_query)).scalar_one_or_none()
+        row = (await session.execute(agent_query)).scalar_one_or_none()
         if row is None or cognis_session is None or cognis_session.agent_id != agent_id:
             if payload.get("queue_kind") is not None:
                 return payload.get("queue_kind") == EVIDENCE_QUEUE_KIND
             return row is not None
-        capabilities = row.capabilities if isinstance(row.capabilities, dict) else {}
-        backend_id = capabilities.get("memory_backend", "mnemory")
-        if backend_id == "none":
-            return True
-        if not isinstance(backend_id, str):
-            return True
-        from cognis.providers.backends import get_backend
+        return self._memory_vetoed_by(row, cognis_session)
 
-        try:
-            get_backend("memory", backend_id)
-        except ValueError:
+    def _memory_vetoed_by(self, agent: Agent, cognis_session: Session) -> bool:
+        """Whether the agent's backend or session profile vetoes this queue's sends."""
+
+        capabilities = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+        if capabilities.get("memory_backend", "mnemory") != self.backend_id:
+            # The agent moved to a backend this queue does not remember for.
             return True
         profile_id = cognis_session.agent_profile_id
-        profiles = row.agent_profiles if isinstance(row.agent_profiles, dict) else {}
+        profiles = agent.agent_profiles if isinstance(agent.agent_profiles, dict) else {}
         profile = profiles.get(profile_id) if isinstance(profile_id, str) else None
-        return isinstance(profile, dict) and profile.get("memory_enabled") is False
+        if isinstance(profile, dict) and profile.get("memory_enabled") is False:
+            return True
+        # A verbatim write mode never remembers turns (``settle_write_mode``).
+        return _write_option(agent, cognis_session) == "verbatim"
+
+    async def _waits_for_extraction(self, payload: dict[str, Any]) -> bool:
+        """Whether the item's agent lets the turn decide (``write=auto``) and no
+        model serves extraction right now; such an item waits, it is not dropped."""
+
+        if self._extraction_available is None or self._session_factory is None:
+            return False
+        agent_id = payload.get("agent_id")
+        async with self._session_factory() as session:
+            agent = await session.scalar(sa.select(Agent).where(Agent.agent_id == agent_id))
+            cognis_session = await session.scalar(
+                sa.select(Session).where(
+                    Session.session_id == str(payload.get("cognis_session_id") or "")
+                )
+            )
+        if agent is None or cognis_session is None:
+            return False
+        if _write_option(agent, cognis_session) != "auto":
+            return False
+        return not await self._extraction_available()
+
+    async def _settle_vetoed(self, item: RememberQueueItem) -> None:
+        """Settle a vetoed item content-free without sending it."""
+
+        QUEUE_SUCCESS.inc()
+        if self._session_factory is None or item.item_id is None:
+            return
+        async with self._session_factory() as session:
+            now = await database_now(session)
+            if item.payload.get("queue_kind") in {
+                ORDINARY_USER_QUEUE_KIND,
+                ORDINARY_ASSISTANT_QUEUE_KIND,
+            }:
+                await session.execute(
+                    sa.update(RememberQueueRow)
+                    .where(
+                        RememberQueueRow.item_id == item.item_id,
+                        RememberQueueRow.lease_token == item.lease_token,
+                        RememberQueueRow.status.in_(["leased", "dispatching"]),
+                    )
+                    .values(
+                        status="completed",
+                        lease_token=None,
+                        lease_expires_at=None,
+                        updated_at=now,
+                    )
+                )
+            else:
+                await session.execute(
+                    sa.delete(RememberQueueRow)
+                    .where(
+                        RememberQueueRow.item_id == item.item_id,
+                        RememberQueueRow.lease_token == item.lease_token,
+                        RememberQueueRow.status.in_(["leased", "dispatching"]),
+                        RememberQueueRow.lease_expires_at > now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            await session.commit()
+            await self._update_durable_depth_metric(session)
 
     async def _has_durable_work(self) -> bool:
         if self._session_factory is None:
@@ -2414,3 +2500,20 @@ class RememberRetryQueue:
             "conversation_id": row.conversation_id,
             "intaris_session_id": resolved_intaris_id,
         }
+
+
+def _write_option(agent: Agent, cognis_session: Session) -> str | None:
+    """The ``write`` memory option of the agent for this session: its session
+    profile's when set, else the agent's, else None (extract)."""
+
+    capabilities = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+    profile_id = cognis_session.agent_profile_id
+    profiles = agent.agent_profiles if isinstance(agent.agent_profiles, dict) else {}
+    profile = profiles.get(profile_id) if isinstance(profile_id, str) else None
+    for options in (
+        profile.get("memory_backend_options") if isinstance(profile, dict) else None,
+        capabilities.get("memory_backend_options"),
+    ):
+        if isinstance(options, dict) and "write" in options:
+            return str(options["write"])
+    return None

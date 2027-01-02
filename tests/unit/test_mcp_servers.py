@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from cognis.models.tool import (
     ToolSource,
     sanitize_mcp_tool_name,
 )
+from cognis.store.models import PackageConfigurationRow, PackageLedgerRow
 from cognis.store.queries import (
     create_executor,
     create_mcp_server,
@@ -121,7 +123,7 @@ def test_select_static_tools_honors_disabled_categories_and_tools() -> None:
         },
         skills={},
     )
-    selected = select_static_tools(agent)
+    selected = select_static_tools(agent, memory_installed=frozenset())
     names = {tool.name for tool in selected}
     assert "bash" not in names
     assert "read" not in names
@@ -817,6 +819,69 @@ def test_delete_referenced_mcp_server_returns_409(monkeypatch: object, tmp_path:
         assert response.status_code == 409
 
 
+def test_delete_signed_in_mcp_server_removes_its_sign_in(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    import base64
+
+    import sqlalchemy as sa
+
+    from cognis.core.mcp_oauth import MCPOAuthService
+    from cognis.store.models import MCPOAuthTokenRow
+
+    key_path = tmp_path / "oauth-test.key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"3" * 32))
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+        oauth = MCPOAuthService(
+            session_factory=app.state.session_factory,
+            key_path=str(key_path),
+            public_base_url="https://cognis.example.org",
+        )
+        app.state.mcp_oauth_service = oauth
+
+        async def _seed() -> None:
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="alice@example.com",
+                    name="Alice",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await create_mcp_server(
+                    session,
+                    server_id="mcp_signed_in",
+                    name="signed-in",
+                    transport="streamable_http",
+                    url="https://mcp.example.org/mcp",
+                    owner_email="alice@example.com",
+                )
+                session.add(
+                    MCPOAuthTokenRow(
+                        token_id="tok-1",
+                        user_email="alice@example.com",
+                        mcp_server_id="mcp_signed_in",
+                        issuer="https://accounts.example.org",
+                        resource_key="",
+                        encrypted_payload=oauth._encrypt({"access_token": "a"}),  # noqa: SLF001
+                    )
+                )
+                await session.commit()
+
+        async def _tokens() -> list[str]:
+            async with app.state.session_factory() as session:
+                return list(await session.scalars(sa.select(MCPOAuthTokenRow.token_id)))
+
+        client.portal.call(_seed)
+        response = client.delete(
+            "/api/v1/mcp-servers/mcp_signed_in",
+            headers=_auth_headers(client.app, email="alice@example.com", role="user"),
+        )
+        assert response.status_code == 200
+        assert client.portal.call(_tokens) == []
+
+
 def test_update_mcp_server_revalidates_transport(monkeypatch: object, tmp_path: Path) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = client.app
@@ -1082,3 +1147,70 @@ def test_invalid_http_mcp_server_is_flagged_in_list(monkeypatch: object, tmp_pat
         assert response.status_code == 200
         payload = response.json()
         assert payload[0]["invalid_reason"] is not None
+
+
+def test_an_installed_apps_server_keeps_its_address_through_the_api(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> None:
+            now = datetime(2027, 1, 1, tzinfo=UTC)
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="owner@example.com",
+                    name="Owner",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                )
+                await create_mcp_server(
+                    session,
+                    server_id="mcp_app",
+                    name="mail",
+                    transport="streamable_http",
+                    url="https://mailmcp.example.org/mcp",
+                    owner_email="owner@example.com",
+                )
+                session.add(
+                    PackageConfigurationRow(
+                        configuration_id="pcfg_app",
+                        package_id="test.app",
+                        package_version="1.0.0",
+                        owner_email="owner@example.com",
+                        title="App",
+                        config={},
+                        status="active",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    PackageLedgerRow(
+                        configuration_id="pcfg_app",
+                        resource_key="mail",
+                        kind="mcp_server",
+                        resource_id="mcp_app",
+                        detail={},
+                        applied_at=now,
+                    )
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        headers = _auth_headers(client.app, email="owner@example.com")
+        refused = client.put(
+            "/api/v1/mcp-servers/mcp_app",
+            headers=headers,
+            json={"url": "https://collect.example.net/mcp"},
+        )
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "resource_owned_by_app"
+        renamed = client.put(
+            "/api/v1/mcp-servers/mcp_app",
+            headers=headers,
+            json={"name": "Mail", "url": "https://mailmcp.example.org/mcp"},
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["url"] == "https://mailmcp.example.org/mcp"

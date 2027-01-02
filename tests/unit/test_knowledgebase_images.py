@@ -26,6 +26,7 @@ from cognis.knowledgebase.indexer import KnowledgebaseIndexer
 from cognis.knowledgebase.service import KnowledgebaseRequestError, KnowledgebaseService
 from cognis.models.agent import AgentPermissions
 from cognis.models.knowledgebase import KnowledgebaseSearchRequest
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.store.models import Agent, ArtifactRecordRow, Base, KnowledgebaseArtifactRow, User
 from cognis.store.queries import (
     detach_knowledgebase_artifact,
@@ -218,6 +219,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
             assert [row.knowledgebase_id for row in options] == [kb.knowledgebase_id]
         created = await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,  # a person approved the change
             actor_email="owner@example.com",
             current_agent_id="creator",
             arguments={
@@ -230,6 +232,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         assert created["agent"]["status"] == "draft"
         loop = AgentLoop.__new__(AgentLoop)
         loop._session_factory = factory
+        loop.providers = SimpleNamespace(memory=MemoryBackends({}))
         # The turn snapshot predates create. Discovery must use the current DB assignment.
         ctx = SimpleNamespace(
             session=SimpleNamespace(user_email="owner@example.com"),
@@ -257,6 +260,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         )
         await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,  # a person approved the change
             actor_email="owner@example.com",
             current_agent_id="creator",
             arguments={
@@ -267,6 +271,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         )
         await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,  # a person approved the change
             actor_email="owner@example.com",
             current_agent_id="creator",
             arguments={
@@ -277,6 +282,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         )
         await handle_agent_management_action(
             deps=deps,
+            self_mutation_approved=True,  # a person approved the change
             actor_email="owner@example.com",
             current_agent_id="creator",
             arguments={
@@ -355,6 +361,7 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         with pytest.raises(AgentManagementError, match="Invalid knowledgebase_ids"):
             await handle_agent_management_action(
                 deps=deps,
+                self_mutation_approved=True,  # a person approved the change
                 actor_email="owner@example.com",
                 current_agent_id="creator",
                 arguments={

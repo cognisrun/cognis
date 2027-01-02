@@ -215,8 +215,8 @@
               {#if result}<span class={`text-xs ${result.status === 'failed' ? 'text-danger' : 'text-muted'}`} data-testid="operation-result">{operationStatusLabels[result.status] ?? result.status}</span>{/if}
             </div>
             <p class="text-xs text-secondary [overflow-wrap:anywhere]" data-testid="operation-summary">{operation.summary}</p>
-            {#if operationDetailLabel(operation.detail)}
-              <p class="text-xs text-muted" data-testid="operation-reason">{operationDetailLabel(operation.detail)}</p>
+            {#if operationDetailLabel(operation.detail, operation.kind)}
+              <p class="text-xs text-muted" data-testid="operation-reason">{operationDetailLabel(operation.detail, operation.kind)}</p>
             {/if}
             {#if result?.error}<p class="text-xs text-danger [overflow-wrap:anywhere]" role="alert">{safeText(result.error)}</p>{/if}
             {#if operation.diff?.length || Object.keys(operation.payload).length}

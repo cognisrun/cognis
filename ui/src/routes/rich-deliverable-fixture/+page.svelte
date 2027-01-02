@@ -19,7 +19,7 @@
   let width = $derived(widths.includes(page.url.searchParams.get('width') ?? '') ? page.url.searchParams.get('width')! : '1280');
   let theme = $derived(themes.includes(page.url.searchParams.get('theme') ?? '') ? page.url.searchParams.get('theme')! : 'system');
   let surface = $derived((surfaces.includes(page.url.searchParams.get('surface') ?? '') ? page.url.searchParams.get('surface') : 'embedded') as 'embedded' | 'standalone' | 'library');
-  // `?fixture=testar|coffee` shows a paged payload instead of a registry scenario.
+  // `?fixture=orchard|coffee` shows a paged payload instead of a registry scenario.
   let pagesFixture = $derived(pagesFixtures[page.url.searchParams.get('fixture') as PagesFixtureName]);
   let capture = $derived(page.url.searchParams.get('capture') === 'viewer');
   // `?live=fresh|stale|failed` serves the fixture document through a fake data client, so the viewer shows live status.

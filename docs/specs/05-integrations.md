@@ -45,6 +45,15 @@ accepted. Remember queue records contain only safe backend/profile/fingerprint
 metadata, never raw provider options, and current hard disablement is rechecked
 before durable replay when possible.
 
+Each remember queue serves one backend. Before it sends, it rechecks the agent's
+current backend and session profile in the transaction that marks the item
+`dispatching` (ordinary writes) or that signs it (trusted evidence), with the
+session and agent rows locked. A switch to another backend or to `none` that
+commits first vetoes the item, which settles content-free without a send. An
+item already committed as `dispatching` before the switch commits may still be
+sent, like a call in flight when a turn is cancelled. No lock or transaction is
+held across the send.
+
 ### Protocol
 
 ```python

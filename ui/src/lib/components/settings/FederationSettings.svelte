@@ -7,6 +7,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
+  import Switch from '$lib/components/ui/Switch.svelte';
   import { confirmAction, type ConfirmOptions } from '$lib/stores/confirm';
   import { workspaceHealth } from '$lib/system';
   import type { FederationMode, FederationStatus, FederationUnavailableReason } from '$lib/types/api';
@@ -117,6 +118,28 @@
       modeError = asApiError(caught).message;
     } finally {
       chosenMode = null;
+      busy = false;
+    }
+  }
+
+  let keysError = $state('');
+
+  async function setAccessKeys(enabled: boolean): Promise<void> {
+    if (busy) return;
+    if (!enabled && !(await confirmAction({
+      title: 'Turn access keys off?',
+      message: 'Programs outside Cognis can no longer use agents, and what runs for them stops. Their keys work again when you turn this on.',
+      confirmLabel: 'Turn off',
+      variant: 'primary'
+    }))) return;
+    busy = true;
+    keysError = '';
+    try {
+      await api.settings.update('a2a.access_keys_enabled', enabled);
+      await load();
+    } catch (caught) {
+      keysError = asApiError(caught).message;
+    } finally {
       busy = false;
     }
   }
@@ -239,6 +262,17 @@
         <p class="mt-2 px-4 text-xs text-muted sm:px-5">{list.help}</p>
       </section>
     {/each}
+
+    <section aria-labelledby="federation-access-keys">
+      <h3 id="federation-access-keys" class="px-4 text-sm font-semibold text-foreground sm:px-5">Programs outside Cognis</h3>
+      <Card class="mt-2 flex min-h-11 items-center gap-3 px-4 py-3 sm:px-5">
+        <label for="federation-access-keys-switch" class="min-w-0 flex-1 text-sm font-medium text-foreground">Allow access keys</label>
+        <Switch id="federation-access-keys-switch" checked={status.access_keys_enabled} disabled={busy}
+          describedby="federation-access-keys-help" onchange={(next) => void setAccessKeys(next)} />
+      </Card>
+      {#if keysError}<p role="alert" class="mt-2 px-4 text-sm text-danger sm:px-5">{keysError}</p>{/if}
+      <p id="federation-access-keys-help" class="mt-2 px-4 text-xs text-muted sm:px-5">Owners can give a program that speaks A2A a key to use one of their agents. This does not depend on who may connect above. A program whose address is blocked cannot use its key.</p>
+    </section>
   {:else if !loadError}
     <p role="status" class="text-sm text-muted">Loading federation status…</p>
   {/if}

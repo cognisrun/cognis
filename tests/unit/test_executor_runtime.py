@@ -309,6 +309,7 @@ async def test_configure_payload_derives_custom_loopback_endpoint(
         _app_with_ws_connection(),
         row,
         2,
+        connection=None,
     )
 
     assert payload["ollama_runtime"]["port"] == 22434
@@ -345,7 +346,7 @@ async def test_configure_payload_forwards_browser_search_knobs(
     row = _executor_row(config={}, enabled_tools=[], enabled_tool_groups=[])
 
     payload, _, _ = await executor_runtime._build_configure_payload(
-        _app_with_ws_connection(), row, 2
+        _app_with_ws_connection(), row, 2, connection=None
     )
 
     assert {key: payload["web_config"][key] for key in knobs} == knobs
@@ -447,6 +448,8 @@ async def test_legacy_generation_normalizes_confirms_and_is_restart_idempotent(
         _app: object,
         _row: object,
         desired_version: int,
+        *,
+        connection: object,
     ) -> tuple[dict[str, object], dict[str, object], ExecutorMCPRuntime]:
         return {"config_version": desired_version}, dict(runtime_metadata), ExecutorMCPRuntime()
 
@@ -614,7 +617,9 @@ READY_ONLY_FLAGS = (
     "stt_segments_v1",
     "harness_v1",
     "harness_without_local_inference",
+    "harness_prompt_cache_ttl",
     "environment_references",
+    "tool_argument_replace_marker",
 )
 
 
@@ -1364,6 +1369,30 @@ def test_reported_runtime_metadata_is_allowlisted_and_bounded() -> None:
     )
     assert configured["resource_snapshot_received_at"] == received_at.isoformat()
     assert "private_path" not in configured["resource_snapshot"]
+
+
+@pytest.mark.parametrize("ingress", ["configure_result", "ready"])
+def test_the_executors_own_isolation_report_is_telemetry_only(ingress: str) -> None:
+    from cognis.api.executor_ws import _ready_runtime_metadata
+    from cognis.core.runtime import environment_from_metadata
+
+    reported = {"home": "/home/alice", "isolation": "container"}
+    if ingress == "ready":
+        row = SimpleNamespace(runtime_metadata={})
+        stored = _ready_runtime_metadata(
+            row,
+            environment=reported,
+            platform=None,
+            resource_snapshot=None,
+            received_at=datetime(2026, 7, 13, 10, 0, tzinfo=UTC),
+        )
+    else:
+        stored = executor_runtime._sanitize_reported_runtime_metadata({"environment": reported})
+
+    # No administrator set an isolation on the executor record.
+    snapshot = environment_from_metadata(stored, executor_id="exec-1", isolation="unknown")
+    assert snapshot.reported_isolation == "container"
+    assert snapshot.isolation == "unknown"
 
 
 def test_configure_sanitization_preserves_lsp_and_oauth_runtime_contracts() -> None:

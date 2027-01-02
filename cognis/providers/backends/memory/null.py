@@ -1,9 +1,9 @@
 """Memory backend: none — NullMemoryProvider (no-op).
 
-All operations return empty/no-op results. Used for:
-- E2E testing agents that must not depend on Mnemory.
-- Trusted agents where memory is intentionally disabled.
-- Future: agents that use a different memory backend.
+Used for agents whose memory is switched off and for every agent whose memory
+backend is not installed. The policy of this backend is disabled, so no prompt
+section, recall, tool, or remembering ever reaches the provider; its methods only
+satisfy the core MemoryProvider protocol.
 """
 
 from __future__ import annotations
@@ -15,12 +15,11 @@ from cognis.providers.backends import register_backend
 from cognis.providers.memory.policy import MemoryRuntimePolicy, disabled_memory_policy
 
 if TYPE_CHECKING:
-    from cognis.config import CognisConfig
-    from cognis.providers.registry import ProviderRegistry
+    from cognis.providers.memory.backends import MemoryBackendDeps
 
 
 class NullMemoryProvider:
-    """No-op memory provider — satisfies the MemoryProvider Protocol."""
+    """No-op memory provider — satisfies the core MemoryProvider Protocol."""
 
     async def load_session_identity(
         self,
@@ -49,80 +48,86 @@ class NullMemoryProvider:
             "core_memories": None,
         }
 
-    async def remember(
-        self,
-        session_id: str,
-        messages: list[dict[str, Any]],
-        role: str | None = None,
-        labels: dict[str, Any] | None = None,
-        context: str | None = None,
-        user_email: str | None = None,
-        agent_id: str | None = None,
-    ) -> None:
-        return
-
-    async def add_memory(
-        self,
-        content: str,
-        memory_type: str | None = None,
-        categories: list[str] | None = None,
-        importance: str | None = None,
-        role: str = "user",
-        pinned: bool = False,
-        labels: dict[str, Any] | None = None,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> str:
-        return "null-memory-id"
-
-    async def search(
-        self,
-        query: str,
-        labels: dict[str, Any] | None = None,
-        categories: list[str] | None = None,
-        limit: int = 10,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return []
-
-    async def delete_memory(
-        self,
-        memory_id: str,
-        *,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> None:
-        return
-
-    async def delete_memory_tool(
-        self,
-        memory_id: str,
-        *,
-        agent_id: str | None = None,
-        user_email: str | None = None,
-    ) -> None:
-        return
-
     async def bootstrap_agent(self, agent: Any) -> None:
+        return
+
+    async def replace_bootstrap_identity(
+        self,
+        agent: Any,
+        previous_content: str | None = None,
+        *,
+        allow_legacy_cleanup: bool = False,
+    ) -> None:
         return
 
     async def health(self) -> ProviderHealth:
         return ProviderHealth(name="null-memory", status="ok", latency_ms=0)
 
-    async def replace_bootstrap_identity(
-        self,
-        agent: Any,
-        previous_content: Any = None,
-        allow_legacy_cleanup: bool = False,
-    ) -> None:
+    async def aclose(self) -> None:
         return
+
+    async def search_memories_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any:
+        return {"results": []}
+
+    async def find_memories_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any:
+        return {"results": []}
+
+    async def add_memory_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any:
+        raise RuntimeError("Memory is disabled for this agent.")
+
+    async def add_memory_batch_tool(
+        self, arguments: dict[str, Any], *, agent_id: str | None, user_email: str | None
+    ) -> Any:
+        raise RuntimeError("Memory is disabled for this agent.")
+
+    async def update_memory_tool(
+        self,
+        memory_id: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any:
+        raise RuntimeError("Memory is disabled for this agent.")
+
+    async def delete_memory_tool(
+        self,
+        memory_id: str,
+        *,
+        agent_id: str | None,
+        user_email: str | None,
+        expected_revision: str | None = None,
+    ) -> Any:
+        raise RuntimeError("Memory is disabled for this agent.")
+
+    async def list_memories_tool(
+        self, *, params: dict[str, Any], agent_id: str | None, user_email: str | None
+    ) -> Any:
+        return {"memories": []}
+
+    async def recent_memories_tool(
+        self, *, params: dict[str, Any], agent_id: str | None, user_email: str | None
+    ) -> Any:
+        return {"memories": []}
+
+    async def get_memories_by_ids_tool(
+        self, memory_ids: list[str], *, agent_id: str | None, user_email: str | None
+    ) -> Any:
+        return {"memories": []}
 
 
 class NoMemoryOptions:
     """Descriptor contract for the hard-disabled memory backend."""
 
     defaults: dict[str, Any] = {}
+    new_agent_options: dict[str, Any] = {}
     modes: tuple[Any, ...] = ()
 
     def validate_options(self, options: object) -> dict[str, Any]:
@@ -150,5 +155,5 @@ NONE_MEMORY_OPTIONS = NoMemoryOptions()
     description="Stateless operation with no memory instructions, recall, tools, or remembering.",
     memory_options=NONE_MEMORY_OPTIONS,
 )
-def _factory(config: CognisConfig, registry: ProviderRegistry) -> NullMemoryProvider:
+def _factory(deps: MemoryBackendDeps) -> NullMemoryProvider:
     return NullMemoryProvider()

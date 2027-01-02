@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from cognis.store.models import PackageConfigurationRow
 from tests.unit.package_env import ATLAS, BROOK, OTHER, package_env
 from tests.unit.test_journal_package import NEW_CONFIG, make_service
-from tests.unit.test_package_tools import OWNER_CHAT, tools_for
+from tests.unit.test_package_tools import APPROVED_OWNER_CHAT, OWNER_CHAT, tools_for
 
 
 async def set_up_journal(service: Any) -> str:
@@ -20,7 +20,7 @@ async def set_up_journal(service: Any) -> str:
         {"package_id": "cognis.journal", "action": "configure", "config": NEW_CONFIG}, OWNER_CHAT
     )
     applied = await tools_for(service, agent=ATLAS)["package_apply"](
-        {"plan_id": planned["plan_id"], "plan_hash": planned["plan_hash"]}, OWNER_CHAT
+        {"plan_id": planned["plan_id"], "plan_hash": planned["plan_hash"]}, APPROVED_OWNER_CHAT
     )
     return str(applied["configuration_id"])
 

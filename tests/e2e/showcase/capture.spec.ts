@@ -277,9 +277,9 @@ test('feature capture', async ({ page, browser }) => {
   captureStart = performance.now();
   try {
     await product.goto(seed.routes.setup);
-    await expect(product.getByRole('list', { name: 'Setup progress', exact: true })).toBeVisible();
-    await expect(product.getByText('Preparing setup', { exact: true })).not.toBeVisible();
-    await shot(product, dir, '01-setup', 'Open setup guide', 'Actual setup state, separate from fixture', checkpoints);
+    await expect(product.getByRole('heading', { name: 'Doctor', exact: true })).toBeVisible();
+    await expect(product.getByText('Loading the last check…', { exact: true })).not.toBeVisible();
+    await shot(product, dir, '01-setup', 'Open setup', 'Actual setup state, separate from fixture', checkpoints);
     await product.goto(chatUrl(seed, carts(seed)));
     await expect(product.locator('[data-kind="message"][data-role="assistant"]').first()).toBeVisible();
     await inspector(product, 'Overview');

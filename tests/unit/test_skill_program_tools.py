@@ -250,6 +250,7 @@ def _loop(harness: _Harness, credentials: Any = None) -> AgentLoop:
     loop.session_manager = SimpleNamespace(session_factory=harness.session_factory)
     loop.artifact_store = harness.artifact_store
     loop.session_cache = SimpleNamespace(
+        has_untrusted_content=lambda _session_id: False,
         get_loaded_skill_snapshots=lambda _: {},
         get_events_since_compaction=lambda *_, **__: [],
     )

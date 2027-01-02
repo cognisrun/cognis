@@ -40,6 +40,7 @@ from cognis.providers.llm.anthropic.integration import (
     build_native_chain,
     build_native_request,
 )
+from cognis.providers.memory.backends import MemoryBackends
 from cognis.tools.registry import RegisteredTool, ToolRegistry
 from tests.unit.test_agent_loop import (
     _NoopEventBus,
@@ -256,11 +257,11 @@ async def _run_turn(
     cache = SessionCache(intaris)
     router = _Router()
     loop = AgentLoop(
-        providers=SimpleNamespace(llm=llm, guardrails=intaris),
+        providers=SimpleNamespace(memory=MemoryBackends({}), llm=llm, guardrails=intaris),
         session_manager=_NoopSessionManager(),
         session_cache=cache,
         context_assembler=ContextAssembler(
-            memory=_Memory(),
+            memory=MemoryBackends({"mnemory": _Memory()}),
             guardrails=intaris,
             llm=llm,
             session_cache=cache,

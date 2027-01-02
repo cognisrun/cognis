@@ -150,7 +150,8 @@ async def test_failure_cooldown_then_restart_recovery_without_another_turn(datab
     kwargs = llm.generate.call_args.kwargs
     assert kwargs["task_type"] == "auxiliary_generation"
     assert "model" not in kwargs and "provider_id" not in kwargs
-    assert kwargs["acting_user_email"] == "reader@example.com"
+    # The reader talks to the owner's shared agent: its title runs on the owner's models.
+    assert kwargs["acting_user_email"] == "owner@example.com"
 
 
 @pytest.mark.asyncio

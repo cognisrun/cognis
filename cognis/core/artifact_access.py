@@ -24,6 +24,7 @@ from cognis.core.content_projects import (
     person_content_project_ids,
     work_project,
 )
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 from cognis.store.content_liveness import (
     artifact_live_clause,
     artifact_mirror_readable_clause,
@@ -479,6 +480,42 @@ async def _content_read_predicate(
     include_work_provenance: bool,
     candidate_ids: Sequence[str] | None = None,
     listing: bool = False,
+) -> Any:
+    predicate = await _agent_content_rule(
+        session,
+        owner_email=owner_email,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        session_id=session_id,
+        model=model,
+        access=access,
+        include_work_provenance=include_work_provenance,
+        candidate_ids=candidate_ids,
+        listing=listing,
+    )
+    if model is not ArtifactRecordRow:
+        return predicate
+    # Notes memory stores are reached only through the memory tools, whatever an
+    # agent owns, is assigned to or was granted.
+    outside_memory = sa.or_(
+        ArtifactRecordRow.purpose.is_(None),
+        ArtifactRecordRow.purpose.not_in(MEMORY_STORE_PURPOSES),
+    )
+    return sa.and_(predicate, outside_memory)
+
+
+async def _agent_content_rule(
+    session: AsyncSession,
+    *,
+    owner_email: str | None,
+    agent_id: str | None,
+    conversation_id: str | None,
+    session_id: str | None,
+    model: Any,
+    access: ContentAccess,
+    include_work_provenance: bool,
+    candidate_ids: Sequence[str] | None,
+    listing: bool,
 ) -> Any:
     from cognis.core.packages.privacy import within_personal_scope
 

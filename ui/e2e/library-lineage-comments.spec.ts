@@ -7,8 +7,8 @@ import { installTaskCockpitFixture } from './task-cockpit-fixture';
 // Comments belong to the document: two comments written on revision 1 are listed on revision 2,
 // one placed again where its quote still is and one outdated because its quote is gone.
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
-const RISKS = 'A 5G uplink was added, but failover is not automatic yet.';
-const QUOTE = 'failover is not automatic';
+const RISKS = 'A rain barrel was added, but watering is not automatic yet.';
+const QUOTE = 'watering is not automatic';
 const olderId = 'dlv_revision_older';
 const { defaultBrowserType: _browser, ...iphone } = devices['iPhone 13'];
 
@@ -23,11 +23,11 @@ for (const width of [390, 1440]) {
           if (JSON.parse(String(message)).type === 'ping') socket.send(JSON.stringify({ type: 'pong' }));
         });
       });
-      const rich = { type: 'report', version: 1, title: 'Testar data path without internet: options', blocks: [
+      const rich = { type: 'report', version: 1, title: 'Orchard watering before summer: options', blocks: [
         { id: 'risks', type: 'markdown', content: RISKS },
-        { id: 'plan', type: 'markdown', content: 'Order a second uplink.' },
+        { id: 'plan', type: 'markdown', content: 'Order a second rain barrel.' },
       ] };
-      const document = { ...deliverable(), format: 'rich', content: 'Testar data path', rich_payload: rich };
+      const document = { ...deliverable(), format: 'rich', content: 'Orchard watering plan', rich_payload: rich };
       const digest = sha(JSON.stringify(rich));
       const source: ResolvedFeedbackSource = {
         source: { kind: 'document', content_ref: deliverableId }, context: { kind: 'standalone' },
@@ -49,15 +49,15 @@ for (const width of [390, 1440]) {
             audience: 'internal', created_at: '2026-11-19T12:00:00Z', author: { kind: 'verified_user', label: 'Filip', is_self: true },
             reply_to_entry_id: null, delivery: [] }] };
       }
-      const first = 'The primary link is fiber, but failover is not automatic today.';
+      const first = 'The pump runs on solar power, but watering is not automatic today.';
       const rich1 = (text: string) => ({ kind: 'rich' as const, block_id: 'risks', identity: 'semantic' as const, item_key: null,
         field_path: ['content'], range: quoteRange(text) });
       const threads = [
         thread(written(rich1(first)), { status: 'anchored', revision: 1, anchor: { schema_version: 1, anchor_id: randomUUID(),
-          source: source.source, content_digest: digest, locator: rich1(RISKS) } }, 'Is that acceptable for Testar?'),
+          source: source.source, content_digest: digest, locator: rich1(RISKS) } }, 'Is that acceptable for the orchard?'),
         thread(written({ kind: 'rich', block_id: 'old-section', identity: 'semantic', item_key: null, field_path: ['content'],
-          range: { ...quoteRange('Manual switch over to LTE.'), exact: 'Manual switch over', start: 0, end: 18, prefix: '', suffix: ' to LT' } }),
-        { status: 'outdated', anchor: null, revision: 1 }, 'Who does the manual switch?'),
+          range: { ...quoteRange('Hand watering from the well.'), exact: 'Hand watering', start: 0, end: 13, prefix: '', suffix: ' from' } }),
+        { status: 'outdated', anchor: null, revision: 1 }, 'Who does the hand watering?'),
       ];
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -94,15 +94,15 @@ for (const width of [390, 1440]) {
 
       const outdated = page.getByRole('region', { name: 'Outdated comments' });
       await expect(outdated).toContainText('Outdated 1');
-      await expect(outdated).toContainText('Manual switch over');
-      await expect(outdated).toContainText('Who does the manual switch?');
+      await expect(outdated).toContainText('Hand watering');
+      await expect(outdated).toContainText('Who does the hand watering?');
       await expect(outdated.getByRole('link', { name: 'On revision 1' })).toHaveAttribute('href', `/library/deliverable/${olderId}`);
       await expect(outdated.getByRole('button', { name: 'Resolve' })).toBeVisible();
-      await expect(outdated).not.toContainText('Is that acceptable for Testar?');
+      await expect(outdated).not.toContainText('Is that acceptable for the orchard?');
       await page.screenshot({ path: info.outputPath(`lineage-comments-${width}.png`) });
 
       // The anchored comment sits on its quote in revision 2 and scrolls to it.
-      await page.getByRole('button', { name: 'Locate comment: Is that acceptable for Testar?' }).click();
+      await page.getByRole('button', { name: 'Locate comment: Is that acceptable for the orchard?' }).click();
       const highlight = page.locator('[data-feedback-target-highlight]').first();
       await expect(highlight).toBeVisible();
       const quote = await page.getByText(RISKS).boundingBox();

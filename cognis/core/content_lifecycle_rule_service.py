@@ -30,7 +30,7 @@ from collections import Counter as Tally
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import sqlalchemy as sa
 from prometheus_client import Counter, Histogram
@@ -81,6 +81,7 @@ from cognis.core.content_lifecycle_rules import (
 from cognis.core.content_references import chat_attachments_recorded, references_ready
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.logging import get_logger
+from cognis.models.artifact import MEMORY_STORE_PURPOSES
 from cognis.store.content_liveness import DELIVERABLE_MIRROR_PURPOSE
 from cognis.store.coordination import DatabaseLeaseStore
 from cognis.store.models import (
@@ -92,8 +93,9 @@ from cognis.store.models import (
     ContentLifecycleRunRow,
     ContentReferenceRow,
     DeliverableRow,
+    Setting,
 )
-from cognis.store.queries import get_setting_value
+from cognis.store.queries import get_setting_value, insert_row_if_absent
 
 logger = get_logger(__name__)
 
@@ -120,6 +122,43 @@ _CLOSED = (CONTENT_TRASHED_STATUS, CONTENT_DELETED_STATUS)
 ENABLED_KEY = "content.lifecycle_enabled"
 SWEEP_MINUTES_KEY = "content.lifecycle_sweep_minutes"
 MAX_TRASH_KEY = "content.lifecycle_max_trash_per_sweep"
+# Written once the default instance rules were offered (seeded or skipped).
+DEFAULT_RULES_SEEDED_KEY = "content.lifecycle_default_rules_seeded"
+
+# Rules a fresh instance starts with. Data files (DuckDB: app ledgers, data_sql
+# outputs, notes memory) get a new revision on every write; this thins their
+# history while keeping recent and periodic restore points. A document labelled
+# ``keep`` is left alone, and a person's own rules override a default rule.
+DEFAULT_INSTANCE_RULES: tuple[LifecycleRuleInput, ...] = (
+    LifecycleRuleInput.model_validate(
+        {
+            "level": "instance",
+            "mode": "default",
+            "state": "active",
+            "name": "Thin out revisions of data files",
+            "conditions": {
+                "all": [
+                    {
+                        "field": "filename",
+                        "op": "glob",
+                        "value": "*.duckdb",
+                        "case_insensitive": True,
+                    },
+                    {"field": "label.keep", "op": "missing"},
+                ]
+            },
+            "action": {
+                "type": "trash_revisions",
+                "keep_last": 20,
+                "keep_all_younger_than": "24h",
+                "daily_for": 14,
+                "weekly_for": 8,
+                "monthly_for": 12,
+                "timezone": "UTC",
+            },
+        }
+    ),
+)
 
 LIFECYCLE_SWEEP_SECONDS = Histogram(
     "cognis_lifecycle_sweep_seconds",
@@ -471,6 +510,10 @@ def _active_or(rule_id: str) -> Callable[[RuleSpec], bool]:
 
 def _scope_clause(rule: RuleSpec, columns: FactColumns, now: datetime) -> Any:
     clause, _exact = superset_clause(rule.conditions, columns, now)
+    # ``RuleSpec.covers``: memory stores are outside personal rules and whole-document Trash.
+    if rule.level == "user" or rule.action_type == "trash_documents":
+        purpose = columns["purpose"]
+        clause = sa.and_(sa.or_(purpose.is_(None), purpose.not_in(MEMORY_STORE_PURPOSES)), clause)
     if rule.level == "user":
         return sa.and_(columns["owner_email"] == rule.owner_email, clause)
     return clause
@@ -987,6 +1030,64 @@ class ContentLifecycleRuleService:
         async with self._session_factory() as session:
             row = await self._rule_row(session, viewer, rule_id, write=False)
             return await self._view(session, viewer, row)
+
+    async def ensure_default_instance_rules(self) -> bool:
+        """Seed the default instance rules on a fresh instance; True when seeded.
+
+        A fresh instance has no instance rules and no seed marker. The marker is
+        written in the same transaction, so a rule an admin later deletes never
+        comes back, and an instance that already has rules is left alone. Under
+        the instance scope lock one controller seeds and the others find the
+        marker.
+        """
+        now = self._clock()
+        async with self._session_factory() as session:
+            await lock_rule_scopes(session, [_scope_key("instance", None)], shared=False)
+            first = await insert_row_if_absent(
+                session,
+                cast(sa.Table, Setting.__table__),
+                {
+                    "key": DEFAULT_RULES_SEEDED_KEY,
+                    "value": now.isoformat(),
+                    "category": "content",
+                    "updated_at": now,
+                },
+                index_elements=["key"],
+            )
+            existing = await session.scalar(
+                sa.select(sa.func.count())
+                .select_from(ContentLifecycleRuleRow)
+                .where(*self._scope_filter("instance", None))
+            )
+            if not first or existing:
+                await session.commit()
+                return False
+            for position, rule in enumerate(DEFAULT_INSTANCE_RULES):
+                session.add(
+                    ContentLifecycleRuleRow(
+                        rule_id=f"lcr_{uuid.uuid4().hex}",
+                        level=rule.level,
+                        owner_email=None,
+                        mode=rule.mode,
+                        state=rule.state,
+                        name=rule.name,
+                        position=position,
+                        conditions=condition_json(rule.conditions),
+                        action=rule.action.model_dump(mode="json"),
+                        revision=1,
+                        monitor_since=None,
+                        created_by=None,
+                        created_at=now,
+                        updated_by=None,
+                        updated_at=now,
+                    )
+                )
+            await session.commit()
+        logger.info(
+            "default lifecycle rules seeded",
+            extra={"extra_data": {"rules": len(DEFAULT_INSTANCE_RULES)}},
+        )
+        return True
 
     async def create_rule(self, viewer: RuleViewer, data: LifecycleRuleInput) -> LifecycleRuleView:
         """Add a rule at the end of its scope's order."""

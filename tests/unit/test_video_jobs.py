@@ -615,6 +615,71 @@ async def test_video_preserves_origin_execution_after_session_rotation(service):
     assert origin["project_id"] == "origin-project"
 
 
+@pytest.mark.asyncio
+async def test_a_guest_s_video_renders_on_and_is_billed_to_the_agent_owner(service):
+    """Bob's turn on Alice's shared agent renders on Alice's provider, in her budget."""
+    from cognis.tools.builtin.video import handle_video_tool
+
+    alice, bob = "alice@test", "bob@test"
+    token = current_usage_execution.set(
+        UsageExecutionBinding(
+            actor=alice,
+            initiating_actor=bob,
+            session_id="guest-session",
+            conversation_id="video-conversation",
+            agent_id="video-agent",
+            task_id="guest-task",
+        )
+    )
+    try:
+        result = await handle_video_tool(
+            "video_generate",
+            {
+                "request": {"prompt": "A waterfall", "max_cost_usd": 3},
+                "idempotency_key": "guest-render",
+            },
+            service=service,
+            owner=bob,
+            acting_owner=alice,
+            conversation_id="video-conversation",
+        )
+    finally:
+        current_usage_execution.reset(token)
+    assert not result.is_error, result.output
+    job_id = json.loads(result.output)["job_id"]
+    # Alice's video provider and spending policy serve the render...
+    assert service.connection.await_args.args[1] == alice
+    assert service.policy.await_args.args[0] == alice
+    # ...its reservation is in her budget, nothing in Bob's...
+    async with service.sessions() as session:
+        budgets = list(await session.scalars(select(VideoBudgetRow)))
+    assert {budget.owner_email for budget in budgets} == {alice}
+    assert sum(budget.exposure_microusd for budget in budgets) == 2_000_000
+    # ...and its usage is hers, started by Bob, with the turn's task.
+    row = await service.store.get(job_id)
+    connection, _ = service.connection.return_value
+    usage = service.capture_binding(connection, row.binding, row).request.attribution
+    assert usage.identity.usage_subject_id == alice
+    assert usage.identity.initiating_actor == bob
+    assert usage.resources.task_id == "guest-task"
+
+    # The job, its sources and outputs stay in Bob's conversation and are his.
+    assert row.owner_email == bob
+    assert (await service.get(bob, job_id))["job_id"] == job_id
+    service.inputs = AsyncMock(wraps=service.inputs)
+    await step(service, job_id)
+    assert service.inputs.await_args.args[1] == bob
+    # The render keeps running on Alice's provider and policy.
+    assert service.connection.await_args.args[1] == alice
+    assert service.policy.await_args.args[0] == alice
+
+    # It counts against Alice's concurrent jobs, not Bob's.
+    await service.create(alice, create_input())
+    with pytest.raises(ValueError, match="concurrency"):
+        await service.create(alice, create_input())
+    await service.create(bob, create_input())
+
+
 async def test_terminal_evidence_cannot_regress(service):
     job = await service.create("owner@test", create_input())
     row = await service.store.get(job["job_id"])
@@ -1083,6 +1148,7 @@ async def test_interactions_message_requires_opt_in_and_explicit_private_detail(
         {"job_id": row.job_id, "inspect_provider_error": True},
         service=service,
         owner="owner@test",
+        acting_owner="owner@test",
         conversation_id=row.conversation_id,
     )
     assert not result.is_error

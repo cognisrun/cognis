@@ -1434,9 +1434,27 @@ simply part of it, and the caller continues on the same `contextId`.
 - Each exposed agent has a federation step profile
   (`agents.federation_step_profile_id`), a hard profile that bounds its
   tools in every A2A turn. The default is a new system profile
-  `system:federation`: hard mode, and only the clock, `web_search` and
-  `web_fetch`, each named, because a tool group can grow. The owner may
-  choose another hard profile.
+  `system:federation`: hard mode, and only the clock, `web_search`,
+  `web_fetch`, `knowledgebase_search`, `knowledgebase_read_source_context` and
+  `skill_load`, each named, because a tool group can grow. The knowledge base
+  tools reach only the knowledge bases assigned to the agent: an A2A turn
+  outside a project has an agent access context and no membership path, and
+  `resolve_knowledgebase_access` requires the assignment, for search and by ID.
+  Skills work the same way: an A2A turn outside a project
+  (`WorkProject.agent_skills_only`, decided by the stored conversation) reads only
+  the skills attached explicitly to the agent (`skills.items`, enabled). Skills
+  attached to all agents, the owner's or Cognis's own, and every other skill the
+  owner can read do not exist for it: not in the catalog, not for `skill_load` by
+  ID or by name, not for `skill_search`. `skill_access.list_readable_skills_in_work_project`
+  applies the rule, and `_handle_skill_load` applies it to a skill that the
+  turn's plan pinned (`a2a_skill_limit`). An agent without attached skills keeps
+  the tool and finds nothing. Inside a project section 12.3 applies. The owner may choose `system:federation` or another hard profile
+  that a user created; `storable_profile` (`cognis/core/a2a_policy.py`) refuses
+  every other system profile, such as `system:document-chat`, for the agent and
+  for a key. Values stored before that rule stay readable and keep working.
+  Where an administrator customized `system:federation`, the stored profile
+  stays as it is and does not get the knowledge base tools or `skill_load`
+  outside a project; the skill rule above applies to it all the same.
 - Returning deliverables is a separate owner choice per agent
   (`agents.federation_returns_documents`).
   `write_deliverable` and `attach_artifact` are execution-contract tools
@@ -2104,9 +2122,18 @@ instances get from the agent (section 11.2), and can be chosen for each key.
 **Who asks.** A bearer token that begins with `cak_` is a key; every other request
 goes the way of section 6.3, as before. `cognis/core/a2a/key_gate.py`:
 
+- Keys are independent of federation: they work in every `federation.mode`, with
+  any list of trusted instances, and without a federation key of this instance. The
+  administrator setting `a2a.access_keys_enabled` (default on) turns them off; then,
+  and while this instance has no public HTTPS address, the answer is 404, as for
+  everybody, and no key can be issued (409 `access_keys_disabled` or
+  `no_public_address`). Requests signed by other instances keep the rules of
+  section 6.3.
 - A missing, wrong, expired or revoked key, a key of another agent, an agent that
-  does not exist, a disabled owner and a blocked origin get the same 401. While
-  federation is off the answer is 404, as for everybody.
+  does not exist, a disabled owner and a blocked origin get the same 401.
+- The owner's key list says why a key does not work (`unavailable_reason`:
+  `access_keys_disabled`, `no_public_address`, or `origin_blocked` for a key whose
+  origin is on `federation.blocked_instances`).
 - The hash is compared in constant time, also when there is no such key.
 - Wrong keys: 60 a minute per client network and 10 a minute per key, on each
   replica. Whoever is over that is refused before the key is looked at. One old key
@@ -2121,8 +2148,8 @@ of the project: no context, skills, knowledge bases or chats.
 **What it allows** is one more case of the check of section 7.2
 (`RemoteAgents.authorize` asks `AccessKeys.authorize`), for every request, every
 part of a stream, every turn and every push: the key is not revoked or expired,
-federation is active and admits the origin, the owner is active and still owns the
-agent, and the agent is enabled. The rest of section 11.3 holds with `fak_…` in the
+access keys are on, its origin is not blocked, the owner is active and still owns the
+agent, and the agent is enabled (`FederationState.program_refusal`). The rest of section 11.3 holds with `fak_…` in the
 place of the principal: conversation, memory subject
 (`<access_key_id>@federated.invalid`), profile, limits, executor rules (audience
 `federated`), Usage, and what a caller can see. Two keys share nothing, also when one
@@ -2154,7 +2181,8 @@ says that there are none.
 - The address is HTTPS and at exactly the registered origin. Only the path is
   stored, so an address elsewhere cannot come out of the database either. The
   request goes over the transport of section 6.4, which checks the resolved address
-  for every connection and follows no redirect.
+  for every connection and follows no redirect. It needs no federation key: an
+  instance without one still builds that transport (`FederationService.program_client`).
 - The body is a `statusUpdate` with the task ID, the context ID and the state. It has
   no text, no name and no key. The program asks for the rest with its key.
 - `token` and `authentication` of the program are sent back to it with each push.
@@ -2315,9 +2343,9 @@ When this owner blocks Karel or his instance, the project does not offer him the
   a project offers more agents than its list holds (200).
 - An agent always runs as its own owner, on that owner's executors with the rule
   for the audience `federated`, under its federation step profile. In a project,
-  `system:federation` also has `knowledgebase_search`,
-  `knowledgebase_read_source_context`, and `skill_load`. A profile that the owner chose
-  is not extended.
+  `system:federation` has `skill_load` and the knowledge base tools also on an
+  instance where an administrator customized the profile before they became part of
+  it (`PROJECT_TOOLS`). A profile that the owner chose is not extended.
 - The turn has the project's description and instructions as context. Sources and
   workflows are left out. Of skills and knowledge bases it reaches only those that the
   project has (`WorkProject.only`, `KnowledgebaseAccessContext.project_only`), since

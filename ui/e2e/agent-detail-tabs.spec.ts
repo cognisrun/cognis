@@ -71,6 +71,14 @@ async function editorFixture(page: Page, overrides: Record<string, unknown> = {}
       { name: 'read', tool_id: 'read', category: 'filesystem', description: 'Read files', source: { type: 'builtin' } },
     ] } };
     else if (path === '/api/v1/inference-routes') body = { routes: [] };
+    else if (path === '/api/v1/agents/context-window-preview') body = {
+      provider_id: null, model: 'fixture-model', catalog_context_window: 200000, catalog_max_input_tokens: null,
+      minimum_context_window_limit: 32000, slider_min_tokens: 32000, slider_step_tokens: 8000, anchors: [],
+      no_effect_from_limit: null, options: [{
+        context_window_limit: null, effective_context_window: 200000, available_prompt_tokens: 180000,
+        trigger_tokens: 153000, cross_turn_target_tokens: 45000, within_turn_target_tokens: 63000,
+      }],
+    };
     else if (path === '/api/v1/user-preferences/dock-open-items') body = { project_id: null, revision: 0, items: [] };
     else if (path === '/api/v1/tts/voices') body = {
       provider_id: 'fixture-tts', model: 'fixture-speech', default_voice: '', voices: [],
@@ -210,6 +218,37 @@ for (const width of [1440, 390]) {
     await page.getByRole('tab', { name: /^Profiles/ }).click();
     await expect(enabled).not.toBeChecked();
     await expect(confidence).toHaveValue('0.95');
+    expect(fixture.errors).toEqual([]);
+  });
+
+  test(`Rules evaluation offers a preset and saves it at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 1000 });
+    const fixture = await editorFixture(page, {
+      capabilities: { guardrails_backend: 'intaris', intaris_evaluation: 'balanced', approval_mode: 'unattended' },
+    });
+    await page.goto('/agents/editor-agent');
+    await page.getByRole('tab', { name: 'Providers & models', exact: true }).click();
+    const card = page.getByRole('heading', { name: 'Guardrails', exact: true }).locator('..');
+    const preset = card.getByRole('combobox', { name: /^Preset/ });
+    await expect(preset).toHaveCount(0);
+    await card.getByRole('combobox', { name: /^Intaris evaluation/ }).selectOption('rules');
+    await expect(preset).toHaveValue('balanced');
+    await preset.selectOption('cautious');
+    await expect(card.getByText(/commands, installs and the network ask first/)).toBeVisible();
+    if (width === 390) await page.setViewportSize({ width, height: 1400 });
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await card.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await card.screenshot({ path: testInfo.outputPath(`guardrails-rules-${width}-${colorScheme}.png`) });
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await expect.poll(() => fixture.saves.length).toBe(1);
+    expect(fixture.saves[0].capabilities).toMatchObject({ intaris_evaluation: 'rules', guardrails_preset: 'cautious' });
+    await page.reload();
+    await page.getByRole('tab', { name: 'Providers & models', exact: true }).click();
+    await expect(preset).toHaveValue('cautious');
     expect(fixture.errors).toEqual([]);
   });
 }

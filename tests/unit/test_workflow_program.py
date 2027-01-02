@@ -1106,6 +1106,7 @@ def _owner_chat_turn(context_type: str, user_origin: Any) -> Any:
     """The parts of a chat turn of the owner's primary agent that decide authority."""
     return SimpleNamespace(
         session=SimpleNamespace(
+            intaris_session_id=None,
             user_email=_OWNER,
             session_id="session-chat",
             parent_session_id=None,

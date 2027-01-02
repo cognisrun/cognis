@@ -22,8 +22,7 @@
   - Confirm bundled UI assets are present.
   - If you intentionally split deployments, set `COGNIS_SERVE_UI=false` and serve the UI separately.
 - **The UI loads but setup still looks incomplete**
-  - Open the onboarding guide or system diagnostics and check which readiness step is still pending.
-  - Confirm that a provider and at least one agent already exist.
+  - Open **Settings → Setup** and run Doctor; each failed check has a button that asks your assistant to fix it.
 - **Opening an older chat times out after 15 seconds**
   - The initial timeline request has a 15-second browser deadline. A snapshot
     cache hit does not bypass fresh attachment authorization or URL hydration.
@@ -108,9 +107,14 @@ do not retain a separate catalog cache.
   - Check whether it expired.
   - Revoke and create a new one from **Settings → Account** if needed.
 
-## Docs and onboarding problems
+## Doctor says the guardrails service needs an update
 
-- **The onboarding guide links out to the wrong place**
-  - Use the in-app `Docs` section for bundled user guidance.
+Intaris does not accept the Rules profile that your assistant uses. Update Intaris to
+the release that matches Cognis; when you upgrade both, upgrade Intaris first. Doctor
+checks this only when one of your agents uses the Rules profile, and changes no
+agent settings.
+
+## Docs problems
+
 - **A docs page does not match the current UI**
   - Check whether the running instance is older than the repository docs and bundled UI assets.

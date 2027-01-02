@@ -7,8 +7,9 @@
   import type { LLMProviderOAuthStatus } from '$lib/types/api';
 
   /**
-   * Sign in with Claude for a Claude Code provider. Cognis creates the same one-year token as
-   * `claude setup-token` and stores it as the provider's credential.
+   * Sign in with Claude for a Claude Code provider. Cognis creates a one-year token like
+   * `claude setup-token`, which may also read the account's usage, and stores it as the
+   * provider's credential.
    */
   let { providerId, readOnly = false, onchange }: {
     /** Empty until the provider is saved. */

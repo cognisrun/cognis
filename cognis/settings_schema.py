@@ -162,6 +162,7 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "federation.principal_requests_per_minute": ("federation", 120),
     "federation.a2a_max_concurrent_tasks_per_agent": ("federation", 2),
     "federation.a2a_tasks_per_principal_per_hour": ("federation", 30),
+    "a2a.access_keys_enabled": ("federation", True),
 }
 
 _HIDDEN_KEYS: Final[set[str]] = {
@@ -208,6 +209,7 @@ _HOT_KEYS: Final[set[str]] = {
     "federation.principal_requests_per_minute",
     "federation.a2a_max_concurrent_tasks_per_agent",
     "federation.a2a_tasks_per_principal_per_hour",
+    "a2a.access_keys_enabled",
 }
 
 _NEXT_OPERATION_KEYS: Final[set[str]] = {
@@ -502,6 +504,12 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Messages one person on another instance may send to agents here per hour, on all "
         "controller replicas together. The owner of the agent pays for the inference."
     ),
+    "a2a.access_keys_enabled": (
+        "Let agent owners issue access keys, with which programs outside Cognis use one agent "
+        "over A2A. Independent of federation: keys work in every federation mode and without a "
+        "federation key. Off refuses every request with a key and issuing new ones. Applies to "
+        "the next request."
+    ),
 }
 
 _LABELS: Final[dict[str, str]] = {
@@ -509,6 +517,7 @@ _LABELS: Final[dict[str, str]] = {
     "packages.official_store.enabled": "Use Cognis Store",
     "packages.official_store.url": "Store address",
     "security.sso_auto_provision_domains": "Single sign-on account creation",
+    "a2a.access_keys_enabled": "Access keys for programs (A2A)",
 }
 
 _NON_NEGATIVE_INT_KEYS: Final[set[str]] = {

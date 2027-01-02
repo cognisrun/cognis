@@ -8,6 +8,7 @@
   import {
     compareFromEach, compareVersions, describeChanges, lifecycleFailure, pendingUpdates, reviewedAudiences, staleUpdates, updatable, type ReleaseComparison,
   } from '$lib/store-lifecycle';
+  import { setsUp } from '$lib/store';
   import type { PackagePlan, PackagePlanResult, StoreAudience, StoreProduct, StoreUpdateResult } from '$lib/types/api';
   import CapabilityList from './CapabilityList.svelte';
 
@@ -32,7 +33,7 @@
   let plan = $state.raw<PackagePlan | null>(null);
   let review = $state<PlanReview>();
   let choice = $state('');
-  const apps = $derived(product.kind === 'app'
+  const apps = $derived(setsUp(product.kind)
     ? product.configurations.filter(app => app.can_manage && app.status !== 'removed')
     : []);
   const target = $derived(apps.length === 1 ? apps[0] : apps.find(app => app.id === choice));

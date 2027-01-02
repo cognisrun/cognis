@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "id": "cognis.github",
+  "publisher": "cognis",
+  "name": "GitHub",
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "summary": "Issues, pull requests and code on GitHub for your agents, through GitHub's own MCP server and a token you create.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "store": {
+    "tagline": "Your repositories, issues and pull requests",
+    "category": "developer",
+    "keywords": ["github", "issues", "pull requests", "code"],
+    "icon": "media/icon.svg"
+  },
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["token"],
+    "properties": {
+      "token": {
+        "type": "string",
+        "title": "Personal access token",
+        "description": "A fine-grained personal access token, saved as a credential (kind token).",
+        "x-cognis": "credential"
+      }
+    }
+  },
+  "integration": {
+    "provides": {
+      "code_hosting": {
+        "resource": "github",
+        "operations": {"whoami": "get_me", "create_issue": "issue_write"}
+      },
+      "issues": {
+        "resource": "github",
+        "operations": {
+          "search_issues": "search_issues",
+          "read_issue": "issue_read",
+          "create_issue": "issue_write",
+          "update_issue": "issue_write"
+        }
+      }
+    },
+    "checks": [
+      {"key": "github", "kind": "tools_present", "resource": "github"}
+    ]
+  },
+  "resources": [
+    {
+      "key": "github",
+      "kind": "mcp_server",
+      "name": "github",
+      "description": "GitHub through GitHub's MCP server",
+      "transport": "streamable_http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {"Authorization": {"$text": "Bearer $credential:{{ config.token }}.token"}}
+    }
+  ]
+}

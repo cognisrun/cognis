@@ -53,6 +53,37 @@ goes through an executor, even in the MVP in-process executor.
 
 ## Executor Provider Interface
 
+### Inference-only mode
+
+The executor's host sets `COGNIS_EXECUTOR_MODE=inference` (default `standard`; another
+value stops the executor). The mode belongs to the host only: the controller can neither
+set nor clear it. In this mode the executor is the hard boundary. `executor.configure`
+keeps only inference settings (tools, tool groups, MCP servers, skills, secrets and web
+settings are dropped; browser, LSP and OfficeCLI are off; `harness_runtime.claude_code_path`
+and `codex_path` are ignored, so only the executor's own pinned harness installs run) and
+registers no tools or channels. The message loop answers every request other than `executor.configure`,
+`executor.cancel`, `tool.list`, `harness.*`, `llm.*` and `local_model.*` before any dedup
+claim, journal entry or handler: `tool.execute` with an error result
+(`metadata.code = "executor_inference_only"`, `delivery_state = "not_sent"`), everything
+else with JSON-RPC error `-32046`.
+
+The executor announces `executor_mode` at `executor.ready`. The controller negotiates it as
+`ExecutorCapabilities.inference_only` (absent means `false`, so older executors keep their
+behaviour) and stores it with the other capabilities in `runtime_metadata` when the ready
+message arrives, whether or not the following configure succeeds. That mirror is
+read-only and drives defence in depth, not the primary guard: the configure payload carries
+no tools, MCP servers, skills, secrets or web settings; `tool_execute` on such a connection
+returns the same refusal without sending; `rpc_call` on such a physical connection refuses
+every method the executor would refuse (`cognis.models.tool.inference_only_allows`, shared
+with the executor) with a `not_sent` delivery error, so credentials, channel starts and
+replays from an earlier connection are never written to it; MCP credential reloads and
+value checks resolve nothing for it; executor pools classify it `inference_only` and
+never use it for tools; agent, executor-rule, channel-account and executor tool/MCP updates
+that would put it to tool work are rejected. Harness eligibility ignores the mode. The
+Claude Code adapter's in-process SDK tool bridge stays: it runs nothing on the host and
+only hands each tool call back to the controller, which runs it on the agent's own
+executors.
+
 ### Large WebSocket messages
 
 Native HTTP binary-transfer capability is negotiated per live connection and

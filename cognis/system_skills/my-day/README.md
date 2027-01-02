@@ -29,7 +29,8 @@ Only selected articles are fetched for images. Search suggestions must match
 the publisher's headline, and each picture comes from the same article.
 With calendar or mail enabled,
 the writer can also read upcoming events or recent email actions through
-the `googleworkspace` connection. The morning run stops without publishing
+your calendar and email connection (for example Google Workspace), or a
+`googleworkspace` MCP server when you have no such connection. The morning run stops without publishing
 if it finds no usable evidence. Rows of a `morning_sections` table for that
 day are enough to publish.
 Choose your writer, language and time zone before enabling either schedule.

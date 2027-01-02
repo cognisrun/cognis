@@ -26,6 +26,8 @@ PICK_COLUMNS = (("package_plans", "config_picks"), ("package_configurations", "p
 RELEASE_SOURCE_COLUMN = "source_artifact_id"
 # The line an app shows on the dashboard (migration 223): (table, column).
 STATUS_LINE_COLUMN = ("package_configurations", "status_line")
+# The latest result of each integration check (migration 257).
+CHECKS_TABLE = "package_checks"
 
 
 def ensure_packages(connection: Connection) -> None:
@@ -68,6 +70,11 @@ def ensure_package_picks(connection: Connection) -> None:
         columns = {item["name"] for item in inspect(connection).get_columns(table)}
         if column not in columns:
             connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} JSON"))
+
+
+def ensure_package_checks(connection: Connection) -> None:
+    """Create the table of integration check results (migration 257); empty until checks run."""
+    Base.metadata.tables[CHECKS_TABLE].create(connection, checkfirst=True)
 
 
 def ensure_package_status_line(connection: Connection) -> None:

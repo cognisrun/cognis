@@ -24,6 +24,7 @@ from cognis.models.tool import (
     ToolSource,
 )
 from cognis.value_refs import ValueReference
+from tests.unit.test_tool_router import _session
 
 
 def _message(reference: ValueReference) -> str:
@@ -177,7 +178,7 @@ def test_real_artifact_publish_create_contract_survives_router_projection():
         arguments={"path": "/tmp/report.pdf"},
     )
     router = object.__new__(ToolRouter)
-    context = asyncio.run(router._evaluation_context(call, ARTIFACT_PUBLISH_TOOL))
+    context = asyncio.run(router._evaluation_context(call, ARTIFACT_PUBLISH_TOOL, _session()))
     definition = context["tool"]
     assert definition["read_only"] is False
     assert definition["capabilities"] == ["write"]
@@ -209,7 +210,7 @@ def test_evaluation_envelope_omits_skills_and_prior_outcomes_but_keeps_call_mode
         read_only=True,
         parameters={"type": "object"},
     )
-    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool))
+    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool, _session()))
     assert "loaded_skills" in context
     assert "recent_outcomes" not in context
     assert context["chat_mode"] == "plan"
@@ -236,7 +237,7 @@ def test_loaded_skill_snapshot_reaches_actual_guardrails_context():
         runtime_metadata={"loaded_skills": snapshot},
     )
     tool = ToolDefinition(name="mail", description="Read mail", source=ToolSource(type="mcp"))
-    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool))
+    context = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool, _session()))
     row = context["loaded_skills"]["skills"][0]
     assert row["version_id"] == "brief_v1"
     assert row["summary"] == "Verify personal Gmail for the briefing."
@@ -284,7 +285,7 @@ def test_credential_assignments_cross_cutoffs_without_leaking_outgoing_context(l
         source=ToolSource(type="mcp"),
     )
     call = ToolCall(call_id="credential-cutoff", name="remote", arguments={})
-    outgoing = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool))
+    outgoing = asyncio.run(object.__new__(ToolRouter)._evaluation_context(call, tool, _session()))
     events = [
         SimpleNamespace(
             type="tool_call",

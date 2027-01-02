@@ -97,6 +97,7 @@ class Source:
         self.limit_reached = None
         self.started = asyncio.Event()
         self.release = None
+        self.source = "anthropic_subscription_usage"
 
     async def get_provider_usage(self, provider_id):
         self.calls += 1
@@ -107,7 +108,7 @@ class Source:
             raise RuntimeError("secret upstream body must never appear in API")
         return {
             "ok": True,
-            "source": "anthropic_subscription_usage",
+            "source": self.source,
             "fetched_at": datetime.now(UTC).isoformat(),
             "allowed": None if self.limit_reached is None else not self.limit_reached,
             "limit_reached": self.limit_reached,
@@ -163,6 +164,81 @@ async def test_monitor_elevenlabs_quota_persists_then_clears_revoked_access(fact
     assert not refreshed.usage.ok
     assert refreshed.usage.additional_rate_limits == []
     source.check_provider_connectivity.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["reset", "no_report"])
+async def test_claude_code_limit_stops_blocking_once_it_is_no_longer_reported(factory, later):
+    from unittest.mock import AsyncMock
+
+    from cognis.core.retry_provider_options import quota_blocked_providers
+    from cognis.providers.llm.anthropic_usage import harness_rate_limit_usage
+
+    sessions, _ = factory
+    resets = datetime.now(UTC) + timedelta(hours=1)
+    rejected = {
+        # Claude Code reported the rejection hours ago; it holds until the window resets.
+        "observed_at": (datetime.now(UTC) - timedelta(hours=3)).isoformat(),
+        "limit_reached": "five_hour",
+        "limit_resets_at": resets.isoformat(),
+        "windows": {
+            "five_hour": {
+                "used_percent": 100.0,
+                "window_duration_mins": 300,
+                "resets_at": resets.isoformat(),
+            }
+        },
+    }
+    source = Source()
+    source.get_provider_usage = AsyncMock(return_value=harness_rate_limit_usage(rejected))
+    source.check_provider_connectivity = AsyncMock(
+        return_value={"status": "healthy", "detail": "Available"}
+    )
+    await seed(sessions, provider_id="claude-code", preset="claude_code")
+    monitor = ProviderMonitor(sessions, source)
+
+    blocked = await monitor.get("claude-code", force=True)
+    assert blocked.alert_severity == "critical"
+    assert quota_blocked_providers([blocked]) == {"claude-code"}
+
+    if later == "reset":
+        passed = datetime.now(UTC) - timedelta(minutes=1)
+        rejected["limit_resets_at"] = passed.isoformat()
+        rejected["windows"]["five_hour"]["resets_at"] = passed.isoformat()
+        source.get_provider_usage.return_value = harness_rate_limit_usage(rejected)
+    else:
+        # The report expired or Redis lost it: every replica now knows nothing of a limit.
+        source.get_provider_usage.return_value = harness_rate_limit_usage(None)
+    refreshed = await monitor.get("claude-code", force=True)
+    assert refreshed.usage.limit_reached is False
+    assert refreshed.alert_severity is None
+    assert quota_blocked_providers([refreshed]) == set()
+
+
+def test_a_kept_claude_code_rejection_ages_like_other_read_usage():
+    from cognis.providers.llm.anthropic_usage import harness_rate_limit_usage
+
+    read_at = datetime.now(UTC)
+    resets = read_at + timedelta(minutes=30)
+    usage = harness_rate_limit_usage(
+        {
+            "observed_at": (read_at - timedelta(days=2)).isoformat(),
+            "limit_reached": "seven_day_sonnet",
+            "limit_resets_at": resets.isoformat(),
+            "windows": {
+                "seven_day_sonnet": {
+                    "used_percent": 100.0,
+                    "window_duration_mins": 10080,
+                    "resets_at": resets.isoformat(),
+                }
+            },
+        }
+    )
+    options = MonitoringOptions()
+    # A model's own limit: no 5-hour or weekly window, and reported two days ago.
+    assert usage_severity(usage, options, now=read_at) == "critical"
+    # The monitor keeps this copy while Redis cannot be read; past the reset it is no alert.
+    assert usage_severity(usage, options, now=read_at + timedelta(hours=2)) is None
 
 
 @pytest.mark.asyncio
@@ -265,8 +341,20 @@ async def test_failures_preserve_last_success_backoff_and_recover(factory):
     assert recovered.alert_severity is None
 
 
+class ClaudeCodeSource(Source):
+    """A Claude Code provider whose signed-in token reads the account usage."""
+
+    def __init__(self):
+        super().__init__()
+        self.source = "claude_code_subscription_usage"
+
+    async def check_provider_connectivity(self, provider):
+        return {"status": "warning", "detail": "No eligible executor is connected"}
+
+
 @pytest.mark.asyncio
-async def test_account_usage_with_capacity_lifts_recorded_inference_limits(factory):
+@pytest.mark.parametrize("source_type", [Source, ClaudeCodeSource])
+async def test_account_usage_with_capacity_lifts_recorded_inference_limits(factory, source_type):
     sessions, _ = factory
     await seed(sessions)
     async with sessions() as session:
@@ -278,15 +366,18 @@ async def test_account_usage_with_capacity_lifts_recorded_inference_limits(facto
     async def lift(provider):
         await availability.clear_account_limits(provider_account_fingerprint(provider))
 
-    source = Source()
+    source = source_type()
     monitor = ProviderMonitor(sessions, source, capacity_observer=lift)
     source.limit_reached = True
     await monitor.get("claude", force=True)
     assert await availability.limit("claude-opus") > 3000
     source.limit_reached = False
-    await monitor.get("claude", force=True)
+    result = await monitor.get("claude", force=True)
     assert await availability.limit("claude-opus") == 0
     assert await availability.limit(account) == 0
+    # A Claude Code token's usage says nothing about the executor that runs it.
+    if source_type is ClaudeCodeSource:
+        assert result.health_detail == "No eligible executor is connected"
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,10 @@ from cognis.api.models import ProviderMonitorResponse, ProviderUsageResponse
 from cognis.core.inbox import stage_notification
 from cognis.core.maintenance_lease import run_periodic_maintenance
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.providers.llm.anthropic_usage import (
+    CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE,
+    HARNESS_RATE_LIMITS_SOURCE,
+)
 from cognis.providers.llm.errors import ProviderReauthorizationRequired
 from cognis.providers.llm.monitoring import (
     as_utc,
@@ -47,7 +51,9 @@ REFRESH_TIMEOUT_SECONDS = 25
 REAUTHORIZATION_REQUIRED_ERROR = "Reauthorization required"
 # Account-level usage endpoints. Header snapshots only repeat the last response,
 # which after a 429 is the rejection itself.
-_ACCOUNT_USAGE_SOURCES = frozenset({"anthropic_subscription_usage", "chatgpt_codex_usage"})
+_ACCOUNT_USAGE_SOURCES = frozenset(
+    {"anthropic_subscription_usage", "chatgpt_codex_usage", CLAUDE_CODE_SUBSCRIPTION_USAGE_SOURCE}
+)
 logger = logging.getLogger(__name__)
 
 
@@ -272,12 +278,16 @@ class ProviderMonitor:
                         {**report, "provider_id": provider.provider_id}
                     )
                 # Do not erase a shared header observation on a replica with no responses.
+                # Harness reports are shared by the replicas: none means none is known.
                 if (
                     report["ok"]
                     or usage is None
-                    or report["source"] == "elevenlabs_subscription_usage"
+                    or report["source"]
+                    in {"elevenlabs_subscription_usage", HARNESS_RATE_LIMITS_SOURCE}
                 ):
                     usage = report
+                # Claude Code's usage report proves its token, not the executor that runs
+                # it, so its health stays the harness check.
                 if (
                     report["source"]
                     in {

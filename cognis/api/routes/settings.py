@@ -70,6 +70,7 @@ from cognis.api.web_reconfigure import (
     web_settings_distributed_lock as _web_settings_distributed_lock,
 )
 from cognis.core.management_access import ManagementActor
+from cognis.core.model_discovery import model_listing
 from cognis.core.provider_management import credential_refusal
 from cognis.core.step_profile_management import StepProfileManagement
 from cognis.logging import get_logger
@@ -933,6 +934,7 @@ async def llm_provider_create(request: Request, payload: LLMProviderRequest) -> 
         request.app.state.providers.llm,
         usage_price_publisher=getattr(request.app.state, "usage_price_publisher", None),
         harness_preparation=getattr(request.app.state, "harness_preparation", None),
+        model_setup=getattr(request.app.state, "model_setup", None),
     ).create(ManagementActor(user.email, user.role), payload)
     reader = ManagementActor(user.email, user.role)
     return _apply_last_test_metadata(request, llm_provider_to_response(row, reader=reader), reader)
@@ -966,6 +968,7 @@ async def llm_provider_update(
         request.app.state.providers.llm,
         usage_price_publisher=getattr(request.app.state, "usage_price_publisher", None),
         harness_preparation=getattr(request.app.state, "harness_preparation", None),
+        model_setup=getattr(request.app.state, "model_setup", None),
     ).update(ManagementActor(user.email, user.role), provider_id, payload)
     if row is None:
         raise api_exception(404, "not_found", "LLM provider not found")
@@ -983,6 +986,7 @@ async def llm_provider_delete(request: Request, provider_id: str) -> dict[str, b
         request.app.state.session_factory,
         request.app.state.providers.llm,
         usage_price_publisher=getattr(request.app.state, "usage_price_publisher", None),
+        model_setup=getattr(request.app.state, "model_setup", None),
     ).delete(ManagementActor(user.email, user.role), provider_id)
 
 
@@ -1353,7 +1357,7 @@ async def llm_provider_discover_models(request: Request, provider_id: str) -> di
         raise api_exception(404, "not_found", "LLM provider not found")
     _require_provider_manager(request, row.owner_email or SYSTEM_USER_EMAIL)
     try:
-        models = await request.app.state.providers.llm.discover_models(provider_id)
+        listing = await model_listing(request.app.state.providers.llm, provider_id)
     except ProviderCredentialError as exc:
         raise credential_refusal(exc) from exc
     except Exception as exc:
@@ -1362,7 +1366,7 @@ async def llm_provider_discover_models(request: Request, provider_id: str) -> di
             "provider_error",
             f"Failed to discover models: {redact_sent_credentials(str(exc))}"[:300],
         ) from exc
-    return {"provider_id": provider_id, "models": models}
+    return {"provider_id": provider_id, **listing}
 
 
 @router.post("/api/v1/llm-providers/{provider_id}/enrich-models")

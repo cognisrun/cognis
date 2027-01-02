@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -18,6 +20,7 @@ from cognis.models.tool import (
     tool_input_schema,
     tool_profile_group,
     tool_provider_exposure_schema,
+    tool_with_input_schema,
 )
 from cognis.tools.builtin.tool_search import CALL_TOOL_TOOL, DESCRIBE_TOOL_TOOL, SEARCH_TOOLS_TOOL
 
@@ -32,6 +35,14 @@ _ARGUMENT_ALIAS_REF = "$cognis_ref"
 _ARGUMENT_ALIAS_REF_DEFINITIONS = "$cognis_refs"
 _MAX_DIRECT_SCHEMA_BYTES = 8 * 1024
 _REPORTED_OVERSIZED_DIRECT_SCHEMAS: set[tuple[str, int]] = set()
+# Declaration identity, visible name and description -> (declaration, prepared copy),
+# least recently used first. Only the event loop thread uses it.
+_PRESENTED_DEFINITIONS: OrderedDict[tuple[int, str, str], tuple[ToolDefinition, ToolDefinition]] = (
+    OrderedDict()
+)
+# Surface variants built per call never hit again; they age out before the declarations
+# that every exposure uses.
+_PRESENTED_DEFINITIONS_LIMIT = 256
 logger = logging.getLogger(__name__)
 _JSON_SCHEMA_SAME_INSTANCE_SCHEMA_KEYS = frozenset(
     {
@@ -739,6 +750,32 @@ def _build_inventory_schemas(
             function_schema["defer_loading"] = True
         schemas.append({"type": "function", "function": function_schema})
     return schemas
+
+
+def presented_tool_definition(
+    tool: ToolDefinition, *, name: str, description: str
+) -> ToolDefinition:
+    """Return ``tool`` revalidated under a visible name and description, schema unchanged.
+
+    The controller exposure presents its declarations on every model response. Revalidation
+    costs time in proportion to the authoritative schema (``write_deliverable``'s is about
+    1.5 MB, half a second of event-loop CPU), so each declaration is prepared once and the
+    copy is shared; definitions are never mutated in place.
+    """
+
+    key = (id(tool), name, description)
+    cached = _PRESENTED_DEFINITIONS.get(key)
+    if cached is not None:
+        _PRESENTED_DEFINITIONS.move_to_end(key)
+        return cached[1]
+    presented = tool_with_input_schema(
+        tool, copy.deepcopy(tool_input_schema(tool)), name=name, description=description
+    )
+    # The declaration stays referenced, so its id cannot be reused while the entry exists.
+    _PRESENTED_DEFINITIONS[key] = (tool, presented)
+    if len(_PRESENTED_DEFINITIONS) > _PRESENTED_DEFINITIONS_LIMIT:
+        _PRESENTED_DEFINITIONS.popitem(last=False)
+    return presented
 
 
 def validate_direct_schema_sizes(tools: list[ToolDefinition]) -> None:

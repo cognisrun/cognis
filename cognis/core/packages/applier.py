@@ -52,6 +52,12 @@ from cognis.core.packages.adoption import (
     adoption_refusal,
 )
 from cognis.core.packages.adoption import in_place as recorded_in_place
+from cognis.core.packages.agent_resources import (
+    GROUP_FIELDS,
+    assignment_digest,
+    live_digests,
+)
+from cognis.core.packages.agent_resources import written_fields as agent_fields
 from cognis.core.packages.config_schema import pointer_get
 from cognis.core.packages.expressions import (
     COMPUTED_AT_APPLY,
@@ -79,7 +85,7 @@ from cognis.core.packages.live import (
     workflow_in_use,
 )
 from cognis.core.packages.manifest import PackageImageSpec, read_package_image
-from cognis.core.packages.ownership import ApplyClaim, AppRelease
+from cognis.core.packages.ownership import LEDGER_KINDS, ApplyClaim, AppRelease
 from cognis.core.packages.planner import (
     PackageError,
     canonical_hash,
@@ -102,6 +108,7 @@ from cognis.core.packages.references import (
 )
 from cognis.core.workflow_management import workflow_definition_digest
 from cognis.core.workflow_step_scope import GRANTING_ORIGINS
+from cognis.store.compare_and_set import stored_text
 from cognis.store.models import (
     DeliverableRow,
     PackageClaimRow,
@@ -156,6 +163,29 @@ class OutOfScope(PackageFailure):
     """A published package's operation names something it may not act on."""
 
     code = "out_of_scope"
+
+
+def unknown_operation_kinds(operations: list[dict[str, Any]]) -> set[str]:
+    """Kinds of a plan's operations this release cannot apply or settle.
+
+    A newer replica can plan operations of new kinds during a rolling upgrade. This
+    replica must neither start such a plan (it would fail after earlier operations
+    wrote) nor recover one (it could not record what the unknown operation did), so
+    both check this before they write anything.
+    """
+    return {op["kind"] for op in operations} - LEDGER_KINDS
+
+
+def refuse_unknown_operations(operations: list[dict[str, Any]]) -> None:
+    """Raise the typed refusal for a plan with operations of unknown kinds."""
+    if unknown_operation_kinds(operations):
+        raise PackageError(
+            409,
+            "plan_needs_newer_cognis",
+            "A newer version of Cognis prepared these changes. Try again in a few minutes, "
+            "when every part of Cognis runs that version.",
+            details={"kinds": sorted(unknown_operation_kinds(operations))},
+        )
 
 
 # data_sql codes of a statement's own error() and of the guard view: their text can
@@ -438,6 +468,10 @@ class Applier:
         expect = op["expect"]
         payload = op["payload"]
         kind = op["kind"]
+        if kind in {"mcp_server", "channel_account"} and not _adopting(op):
+            from cognis.core.packages import integrations
+
+            return await integrations.current_expect(self, op)
         if _adopting(op):
             async with self.factory() as db:
                 try:
@@ -571,6 +605,16 @@ class Applier:
                 keys=payload["rows"],
             )
             return {"rows": {name: read.values.get(name) for name in payload["rows"]}}
+        if kind == "agent":
+            agent = await self.reader.agent(payload["agent_id"])
+            if "absent" in expect:
+                return {"absent": agent is None}
+            if agent is None:
+                return {"groups": None}
+            return {"groups": live_digests(agent, list(expect["groups"]))}
+        if kind == "hook_assignment":
+            assignment = await self.reader.hook_assignment(payload["agent_id"], payload["hook_id"])
+            return {"assignment": assignment_digest(assignment)}
         return None
 
     async def stale_operations(self, ledger_version: int) -> list[int]:
@@ -852,6 +896,20 @@ class Applier:
             resource_id = receipt["resource_id"]
             detail = {key: receipt[key] for key in ("grant", "prior_explicit", "permission")}
             return resource_id, self._unreplaced_share(op, receipt, detail)
+        if op["kind"] == "agent":
+            # The receipt committed with the agent's write.
+            if receipt is None:
+                return None
+            detail = self._agent_detail(op, receipt["groups"])
+            return receipt["resource_id"], self._ledger_upsert(
+                op, receipt["resource_id"], detail=detail
+            )
+        if op["kind"] == "hook_assignment":
+            # Its ledger row and ledger version committed with its receipt (``_hook``):
+            # nothing is left to record.
+            if receipt is not None:
+                item["resource_id"] = receipt["resource_id"]
+            return None
         if adopted_write(op):
             # The revision only this operation writes, in the adopted document's lineage.
             from cognis.store.queries import get_deliverable
@@ -872,6 +930,10 @@ class Applier:
                 observed=written.deliverable_id,
                 detail={IN_PLACE: True},
             )
+        if op["kind"] in {"mcp_server", "channel_account"}:
+            from cognis.core.packages import integrations
+
+            return await integrations.unrecorded(self, op)
         if op["action"] != "create":
             return None
         try:
@@ -935,11 +997,20 @@ class Applier:
             "rich_document": self._document,
             "duckdb_rows": self._rows,
             "package_image": self._image,
+            "agent": self._agent,
+            "hook_assignment": self._hook,
+            "mcp_server": self._integration,
+            "channel_account": self._integration,
         }[op["kind"]]
         payload = substitute(op["payload"], self.created)
         if self.instance:
             await self._check_scope(op, payload)
         return await handler(op, payload)
+
+    async def _integration(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
+        from cognis.core.packages import integrations
+
+        return await integrations.apply(self, op, payload)
 
     def _in_place(self, op: dict[str, Any]) -> Outcome:
         """Adopt one of the owner's objects as it is: nothing is written to it.
@@ -1250,6 +1321,26 @@ class Applier:
             # Preflight reads the workflow of every schedule it keeps, too.
             if action != "delete":
                 allowed = allowed and payload.get("workflow_id") in workflows
+        elif kind == "agent":
+            # Only an agent the setup made: a new one, or the one its ledger records.
+            allowed = action == "create" or recorded_as(payload["agent_id"])
+        elif kind == "hook_assignment":
+            # Only for an agent of the setup: recorded, or one this plan creates.
+            setup_agents = {
+                resource_id for held, resource_id in ledger.values() if held == "agent"
+            } | {
+                other["payload"]["agent_id"]
+                for other in self.operations
+                if other["kind"] == "agent" and other["action"] == "create"
+            }
+            allowed = payload["agent_id"] in setup_agents and (
+                action != "delete" or recorded_as(op["resource_id"])
+            )
+        elif kind in {"mcp_server", "channel_account"}:
+            # Only what the setup made, and never a local server (it runs code).
+            allowed = (action == "create" or recorded_as(op["resource_id"])) and payload.get(
+                "transport"
+            ) != "stdio"
         elif action == "create":
             allowed = True
         elif kind == "duckdb_artifact":
@@ -1511,6 +1602,206 @@ class Applier:
             {"resource_id": resource_id, "detail": detail["grant"]},
             self._ledger_upsert(op, resource_id, detail=detail),
         )
+
+    @staticmethod
+    def _agent_detail(op: dict[str, Any], groups: dict[str, str]) -> dict[str, Any]:
+        return {"groups": groups, "kept_groups": op["payload"].get("kept_groups", [])}
+
+    async def _agent(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
+        """Create the agent, or write the groups the plan writes and nothing else.
+
+        The agent and the operation's receipt commit together; the memory provider
+        learns a new or changed identity after that commit (``agent_writes``).
+        """
+        from cognis.core.agent_writes import (
+            AgentExists,
+            AgentWriteError,
+            identity_changed,
+            insert_agent,
+            new_agent_definition,
+            prepare_agent_update,
+            sync_agent_identity,
+        )
+        from cognis.core.packages.agent_resources import blank_agent
+        from cognis.core.setup import set_main_assistant_if_unset
+        from cognis.store.models import Agent
+        from cognis.store.queries import update_agent
+
+        agent_id, groups = payload["agent_id"], payload["groups"]
+        detail = self._agent_detail(op, groups)
+        result = {"resource_id": agent_id, "detail": op.get("detail")}
+        if op["action"] == "noop":
+            if not payload.get("record", True):
+                return Outcome(result, None)
+            return Outcome(result, self._ledger_upsert(op, agent_id, detail=detail))
+        receipt = self._receipt(op["index"], {"resource_id": agent_id, "groups": groups})
+        previous: str | None = None
+        try:
+            async with self.factory() as db:
+                if op["action"] == "create":
+                    fields = agent_fields(blank_agent(), payload["writes"])
+                    name = fields.pop("name")
+                    fields.pop("display_name", None)
+                    fields.update(agent_type="primary", status="active")
+                    definition = new_agent_definition(
+                        agent_id=agent_id,
+                        owner_email=self.owner,
+                        name=name,
+                        fields=fields,
+                        memory=self.runtime.memory,
+                    )
+                    await receipt(db)
+                    try:
+                        row = await insert_agent(db, definition, fields)
+                    except AgentExists as exc:
+                        raise OperationStale(
+                            "An agent with this ID was made since your review."
+                        ) from exc
+                    if payload.get("main_assistant", False):
+                        # The resolver sorts agents by creation time: reload it as stored,
+                        # so the new row compares with the others on every backend.
+                        await db.flush()
+                        await db.refresh(row)
+                        # Only a main assistant the person chose stays; the resolver's
+                        # fallback (any of their agents) is no choice.
+                        await set_main_assistant_if_unset(db, self.owner, agent_id)
+                    identity = True
+                else:
+                    found = (
+                        await db.execute(
+                            sa.select(
+                                Agent, *(stored_text(getattr(Agent, f)) for f in GROUP_FIELDS)
+                            )
+                            .where(Agent.agent_id == agent_id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                    ).one_or_none()
+                    if found is None or found[0].owner_email != self.owner:
+                        raise OperationStale("The agent is gone or no longer yours.")
+                    row, *texts = found
+                    expected = op["expect"]["groups"]
+                    if live_digests(row, list(expected)) != expected:
+                        raise OperationStale("The agent changed since your review.")
+                    updates, before = await prepare_agent_update(
+                        db, row, agent_fields(row, payload["writes"]), memory=self.runtime.memory
+                    )
+                    identity = identity_changed(row, updates)
+                    previous = before.compose_personality() or before.system_prompt
+                    await receipt(db)
+                    # Only while the agent is still as checked above: on SQLite the read
+                    # held no lock, and the person may have changed it since.
+                    if not await update_agent(
+                        db,
+                        agent_id,
+                        updates=updates,
+                        unchanged_since=dict(zip(GROUP_FIELDS, texts, strict=True)),
+                    ):
+                        raise OperationStale("The agent changed since your review.")
+                await db.commit()
+                await db.refresh(row)
+        except AgentWriteError as exc:
+            raise PackageFailure(exc.message, "agent_invalid") from exc
+        if identity:
+            await sync_agent_identity(
+                self.factory, self.runtime.memory, row, previous_content=previous
+            )
+        return Outcome(result, self._ledger_upsert(op, agent_id, detail=detail))
+
+    def _hook_ledger(
+        self, op: dict[str, Any], resource_id: str
+    ) -> Callable[[AsyncSession], Awaitable[None]]:
+        """The ledger row of a hook assignment the operation leaves as planned.
+
+        Merged into the row under its lock: the assignment from before the app first
+        changed it (``prior``) is never lost.
+        """
+        from cognis.core.packages.agent_resources import group_digest
+
+        payload = op["payload"]
+
+        async def write(db: AsyncSession) -> None:
+            existing = await db.scalar(
+                sa.select(PackageLedgerRow)
+                .where(
+                    PackageLedgerRow.configuration_id == self.configuration_id,
+                    PackageLedgerRow.resource_key == op["resource_key"],
+                )
+                .with_for_update()
+            )
+            kept = dict(existing.detail or {}) if existing is not None else {}
+            if existing is not None and existing.resource_id != resource_id:
+                kept = {}
+            detail = {
+                **kept,
+                "on_remove": payload.get("on_remove", "off"),
+                "hook": op["detail"],
+            }
+            digest = group_digest(payload["assignment"])
+            if op["action"] in {"create", "update"} and "prior" not in detail:
+                detail["prior"] = payload["prior"]
+            await self._ledger_upsert(op, resource_id, digest=digest, detail=detail)(db)
+
+        return write
+
+    async def _hook(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
+        """Turn a hook on (or, removing the setup, back to how it was) for the agent,
+        when it is still as reviewed, through the one assignment writer. The manifest
+        names only its own hooks or system hooks."""
+        from cognis.core.hooks import (
+            HookAgentNotFound,
+            HookAssignmentChanged,
+            HookError,
+            write_hook_assignment,
+        )
+        from cognis.models.hooks import HookAssignment
+
+        resource_id = op["resource_id"]
+        want = payload["assignment"]
+        if op["action"] in {"noop", "adopt"}:
+            if op.get("detail") == "changed_locally":
+                # The person changed it; the ledger keeps what the app last set.
+                return Outcome({"resource_id": resource_id, "detail": "changed_locally"}, None)
+            if not payload.get("record", True):
+                return Outcome({"resource_id": resource_id}, None)
+            return Outcome({"resource_id": resource_id}, self._hook_ledger(op, resource_id))
+        async with self.factory() as db:
+            try:
+                await write_hook_assignment(
+                    db,
+                    self.owner,
+                    payload["agent_id"],
+                    payload["hook_id"],
+                    None
+                    if want is None
+                    else HookAssignment.model_validate({"hook_id": payload["hook_id"], **want}),
+                    expect=op["expect"]["assignment"],
+                    by_app=True,
+                )
+            except HookAssignmentChanged as exc:
+                raise OperationStale("The hook changed since your review.") from exc
+            except HookAgentNotFound as exc:
+                raise OperationStale("The agent is gone or no longer yours.") from exc
+            except HookError as exc:
+                raise PackageFailure(str(exc), "hook_invalid") from exc
+            await self._receipt(op["index"], {"resource_id": resource_id})(db)
+            # With the write, under the agent's lock: a person who turns the hook off
+            # right after finds the ledger row to record the opt-out on. The ledger
+            # version moves in the same transaction, like every other ledger change
+            # (``_record``), so plans reviewed before it are stale; :meth:`settle`
+            # finds the receipt and knows the ledger committed with it.
+            configuration = await db.get(
+                PackageConfigurationRow, self.configuration_id, with_for_update=True
+            )
+            assert configuration is not None
+            if op["action"] == "delete":
+                await self._ledger_delete(op)(db)
+            else:
+                await self._hook_ledger(op, resource_id)(db)
+            configuration.ledger_version += 1
+            configuration.updated_at = _now()
+            await db.commit()
+        return Outcome({"resource_id": resource_id, "detail": op.get("detail")}, None)
 
     # -- workflow -----------------------------------------------------------------------
 

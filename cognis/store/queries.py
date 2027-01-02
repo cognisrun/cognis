@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import uuid
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -45,6 +45,7 @@ from cognis.models.task import (
     conversation_run_usable,
 )
 from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.store.agent_unknown_settings import keep_unknown_permissions, keep_unknown_tools
 from cognis.store.content_liveness import (
     artifact_has_newer_live_revision,
     artifact_in_lineage,
@@ -62,6 +63,7 @@ from cognis.store.deliverable_storage import (
     store_deliverable_payload,
 )
 from cognis.store.direct_turns import NONTERMINAL_STATUSES, DirectTurnAdmissionRejected
+from cognis.store.hook_opt_outs import keep_hook_opt_outs
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
     MANAGED_BACKGROUND_TURN_STATE,
@@ -1719,18 +1721,59 @@ async def create_agent(
     )
     session.add(row)
     await session.flush()
-    if agent_type == "primary":
-        from cognis.store.app_channels import app_channel_id
-
-        await create_channel_account(
-            session,
-            account_id=app_channel_id(owner_email, agent_id),
-            user_email=owner_email,
-            agent_id=agent_id,
-            channel_type="web",
-            display_name="Cognis app",
-        )
+    await _create_app_channel(session, row)
     return row
+
+
+async def create_agent_if_absent(
+    session: AsyncSession, *, agent_id: str, owner_email: str, name: str, **fields: Any
+) -> Agent | None:
+    """Create an agent row as :func:`create_agent` does, unless the ID is taken.
+
+    Returns None and writes nothing when an agent with this ID exists, also one
+    another transaction committed after the caller looked (an insert that does
+    nothing on conflict, not a check before it).
+    """
+    await reject_user_only_credential_grants(
+        session, owner_email=owner_email, permissions=fields.get("permissions")
+    )
+    values = {
+        "agent_type": "primary",
+        "status": "draft",
+        **fields,
+        "agent_id": agent_id,
+        "owner_email": owner_email,
+        "name": name,
+    }
+    values["execution"] = strip_retired_execution_settings(values.get("execution"))
+    if not await insert_row_if_absent(
+        session, cast(sa.Table, Agent.__table__), values, index_elements=["agent_id"]
+    ):
+        return None
+    row = await session.get(Agent, agent_id, populate_existing=True)
+    assert row is not None
+    await _create_app_channel(session, row)
+    return row
+
+
+async def _create_app_channel(session: AsyncSession, row: Agent) -> None:
+    """The owner's in-app channel of a new primary agent."""
+    if row.agent_type != "primary":
+        return
+    from cognis.store.app_channels import app_channel_id
+
+    await create_channel_account(
+        session,
+        account_id=app_channel_id(row.owner_email, row.agent_id),
+        user_email=row.owner_email,
+        agent_id=row.agent_id,
+        channel_type="web",
+        display_name="Cognis app",
+    )
+
+
+class AgentWriteConflict(Exception):
+    """The agent changed since the writing transaction read it; nothing was written."""
 
 
 async def update_agent(
@@ -1738,11 +1781,56 @@ async def update_agent(
     agent_id: str,
     *,
     updates: dict[str, Any],
+    unchanged_since: Mapping[str, str | None] | None = None,
 ) -> bool:
-    """Update mutable agent fields."""
+    """Update mutable agent fields.
+
+    ``unchanged_since`` (field name: stored text, ``compare_and_set.stored_text``) makes
+    the update conditional: it writes only while those fields still store what the
+    caller read, else returns False and writes nothing.
+
+    A ``tools`` write keeps the hooks the person turned off (``store.hook_opt_outs``)
+    as this transaction reads them, and applies only while the stored ``tools`` are
+    still that: a person's opt-out committed since raises ``AgentWriteConflict`` and
+    nothing is written. Callers read their ``tools`` earlier, in another session.
+    """
+    from cognis.store.compare_and_set import stored_text, unchanged
+
     row = await get_agent(session, agent_id)
     if row is None:
         return False
+    stored_tools = row.tools
+    if "tools" in updates:
+        found = (
+            await session.execute(
+                sa.select(Agent.tools, stored_text(Agent.tools))
+                .where(Agent.agent_id == agent_id)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if found is None:
+            return False
+        stored_tools, tools_text = found
+        claimed = await session.execute(
+            sa.update(Agent)
+            .where(Agent.agent_id == agent_id, *unchanged({Agent.tools: tools_text}))
+            .values(updated_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:  # type: ignore[attr-defined]
+            raise AgentWriteConflict("The agent's tools changed meanwhile.")
+    if unchanged_since is not None:
+        claimed = await session.execute(
+            sa.update(Agent)
+            .where(
+                Agent.agent_id == agent_id,
+                *unchanged({getattr(Agent, name): text for name, text in unchanged_since.items()}),
+            )
+            .values(updated_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:  # type: ignore[attr-defined]
+            return False
     if "permissions" in updates:
         await reject_user_only_credential_grants(
             session, owner_email=row.owner_email, permissions=updates["permissions"]
@@ -1766,6 +1854,10 @@ async def update_agent(
         if hasattr(row, field_name) and (value is not None or field_name in nullable_fields):
             if field_name == "execution":
                 value = strip_retired_execution_settings(value)
+            elif field_name == "permissions":
+                value = keep_unknown_permissions(value, row.permissions)
+            elif field_name == "tools":
+                value = keep_hook_opt_outs(keep_unknown_tools(value, stored_tools), stored_tools)
             setattr(row, field_name, value)
     row.updated_at = datetime.now(UTC)
     await session.flush()
@@ -1810,6 +1902,23 @@ async def update_agent_if_updated_at(
     }
     if "execution" in values:
         values["execution"] = strip_retired_execution_settings(values["execution"])
+    if "permissions" in values or "tools" in values:
+        # What a newer release stored stays (``agent_unknown_settings``). Read before
+        # the write; a change in between moves ``updated_at`` and the write misses.
+        stored = (
+            await session.execute(
+                select(Agent.permissions, Agent.tools).where(
+                    Agent.agent_id == agent_id, Agent.updated_at == expected_updated_at
+                )
+            )
+        ).one_or_none()
+        if stored is not None:
+            if "permissions" in values:
+                values["permissions"] = keep_unknown_permissions(
+                    values["permissions"], stored.permissions
+                )
+            if "tools" in values:
+                values["tools"] = keep_unknown_tools(values["tools"], stored.tools)
     values["updated_at"] = datetime.now(UTC)
     result = await session.execute(
         update(Agent)
@@ -11800,6 +11909,7 @@ async def create_mcp_server(
     owner_email: str,
     status: str = "active",
     shared: bool = False,
+    host: str = "executor",
 ) -> MCPServerRow:
     """Create an MCP server configuration."""
     row = MCPServerRow(
@@ -11816,6 +11926,7 @@ async def create_mcp_server(
         description=description,
         owner_email=SYSTEM_USER_EMAIL if shared else owner_email,
         status=status,
+        host=host,
     )
     session.add(row)
     await session.flush()

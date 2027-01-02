@@ -770,6 +770,74 @@ class ManagedChannelService:
             )
             await session.commit()
 
+    async def binds_participant(self, message: InboundMessage, *, user_email: str) -> bool:
+        """Return whether an open managed channel takes this external direct message.
+
+        Reads the route the way ``admit_inbound`` resolves it, without locking or writing:
+        the exact chat thread, or a Matrix thread rooted at this sender's own earlier reply
+        to the channel.
+        """
+        if app_like_channel(message.channel_type) or message.chat_type != "direct":
+            return False
+        thread_key = message.thread_id or ""
+        async with self._session_factory() as session:
+            exact = await _active_binding_for_message_route(
+                session,
+                message=message,
+                user_email=user_email,
+                thread_key=thread_key,
+                lock=False,
+            )
+            if exact is not None:
+                return True
+            if not (
+                message.channel_type == "matrix"
+                and thread_key
+                and str(message.platform_data.get("thread_root_event_id") or "") == thread_key
+            ):
+                return False
+            route = {
+                "user_email": user_email,
+                "account_id": message.account_id,
+                "chat_id": message.chat_id,
+                "thread_id": thread_key,
+            }
+            if (
+                await active_managed_binding_id(session, **route) is not None
+                or await active_channel_tool_delivery_id(session, **route) is not None
+            ):
+                return False
+            root_binding_id = await session.scalar(
+                select(ChannelInboundLedgerRow.binding_id)
+                .where(
+                    ChannelInboundLedgerRow.user_email == user_email,
+                    ChannelInboundLedgerRow.account_id == message.account_id,
+                    ChannelInboundLedgerRow.chat_id == message.chat_id,
+                    ChannelInboundLedgerRow.message_id == thread_key,
+                    ChannelInboundLedgerRow.sender_id == message.sender_id,
+                    ChannelInboundLedgerRow.binding_id.is_not(None),
+                    ChannelInboundLedgerRow.is_bot_output.is_(False),
+                )
+                .order_by(ChannelInboundLedgerRow.observed_at.desc())
+                .limit(1)
+            )
+            if root_binding_id is None:
+                return False
+            root = await _binding_with_link(session, root_binding_id, lock=False)
+            if root is None:
+                return False
+            binding, link = root
+            return (
+                binding.user_email == user_email
+                and binding.account_id == message.account_id
+                and binding.chat_id == message.chat_id
+                and binding.thread_key == ""
+                and binding.sender_id == message.sender_id
+                and binding.active_route_key is not None
+                and link.kind == "channel"
+                and link.conversation_state == "open"
+            )
+
     async def admit_inbound(
         self,
         message: InboundMessage,

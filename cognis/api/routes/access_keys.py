@@ -20,6 +20,7 @@ from cognis.api.common import (
 from cognis.core.a2a.access_keys import AccessKey, AccessKeys
 from cognis.core.a2a.messages import agent_path
 from cognis.core.federation.errors import FederationSharingError
+from cognis.core.federation.policy import ProgramRefusal
 from cognis.core.federation.service import FederationService
 from cognis.core.federation.text import MAX_NAME_LENGTH
 
@@ -30,8 +31,12 @@ class AccessKeyPage(BaseModel):
     """The keys of an agent that were not revoked."""
 
     keys: list[AccessKey]
-    # Where a program with a key finds the agent. Null while this instance cannot federate.
+    # Where a program with a key finds the agent. Null while this instance has no public address.
     card_url: str | None
+    # Why no key of this instance works at the moment (``access_keys_disabled``,
+    # ``no_public_address``), or null. A key's own status may still be ``unavailable`` because
+    # its origin is blocked.
+    unavailable_reason: ProgramRefusal | None = None
 
 
 class IssueAccessKeyRequest(BaseModel):
@@ -62,9 +67,9 @@ def _keys(request: Request) -> AccessKeys:
 
 def _card_url(request: Request, agent_id: str) -> str | None:
     federation: FederationService = request.app.state.federation
-    if federation.runtime is None:
+    if federation.public_origin is None:
         return None
-    return f"{federation.runtime.local.origin}{agent_path(agent_id)}/agent-card.json"
+    return f"{federation.public_origin}{agent_path(agent_id)}/agent-card.json"
 
 
 async def _call[T](operation: Awaitable[T]) -> T:
@@ -78,9 +83,9 @@ async def _call[T](operation: Awaitable[T]) -> T:
 async def list_access_keys(request: Request, agent_id: str) -> AccessKeyPage:
     """List the keys of an agent, without their secrets."""
     owner = require_current_user(request).email
+    keys, refusal = await _call(_keys(request).list_keys(owner, agent_id))
     return AccessKeyPage(
-        keys=await _call(_keys(request).list_keys(owner, agent_id)),
-        card_url=_card_url(request, agent_id),
+        keys=keys, card_url=_card_url(request, agent_id), unavailable_reason=refusal
     )
 
 
@@ -113,7 +118,7 @@ async def show_access_key(
     owner = require_session_user(request).email
     secret = await _call(_keys(request).show(owner, agent_id, access_key_id))
     card_url = _card_url(request, agent_id)
-    # Nobody gets a secret while federation cannot be active here.
+    # Nobody gets a secret while this instance has no public address.
     assert card_url is not None
     response.headers["Cache-Control"] = "no-store"
     return AccessKeySecret(secret=secret, card_url=card_url)

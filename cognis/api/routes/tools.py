@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from types import SimpleNamespace
 from typing import Any, cast
 
 from fastapi import APIRouter, Request
@@ -43,6 +44,7 @@ from cognis.api.models import (
 )
 from cognis.api.runtime_support import (
     ExecutorScope,
+    _mcp_oauth_service,
     _merge_remote_runtime_inventory,
     _resolve_executor_mcp_servers,
     _resolve_intaris_mcp_tools,
@@ -59,10 +61,13 @@ from cognis.api.tool_inventory import (
     extract_intaris_aggregated_raw_tool_name,
     extract_intaris_aggregated_server_name,
 )
+from cognis.core.controller_mcp import host_refusal
+from cognis.core.controller_mcp import inventory_tools as controller_inventory_tools
 from cognis.core.executor_availability import available_executor_types
 from cognis.core.executor_policy import is_executor_row_usable, load_executor_policy
 from cognis.core.executor_resolution import is_tool_enabled, select_executor_for_agent
 from cognis.core.executor_rules import executor_rules_of
+from cognis.core.mcp_management import app_server_refusal
 from cognis.core.mcp_reference_access import MCPReferenceError, check_server_references
 from cognis.core.mcp_values import (
     ExecutorMCPRuntime,
@@ -98,7 +103,7 @@ from cognis.models.tool import (
     stable_tool_id,
     tool_display_name,
 )
-from cognis.ownership import is_shared_owner_email
+from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.models import ToolClassificationRow
 from cognis.store.queries import (
@@ -275,7 +280,9 @@ async def list_tools(request: Request) -> list[ToolResponse]:
     static_tools = [
         tool
         for tool in select_static_tools(
-            knowledgebase_enabled=kb_enabled, federation_enabled=federation_enabled
+            memory_installed=request.app.state.providers.memory.installed,
+            knowledgebase_enabled=kb_enabled,
+            federation_enabled=federation_enabled,
         )
         if tool.name not in controller_tool_names
     ]
@@ -649,6 +656,7 @@ async def _resolve_effective_tools_response(
         tool
         for tool in select_static_tools(
             agent,
+            memory_installed=request.app.state.providers.memory.installed,
             access_context=access_context,
             knowledgebase_enabled=kb_enabled,
             federation_enabled=federation_enabled,
@@ -752,6 +760,15 @@ async def _resolve_effective_tools_response(
         else:
             warnings.append("Executor has assigned MCP servers but no observed manifest yet.")
 
+    # The same controller-hosted MCP servers a turn of this person gets.
+    controller_mcp_tools = await controller_inventory_tools(
+        session_factory,
+        _mcp_oauth_service(request.app.state.providers),
+        owner_email=agent.owner_email,
+        acting_user_email=acting_user_email,
+        disabled_mcp_servers=sorted(disabled_mcp_servers),
+    )
+    configured_tools.extend(controller_mcp_tools)
     intaris_result = await _resolve_intaris_mcp_tools(
         request.app.state.providers,
         agent,
@@ -825,6 +842,7 @@ async def _resolve_effective_tools_response(
                 disabled_tools=disabled_tools_set,
                 disabled_mcp_servers=disabled_mcp_servers,
                 intaris_result=intaris_result,
+                controller_mcp_tools=controller_mcp_tools,
             )
             for warning in merged_result.warnings:
                 if warning not in warnings:
@@ -1032,9 +1050,11 @@ async def list_agent_tools(request: Request, agent_id: str) -> list[ToolResponse
     )
     kb_enabled = bool(getattr(request.app.state, "knowledgebase_enabled", False))
     federation_enabled = can_federate(getattr(request.app.state, "federation_sharing", None))
+    agent_definition = AgentDefinition.model_validate(agent_to_response(agent).model_dump())
     classified_static = await resolve_tool_classifications(
         select_static_tools(
-            agent,
+            agent_definition,
+            memory_installed=request.app.state.providers.memory.installed,
             access_context=access_context,
             knowledgebase_enabled=kb_enabled,
             federation_enabled=federation_enabled,
@@ -1044,7 +1064,6 @@ async def list_agent_tools(request: Request, agent_id: str) -> list[ToolResponse
         queue=getattr(request.app.state, "tool_classification_queue", None),
     )
     tools = [tool_to_response(tool) for tool in classified_static]
-    agent_definition = AgentDefinition.model_validate(agent_to_response(agent).model_dump())
     try:
         discovery_owner = (
             access.user.email if access.executor_scope == "grantee_executor" else agent.owner_email
@@ -1242,6 +1261,7 @@ def _mcp_row_to_response(
         shared=_mcp_is_shared(row),
         owner_email=row.owner_email,
         status=row.status,
+        host=row.host,
         invalid_reason=invalid_reason,
         value_issues=list(value_issues),
         created_at=row.created_at.isoformat() if row.created_at else None,
@@ -1286,8 +1306,22 @@ async def create_mcp_server_route(request: Request, body: MCPServerCreateRequest
         shared=body.shared,
     )
     async with request.app.state.session_factory() as session:
+        refusal = await host_refusal(
+            session,
+            SimpleNamespace(
+                transport=body.transport,
+                auth_config=body.auth_config,
+                headers=headers,
+                owner_email=SYSTEM_USER_EMAIL if body.shared else user.email,
+                server_id=None,
+            ),
+            body.host,
+        )
+        if refusal is not None:
+            raise api_exception(422, refusal[0], refusal[1])
         row = await create_mcp_server(
             session,
+            host=body.host,
             server_id=body.server_id,
             name=body.name,
             transport=body.transport,
@@ -1356,6 +1390,25 @@ async def update_mcp_server_route(
         _check_mcp_references(
             config, shared=_mcp_is_shared(existing) if shared is None else bool(shared)
         )
+        refusal = await host_refusal(
+            session,
+            SimpleNamespace(
+                transport=config.transport,
+                auth_config=merged["auth_config"],
+                headers=merged["headers"],
+                owner_email=(
+                    existing.owner_email
+                    if shared is None
+                    else (SYSTEM_USER_EMAIL if shared else user.email)
+                ),
+                server_id=server_id,
+            ),
+            updates.get("host", existing.host),
+        )
+        if refusal is not None:
+            raise api_exception(422, refusal[0], refusal[1])
+        if owned := await app_server_refusal(session, existing, updates):
+            raise api_exception(409, owned.code, str(owned), details=owned.details or None)
         row = await update_mcp_server(
             session,
             server_id,
@@ -1399,6 +1452,15 @@ async def delete_mcp_server_route(request: Request, server_id: str) -> dict[str,
                 f"MCP server is referenced by executor(s): {', '.join(referencing)}. "
                 "Remove the assignment first.",
             )
+        oauth = getattr(request.app.state, "mcp_oauth_service", None)
+        # Its sign-in state references the server: it goes in the same commit.
+        releases = (
+            await oauth.forget_server(
+                session, owner_email=existing.owner_email, server_id=server_id
+            )
+            if oauth is not None
+            else []
+        )
         deleted = await delete_mcp_server(
             session,
             server_id,
@@ -1408,6 +1470,8 @@ async def delete_mcp_server_route(request: Request, server_id: str) -> dict[str,
         if not deleted:
             raise api_exception(404, "not_found", "MCP server not found")
         await session.commit()
+    if releases and oauth is not None:
+        await oauth.release_forgotten(releases)
     return {"status": "deleted"}
 
 

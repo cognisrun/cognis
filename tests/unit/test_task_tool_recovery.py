@@ -75,6 +75,7 @@ def _recovery():
         _tool_call_can_replay_unknown=AsyncMock(
             side_effect=lambda *_args: loop._tool_safe_for_same_executor_retry()
         ),
+        _record_untrusted_content=AsyncMock(),
     )
     events = []
     _append_tool_call_event(

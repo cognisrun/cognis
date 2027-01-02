@@ -138,8 +138,10 @@
     provideDocumentSharing({
       get contentRef() { return source?.kind === 'document' ? source.content_ref : null; },
       get canManage() {
+        // Project members disclose to their own agent; only an owner also moderates and shares.
         return !standalone && source?.kind === 'document' && binding?.source.source.kind === 'document'
-          && binding.source.source.content_ref === source.content_ref && binding.source.capabilities.disclose;
+          && binding.source.source.content_ref === source.content_ref && binding.source.capabilities.disclose
+          && binding.source.capabilities.moderate;
       },
       capture: () => documentCoordination().capture(),
       loadPeople: peopleLoader,

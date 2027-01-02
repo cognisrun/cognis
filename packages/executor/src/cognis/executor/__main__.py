@@ -51,6 +51,7 @@ def _run_browser_install(args: argparse.Namespace) -> int:
 
     from cognis.tools.executor.browser.install import (
         SUPPORTED_RUNTIMES,
+        check_browser_installed,
         ensure_browser_runtime,
     )
 
@@ -71,12 +72,21 @@ def _run_browser_install(args: argparse.Namespace) -> int:
             target_label = f"{rt}/{eng}" + (f"@{ch}" if ch else "")
             sys.stdout.write(f"Installing {target_label} ...\n")
             sys.stdout.flush()
-            ok, reason = await ensure_browser_runtime(
-                runtime=rt,
-                engine=eng,
-                channel=ch,
-                auto_install=True,
-            )
+            # Both launch modes: headless and headed Chromium are separate downloads.
+            for headless in (True, False):
+                ok, reason = await ensure_browser_runtime(
+                    runtime=rt, engine=eng, channel=ch, auto_install=True, headless=headless
+                )
+                if not ok:
+                    break
+            if ok:
+                check = await check_browser_installed(
+                    runtime=rt, engine=eng, channel=ch, headless_modes=(True, False)
+                )
+                if check.status == "not_installed":
+                    ok, reason = False, check.reason
+                elif check.status == "check_failed":
+                    reason = f"{reason} (could not verify: {check.reason})"
             if ok:
                 sys.stdout.write(f"  -> {reason}\n")
             else:

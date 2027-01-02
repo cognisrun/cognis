@@ -19,7 +19,7 @@ test('the storage strip opens the Analysis tab, which fits the screen', async ({
   const analysis = page.getByTestId('storage-analysis');
   await expect(analysis.getByRole('group', { name: 'Compression ratio' })).toContainText('Not measured yet');
   const biggest = analysis.getByRole('table', { name: 'Biggest documents' });
-  await expect(biggest.getByRole('button', { name: 'Exhibit exports — all stations.zip' })).toBeVisible();
+  await expect(biggest.getByRole('button', { name: 'Exhibit exports — all rooms.zip' })).toBeVisible();
   await expect(analysis.getByRole('table', { name: 'Revision-heavy documents' }).getByRole('button', { name: 'Release readiness review — October' })).toBeVisible();
   await expect(analysis.getByRole('list', { name: 'By project' })).toContainText('Cognis');
   await expect(analysis.getByRole('group', { name: 'Added per day' })).toBeVisible();
@@ -30,7 +30,7 @@ test('the storage strip opens the Analysis tab, which fits the screen', async ({
   expect(allRevisions.x + allRevisions.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   await page.screenshot({ path: `${shots}/${info.project.name}-analysis.png`, fullPage: true });
 
-  await biggest.getByRole('button', { name: 'Exhibit exports — all stations.zip' }).click();
+  await biggest.getByRole('button', { name: 'Exhibit exports — all rooms.zip' }).click();
   await expect(page).toHaveURL(/lib_item=att_archive&lib_item_kind=artifact/);
   await expect(page.getByTestId('library-resource-modal')).toBeVisible();
 });

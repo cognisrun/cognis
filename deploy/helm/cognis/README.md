@@ -55,6 +55,16 @@ crypto:
 The chart does not install PostgreSQL, Redis, S3/MinIO, Mnemory, Intaris, or
 Qdrant.
 
+Mnemory (long-term memory) is optional and off by default. When one runs, turn
+it on and give its address:
+
+```yaml
+mnemory:
+  enabled: true
+config:
+  mnemoryUrl: http://mnemory:8050
+```
+
 For HA, Redis is optional but recommended for full realtime detail across
 controllers and lower Intaris read amplification. PostgreSQL remains the owner
 of durable orchestration/leases/fencing and Intaris remains canonical for

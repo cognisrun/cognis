@@ -570,6 +570,127 @@ async def test_real_websocket_disconnect_does_not_retry_accepted_nested_mutation
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["connection_closed", "sender_retired"])
+async def test_child_call_not_sent_after_connection_loss_has_known_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    """A write-capable child that never reached the socket cannot have run."""
+    monkeypatch.setenv("COGNIS_PTC_STATE_PATH", str(tmp_path / "state-ledger.json"))
+    executor_id = uuid.uuid4().hex
+    runner = ExecutorRunner(
+        ExecutorConfig(executor_id=executor_id, controller_token=uuid.uuid4().hex)
+    )
+    runtime = runner._program_runtime
+    scope_id = uuid.uuid4().hex
+    descriptor = ProgramToolDescriptor(
+        tool_id=uuid.uuid4().hex,
+        name="record_mutation",
+        alias="record_mutation",
+        schema_hash=uuid.uuid4().hex,
+        description="Record one controller-side mutation.",
+        input_schema={
+            "type": "object",
+            "properties": {"record": {"type": "string"}},
+            "required": ["record"],
+            "additionalProperties": False,
+        },
+        read_only=False,
+    )
+    received: list[dict[str, Any]] = []
+    connection_lost = asyncio.Event()
+
+    async def controller_peer(ws: Any) -> None:
+        request = await _recv_tool_call(ws, descriptor)
+        received.append(request["params"]["arguments"])
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {"text": "recorded", "call_id": uuid.uuid4().hex},
+                }
+            )
+        )
+        await ws.close(code=1011, reason="keepalive ping timeout")
+
+    async with serve(controller_peer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        ws = await connect(f"ws://127.0.0.1:{port}")
+        runner._current_ws = ws
+
+        async def receive_until_disconnect() -> None:
+            try:
+                await runner._message_loop(ws)
+            finally:
+                runner._fail_program_rpcs_for_connection(ws)
+                if lost == "connection_closed":
+                    # What _connect_and_serve does when a connection ends.
+                    runner._current_ws = None
+                    runner._retired_sender_ids.add(id(ws))
+                else:
+                    # The sender retired (a send was interrupted) before the connection
+                    # was recorded as retired.
+                    runner._connection_senders.setdefault(
+                        id(ws), runner_module._ConnectionSender(ws)
+                    ).retire()
+                connection_lost.set()
+
+        message_task = asyncio.create_task(receive_until_disconnect())
+        request = ProgramExecutionRequest(
+            program_id=uuid.uuid4().hex,
+            execution_id=uuid.uuid4().hex,
+            scope_id=scope_id,
+            description="Continue after a write that was never sent.",
+            code=(
+                "await cognis.tools.record_mutation(record='first')\n"
+                "try:\n"
+                "    await cognis.tools.record_mutation(record='second')\n"
+                "except ToolExecutionError as exc:\n"
+                "    await cognis.emit({'certainty': exc.outcome_certainty,"
+                " 'code': exc.value.get('code')})\n"
+                "else:\n"
+                "    await cognis.emit({'certainty': 'sent'})"
+            ),
+            output_schema={"type": "object"},
+            limits=ProgramLimits(wall_seconds=10),
+        )
+        tool_calls = 0
+
+        async def call_controller(child_call: Any) -> ProgramToolValue:
+            nonlocal tool_calls
+            if hasattr(child_call, "tool_id"):
+                tool_calls += 1
+                if tool_calls == 2:
+                    await asyncio.wait_for(connection_lost.wait(), timeout=5)
+            return ProgramToolValue.model_validate(
+                await runner._call_controller_program_tool(
+                    {
+                        **child_call.model_dump(mode="json"),
+                        "scope_id": scope_id,
+                        "executor_id": executor_id,
+                        "executor_instance_id": runner.executor_instance_id,
+                    },
+                )
+            )
+
+        try:
+            result = await asyncio.wait_for(
+                runtime.execute(request, tool_call_handler=call_controller),
+                timeout=10,
+            )
+            assert result.status == "completed", (result.error, result.stdout_preview)
+            assert result.result == {"certainty": "known", "code": "program_rpc_not_sent"}
+            assert result.nested_admitted == 2
+            assert result.nested_completed == 1
+            assert result.nested_failed == 1
+            assert received == [{"record": "first"}]
+        finally:
+            await ws.close()
+            await asyncio.gather(message_task, return_exceptions=True)
+            await runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("read_only", "retained"),
     # retained: the wrapper was loaded in an earlier cell and is called later.

@@ -125,12 +125,16 @@
       if (mine === generation) error = `The app could not be loaded: ${planFailure(caught).message}`;
     }
   }
-  /** Reads the configuration again; a failure stays in the health card and leaves the page as it is. */
+  /**
+   * Reads the configuration again; an integration first runs its checks (can it still reach the
+   * service?). A failure stays in the health card and leaves the page as it is.
+   */
   async function check(): Promise<void> {
     const mine = ++generation;
     checking = true;
     checkError = '';
     try {
+      if (detail?.kind === 'integration' && canChange) await api.packages.runChecks(configurationId);
       const loaded = await api.packages.configuration(configurationId);
       if (mine === generation) configuration = loaded;
     } catch (caught) {

@@ -11,7 +11,8 @@
   import LiveDots from './LiveDots.svelte';
   import { isActiveToolStatus, type ToolCallTimelineItem } from '$lib/timeline-render-model';
   import {
-    delegationIsActive, delegationIsQueued, isPythonKernelResetTool, toolCallDisplayTitle, toolCallSubtitle, toolHeaderDuration,
+    backgroundChildState, delegationIsActive, delegationIsQueued, isPythonKernelResetTool, toolCallDisplayTitle,
+    toolCallSubtitle, toolHeaderDuration,
   } from '$lib/tool-call-header';
   import { shouldShowPatchPreparationProgress } from '$lib/tool-call-progress';
 
@@ -57,11 +58,15 @@
   const command = $derived(typeof item.arguments?.command === 'string' ? item.arguments.command : item.toolName);
   const description = $derived(typeof item.arguments?.description === 'string' ? item.arguments.description.trim() : '');
   const compactLabel = $derived(compactLabelMode === 'description' ? description || command : command);
-  const statusColor = $derived(item.status === 'completed' ? 'text-success'
-    : item.status === 'failed' ? 'text-danger'
-    : item.status === 'denied' || item.status === 'waiting' ? 'text-warning' : 'text-info');
-  const statusIcon = $derived(item.status === 'completed' ? '\u2713' : item.status === 'failed' ? '\u2717'
-    : item.status === 'denied' ? '\u2298' : '');
+  const childState = $derived(backgroundChildState(item));
+  const inBackground = $derived(childState === 'running');
+  // A delegation that returned while its child kept working shows how the child ended.
+  const shownStatus = $derived(childState === 'failed' || childState === 'cancelled' ? childState : item.status);
+  const statusColor = $derived(inBackground ? 'text-info' : shownStatus === 'completed' ? 'text-success'
+    : shownStatus === 'failed' ? 'text-danger'
+    : shownStatus === 'denied' || shownStatus === 'waiting' || shownStatus === 'cancelled' ? 'text-warning' : 'text-info');
+  const statusIcon = $derived(shownStatus === 'completed' ? '\u2713' : shownStatus === 'failed' ? '\u2717'
+    : shownStatus === 'denied' ? '\u2298' : '');
   const isCompletedKernelReset = $derived(isPythonKernelResetTool(item)
     && (item.status === 'complete' || item.status === 'completed'));
   $effect(() => {
@@ -101,12 +106,15 @@
     {:else if isActiveToolStatus(item.status)}
       <LiveDots inline={true} size="sm" tone="sky" />
       <span class="sr-only">{shouldShowPatchPreparationProgress(item) ? 'Preparing' : 'Running'}</span>
+    {:else if inBackground}
+      <LiveDots inline={true} size="sm" tone="sky" />
+      <span class:sr-only={density === 'compact'}>In background</span>
     {:else if isCompletedKernelReset}
       <span aria-hidden="true">&#x21bb;</span>
       <span>Kernel reset</span>
     {:else}
       <span>{statusIcon}</span>
-      <span class:sr-only={density === 'compact'}>{item.status === 'denied' ? 'Denied' : item.status}</span>
+      <span class:sr-only={density === 'compact'}>{shownStatus === 'denied' ? 'Denied' : shownStatus}</span>
     {/if}
     {#if duration}<span class="legacy-quiet text-quiet">{duration}</span>{/if}
   </span>

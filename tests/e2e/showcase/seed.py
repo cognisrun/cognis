@@ -220,7 +220,7 @@ async def publish_manifest(factory, provider, completed=None):
     ):
         raise RuntimeError("Showcase usage interval is incomplete")
     routes = {
-        "setup": "/getting-started",
+        "setup": "/settings?tab=setup",
         "chat": f"/chat/{CONVERSATION}",
         "work": f"/chat/{CONVERSATION}",
         "tasks": f"/tasks/{TASK}",

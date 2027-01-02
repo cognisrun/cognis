@@ -901,8 +901,12 @@ async def test_agent_loop_dynamic_options_use_restricted_effective_inventory(
         async def __aexit__(self, *_args: object) -> None:
             return None
 
+    from cognis.providers.memory.backends import MemoryBackends
+
     loop = AgentLoop.__new__(AgentLoop)
     loop._session_factory = SessionContext
+    # Every loop has the application's providers; settings list its memory backends.
+    loop.providers = SimpleNamespace(memory=MemoryBackends({}))
     resolved = await loop._resolve_introspection_dynamic_options(
         SimpleNamespace(
             session=SimpleNamespace(user_email="owner@example.com"),

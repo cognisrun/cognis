@@ -21,6 +21,7 @@ from cognis.models.video import (
 )
 from cognis.providers.video import VideoConnection, VideoInput
 from cognis.store.models import VideoJobRow, VideoTransferRow
+from cognis.store.video_jobs import video_payer
 
 if TYPE_CHECKING:
     from cognis.core.video import VideoService
@@ -34,7 +35,7 @@ class VideoTransfers:
         return "art_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{row.attempt_id}/{output_key}").hex
 
     async def issue(self, row: VideoJobRow, output_key: str = "output") -> dict[str, Any]:
-        policy = await self.service.policy(row.owner_email)
+        policy = await self.service.policy(video_payer(row))
         token = secrets.token_urlsafe(32)
         async with self.service.sessions() as session:
             session.add(

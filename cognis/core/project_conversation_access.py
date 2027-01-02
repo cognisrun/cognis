@@ -6,7 +6,11 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.project_access import agent_works_with_project, can_read_conversation
+from cognis.core.project_access import (
+    agent_works_with_project,
+    can_read_conversation,
+    runtime_allows_membership,
+)
 from cognis.store.queries import get_agent, get_conversation
 
 
@@ -24,7 +28,12 @@ async def require_project_agent(
         or agent.status != "active"
         or (access.get("agent_owner_email") and access["agent_owner_email"] != agent.owner_email)
         or not await agent_works_with_project(
-            session, agent=agent, user_email=actor, project_id=project_id
+            session,
+            agent=agent,
+            user_email=actor,
+            project_id=project_id,
+            membership=runtime_allows_membership(access),
+            conversation_id=access.get("conversation_id"),
         )
     ):
         raise ValueError("Project agent access is unavailable")
