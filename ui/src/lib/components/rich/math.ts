@@ -38,14 +38,24 @@ export function check(tex: string): string | null {
   return null;
 }
 
+/** First position of each needle at or after a non-decreasing position; each needle is searched once. */
+function following(text: string) {
+  const found = new Map<string, number>();
+  return (needle: string, pos: number): number => {
+    let at = found.get(needle);
+    if (at === undefined || (at >= 0 && at < pos)) found.set(needle, at = text.indexOf(needle, pos));
+    return at;
+  };
+}
+
+const closers: Record<string, string> = { '\\(': '\\)', '\\[': '\\]', $$: '$$' };
+
 /**
  * Pandoc rule: the closing `$` follows a non-space and precedes no digit. Only the next unescaped `$`
- * can close, because math never contains one; it must be on the same line and before any code span.
+ * can close, because math never contains one; the caller checks it is on the line and before code.
  */
 function closingDollar(text: string, pos: number): number {
-  const stops = [text.indexOf('\n', pos), text.indexOf('`', pos)].filter(at => at >= 0);
-  const end = stops.length ? Math.min(...stops) : text.length;
-  for (let at = text.indexOf('$', pos); at >= 0 && at < end; at = text.indexOf('$', at + 1)) {
+  for (let at = text.indexOf('$', pos); at >= 0; at = text.indexOf('$', at + 1)) {
     const before = text[at - 1];
     if (before === '\\' && at > pos) continue;
     return at > pos && !/\s/.test(before) && !/[0-9]/.test(text[at + 1] ?? '') ? at : -1;
@@ -53,10 +63,15 @@ function closingDollar(text: string, pos: number): number {
   return -1;
 }
 
-/** Scan literal text before Markdown consumes delimiter escapes; code, tags and link targets are skipped. */
+/**
+ * Scan literal text before Markdown consumes delimiter escapes; code, tags and link targets are skipped.
+ * A code span may continue on the next line of its paragraph. Every alternative stops at the next `<`,
+ * `(` or line end and closers are searched once per needle, so a scan stays linear.
+ */
 export function scan(text: string): MathToken[] {
-  const skip = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(`+)[^\n]*?\2|<[^>\n]*>|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$/gm;
+  const skip = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|(?![\s\S]))|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*$))*?(?<!`)\2(?!`)|<[^<>\n]*>|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$/gm;
   const found: MathToken[] = [];
+  const next = following(text);
   let count = 0;
   let match;
   while ((match = skip.exec(text))) {
@@ -73,10 +88,10 @@ export function scan(text: string): MathToken[] {
     if (mark === '$') {
       if (pos >= text.length || /\s/.test(text[pos])) continue;
       end = closingDollar(text, pos);
-      if (end < 0) continue;
+      if (end < 0 || ['\n', '`'].some(stop => { const at = next(stop, pos); return at >= 0 && at < end; })) continue;
       closer = 1;
     } else {
-      end = text.indexOf(mark === '$$' ? '$$' : mark === '\\[' ? '\\]' : '\\)', pos);
+      end = next(closers[mark], pos);
       if (end < 0) {
         found.push({ start, end: pos, tex: '', displayMode: mark !== '\\(', error: UNCLOSED, kind: 'math' });
         continue;
@@ -174,7 +189,12 @@ export function mathNode(token: MathToken, source: string, cs = isCzech()): Node
   return span;
 }
 
-export type PreparedMath = { text: string; pattern: RegExp; tokens: Map<string, { token: MathToken; source: string }> };
+export type PreparedMath = {
+  text: string;
+  prefix: string;
+  pattern: RegExp;
+  tokens: Map<string, { token: MathToken; source: string }>;
+};
 
 /** Replace every token with an opaque marker that Markdown keeps as plain text. */
 export function prepareMath(text: string): PreparedMath | null {
@@ -190,20 +210,52 @@ export function prepareMath(text: string): PreparedMath | null {
     output += text.slice(offset, token.start) + marker;
     offset = token.end;
   }
-  return { text: output + text.slice(offset), pattern: new RegExp(`(${prefix}X\\d+Z)`, 'g'), tokens: result };
+  return { text: output + text.slice(offset), prefix, pattern: new RegExp(`(${prefix}X\\d+Z)`, 'g'), tokens: result };
 }
 
-/** Text nodes that may hold markers; code and raw-text elements never do. */
-export function markerNodes(root: Node, prepared: PreparedMath): Text[] {
+/** What a marker stands for where no formula can go: `$` for an escape, otherwise the source. */
+function plainSource(entry: { token: MathToken; source: string }): string {
+  return entry.token.kind === 'escape' ? '$' : entry.source;
+}
+
+function replaceMarkers(value: string, prepared: PreparedMath): string {
+  return value.replace(prepared.pattern, marker => {
+    const entry = prepared.tokens.get(marker);
+    return entry ? plainSource(entry) : marker;
+  });
+}
+
+/**
+ * Markers in attributes (an image's alt, for instance) become the text they stand for; returns the
+ * text nodes that still hold markers, code included. Call once on the rendered tree before splitting.
+ */
+export function claimMarkers(root: DocumentFragment | Element, prepared: PreparedMath): Text[] {
+  const { prefix } = prepared;
+  for (const element of root.querySelectorAll('*')) {
+    for (const attribute of Array.from(element.attributes)) {
+      if (attribute.value.includes(prefix)) attribute.value = replaceMarkers(attribute.value, prepared);
+    }
+  }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const nodes: Text[] = [];
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
-    if (node.parentElement?.closest('pre,code,script,style,textarea')) continue;
-    prepared.pattern.lastIndex = 0;
-    if (prepared.pattern.test(node.data)) nodes.push(node);
+    if (node.data.includes(prefix)) nodes.push(node);
   }
   return nodes;
+}
+
+export type MarkerPart = { text: string; entry?: { token: MathToken; source: string }; node?: Node };
+
+/** One text node split at its markers: a formula in prose, its plain source inside code. */
+export function splitMarkers(node: Text, prepared: PreparedMath, cs?: boolean): MarkerPart[] {
+  const code = Boolean(node.parentElement?.closest('pre,code,script,style,textarea'));
+  return node.data.split(prepared.pattern).filter(Boolean).map(text => {
+    const entry = prepared.tokens.get(text);
+    if (!entry) return { text };
+    const rendered = code ? document.createTextNode(plainSource(entry)) : mathNode(entry.token, entry.source, cs);
+    return { text, entry, node: rendered };
+  });
 }
 
 /** Markdown-rendered text with formulas typeset after sanitization, into text only. */
@@ -213,45 +265,12 @@ export function prose(text: string, render: (s: string) => string, cs?: boolean)
   if (!prepared) return render(text);
   const template = document.createElement('template');
   template.innerHTML = render(prepared.text);
-  for (const node of markerNodes(template.content, prepared)) {
-    node.replaceWith(...node.data.split(prepared.pattern).map(part => {
-      const entry = prepared.tokens.get(part);
-      return entry ? mathNode(entry.token, entry.source, cs) : document.createTextNode(part);
-    }));
+  for (const node of claimMarkers(template.content, prepared)) {
+    node.replaceWith(...splitMarkers(node, prepared, cs).map(part => part.node ?? document.createTextNode(part.text)));
   }
   return template.innerHTML;
 }
 
 export function escapeText(text: string) {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-}
-
-/** Plain text of a selection with each formula as its TeX source; null when no formula is selected. */
-export function mathCopyText(range: Range): string | null {
-  const outer = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest('[data-math-source]');
-  const expanded = range.cloneRange();
-  const first = outer(range.startContainer), last = outer(range.endContainer);
-  if (first) expanded.setStartBefore(first);
-  if (last) expanded.setEndAfter(last);
-  const fragment = expanded.cloneContents();
-  const formulas = fragment.querySelectorAll<HTMLElement>('[data-math-source]');
-  if (!formulas.length) return null;
-  for (const element of formulas) element.replaceWith(element.dataset.mathSource ?? '');
-  return fragment.textContent ?? '';
-}
-
-/** One copy handler per container: formulas copy as their source, everything else as usual. */
-export function mathCopy(node: HTMLElement) {
-  const onCopy = (event: ClipboardEvent) => {
-    const selection = node.ownerDocument.getSelection();
-    if (!selection?.rangeCount || !event.clipboardData) return;
-    const range = selection.getRangeAt(0);
-    if (!node.contains(range.commonAncestorContainer)) return;
-    const text = mathCopyText(range);
-    if (text === null) return;
-    event.clipboardData.setData('text/plain', text);
-    event.preventDefault();
-  };
-  node.addEventListener('copy', onCopy);
-  return { destroy: () => node.removeEventListener('copy', onCopy) };
 }

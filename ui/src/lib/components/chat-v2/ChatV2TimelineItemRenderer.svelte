@@ -8,10 +8,10 @@
   import { chatTranscriptSource } from '$lib/feedback/chat-transcript-source';
   import TimelineItemRenderer from '$lib/components/timeline/TimelineItemRenderer.svelte';
   import { createMarkdownStreamer, MATH_MARKDOWN, renderMarkdown, type MarkdownStreamer } from '$lib/markdown';
-  import { loadMath, mathCopy, mathState, mayContainMath } from '$lib/components/rich/math';
+  import { loadMath, mathState, mayContainMath } from '$lib/components/rich/math';
   import { toRenderItem, type RenderMarkdownContent } from '$lib/chat-v2/render-adapter';
   import type { ToolCallTimelineItem } from '$lib/timeline-render-model';
-  import type { TimelineItem as ChatV2TimelineItem, TimelineScope } from '$lib/chat-v2/types';
+  import type { TimelineItem as ChatV2TimelineItem, ThinkingBlock, TimelineScope } from '$lib/chat-v2/types';
   import type { Agent, TaskDeliverableFreshness } from '$lib/types/api';
   import type { CommandV2Response } from '$lib/chat-v2/types';
   import TaskOutcomeLink from './TaskOutcomeLink.svelte';
@@ -75,12 +75,15 @@
 
   onDestroy(() => markdownStreamers.clear());
 
+  // Messages and thinking blocks both render Markdown with formulas.
+  const markdownText = $derived(item.kind === 'message' ? item.content
+    : item.kind === 'thinking' ? item.blocks.map((block: ThinkingBlock) => block.content ?? '').join('\n') : '');
+  $effect(() => {
+    if (mayContainMath(markdownText)) loadMath().catch(() => undefined);
+  });
   // Per-item conversion to the leaf renderer shape. Pure, stateless, and
   // recomputed from the canonical Chat v2 item on every change — no merge
   // store, no reconcile, no identity churn.
-  $effect(() => {
-    if (item.kind === 'message' && mayContainMath(item.content)) loadMath().catch(() => undefined);
-  });
   const renderItem = $derived.by(() => {
     // Formulas render once the engine settles; its state is part of the Markdown cache key.
     void $mathState;
@@ -109,7 +112,7 @@
   <FeedbackHost source={feedbackSource}>
   <FeedbackWorkspace>
   <ChatFeedbackIntent sourceKey={JSON.stringify(feedbackSource)} transcript={transcriptFeedback}>
-  <div data-timeline-item-id={item.id} use:mathCopy>
+  <div data-timeline-item-id={item.id}>
   <TimelineItemRenderer
     item={renderItem}
     {agent}

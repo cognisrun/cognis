@@ -277,10 +277,10 @@ async def resolve_deliverable_authoring(
         payload["metadata"]["presentation"] = selected
     normalized, _warnings = normalize_required_rich_payload(payload)
     from cognis.core.rich_custom import authorize_custom_sources
-    from cognis.rendering.rich_math import formulas, typeset
+    from cognis.rendering.rich_math import typeset, validate
 
     # Only `math: true` content is verified here; automatic math falls back to its source.
-    expressions = formulas(normalized, strict_only=True)
+    expressions = validate(normalized)
     if expressions:
         try:
             rendered_math = await typeset(expressions)

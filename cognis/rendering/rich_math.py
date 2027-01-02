@@ -3,6 +3,8 @@
 Markdown blocks typeset formulas by default (``math`` omitted), leniently: a
 formula that cannot be typeset stays visible as its source. ``math: true``
 opts into strict authoring validation and ``math: false`` turns math off.
+Only writes validate (``validate``); reading and exporting a stored document
+collects its formulas without raising (``formulas``).
 The scanner mirrors ``ui/src/lib/components/rich/math.ts``; both share
 ``tests/fixtures/rich_math.json``.
 """
@@ -35,12 +37,16 @@ COMMAND_NAMES = (
     r"parallel lt gt begin end , ; ! : { } | \ "
 )
 COMMANDS = frozenset(COMMAND_NAMES.split())
+# A code span may continue on the next line of its paragraph, never past a blank line.
+# Every alternative stops at the next ``<``, ``(`` or line end, so one scan stays linear.
 SKIP = re.compile(
     r"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|\Z)"
-    r"|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*|(`+)[^\n]*?\2|<[^>\n]*>"
+    r"|^(?: {4}|\t|\[[^\n]*\]:)[^\n]*"
+    r"|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*$))*?(?<!`)\2(?!`)|<[^<>\n]*>"
     r"|\]\((?:[^()\n]|\([^()\n]*\))*\)|\\\\|\\\$|\\[([]|\$\$|\$",
     re.M,
 )
+CLOSERS = {r"\(": r"\)", r"\[": r"\]", "$$": "$$"}
 ALLOWED = re.compile(r"[a-zA-Z0-9+*/.,:;=!?(){}\[\]^_ |\\&'<>\n-]+")
 
 
@@ -86,23 +92,36 @@ def check(tex: str) -> str | None:
     return None
 
 
+class _Next:
+    """First position of each needle at or after a non-decreasing position.
+
+    A scan only moves forward, so every needle is searched across the text once.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.found: dict[str, int] = {}
+
+    def __call__(self, needle: str, pos: int) -> int:
+        at = self.found.get(needle)
+        if at is None or 0 <= at < pos:
+            at = self.found[needle] = self.text.find(needle, pos)
+        return at
+
+
 def _closing_dollar(text: str, pos: int) -> int:
     """Pandoc rule: the closing ``$`` follows a non-space and precedes no digit.
 
-    Only the next unescaped ``$`` can close, because math never contains one; inline
-    math ends at the line end and never reaches into a code span.
+    Only the next unescaped ``$`` can close, because math never contains one. The
+    caller still checks that it lies on the same line and before any code span.
     """
-    end = min(
-        (at for at in (text.find("\n", pos), text.find("`", pos)) if at >= 0), default=len(text)
-    )
     at = pos
-    while (at := text.find("$", at, end)) >= 0:
+    while (at := text.find("$", at)) >= 0:
         before = text[at - 1]
         if before == "\\" and at > pos:
             at += 1
             continue
-        after = text[at + 1 : at + 2]
-        closes = at > pos and not before.isspace() and not re.match(r"[0-9]", after)
+        closes = at > pos and not before.isspace() and not "0" <= text[at + 1 : at + 2] <= "9"
         return at if closes else -1
     return -1
 
@@ -117,6 +136,7 @@ def scan(text: str) -> list[Token]:
     found: list[Token] = []
     count = 0
     pos = 0
+    following = _Next(text)
     while m := SKIP.search(text, pos):
         pos = m.end()
         mark = m[0]
@@ -129,11 +149,11 @@ def scan(text: str) -> list[Token]:
             if pos >= len(text) or text[pos].isspace():
                 continue
             end = _closing_dollar(text, pos)
-            if end < 0:
+            if end < 0 or any(0 <= following(stop, pos) < end for stop in ("\n", "`")):
                 continue
             closer = 1
         else:
-            end = text.find({r"\(": r"\)", r"\[": r"\]", "$$": "$$"}[mark], pos)
+            end = following(CLOSERS[mark], pos)
             closer = 2
             if end < 0:
                 found.append(Token(m.start(), pos, "", mark != r"\(", UNCLOSED))
@@ -167,71 +187,69 @@ def has_math(text: str) -> bool:
     return any(token.kind == "math" for token in scan(text))
 
 
-def formulas(payload: dict[str, Any], *, strict_only: bool = False) -> dict[Formula, str]:
-    """Collect expressions in document order with paths, including solution prose.
+type _Entries = list[tuple[Formula, str]]
 
-    ``math: true`` blocks and quizzes are strict and raise on invalid math.
-    Markdown blocks without ``math`` contribute their valid formulas only,
-    unless ``strict_only`` asks for the strictly validated ones.
+
+def _collect(payload: dict[str, Any], *, validating: bool) -> tuple[_Entries, _Entries]:
+    """Strict (``math: true``) and automatic formula occurrences in document order.
+
+    When ``validating``, the first invalid strict candidate raises; otherwise it is
+    skipped, so a stored document always renders.
     """
     from cognis.models.deliverable import RichPayloadValidationError
 
-    result: dict[Formula, str] = {}
-    count = 0
+    strict: _Entries = []
+    automatic: _Entries = []
 
     def reject(path: str, reason: str) -> None:
-        raise RichPayloadValidationError(
-            reason="invalid_math", path=path, expected=reason, received=None
-        )
+        if validating:
+            raise RichPayloadValidationError(
+                reason="invalid_math", path=path, expected=reason, received=None
+            )
 
-    def collect(text: str, path: str, inline: bool = False) -> None:
-        nonlocal count
-        try:
-            entries = tokens(text)
-        except ValueError as exc:
-            reject(path, str(exc))
+    def collect(text: Any, path: str, inline: bool = False) -> None:
+        if not isinstance(text, str):
             return
-        for _, _, key in entries:
-            if inline and key[1]:
-                reject(path, "Use only inline math in options")
-            count += 1
-            if count > MAX_FORMULAS:
-                reject(path, f"At most {MAX_FORMULAS} expressions per document")
-            result.setdefault(key, path)
-
-    def lenient(text: str, path: str) -> None:
-        nonlocal count
         for token in scan(text):
-            if token.kind == "math" and token.error is None and count < MAX_FORMULAS:
-                count += 1
-                result.setdefault(token.key, path)
+            if token.kind != "math":
+                continue
+            if token.error or (inline and token.display):
+                reject(path, token.error or "Use only inline math in options")
+                continue
+            strict.append((token.key, path))
+            if len(strict) > MAX_FORMULAS:
+                reject(path, f"At most {MAX_FORMULAS} expressions per document")
 
     def walk(block: dict[str, Any], path: str) -> None:
         if "math" in block and not isinstance(block["math"], bool):
             reject(path + ".math", "Use a boolean")
-        if block.get("math"):
+        if block.get("math") is True:
             if block.get("type") == "markdown" and isinstance(block.get("content"), str):
                 collect(block["content"], path + ".content")
             elif block.get("type") == "quiz":
-                for i, question in enumerate(block["questions"]):
+                for i, question in enumerate(block.get("questions") or []):
                     base = f"{path}.questions[{i}]"
-                    collect(question["prompt"], base + ".prompt")
-                    for j, option in enumerate(question.get("options", [])):
-                        collect(option["label"], f"{base}.options[{j}].label", True)
-                    solution = question.get("solution", {})
-                    collect(solution.get("explanation", ""), base + ".solution.explanation")
-                    for answer in solution.get("answer", []) if question["kind"] == "short" else []:
-                        if has_math(answer):
-                            reject(base + ".solution.answer", "Use plain answers")
+                    collect(question.get("prompt"), base + ".prompt")
+                    for j, option in enumerate(question.get("options") or []):
+                        collect(option.get("label"), f"{base}.options[{j}].label", True)
+                    solution = question.get("solution") or {}
+                    collect(solution.get("explanation"), base + ".solution.explanation")
+                    short = question.get("kind") == "short"
+                    answers = (solution.get("answer") or []) if short else []
+                    if validating and any(has_math(answer) for answer in answers):
+                        reject(base + ".solution.answer", "Use plain answers")
             else:
                 reject(path, "Math requires literal Markdown content or a quiz")
         elif (
-            not strict_only
-            and "math" not in block
+            "math" not in block
             and block.get("type") == "markdown"
             and isinstance(block.get("content"), str)
         ):
-            lenient(block["content"], path + ".content")
+            automatic.extend(
+                (token.key, path + ".content")
+                for token in scan(block["content"])
+                if token.kind == "math" and token.error is None
+            )
         for name in ("blocks", "children", "pages", "items"):
             children = block.get(name)
             if isinstance(children, list):
@@ -240,6 +258,32 @@ def formulas(payload: dict[str, Any], *, strict_only: bool = False) -> dict[Form
                         walk(item, f"{path}.{name}[{i}]")
 
     walk(payload, "$")
+    return strict, automatic
+
+
+def validate(payload: dict[str, Any]) -> dict[Formula, str]:
+    """Write-time check: raise on invalid ``math: true`` content; return its formulas.
+
+    Only strict formulas count toward the ``MAX_FORMULAS`` limit, so automatic
+    math elsewhere in the document never rejects it.
+    """
+    strict, _ = _collect(payload, validating=True)
+    result: dict[Formula, str] = {}
+    for key, path in strict:
+        result.setdefault(key, path)
+    return result
+
+
+def formulas(payload: dict[str, Any]) -> dict[Formula, str]:
+    """Formulas a stored document shows, with paths; never raises on its math.
+
+    Strict formulas come first; automatic ones fill the rest of ``MAX_FORMULAS``
+    occurrences and any further ones stay text.
+    """
+    strict, automatic = _collect(payload, validating=False)
+    result: dict[Formula, str] = {}
+    for key, path in (strict + automatic)[:MAX_FORMULAS]:
+        result.setdefault(key, path)
     return result
 
 
@@ -322,11 +366,14 @@ class MathPage:
         prefix = "COGNISMATH" + secrets.token_hex(16)
         parts: list[str] = []
         replacements = {}
+        # Inside a tag or code, a marker becomes the text it stands for: "$" or the source.
+        plain = {}
         cursor = 0
         for i, token in enumerate(entries):
             marker = f"{prefix}X{i}Z"
             parts.extend((text[cursor : token.start], marker))
             source = html.escape(text[token.start : token.end])
+            plain[marker] = "$" if token.kind == "escape" else source
             markup = self.markup.get(token.key) if token.error is None else None
             if token.kind == "escape":
                 replacements[marker] = "$"
@@ -344,9 +391,16 @@ class MathPage:
             cursor = token.end
         parts.append(text[cursor:])
         output = render("".join(parts))
+        markers = re.compile(rf"{prefix}X\d+Z")
+
+        def restore(match: re.Match[str]) -> str:
+            if match[0] in replacements:
+                return replacements[match[0]]
+            return markers.sub(lambda m: plain.get(m[0], m[0]), match[0])
+
         return re.sub(
-            rf"<[^>]*>|{prefix}X\d+Z",
-            lambda m: replacements.get(m[0], m[0]),
+            rf"<(pre|code)\b[^>]*>[\s\S]*?</\1>|<[^>]*>|{markers.pattern}",
+            restore,
             output,
         )
 
